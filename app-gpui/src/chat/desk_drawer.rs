@@ -275,6 +275,21 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_presentation.is_some() {
+            let images: Vec<PathBuf> = paths
+                .iter()
+                .filter(|p| attachments::is_supported_image_path(p))
+                .cloned()
+                .collect();
+            if !images.is_empty() {
+                self.drop_images_onto_active_slide(images, None, window, cx);
+            } else if let Some(pres) = self.active_presentation.as_mut() {
+                pres.status_msg =
+                    Some("Drop PNG, JPG, WebP, GIF, AVIF, or JXL images onto a slide.".into());
+                cx.notify();
+            }
+            return;
+        }
         let mut images = Vec::new();
         let mut docs = Vec::new();
         let mut audio = Vec::new();
@@ -846,6 +861,7 @@ impl ChatWindow {
                             .as_ref()
                             .is_some_and(|p| p.path == deck_path)
                         {
+                            this.close_external_presentation_stage(cx);
                             this.active_presentation = None;
                         }
                         if this.selected_project == origin_project {

@@ -566,6 +566,16 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .pres_edit_element_text_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pres_edit_image_caption_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -859,20 +869,117 @@ impl ChatWindow {
         let mods = &keystroke.modifiers;
 
         // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing
-        // (except while Quick Edit inputs are open).
+        // (except while Quick Edit inputs or the inline Speaker Notes box are focused).
         if let Some(pres) = self.active_presentation.as_ref() {
             let is_editing = pres.editing;
             let is_grid = pres.show_grid;
+            let has_selected = pres.selected.is_some();
+            let notes_focused = self
+                .pres_edit_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+            let input_focused = notes_focused
+                || self.pres_edit_title_input.read(cx).focus_handle(cx).is_focused(window)
+                || self.pres_edit_bullets_input.read(cx).focus_handle(cx).is_focused(window)
+                || self.pres_edit_element_text_input.read(cx).focus_handle(cx).is_focused(window)
+                || self.pres_edit_image_caption_input.read(cx).focus_handle(cx).is_focused(window);
+
             if is_editing {
                 if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                    self.toggle_presentation_edit(window, cx);
+                    if self.commit_inline_canvas_edit(window, cx) {
+                        return true;
+                    }
+                    if notes_focused {
+                        self.flush_presentation_notes_save(cx);
+                        self.focus_handle.focus(window, cx);
+                        return true;
+                    }
+                    if has_selected && !input_focused {
+                        self.clear_presentation_selection(window, cx);
+                    } else {
+                        self.toggle_presentation_edit(window, cx);
+                    }
                     return true;
                 }
                 if (mods.platform || mods.control) && !mods.alt && (key == "enter" || key == "s") {
                     self.save_presentation_slide_edit(window, cx);
                     return true;
                 }
+                if !input_focused {
+                    if (mods.platform || mods.control) && !mods.alt && key == "z" {
+                        if mods.shift {
+                            self.redo_presentation_edit(window, cx);
+                        } else {
+                            self.undo_presentation_edit(window, cx);
+                        }
+                        return true;
+                    }
+                    if !mods.platform && !mods.control && !mods.alt {
+                        let step = if mods.shift { 0.0025 } else { 0.01 };
+                        match key {
+                            "left" if has_selected => {
+                                self.nudge_selected_canvas_item(-step, 0.0, cx);
+                                return true;
+                            }
+                            "right" if has_selected => {
+                                self.nudge_selected_canvas_item(step, 0.0, cx);
+                                return true;
+                            }
+                            "up" if has_selected => {
+                                self.nudge_selected_canvas_item(0.0, -step, cx);
+                                return true;
+                            }
+                            "down" if has_selected => {
+                                self.nudge_selected_canvas_item(0.0, step, cx);
+                                return true;
+                            }
+                            "pagedown" => {
+                                self.presentation_step_in(1, window, cx);
+                                return true;
+                            }
+                            "pageup" => {
+                                self.presentation_step_in(-1, window, cx);
+                                return true;
+                            }
+                            "right" if !has_selected => {
+                                self.presentation_step_in(1, window, cx);
+                                return true;
+                            }
+                            "left" if !has_selected => {
+                                self.presentation_step_in(-1, window, cx);
+                                return true;
+                            }
+                            "backspace" | "delete" if has_selected => {
+                                self.delete_selected_canvas_item(window, cx);
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return false;
+            }
+            if notes_focused {
+                if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                    self.flush_presentation_notes_save(cx);
+                    self.focus_handle.focus(window, cx);
+                    return true;
+                }
+                if (mods.platform || mods.control) && !mods.alt && (key == "enter" || key == "s") {
+                    self.flush_presentation_notes_save(cx);
+                    self.focus_handle.focus(window, cx);
+                    return true;
+                }
+                return false;
+            }
+            if (mods.platform || mods.control) && !mods.alt && key == "z" {
+                if mods.shift {
+                    self.redo_presentation_edit(window, cx);
+                } else {
+                    self.undo_presentation_edit(window, cx);
+                }
+                return true;
             }
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
@@ -885,15 +992,15 @@ impl ChatWindow {
                         return true;
                     }
                     "right" | "down" | "space" | "pagedown" if !is_grid => {
-                        self.presentation_step(1, cx);
+                        self.presentation_step_in(1, window, cx);
                         return true;
                     }
                     "left" | "up" | "pageup" if !is_grid => {
-                        self.presentation_step(-1, cx);
+                        self.presentation_step_in(-1, window, cx);
                         return true;
                     }
                     "home" if !is_grid => {
-                        self.presentation_jump(0, cx);
+                        self.presentation_jump_in(0, window, cx);
                         return true;
                     }
                     "end" if !is_grid => {
@@ -902,7 +1009,7 @@ impl ChatWindow {
                             .as_ref()
                             .and_then(|p| p.deck.slides.len().checked_sub(1))
                         {
-                            self.presentation_jump(last, cx);
+                            self.presentation_jump_in(last, window, cx);
                         }
                         return true;
                     }
@@ -915,14 +1022,15 @@ impl ChatWindow {
                         return true;
                     }
                     "n" => {
-                        if let Some(p) = self.active_presentation.as_mut() {
-                            p.show_notes = !p.show_notes;
-                            cx.notify();
-                        }
+                        self.toggle_presentation_notes(window, cx);
                         return true;
                     }
                     "f" => {
-                        self.toggle_presentation_fullscreen(window, cx);
+                        if mods.shift {
+                            self.toggle_local_presentation_fullscreen(window, cx);
+                        } else {
+                            self.toggle_presentation_fullscreen(window, cx);
+                        }
                         return true;
                     }
                     _ => {}

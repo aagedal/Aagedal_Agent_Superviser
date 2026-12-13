@@ -1,8 +1,9 @@
 //! Pure-Rust 16:9 widescreen vector PDF 1.4 slide deck exporter (`flate2` compressed streams,
-//! built-in Helvetica / Helvetica-Bold WinAnsi fonts, zero external binaries).
+//! built-in Standard 14 Helvetica / Times / Courier WinAnsi fonts, zero external binaries).
 //!
 //! Renders every [`SlideLayout`] including KPI cards, vector Bar/HBar/Line/Area/Pie/Donut charts,
-//! data tables, callout boxes, footer source citations, and slide numbers.
+//! data tables, callout boxes, style-matched typography & visual motifs, interactive canvas
+//! overrides and freeform overlay elements, footer source citations, and slide numbers.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -13,13 +14,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
 use crate::deck::{
-    DeckChart, DeckChartKind, DeckImage, DeckImageFit, DeckKpi, DeckTable, DeckTheme,
-    PresentationDeck, SlideLayout, SlideSpec, validate_deck,
+    CANONICAL_STAGE_H, CANONICAL_STAGE_W, CanvasTextAlign, CanvasTextRole, DeckAccentMotif,
+    DeckBulletMotif, DeckChart, DeckChartKind, DeckFontRole, DeckHeaderDivider, DeckImage,
+    DeckImageFit, DeckKpi, DeckTable, DeckTheme, PresentationDeck, SlideCanvasElement, SlideLayout,
+    SlideRect, SlideSpec, default_slot_rects, validate_deck,
 };
 use crate::image_meta::{decode_image_to_dynamic, detect_image_mime, inspect_image_bytes};
 
-const PAGE_W: f32 = 960.0;
-const PAGE_H: f32 = 540.0;
+const PAGE_W: f32 = CANONICAL_STAGE_W;
+const PAGE_H: f32 = CANONICAL_STAGE_H;
 const MARGIN_X: f32 = 54.0;
 const MARGIN_TOP: f32 = 44.0;
 const FOOTER_Y: f32 = 22.0;
@@ -35,6 +38,56 @@ impl Rgb {
             (hex & 0xFF) as f32 / 255.0,
         )
     }
+
+    fn blend(self, other: Self, t: f32) -> Self {
+        let inv = 1.0 - t;
+        Self(
+            self.0 * inv + other.0 * t,
+            self.1 * inv + other.1 * t,
+            self.2 * inv + other.2 * t,
+        )
+    }
+}
+
+/// Built-in Standard 14 PDF Type1 font faces registered in every page's `/Font` resource dictionary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdfFontFace {
+    Sans,
+    SansBold,
+    SansItalic,
+    Serif,
+    SerifBold,
+    SerifItalic,
+    Mono,
+    MonoBold,
+}
+
+impl PdfFontFace {
+    const fn resource_name(self) -> &'static str {
+        match self {
+            Self::Sans => "F1",
+            Self::SansBold => "F2",
+            Self::SansItalic => "F3",
+            Self::Serif => "F4",
+            Self::SerifBold => "F5",
+            Self::SerifItalic => "F6",
+            Self::Mono => "F7",
+            Self::MonoBold => "F8",
+        }
+    }
+
+    const fn from_role(role: DeckFontRole, bold: bool, italic: bool) -> Self {
+        match (role, bold, italic) {
+            (DeckFontRole::Sans, true, _) => Self::SansBold,
+            (DeckFontRole::Sans, false, true) => Self::SansItalic,
+            (DeckFontRole::Sans, false, false) => Self::Sans,
+            (DeckFontRole::Serif, true, _) => Self::SerifBold,
+            (DeckFontRole::Serif, false, true) => Self::SerifItalic,
+            (DeckFontRole::Serif, false, false) => Self::Serif,
+            (DeckFontRole::Mono, true, _) => Self::MonoBold,
+            (DeckFontRole::Mono, false, _) => Self::Mono,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,86 +102,48 @@ struct PdfTheme {
     warn: Rgb,
     bad: Rgb,
     series: [Rgb; 6],
+    heading_face: PdfFontFace,
+    body_face: PdfFontFace,
+    body_bold_face: PdfFontFace,
+    kicker_face: PdfFontFace,
+    quote_face: PdfFontFace,
+    mono_face: PdfFontFace,
+    mono_bold_face: PdfFontFace,
+    accent_motif: DeckAccentMotif,
+    bullet_motif: DeckBulletMotif,
+    header_divider: DeckHeaderDivider,
 }
 
 fn pdf_theme(theme: DeckTheme) -> PdfTheme {
-    match theme {
-        DeckTheme::Light => PdfTheme {
-            bg: Rgb::from_hex(0xFFFFFF),
-            card: Rgb::from_hex(0xF6F7F9),
-            border: Rgb::from_hex(0xD8DDE6),
-            text: Rgb::from_hex(0x111827),
-            muted: Rgb::from_hex(0x5B6472),
-            accent: Rgb::from_hex(0x16A34A),
-            good: Rgb::from_hex(0x15803D),
-            warn: Rgb::from_hex(0xD97706),
-            bad: Rgb::from_hex(0xDC2626),
-            series: [
-                Rgb::from_hex(0x16A34A),
-                Rgb::from_hex(0x2563EB),
-                Rgb::from_hex(0xD97706),
-                Rgb::from_hex(0x7C3AED),
-                Rgb::from_hex(0x0891B2),
-                Rgb::from_hex(0xE11D48),
-            ],
-        },
-        DeckTheme::Slate => PdfTheme {
-            bg: Rgb::from_hex(0x0F172A),
-            card: Rgb::from_hex(0x1E293B),
-            border: Rgb::from_hex(0x334155),
-            text: Rgb::from_hex(0xF8FAFC),
-            muted: Rgb::from_hex(0x94A3B8),
-            accent: Rgb::from_hex(0x38BDF8),
-            good: Rgb::from_hex(0x4ADE80),
-            warn: Rgb::from_hex(0xFBBF24),
-            bad: Rgb::from_hex(0xF87171),
-            series: [
-                Rgb::from_hex(0x38BDF8),
-                Rgb::from_hex(0x4ADE80),
-                Rgb::from_hex(0xFBBF24),
-                Rgb::from_hex(0xA78BFA),
-                Rgb::from_hex(0xFB7185),
-                Rgb::from_hex(0x2DD4BF),
-            ],
-        },
-        DeckTheme::Forest => PdfTheme {
-            bg: Rgb::from_hex(0x0C1713),
-            card: Rgb::from_hex(0x14241E),
-            border: Rgb::from_hex(0x253C33),
-            text: Rgb::from_hex(0xF1F7F4),
-            muted: Rgb::from_hex(0x96AEA4),
-            accent: Rgb::from_hex(0x4ADE80),
-            good: Rgb::from_hex(0x4ADE80),
-            warn: Rgb::from_hex(0xFBBF24),
-            bad: Rgb::from_hex(0xF87171),
-            series: [
-                Rgb::from_hex(0x4ADE80),
-                Rgb::from_hex(0x38BDF8),
-                Rgb::from_hex(0xFBBF24),
-                Rgb::from_hex(0xC084FC),
-                Rgb::from_hex(0xFB7185),
-                Rgb::from_hex(0x2DD4BF),
-            ],
-        },
-        DeckTheme::Dark => PdfTheme {
-            bg: Rgb::from_hex(0x121514),
-            card: Rgb::from_hex(0x1B1F1D),
-            border: Rgb::from_hex(0x2C3330),
-            text: Rgb::from_hex(0xF3F6F4),
-            muted: Rgb::from_hex(0x98A29D),
-            accent: Rgb::from_hex(0x5CC47B),
-            good: Rgb::from_hex(0x5CC47B),
-            warn: Rgb::from_hex(0xF5B942),
-            bad: Rgb::from_hex(0xF06A6A),
-            series: [
-                Rgb::from_hex(0x5CC47B),
-                Rgb::from_hex(0x60A5FA),
-                Rgb::from_hex(0xF5B942),
-                Rgb::from_hex(0xC084FC),
-                Rgb::from_hex(0x38BDF8),
-                Rgb::from_hex(0xFB7185),
-            ],
-        },
+    let spec = theme.style_spec();
+    PdfTheme {
+        bg: Rgb::from_hex(spec.bg),
+        card: Rgb::from_hex(spec.card),
+        border: Rgb::from_hex(spec.border),
+        text: Rgb::from_hex(spec.text),
+        muted: Rgb::from_hex(spec.muted),
+        accent: Rgb::from_hex(spec.accent),
+        good: Rgb::from_hex(spec.good),
+        warn: Rgb::from_hex(spec.warn),
+        bad: Rgb::from_hex(spec.bad),
+        series: [
+            Rgb::from_hex(spec.series[0]),
+            Rgb::from_hex(spec.series[1]),
+            Rgb::from_hex(spec.series[2]),
+            Rgb::from_hex(spec.series[3]),
+            Rgb::from_hex(spec.series[4]),
+            Rgb::from_hex(spec.series[5]),
+        ],
+        heading_face: PdfFontFace::from_role(spec.heading_font, true, false),
+        body_face: PdfFontFace::from_role(spec.body_font, false, false),
+        body_bold_face: PdfFontFace::from_role(spec.body_font, true, false),
+        kicker_face: PdfFontFace::from_role(spec.kicker_font, true, false),
+        quote_face: PdfFontFace::from_role(spec.quote_font, false, spec.quote_italic),
+        mono_face: PdfFontFace::from_role(spec.mono_font, false, false),
+        mono_bold_face: PdfFontFace::from_role(spec.mono_font, true, false),
+        accent_motif: spec.accent_motif,
+        bullet_motif: spec.bullet_motif,
+        header_divider: spec.header_divider,
     }
 }
 
@@ -388,6 +403,16 @@ impl Canvas {
         PAGE_H - top_y
     }
 
+    fn push_clip(&mut self, x: f32, top_y: f32, w: f32, h: f32) {
+        let y = PAGE_H - top_y - h;
+        self.ops
+            .push_str(&format!("q {x:.2} {y:.2} {w:.2} {h:.2} re W n\n"));
+    }
+
+    fn pop_clip(&mut self) {
+        self.ops.push_str("Q\n");
+    }
+
     fn fill_rect(&mut self, x: f32, top_y: f32, w: f32, h: f32, color: Rgb) {
         let y = PAGE_H - top_y - h;
         self.ops.push_str(&format!(
@@ -418,6 +443,28 @@ impl Canvas {
         ));
     }
 
+    fn draw_dashed_line(
+        &mut self,
+        x1: f32,
+        top_y1: f32,
+        x2: f32,
+        top_y2: f32,
+        color: Rgb,
+        width: f32,
+    ) {
+        self.ops.push_str(&format!(
+            "q [4 3] 0 d {:.2} w {:.3} {:.3} {:.3} RG {:.2} {:.2} m {:.2} {:.2} l S Q\n",
+            width,
+            color.0,
+            color.1,
+            color.2,
+            x1,
+            Self::pdf_y(top_y1),
+            x2,
+            Self::pdf_y(top_y2)
+        ));
+    }
+
     fn fill_polygon(&mut self, pts: &[(f32, f32)], color: Rgb) {
         if pts.len() < 3 {
             return;
@@ -433,8 +480,25 @@ impl Canvas {
         self.ops.push_str("h f\n");
     }
 
-    fn draw_text(&mut self, x: f32, baseline_top_y: f32, size: f32, bold: bool, color: Rgb, text: &str) {
-        let font = if bold { "F2" } else { "F1" };
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgb) {
+        let mut pts = Vec::with_capacity(14);
+        for i in 0..14 {
+            let a = std::f32::consts::TAU * (i as f32 / 14.0);
+            pts.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+        self.fill_polygon(&pts, color);
+    }
+
+    fn draw_text(
+        &mut self,
+        x: f32,
+        baseline_top_y: f32,
+        size: f32,
+        face: PdfFontFace,
+        color: Rgb,
+        text: &str,
+    ) {
+        let font = face.resource_name();
         let encoded = pdf_escape_winansi(text);
         self.ops.push_str(&format!(
             "BT /{font} {size:.1} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm ({encoded}) Tj ET\n",
@@ -456,19 +520,59 @@ impl Canvas {
         max_w: f32,
         size: f32,
         line_h: f32,
-        bold: bool,
+        face: PdfFontFace,
         color: Rgb,
         text: &str,
         max_lines: usize,
     ) -> f32 {
-        let lines = wrap_text(text, max_w, size, bold, max_lines);
+        self.draw_wrapped_aligned(
+            x,
+            top_y,
+            max_w,
+            size,
+            line_h,
+            face,
+            color,
+            text,
+            max_lines,
+            CanvasTextAlign::Left,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wrapped_aligned(
+        &mut self,
+        x: f32,
+        top_y: f32,
+        max_w: f32,
+        size: f32,
+        line_h: f32,
+        face: PdfFontFace,
+        color: Rgb,
+        text: &str,
+        max_lines: usize,
+        align: CanvasTextAlign,
+    ) -> f32 {
+        let lines = wrap_text(text, max_w, size, face, max_lines);
         let mut y = top_y;
         for line in lines {
-            self.draw_text(x, y + size, size, bold, color, &line);
+            let lx = match align {
+                CanvasTextAlign::Left => x,
+                CanvasTextAlign::Center => {
+                    let lw = estimate_text_width(&line, size, face);
+                    x + ((max_w - lw) * 0.5).max(0.0)
+                }
+                CanvasTextAlign::Right => {
+                    let lw = estimate_text_width(&line, size, face);
+                    x + (max_w - lw).max(0.0)
+                }
+            };
+            self.draw_text(lx, y + size, size, face, color, &line);
             y += line_h;
         }
         y
     }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_image_xobject(
         &mut self,
@@ -509,6 +613,83 @@ impl Canvas {
     }
 }
 
+fn rect_to_page(r: SlideRect) -> (f32, f32, f32, f32) {
+    (r.x * PAGE_W, r.y * PAGE_H, r.w * PAGE_W, r.h * PAGE_H)
+}
+
+fn draw_stage_motif(c: &mut Canvas, p: PdfTheme) {
+    match p.accent_motif {
+        DeckAccentMotif::TopBar => {
+            c.fill_rect(0.0, 0.0, PAGE_W, 4.0, p.accent);
+        }
+        DeckAccentMotif::LeftRail => {
+            c.fill_rect(0.0, 0.0, 6.0, PAGE_H, p.accent);
+            c.fill_rect(6.0, 0.0, PAGE_W - 6.0, 1.0, p.border);
+        }
+        DeckAccentMotif::TopDoubleRule => {
+            c.draw_line(22.0, 16.0, PAGE_W - 22.0, 16.0, p.accent, 1.4);
+            c.draw_line(22.0, 20.0, PAGE_W - 22.0, 20.0, p.border, 0.6);
+            c.stroke_rect(14.0, 10.0, PAGE_W - 28.0, PAGE_H - 20.0, p.border, 0.5);
+        }
+        DeckAccentMotif::SwissRule => {
+            c.fill_rect(MARGIN_X, 0.0, 74.0, 7.0, p.accent);
+            c.draw_line(MARGIN_X, 18.0, PAGE_W - MARGIN_X, 18.0, p.border, 1.0);
+        }
+        DeckAccentMotif::CornerBrackets => {
+            let m = 18.0;
+            let len = 18.0;
+            // Top-left
+            c.draw_line(m, m, m + len, m, p.accent, 1.2);
+            c.draw_line(m, m, m, m + len, p.accent, 1.2);
+            // Top-right
+            c.draw_line(PAGE_W - m - len, m, PAGE_W - m, m, p.accent, 1.2);
+            c.draw_line(PAGE_W - m, m, PAGE_W - m, m + len, p.accent, 1.2);
+            // Bottom-left
+            c.draw_line(m, PAGE_H - m, m + len, PAGE_H - m, p.accent, 1.2);
+            c.draw_line(m, PAGE_H - m - len, m, PAGE_H - m, p.accent, 1.2);
+            // Bottom-right
+            c.draw_line(
+                PAGE_W - m - len,
+                PAGE_H - m,
+                PAGE_W - m,
+                PAGE_H - m,
+                p.accent,
+                1.2,
+            );
+            c.draw_line(
+                PAGE_W - m,
+                PAGE_H - m - len,
+                PAGE_W - m,
+                PAGE_H - m,
+                p.accent,
+                1.2,
+            );
+        }
+        DeckAccentMotif::BottomStripe => {
+            c.fill_rect(0.0, 0.0, PAGE_W, 2.5, p.border);
+            c.fill_rect(MARGIN_X, PAGE_H - 6.0, 120.0, 3.5, p.accent);
+        }
+    }
+}
+
+fn draw_header_divider(c: &mut Canvas, x1: f32, x2: f32, y: f32, p: PdfTheme) {
+    match p.header_divider {
+        DeckHeaderDivider::Hairline => {
+            c.draw_line(x1, y, x2, y, p.border, 0.7);
+        }
+        DeckHeaderDivider::BoldRule => {
+            c.draw_line(x1, y, x2, y, p.border, 1.6);
+        }
+        DeckHeaderDivider::DoubleRule => {
+            c.draw_line(x1, y, x2, y, p.accent, 1.0);
+            c.draw_line(x1, y + 3.0, x2, y + 3.0, p.border, 0.6);
+        }
+        DeckHeaderDivider::Dashed => {
+            c.draw_dashed_line(x1, y, x2, y, p.border, 0.8);
+        }
+    }
+}
+
 fn render_slide_stream(
     deck: &PresentationDeck,
     slide: &SlideSpec,
@@ -520,13 +701,70 @@ fn render_slide_stream(
     let mut c = Canvas::new();
     let mut used_images: Vec<String> = Vec::new();
 
-    // Background
+    // Background + style motif
     c.fill_rect(0.0, 0.0, PAGE_W, PAGE_H, p.bg);
-    // Subtle top accent bar
-    c.fill_rect(0.0, 0.0, PAGE_W, 4.0, p.accent);
+    draw_stage_motif(&mut c, p);
 
     let content_w = PAGE_W - MARGIN_X * 2.0;
 
+    if slide.has_custom_slot_layout() {
+        render_positioned_slots(deck, slide, &mut c, p, image_store, &mut used_images);
+    } else {
+        render_auto_layout_slide(
+            deck,
+            slide,
+            content_w,
+            &mut c,
+            p,
+            image_store,
+            &mut used_images,
+        );
+    }
+
+    // Freeform overlay canvas elements (rendered in z-order above template slots)
+    for element in &slide.elements {
+        draw_canvas_element(&mut c, element, p, image_store, &mut used_images);
+    }
+
+    // Footer: source citations on left, slide counter on right.
+    let footer_baseline = PAGE_H - FOOTER_Y;
+    if !slide.citations.is_empty() {
+        let cite_str = format!("Sources: {}", slide.citations.join("  ·  "));
+        let clipped = wrap_text(&cite_str, content_w - 90.0, 9.5, p.body_face, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        c.draw_text(MARGIN_X, footer_baseline, 9.5, p.body_face, p.muted, &clipped);
+    } else if slide.layout != SlideLayout::Title {
+        let clipped = wrap_text(&deck.title, content_w - 90.0, 9.5, p.body_face, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        c.draw_text(MARGIN_X, footer_baseline, 9.5, p.body_face, p.muted, &clipped);
+    }
+    let counter = format!("{slide_num} / {total_slides}");
+    let counter_w = estimate_text_width(&counter, 10.0, p.mono_face);
+    c.draw_text(
+        PAGE_W - MARGIN_X - counter_w,
+        footer_baseline,
+        10.0,
+        p.mono_face,
+        p.muted,
+        &counter,
+    );
+
+    (c.ops, used_images)
+}
+
+fn render_auto_layout_slide(
+    deck: &PresentationDeck,
+    slide: &SlideSpec,
+    content_w: f32,
+    c: &mut Canvas,
+    p: PdfTheme,
+    image_store: &mut PdfImageStore,
+    used_images: &mut Vec<String>,
+) {
     match slide.layout {
         SlideLayout::Title => {
             let has_img = slide.image.is_some();
@@ -535,84 +773,29 @@ fn render_slide_stream(
             } else {
                 content_w
             };
-            if let Some(kicker) = &slide.kicker {
-                c.draw_text(MARGIN_X, 148.0, 12.0, true, p.accent, &kicker.to_uppercase());
-            }
-            let title_text = if slide.title.is_empty() {
-                deck.title.as_str()
-            } else {
-                slide.title.as_str()
-            };
-            let mut y = c.draw_wrapped(MARGIN_X, 165.0, text_w, 42.0, 50.0, true, p.text, title_text, 3);
-            let sub = slide.subtitle.as_deref().or(deck.subtitle.as_deref());
-            if let Some(sub) = sub {
-                y = c.draw_wrapped(MARGIN_X, y + 12.0, text_w * 0.92, 19.0, 26.0, false, p.muted, sub, 3);
-            }
-            c.fill_rect(MARGIN_X, y + 22.0, 72.0, 3.0, p.accent);
-            let mut meta_parts = Vec::new();
-            if let Some(a) = &deck.author {
-                meta_parts.push(a.clone());
-            }
-            if let Some(d) = &deck.date {
-                meta_parts.push(d.clone());
-            }
-            if !meta_parts.is_empty() {
-                c.draw_text(MARGIN_X, y + 54.0, 13.0, false, p.muted, &meta_parts.join("  ·  "));
-            }
+            draw_title_hero_in_box(c, deck, slide, MARGIN_X, 128.0, text_w, 300.0, p);
             if let Some(img) = &slide.image {
                 let ix = MARGIN_X + text_w + 26.0;
                 let iw = content_w - text_w - 26.0;
-                draw_image_card(&mut c, ix, 86.0, iw, 370.0, img, p, image_store, &mut used_images);
+                draw_image_card(c, ix, 86.0, iw, 370.0, img, p, image_store, used_images);
             }
         }
         SlideLayout::Section => {
-            c.fill_rect(MARGIN_X, 170.0, 4.0, 120.0, p.accent);
-            let text_x = MARGIN_X + 20.0;
-            let text_w = content_w - 20.0;
-            if let Some(kicker) = &slide.kicker {
-                c.draw_text(text_x, 185.0, 12.0, true, p.accent, &kicker.to_uppercase());
-            }
-            let y = c.draw_wrapped(text_x, 200.0, text_w, 36.0, 44.0, true, p.text, &slide.title, 2);
-            if let Some(sub) = &slide.subtitle {
-                c.draw_wrapped(text_x, y + 10.0, text_w * 0.85, 17.0, 24.0, false, p.muted, sub, 3);
-            }
+            draw_section_hero_in_box(c, slide, MARGIN_X, 165.0, content_w, 200.0, p);
         }
         SlideLayout::Quote => {
-            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            let mut y = draw_slide_header(c, slide, MARGIN_X, MARGIN_TOP, content_w, p);
             y += 24.0;
-            let quote = slide
-                .quote
-                .as_deref()
-                .or(slide.subtitle.as_deref())
-                .unwrap_or(&slide.title);
-            c.fill_rect(MARGIN_X, y, content_w, 210.0, p.card);
-            c.fill_rect(MARGIN_X, y, 5.0, 210.0, p.accent);
-            let qy = c.draw_wrapped(
-                MARGIN_X + 34.0,
-                y + 34.0,
-                content_w - 68.0,
-                24.0,
-                34.0,
-                false,
-                p.text,
-                &format!("\"{quote}\""),
-                4,
-            );
-            if let Some(author) = &slide.quote_author {
-                c.draw_text(
-                    MARGIN_X + 34.0,
-                    (qy + 22.0).min(y + 188.0),
-                    14.0,
-                    true,
-                    p.accent,
-                    &format!("— {author}"),
-                );
-            }
+            draw_quote_card(c, slide, MARGIN_X, y, content_w, 210.0, p);
         }
         SlideLayout::Image => {
-            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            let mut y = draw_slide_header(c, slide, MARGIN_X, MARGIN_TOP, content_w, p);
             y += 12.0;
-            let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
+            let bottom_limit = if slide.callout.is_some() {
+                PAGE_H - 96.0
+            } else {
+                PAGE_H - 52.0
+            };
             let avail_h = (bottom_limit - y).max(140.0);
 
             if !slide.bullets.is_empty() {
@@ -621,77 +804,79 @@ fn render_slide_stream(
                 let text_x = MARGIN_X + img_w + gap;
                 let text_w = content_w - img_w - gap;
                 if let Some(img) = &slide.image {
-                    draw_image_card(&mut c, MARGIN_X, y, img_w, avail_h, img, p, image_store, &mut used_images);
+                    draw_image_card(c, MARGIN_X, y, img_w, avail_h, img, p, image_store, used_images);
                 }
                 c.fill_rect(text_x, y, text_w, avail_h, p.card);
                 c.stroke_rect(text_x, y, text_w, avail_h, p.border, 0.8);
-                draw_bullet_list(&mut c, text_x + 18.0, y + 20.0, text_w - 36.0, y + avail_h - 16.0, &slide.bullets, 14.0, p);
+                draw_bullet_list(
+                    c,
+                    text_x + 18.0,
+                    y + 20.0,
+                    text_w - 36.0,
+                    y + avail_h - 16.0,
+                    &slide.bullets,
+                    14.0,
+                    p,
+                );
             } else if let Some(img) = &slide.image {
-                draw_image_card(&mut c, MARGIN_X, y, content_w, avail_h, img, p, image_store, &mut used_images);
+                draw_image_card(
+                    c,
+                    MARGIN_X,
+                    y,
+                    content_w,
+                    avail_h,
+                    img,
+                    p,
+                    image_store,
+                    used_images,
+                );
             }
 
             if let Some(callout) = &slide.callout {
-                draw_callout(&mut c, MARGIN_X, PAGE_H - 86.0, content_w, callout, p);
+                draw_callout(c, MARGIN_X, PAGE_H - 86.0, content_w, 44.0, callout, p);
             }
         }
         SlideLayout::TwoColumn => {
-            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            let mut y = draw_slide_header(c, slide, MARGIN_X, MARGIN_TOP, content_w, p);
             y += 12.0;
             let gap = 22.0;
             let col_w = (content_w - gap) / 2.0;
-            let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
+            let bottom_limit = if slide.callout.is_some() {
+                PAGE_H - 96.0
+            } else {
+                PAGE_H - 52.0
+            };
             let body_h = (bottom_limit - y).max(120.0);
 
-            // Left column card
-            c.fill_rect(MARGIN_X, y, col_w, body_h, p.card);
-            c.stroke_rect(MARGIN_X, y, col_w, body_h, p.border, 0.8);
-            let mut ly = y + 20.0;
-            if let Some(lt) = &slide.left_title {
-                c.draw_text(MARGIN_X + 18.0, ly + 15.0, 15.0, true, p.accent, lt);
-                ly += 28.0;
-            }
-            let left_items = if !slide.left_bullets.is_empty() {
-                &slide.left_bullets
-            } else {
-                &slide.bullets
-            };
-            draw_bullet_list(&mut c, MARGIN_X + 18.0, ly, col_w - 36.0, y + body_h - 16.0, left_items, 14.0, p);
+            draw_two_col_left(c, slide, MARGIN_X, y, col_w, body_h, p);
 
-            // Right column card (image, chart, table, or right bullets)
             let rx = MARGIN_X + col_w + gap;
             if let Some(img) = &slide.image {
-                draw_image_card(&mut c, rx, y, col_w, body_h, img, p, image_store, &mut used_images);
+                draw_image_card(c, rx, y, col_w, body_h, img, p, image_store, used_images);
+            } else if !slide.charts.is_empty() || slide.table.is_some() {
+                draw_visual_in_box(c, slide, rx, y, col_w, body_h, p, true);
             } else {
-                c.fill_rect(rx, y, col_w, body_h, p.card);
-                c.stroke_rect(rx, y, col_w, body_h, p.border, 0.8);
-                if let Some(chart) = slide.charts.first() {
-                    draw_chart_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, chart, p);
-                } else if let Some(table) = &slide.table {
-                    draw_table_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, table, p);
-                } else {
-                    let mut ry = y + 20.0;
-                    if let Some(rt) = &slide.right_title {
-                        c.draw_text(rx + 18.0, ry + 15.0, 15.0, true, p.accent, rt);
-                        ry += 28.0;
-                    }
-                    draw_bullet_list(&mut c, rx + 18.0, ry, col_w - 36.0, y + body_h - 16.0, &slide.right_bullets, 14.0, p);
-                }
+                draw_two_col_right(c, slide, rx, y, col_w, body_h, p);
             }
 
             if let Some(callout) = &slide.callout {
-                draw_callout(&mut c, MARGIN_X, PAGE_H - 86.0, content_w, callout, p);
+                draw_callout(c, MARGIN_X, PAGE_H - 86.0, content_w, 44.0, callout, p);
             }
         }
         SlideLayout::Visual => {
-            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            let mut y = draw_slide_header(c, slide, MARGIN_X, MARGIN_TOP, content_w, p);
             y += 10.0;
 
             if !slide.kpis.is_empty() {
-                draw_kpi_row(&mut c, MARGIN_X, y, content_w, 78.0, &slide.kpis, p);
+                draw_kpi_row(c, MARGIN_X, y, content_w, 78.0, &slide.kpis, p);
                 y += 92.0;
             }
 
-            let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
+            let bottom_limit = if slide.callout.is_some() {
+                PAGE_H - 96.0
+            } else {
+                PAGE_H - 52.0
+            };
             let avail_h = (bottom_limit - y).max(120.0);
 
             match (
@@ -702,88 +887,553 @@ fn render_slide_stream(
             ) {
                 (Some(c1), Some(c2), _, _) => {
                     let half = (content_w - 18.0) / 2.0;
-                    draw_chart_card(&mut c, MARGIN_X, y, half, avail_h, c1, p);
-                    draw_chart_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, c2, p);
+                    draw_chart_card(c, MARGIN_X, y, half, avail_h, c1, p);
+                    draw_chart_card(c, MARGIN_X + half + 18.0, y, half, avail_h, c2, p);
                 }
                 (Some(c1), None, Some(tbl), _) => {
                     let left_w = content_w * 0.56;
                     let right_w = content_w - left_w - 18.0;
-                    draw_chart_card(&mut c, MARGIN_X, y, left_w, avail_h, c1, p);
-                    draw_table_card(&mut c, MARGIN_X + left_w + 18.0, y, right_w, avail_h, tbl, p);
+                    draw_chart_card(c, MARGIN_X, y, left_w, avail_h, c1, p);
+                    draw_table_card(c, MARGIN_X + left_w + 18.0, y, right_w, avail_h, tbl, p);
                 }
                 (Some(c1), None, None, Some(img)) => {
                     let half = (content_w - 18.0) / 2.0;
-                    draw_chart_card(&mut c, MARGIN_X, y, half, avail_h, c1, p);
-                    draw_image_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, img, p, image_store, &mut used_images);
+                    draw_chart_card(c, MARGIN_X, y, half, avail_h, c1, p);
+                    draw_image_card(
+                        c,
+                        MARGIN_X + half + 18.0,
+                        y,
+                        half,
+                        avail_h,
+                        img,
+                        p,
+                        image_store,
+                        used_images,
+                    );
                 }
                 (None, None, Some(tbl), Some(img)) => {
                     let half = (content_w - 18.0) / 2.0;
-                    draw_table_card(&mut c, MARGIN_X, y, half, avail_h, tbl, p);
-                    draw_image_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, img, p, image_store, &mut used_images);
+                    draw_table_card(c, MARGIN_X, y, half, avail_h, tbl, p);
+                    draw_image_card(
+                        c,
+                        MARGIN_X + half + 18.0,
+                        y,
+                        half,
+                        avail_h,
+                        img,
+                        p,
+                        image_store,
+                        used_images,
+                    );
                 }
                 (Some(c1), None, None, None) => {
-                    draw_chart_card(&mut c, MARGIN_X, y, content_w, avail_h, c1, p);
+                    draw_chart_card(c, MARGIN_X, y, content_w, avail_h, c1, p);
                 }
                 (None, None, Some(tbl), None) => {
-                    draw_table_card(&mut c, MARGIN_X, y, content_w, avail_h, tbl, p);
+                    draw_table_card(c, MARGIN_X, y, content_w, avail_h, tbl, p);
                 }
                 (None, None, None, Some(img)) => {
-                    draw_image_card(&mut c, MARGIN_X, y, content_w, avail_h, img, p, image_store, &mut used_images);
+                    draw_image_card(
+                        c,
+                        MARGIN_X,
+                        y,
+                        content_w,
+                        avail_h,
+                        img,
+                        p,
+                        image_store,
+                        used_images,
+                    );
                 }
                 _ => {
-                    draw_bullet_list(&mut c, MARGIN_X, y + 6.0, content_w, bottom_limit, &slide.bullets, 15.0, p);
+                    draw_bullet_list(
+                        c,
+                        MARGIN_X,
+                        y + 6.0,
+                        content_w,
+                        bottom_limit,
+                        &slide.bullets,
+                        15.0,
+                        p,
+                    );
                 }
             }
 
             if let Some(callout) = &slide.callout {
-                draw_callout(&mut c, MARGIN_X, PAGE_H - 86.0, content_w, callout, p);
+                draw_callout(c, MARGIN_X, PAGE_H - 86.0, content_w, 44.0, callout, p);
             }
         }
         SlideLayout::Bullets => {
-            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            let mut y = draw_slide_header(c, slide, MARGIN_X, MARGIN_TOP, content_w, p);
             y += 14.0;
             if !slide.kpis.is_empty() {
-                draw_kpi_row(&mut c, MARGIN_X, y, content_w, 72.0, &slide.kpis, p);
+                draw_kpi_row(c, MARGIN_X, y, content_w, 72.0, &slide.kpis, p);
                 y += 86.0;
             }
-            let bottom_limit = if slide.callout.is_some() { PAGE_H - 100.0 } else { PAGE_H - 54.0 };
+            let bottom_limit = if slide.callout.is_some() {
+                PAGE_H - 100.0
+            } else {
+                PAGE_H - 54.0
+            };
             if let Some(img) = &slide.image {
                 let gap = 22.0;
                 let left_w = content_w * 0.52;
                 let right_w = content_w - left_w - gap;
                 let avail_h = (bottom_limit - y).max(120.0);
-                draw_bullet_list(&mut c, MARGIN_X, y, left_w, bottom_limit, &slide.bullets, 15.0, p);
-                draw_image_card(&mut c, MARGIN_X + left_w + gap, y, right_w, avail_h, img, p, image_store, &mut used_images);
+                draw_bullet_list(c, MARGIN_X, y, left_w, bottom_limit, &slide.bullets, 15.0, p);
+                draw_image_card(
+                    c,
+                    MARGIN_X + left_w + gap,
+                    y,
+                    right_w,
+                    avail_h,
+                    img,
+                    p,
+                    image_store,
+                    used_images,
+                );
             } else {
-                draw_bullet_list(&mut c, MARGIN_X, y, content_w, bottom_limit, &slide.bullets, 16.0, p);
+                draw_bullet_list(
+                    c,
+                    MARGIN_X,
+                    y,
+                    content_w,
+                    bottom_limit,
+                    &slide.bullets,
+                    16.0,
+                    p,
+                );
             }
             if let Some(callout) = &slide.callout {
-                draw_callout(&mut c, MARGIN_X, PAGE_H - 88.0, content_w, callout, p);
+                draw_callout(c, MARGIN_X, PAGE_H - 88.0, content_w, 44.0, callout, p);
             }
         }
     }
+}
 
-    // Footer: source citations on left, slide counter on right.
-    let footer_baseline = PAGE_H - FOOTER_Y;
-    if !slide.citations.is_empty() {
-        let cite_str = format!("Sources: {}", slide.citations.join("  ·  "));
-        let clipped = wrap_text(&cite_str, content_w - 90.0, 9.5, false, 1)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        c.draw_text(MARGIN_X, footer_baseline, 9.5, false, p.muted, &clipped);
-    } else if slide.layout != SlideLayout::Title {
-        let clipped = wrap_text(&deck.title, content_w - 90.0, 9.5, false, 1)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        c.draw_text(MARGIN_X, footer_baseline, 9.5, false, p.muted, &clipped);
+/// Renders a slide whose template slots or primary image have explicit normalized rects.
+fn render_positioned_slots(
+    deck: &PresentationDeck,
+    slide: &SlideSpec,
+    c: &mut Canvas,
+    p: PdfTheme,
+    image_store: &mut PdfImageStore,
+    used_images: &mut Vec<String>,
+) {
+    let (defaults, default_img) = default_slot_rects(slide);
+    let ov = slide.layout_overrides.as_ref();
+
+    let header_rect = ov.and_then(|o| o.header).or(defaults.header);
+    let body_rect = ov.and_then(|o| o.body).or(defaults.body);
+    let right_rect = ov.and_then(|o| o.right).or(defaults.right);
+    let visual_rect = ov.and_then(|o| o.visual).or(defaults.visual);
+    let callout_rect = ov.and_then(|o| o.callout).or(defaults.callout);
+
+    if let Some(hr) = header_rect {
+        let (x, y, w, h) = rect_to_page(hr);
+        c.push_clip(x, y, w, h);
+        match slide.layout {
+            SlideLayout::Title => draw_title_hero_in_box(c, deck, slide, x, y, w, h, p),
+            SlideLayout::Section => draw_section_hero_in_box(c, slide, x, y, w, h, p),
+            _ => {
+                draw_slide_header(c, slide, x, y, w, p);
+            }
+        }
+        c.pop_clip();
     }
-    let counter = format!("{slide_num} / {total_slides}");
-    let counter_w = estimate_text_width(&counter, 10.0, false);
-    c.draw_text(PAGE_W - MARGIN_X - counter_w, footer_baseline, 10.0, false, p.muted, &counter);
 
-    (c.ops, used_images)
+    if let Some(vr) = visual_rect {
+        let (x, y, w, h) = rect_to_page(vr);
+        c.push_clip(x, y, w, h);
+        if slide.layout == SlideLayout::Bullets && !slide.kpis.is_empty() {
+            draw_kpi_row(c, x, y, w, h.min(82.0), &slide.kpis, p);
+        } else {
+            draw_visual_in_box(
+                c,
+                slide,
+                x,
+                y,
+                w,
+                h,
+                p,
+                slide.layout == SlideLayout::TwoColumn,
+            );
+        }
+        c.pop_clip();
+    }
+
+    if let Some(br) = body_rect {
+        let (x, y, w, h) = rect_to_page(br);
+        c.push_clip(x, y, w, h);
+        match slide.layout {
+            SlideLayout::Quote => draw_quote_card(c, slide, x, y, w, h, p),
+            SlideLayout::TwoColumn => draw_two_col_left(c, slide, x, y, w, h, p),
+            SlideLayout::Image => {
+                c.fill_rect(x, y, w, h, p.card);
+                c.stroke_rect(x, y, w, h, p.border, 0.8);
+                draw_bullet_list(c, x + 16.0, y + 18.0, w - 32.0, y + h - 12.0, &slide.bullets, 14.0, p);
+            }
+            _ => {
+                let sz = if slide.image.is_some() { 15.0 } else { 16.0 };
+                draw_bullet_list(c, x, y + 4.0, w, y + h, &slide.bullets, sz, p);
+            }
+        }
+        c.pop_clip();
+    }
+
+    if let Some(rr) = right_rect
+        && slide.layout == SlideLayout::TwoColumn
+    {
+        let (x, y, w, h) = rect_to_page(rr);
+        c.push_clip(x, y, w, h);
+        draw_two_col_right(c, slide, x, y, w, h, p);
+        c.pop_clip();
+    }
+
+    if let Some(img) = &slide.image
+        && let Some(ir) = img.rect.or(default_img)
+    {
+        let (x, y, w, h) = rect_to_page(ir);
+        c.push_clip(x, y, w, h);
+        draw_image_card(c, x, y, w, h, img, p, image_store, used_images);
+        c.pop_clip();
+    }
+
+    if let Some(callout) = &slide.callout
+        && let Some(cr) = callout_rect
+    {
+        let (x, y, w, h) = rect_to_page(cr);
+        c.push_clip(x, y, w, h);
+        draw_callout(c, x, y, w, h.max(36.0), callout, p);
+        c.pop_clip();
+    }
+}
+
+fn draw_canvas_element(
+    c: &mut Canvas,
+    element: &SlideCanvasElement,
+    p: PdfTheme,
+    image_store: &mut PdfImageStore,
+    used_images: &mut Vec<String>,
+) {
+    match element {
+        SlideCanvasElement::Image { image, rect, .. } => {
+            let (x, y, w, h) = rect_to_page(*rect);
+            c.push_clip(x, y, w, h);
+            draw_image_card(c, x, y, w, h, image, p, image_store, used_images);
+            c.pop_clip();
+        }
+        SlideCanvasElement::Text {
+            text,
+            role,
+            align,
+            font_scale,
+            rect,
+            ..
+        } => {
+            let (x, y, w, h) = rect_to_page(*rect);
+            let scale = font_scale.unwrap_or(1.0).clamp(0.5, 3.0);
+            let size = role.base_pt() * scale;
+            let line_h = size * 1.38;
+            let pad = match role {
+                CanvasTextRole::Callout => 12.0,
+                _ => 6.0,
+            };
+            let (face, color) = match role {
+                CanvasTextRole::Heading => (p.heading_face, p.text),
+                CanvasTextRole::Body => (p.body_face, p.text),
+                CanvasTextRole::Callout => (p.body_bold_face, p.text),
+                CanvasTextRole::Caption => (p.body_face, p.muted),
+            };
+            c.push_clip(x, y, w, h);
+            if *role == CanvasTextRole::Callout {
+                let tint = p.card.blend(p.accent, 0.14);
+                c.fill_rect(x, y, w, h, tint);
+                c.fill_rect(x, y, 4.0, h, p.accent);
+                c.stroke_rect(x, y, w, h, p.border, 0.7);
+            }
+            let max_lines = (((h - pad * 2.0) / line_h).floor().max(1.0)) as usize;
+            let mut cur_y = y + pad;
+            let inner_x = if *role == CanvasTextRole::Callout {
+                x + pad + 4.0
+            } else {
+                x + pad
+            };
+            let inner_w = (w - pad * 2.0 - if *role == CanvasTextRole::Callout { 4.0 } else { 0.0 })
+                .max(16.0);
+            let mut rem_lines = max_lines;
+            for para in text.lines() {
+                if rem_lines == 0 {
+                    break;
+                }
+                if para.trim().is_empty() {
+                    cur_y += line_h * 0.6;
+                    continue;
+                }
+                let next_y = c.draw_wrapped_aligned(
+                    inner_x,
+                    cur_y,
+                    inner_w,
+                    size,
+                    line_h,
+                    face,
+                    color,
+                    para,
+                    rem_lines,
+                    *align,
+                );
+                let used = (((next_y - cur_y) / line_h).round().max(1.0)) as usize;
+                rem_lines = rem_lines.saturating_sub(used);
+                cur_y = next_y;
+            }
+            c.pop_clip();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_title_hero_in_box(
+    c: &mut Canvas,
+    deck: &PresentationDeck,
+    slide: &SlideSpec,
+    x: f32,
+    y_start: f32,
+    w: f32,
+    _h: f32,
+    p: PdfTheme,
+) {
+    let mut y = y_start + 12.0;
+    if let Some(kicker) = &slide.kicker {
+        c.draw_text(x, y + 12.0, 12.0, p.kicker_face, p.accent, &kicker.to_uppercase());
+        y += 24.0;
+    }
+    let title_text = if slide.title.is_empty() {
+        deck.title.as_str()
+    } else {
+        slide.title.as_str()
+    };
+    y = c.draw_wrapped(x, y, w, 42.0, 50.0, p.heading_face, p.text, title_text, 3);
+    let sub = slide.subtitle.as_deref().or(deck.subtitle.as_deref());
+    if let Some(sub) = sub {
+        y = c.draw_wrapped(
+            x,
+            y + 10.0,
+            w * 0.94,
+            19.0,
+            26.0,
+            p.body_face,
+            p.muted,
+            sub,
+            3,
+        );
+    }
+    c.fill_rect(x, y + 18.0, 72.0, 3.0, p.accent);
+    let mut meta_parts = Vec::new();
+    if let Some(a) = &deck.author {
+        meta_parts.push(a.clone());
+    }
+    if let Some(d) = &deck.date {
+        meta_parts.push(d.clone());
+    }
+    if !meta_parts.is_empty() {
+        c.draw_text(
+            x,
+            y + 48.0,
+            13.0,
+            p.body_face,
+            p.muted,
+            &meta_parts.join("  ·  "),
+        );
+    }
+}
+
+fn draw_section_hero_in_box(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    y_start: f32,
+    w: f32,
+    h: f32,
+    p: PdfTheme,
+) {
+    let bar_h = (h * 0.65).clamp(72.0, 140.0);
+    c.fill_rect(x, y_start + 8.0, 4.5, bar_h, p.accent);
+    let text_x = x + 20.0;
+    let text_w = (w - 20.0).max(40.0);
+    let mut y = y_start + 10.0;
+    if let Some(kicker) = &slide.kicker {
+        c.draw_text(
+            text_x,
+            y + 12.0,
+            12.0,
+            p.kicker_face,
+            p.accent,
+            &kicker.to_uppercase(),
+        );
+        y += 22.0;
+    }
+    y = c.draw_wrapped(
+        text_x,
+        y,
+        text_w,
+        36.0,
+        44.0,
+        p.heading_face,
+        p.text,
+        &slide.title,
+        2,
+    );
+    if let Some(sub) = &slide.subtitle {
+        c.draw_wrapped(
+            text_x,
+            y + 10.0,
+            text_w * 0.88,
+            17.0,
+            24.0,
+            p.body_face,
+            p.muted,
+            sub,
+            3,
+        );
+    }
+}
+
+fn draw_quote_card(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    p: PdfTheme,
+) {
+    let quote = slide
+        .quote
+        .as_deref()
+        .or(slide.subtitle.as_deref())
+        .unwrap_or(&slide.title);
+    c.fill_rect(x, y, w, h, p.card);
+    c.fill_rect(x, y, 5.0, h, p.accent);
+    let qy = c.draw_wrapped(
+        x + 34.0,
+        y + 30.0,
+        (w - 68.0).max(40.0),
+        24.0,
+        34.0,
+        p.quote_face,
+        p.text,
+        &format!("\"{quote}\""),
+        4,
+    );
+    if let Some(author) = &slide.quote_author {
+        c.draw_text(
+            x + 34.0,
+            (qy + 22.0).min(y + h - 18.0),
+            14.0,
+            p.body_bold_face,
+            p.accent,
+            &format!("— {author}"),
+        );
+    }
+}
+
+fn draw_two_col_left(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    p: PdfTheme,
+) {
+    c.fill_rect(x, y, w, h, p.card);
+    c.stroke_rect(x, y, w, h, p.border, 0.8);
+    let mut ly = y + 20.0;
+    if let Some(lt) = &slide.left_title {
+        c.draw_text(x + 18.0, ly + 15.0, 15.0, p.heading_face, p.accent, lt);
+        ly += 28.0;
+    }
+    let left_items = if !slide.left_bullets.is_empty() {
+        &slide.left_bullets
+    } else {
+        &slide.bullets
+    };
+    draw_bullet_list(c, x + 18.0, ly, w - 36.0, y + h - 16.0, left_items, 14.0, p);
+}
+
+fn draw_two_col_right(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    p: PdfTheme,
+) {
+    c.fill_rect(x, y, w, h, p.card);
+    c.stroke_rect(x, y, w, h, p.border, 0.8);
+    let mut ry = y + 20.0;
+    if let Some(rt) = &slide.right_title {
+        c.draw_text(x + 18.0, ry + 15.0, 15.0, p.heading_face, p.accent, rt);
+        ry += 28.0;
+    }
+    draw_bullet_list(
+        c,
+        x + 18.0,
+        ry,
+        w - 36.0,
+        y + h - 16.0,
+        &slide.right_bullets,
+        14.0,
+        p,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_visual_in_box(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    mut h: f32,
+    p: PdfTheme,
+    single_card_wrap: bool,
+) {
+    if single_card_wrap {
+        c.fill_rect(x, y, w, h, p.card);
+        c.stroke_rect(x, y, w, h, p.border, 0.8);
+        if let Some(chart) = slide.charts.first() {
+            draw_chart_box(c, x + 14.0, y + 14.0, w - 28.0, h - 28.0, chart, p);
+        } else if let Some(table) = &slide.table {
+            draw_table_box(c, x + 14.0, y + 14.0, w - 28.0, h - 28.0, table, p);
+        }
+        return;
+    }
+
+    if !slide.kpis.is_empty() {
+        let kpi_h = 74.0_f32.min(h * 0.35).max(46.0);
+        draw_kpi_row(c, x, y, w, kpi_h, &slide.kpis, p);
+        y += kpi_h + 12.0;
+        h = (h - kpi_h - 12.0).max(40.0);
+    }
+
+    match (slide.charts.first(), slide.charts.get(1), slide.table.as_ref()) {
+        (Some(c1), Some(c2), _) => {
+            let half = (w - 16.0) / 2.0;
+            draw_chart_card(c, x, y, half, h, c1, p);
+            draw_chart_card(c, x + half + 16.0, y, half, h, c2, p);
+        }
+        (Some(c1), None, Some(tbl)) => {
+            let lw = w * 0.56;
+            let rw = w - lw - 16.0;
+            draw_chart_card(c, x, y, lw, h, c1, p);
+            draw_table_card(c, x + lw + 16.0, y, rw, h, tbl, p);
+        }
+        (Some(c1), None, None) => draw_chart_card(c, x, y, w, h, c1, p),
+        (None, None, Some(tbl)) => draw_table_card(c, x, y, w, h, tbl, p),
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -801,13 +1451,13 @@ fn draw_image_card(
     c.fill_rect(x, y, w, h, p.card);
     c.stroke_rect(x, y, w, h, p.border, 0.8);
 
-    let pad = 12.0;
+    let pad = 10.0;
     let caption = img
         .caption
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let caption_h = if caption.is_some() { 22.0 } else { 0.0 };
+    let caption_h = if caption.is_some() { 20.0 } else { 0.0 };
     let img_x = x + pad;
     let img_y = y + pad;
     let img_w = (w - pad * 2.0).max(16.0);
@@ -831,7 +1481,7 @@ fn draw_image_card(
             (img_w - 24.0).max(20.0),
             11.5,
             16.0,
-            false,
+            p.body_face,
             p.muted,
             &label,
             2,
@@ -839,25 +1489,58 @@ fn draw_image_card(
     }
 
     if let Some(cap) = caption {
-        let clipped = wrap_text(cap, w - pad * 2.0, 10.5, false, 1)
+        let clipped = wrap_text(cap, w - pad * 2.0, 10.5, p.body_face, 1)
             .into_iter()
             .next()
             .unwrap_or_default();
-        c.draw_text(x + pad, y + h - 8.0, 10.5, false, p.muted, &clipped);
+        c.draw_text(x + pad, y + h - 7.0, 10.5, p.body_face, p.muted, &clipped);
     }
 }
 
-fn draw_slide_header(c: &mut Canvas, slide: &SlideSpec, content_w: f32, p: PdfTheme) -> f32 {
-    let mut y = MARGIN_TOP;
+fn draw_slide_header(
+    c: &mut Canvas,
+    slide: &SlideSpec,
+    x: f32,
+    mut y: f32,
+    content_w: f32,
+    p: PdfTheme,
+) -> f32 {
     if let Some(kicker) = &slide.kicker {
-        c.draw_text(MARGIN_X, y + 11.0, 10.5, true, p.accent, &kicker.to_uppercase());
+        c.draw_text(
+            x,
+            y + 11.0,
+            10.5,
+            p.kicker_face,
+            p.accent,
+            &kicker.to_uppercase(),
+        );
         y += 18.0;
     }
-    y = c.draw_wrapped(MARGIN_X, y, content_w, 26.0, 32.0, true, p.text, &slide.title, 2);
+    y = c.draw_wrapped(
+        x,
+        y,
+        content_w,
+        26.0,
+        32.0,
+        p.heading_face,
+        p.text,
+        &slide.title,
+        2,
+    );
     if let Some(sub) = &slide.subtitle {
-        y = c.draw_wrapped(MARGIN_X, y + 4.0, content_w, 13.5, 18.0, false, p.muted, sub, 2);
+        y = c.draw_wrapped(
+            x,
+            y + 4.0,
+            content_w,
+            13.5,
+            18.0,
+            p.body_face,
+            p.muted,
+            sub,
+            2,
+        );
     }
-    c.draw_line(MARGIN_X, y + 8.0, MARGIN_X + content_w, y + 8.0, p.border, 0.7);
+    draw_header_divider(c, x, x + content_w, y + 8.0, p);
     y + 16.0
 }
 
@@ -877,18 +1560,50 @@ fn draw_bullet_list(
         if y + line_h > max_y {
             break;
         }
-        c.fill_rect(x, y + size * 0.45, 5.5, 5.5, p.accent);
-        y = c.draw_wrapped(x + 16.0, y, w - 16.0, size, line_h, false, p.text, item, 3);
+        match p.bullet_motif {
+            DeckBulletMotif::Dot => {
+                c.fill_circle(x + 3.0, y + size * 0.62, 2.8, p.accent);
+            }
+            DeckBulletMotif::Square => {
+                c.fill_rect(x, y + size * 0.44, 5.5, 5.5, p.accent);
+            }
+            DeckBulletMotif::Dash => {
+                c.fill_rect(x, y + size * 0.58, 9.0, 2.0, p.accent);
+            }
+            DeckBulletMotif::Bar => {
+                c.fill_rect(x + 1.0, y + size * 0.22, 2.6, size * 0.85, p.accent);
+            }
+        }
+        y = c.draw_wrapped(
+            x + 16.0,
+            y,
+            (w - 16.0).max(20.0),
+            size,
+            line_h,
+            p.body_face,
+            p.text,
+            item,
+            3,
+        );
         y += 8.0;
     }
 }
 
-fn draw_callout(c: &mut Canvas, x: f32, y: f32, w: f32, text: &str, p: PdfTheme) {
-    let h = 44.0;
+fn draw_callout(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, text: &str, p: PdfTheme) {
     c.fill_rect(x, y, w, h, p.card);
     c.fill_rect(x, y, 4.0, h, p.accent);
     c.stroke_rect(x, y, w, h, p.border, 0.7);
-    c.draw_wrapped(x + 16.0, y + 11.0, w - 28.0, 12.5, 16.0, true, p.text, text, 2);
+    c.draw_wrapped(
+        x + 16.0,
+        y + 11.0,
+        (w - 28.0).max(24.0),
+        12.5,
+        16.0,
+        p.body_bold_face,
+        p.text,
+        text,
+        2,
+    );
 }
 
 fn draw_kpi_row(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, kpis: &[DeckKpi], p: PdfTheme) {
@@ -909,22 +1624,22 @@ fn draw_kpi_row(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, kpis: &[DeckKpi]
             Some("accent") => p.accent,
             _ => p.text,
         };
-        let lbl = wrap_text(&kpi.label.to_uppercase(), card_w - 24.0, 9.5, true, 1)
+        let lbl = wrap_text(&kpi.label.to_uppercase(), card_w - 24.0, 9.5, p.kicker_face, 1)
             .into_iter()
             .next()
             .unwrap_or_default();
-        c.draw_text(cx + 12.0, y + 20.0, 9.5, true, p.muted, &lbl);
-        let val = wrap_text(&kpi.value, card_w - 24.0, 22.0, true, 1)
+        c.draw_text(cx + 12.0, y + 20.0, 9.5, p.kicker_face, p.muted, &lbl);
+        let val = wrap_text(&kpi.value, card_w - 24.0, 22.0, p.heading_face, 1)
             .into_iter()
             .next()
             .unwrap_or_default();
-        c.draw_text(cx + 12.0, y + 48.0, 22.0, true, val_color, &val);
+        c.draw_text(cx + 12.0, y + 48.0, 22.0, p.heading_face, val_color, &val);
         if let Some(det) = &kpi.detail {
-            let det_line = wrap_text(det, card_w - 24.0, 10.0, false, 1)
+            let det_line = wrap_text(det, card_w - 24.0, 10.0, p.body_face, 1)
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            c.draw_text(cx + 12.0, y + 66.0, 10.0, false, p.muted, &det_line);
+            c.draw_text(cx + 12.0, y + 66.0, 10.0, p.body_face, p.muted, &det_line);
         }
     }
 }
@@ -935,9 +1650,17 @@ fn draw_chart_card(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, chart: &DeckC
     draw_chart_box(c, x + 16.0, y + 14.0, w - 32.0, h - 28.0, chart, p);
 }
 
-fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart: &DeckChart, p: PdfTheme) {
+fn draw_chart_box(
+    c: &mut Canvas,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    mut h: f32,
+    chart: &DeckChart,
+    p: PdfTheme,
+) {
     if let Some(t) = &chart.title {
-        c.draw_text(x, y + 13.0, 13.0, true, p.text, t);
+        c.draw_text(x, y + 13.0, 13.0, p.heading_face, p.text, t);
         y += 22.0;
         h -= 22.0;
     }
@@ -972,11 +1695,11 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let zero_x = x + label_w + bar_area_w * ((-min_val) / span) as f32;
             for (i, item) in visible_items.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
-                let lbl = wrap_text(&item.label, label_w - 6.0, 10.5, false, 1)
+                let lbl = wrap_text(&item.label, label_w - 6.0, 10.5, p.body_face, 1)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                c.draw_text(x, ry + row_h * 0.62, 10.5, false, p.text, &lbl);
+                c.draw_text(x, ry + row_h * 0.62, 10.5, p.body_face, p.text, &lbl);
                 let frac = (item.value.abs() / span) as f32;
                 let bw = if item.value == 0.0 {
                     2.0
@@ -991,12 +1714,25 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                 let bar_y = ry + row_h * 0.22;
                 let bar_h = (row_h * 0.52).clamp(6.0, 16.0);
                 c.fill_rect(x + label_w, bar_y, bar_area_w, bar_h, p.border);
-                c.fill_rect(bar_x, bar_y, bw.min(bar_area_w), bar_h, p.series[i % p.series.len()]);
+                c.fill_rect(
+                    bar_x,
+                    bar_y,
+                    bw.min(bar_area_w),
+                    bar_h,
+                    p.series[i % p.series.len()],
+                );
                 let vstr = item
                     .display
                     .clone()
                     .unwrap_or_else(|| format_num(item.value, unit));
-                c.draw_text(x + label_w + bar_area_w + 8.0, ry + row_h * 0.62, 10.0, true, p.muted, &vstr);
+                c.draw_text(
+                    x + label_w + bar_area_w + 8.0,
+                    ry + row_h * 0.62,
+                    10.0,
+                    p.mono_bold_face,
+                    p.muted,
+                    &vstr,
+                );
             }
             if min_val < 0.0 {
                 c.draw_line(zero_x, y, zero_x, y + count as f32 * row_h, p.muted, 0.8);
@@ -1018,7 +1754,8 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let cy = y + h * 0.5;
             let mut angle = -std::f32::consts::FRAC_PI_2;
             for (i, item) in visible_items.iter().enumerate() {
-                let sweep = (((item.value.max(0.0) / scale) / total_norm) as f32) * std::f32::consts::TAU;
+                let sweep =
+                    (((item.value.max(0.0) / scale) / total_norm) as f32) * std::f32::consts::TAU;
                 let steps = ((sweep / 0.14).ceil() as usize).clamp(3, 48);
                 let mut pts = Vec::with_capacity(steps + 2);
                 pts.push((cx, cy));
@@ -1038,7 +1775,6 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                 }
                 c.fill_polygon(&hole, p.card);
             }
-            // Legend on the right
             let lx = cx + radius + 28.0;
             let legend_max_w = (x + w - (lx + 15.0)).max(24.0);
             let mut ly = y + 14.0;
@@ -1049,11 +1785,11 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                 let pct = ((item.value.max(0.0) / scale) / total_norm) * 100.0;
                 c.fill_rect(lx, ly + 2.0, 9.0, 9.0, p.series[i % p.series.len()]);
                 let entry = format!("{} ({:.0}%)", item.label, pct);
-                let clipped = wrap_text(&entry, legend_max_w, 10.5, false, 1)
+                let clipped = wrap_text(&entry, legend_max_w, 10.5, p.body_face, 1)
                     .into_iter()
                     .next()
                     .unwrap_or(entry);
-                c.draw_text(lx + 15.0, ly + 10.5, 10.5, false, p.text, &clipped);
+                c.draw_text(lx + 15.0, ly + 10.5, 10.5, p.body_face, p.text, &clipped);
                 ly += 20.0;
             }
         }
@@ -1068,7 +1804,11 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             if min_val < 0.0 {
                 c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.5);
             }
-            let step = if count > 1 { w / (count - 1) as f32 } else { 0.0 };
+            let step = if count > 1 {
+                w / (count - 1) as f32
+            } else {
+                0.0
+            };
             let pts: Vec<(f32, f32)> = visible_items
                 .iter()
                 .enumerate()
@@ -1082,11 +1822,7 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                 let mut poly = pts.clone();
                 poly.push((pts.last().unwrap().0, zero_y));
                 poly.push((pts[0].0, zero_y));
-                let tint = Rgb(
-                    p.card.0 * 0.72 + p.accent.0 * 0.28,
-                    p.card.1 * 0.72 + p.accent.1 * 0.28,
-                    p.card.2 * 0.72 + p.accent.2 * 0.28,
-                );
+                let tint = p.card.blend(p.accent, 0.28);
                 c.fill_polygon(&poly, tint);
             }
             for pair in pts.windows(2) {
@@ -1094,13 +1830,20 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             }
             for (i, &(px, py)) in pts.iter().enumerate() {
                 c.fill_rect(px - 3.0, py - 3.0, 6.0, 6.0, p.accent);
-                let lbl = wrap_text(&visible_items[i].label, 60.0_f32.min(w), 9.5, false, 1)
+                let lbl = wrap_text(&visible_items[i].label, 60.0_f32.min(w), 9.5, p.body_face, 1)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                let lw = estimate_text_width(&lbl, 9.5, false);
+                let lw = estimate_text_width(&lbl, 9.5, p.body_face);
                 let max_x = (x + w - lw).max(x);
-                c.draw_text((px - lw / 2.0).clamp(x, max_x), plot_y + plot_h + 15.0, 9.5, false, p.muted, &lbl);
+                c.draw_text(
+                    (px - lw / 2.0).clamp(x, max_x),
+                    plot_y + plot_h + 15.0,
+                    9.5,
+                    p.body_face,
+                    p.muted,
+                    &lbl,
+                );
             }
         }
         DeckChartKind::Bar => {
@@ -1131,14 +1874,28 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                     .display
                     .clone()
                     .unwrap_or_else(|| format_num(item.value, unit));
-                let vw = estimate_text_width(&vstr, 9.5, true);
-                c.draw_text(bx + (bar_w - vw) * 0.5, label_y, 9.5, true, p.text, &vstr);
-                let lbl = wrap_text(&item.label, slot_w - 4.0, 9.5, false, 1)
+                let vw = estimate_text_width(&vstr, 9.5, p.mono_bold_face);
+                c.draw_text(
+                    bx + (bar_w - vw) * 0.5,
+                    label_y,
+                    9.5,
+                    p.mono_bold_face,
+                    p.text,
+                    &vstr,
+                );
+                let lbl = wrap_text(&item.label, slot_w - 4.0, 9.5, p.body_face, 1)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
-                let lw = estimate_text_width(&lbl, 9.5, false);
-                c.draw_text(bx + (bar_w - lw) * 0.5, plot_y + plot_h + 14.0, 9.5, false, p.muted, &lbl);
+                let lw = estimate_text_width(&lbl, 9.5, p.body_face);
+                c.draw_text(
+                    bx + (bar_w - lw) * 0.5,
+                    plot_y + plot_h + 14.0,
+                    9.5,
+                    p.body_face,
+                    p.muted,
+                    &lbl,
+                );
             }
         }
     }
@@ -1150,10 +1907,18 @@ fn draw_table_card(c: &mut Canvas, x: f32, y: f32, w: f32, h: f32, table: &DeckT
     draw_table_box(c, x + 14.0, y + 14.0, w - 28.0, h - 28.0, table, p);
 }
 
-fn draw_table_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, h: f32, table: &DeckTable, p: PdfTheme) {
+fn draw_table_box(
+    c: &mut Canvas,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    h: f32,
+    table: &DeckTable,
+    p: PdfTheme,
+) {
     let bottom = y + h;
     if let Some(t) = &table.title {
-        c.draw_text(x, y + 13.0, 13.0, true, p.text, t);
+        c.draw_text(x, y + 13.0, 13.0, p.heading_face, p.text, t);
         y += 22.0;
     }
     let cols = table
@@ -1163,14 +1928,20 @@ fn draw_table_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, h: f32, table: &De
         .max(1);
     let col_w = w / cols as f32;
     let row_h = 24.0;
-    // Header
     c.fill_rect(x, y, w, row_h, p.border);
     for (ci, col) in table.columns.iter().enumerate() {
-        let text = wrap_text(col, col_w - 10.0, 10.0, true, 1)
+        let text = wrap_text(col, col_w - 10.0, 10.0, p.body_bold_face, 1)
             .into_iter()
             .next()
             .unwrap_or_default();
-        c.draw_text(x + ci as f32 * col_w + 6.0, y + 15.5, 10.0, true, p.text, &text);
+        c.draw_text(
+            x + ci as f32 * col_w + 6.0,
+            y + 15.5,
+            10.0,
+            p.body_bold_face,
+            p.text,
+            &text,
+        );
     }
     y += row_h;
     for row in &table.rows {
@@ -1179,11 +1950,18 @@ fn draw_table_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, h: f32, table: &De
         }
         c.draw_line(x, y + row_h, x + w, y + row_h, p.border, 0.5);
         for (ci, cell) in row.iter().take(cols).enumerate() {
-            let text = wrap_text(&cell.plain_text(), col_w - 10.0, 10.0, false, 1)
+            let text = wrap_text(&cell.plain_text(), col_w - 10.0, 10.0, p.body_face, 1)
                 .into_iter()
                 .next()
                 .unwrap_or_default();
-            c.draw_text(x + ci as f32 * col_w + 6.0, y + 15.5, 10.0, false, p.text, &text);
+            c.draw_text(
+                x + ci as f32 * col_w + 6.0,
+                y + 15.5,
+                10.0,
+                p.body_face,
+                p.text,
+                &text,
+            );
         }
         y += row_h;
     }
@@ -1206,45 +1984,78 @@ fn format_num(v: f64, unit: &str) -> String {
 // Typography wrapping & WinAnsi PDF string encoding
 // ---------------------------------------------------------------------------
 
-fn estimate_text_width(text: &str, size: f32, bold: bool) -> f32 {
-    let factor = if bold { 0.56 } else { 0.52 };
-    text.chars()
-        .map(|ch| match ch {
-            'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' => 0.28,
-            'f' | 'j' | 'r' | 't' | ' ' => 0.34,
-            'm' | 'w' | 'M' | 'W' | '—' => 0.82,
-            c if c.is_uppercase() => 0.66,
-            _ => factor,
-        })
-        .sum::<f32>()
-        * size
+fn estimate_text_width(text: &str, size: f32, face: PdfFontFace) -> f32 {
+    match face {
+        PdfFontFace::Mono | PdfFontFace::MonoBold => text.chars().count() as f32 * 0.60 * size,
+        PdfFontFace::Serif | PdfFontFace::SerifBold | PdfFontFace::SerifItalic => {
+            let bold_mul = if face == PdfFontFace::SerifBold {
+                1.05
+            } else {
+                0.96
+            };
+            text.chars()
+                .map(|ch| match ch {
+                    'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' => 0.27,
+                    'f' | 'j' | 'r' | 't' | ' ' => 0.32,
+                    'm' | 'w' | 'M' | 'W' | '—' => 0.78,
+                    c if c.is_uppercase() => 0.63,
+                    _ => 0.49,
+                })
+                .sum::<f32>()
+                * bold_mul
+                * size
+        }
+        PdfFontFace::Sans | PdfFontFace::SansBold | PdfFontFace::SansItalic => {
+            let factor = if face == PdfFontFace::SansBold {
+                0.56
+            } else {
+                0.52
+            };
+            text.chars()
+                .map(|ch| match ch {
+                    'i' | 'l' | 'I' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' => 0.28,
+                    'f' | 'j' | 'r' | 't' | ' ' => 0.34,
+                    'm' | 'w' | 'M' | 'W' | '—' => 0.82,
+                    c if c.is_uppercase() => 0.66,
+                    _ => factor,
+                })
+                .sum::<f32>()
+                * size
+        }
+    }
 }
 
-fn truncate_word_to_width(word: &str, max_w: f32, size: f32, bold: bool) -> String {
+fn truncate_word_to_width(word: &str, max_w: f32, size: f32, face: PdfFontFace) -> String {
     if max_w <= 0.0 {
         return String::new();
     }
-    if estimate_text_width(word, size, bold) <= max_w {
+    if estimate_text_width(word, size, face) <= max_w {
         return word.to_string();
     }
     let ellipsis = "...";
-    let ellipsis_w = estimate_text_width(ellipsis, size, bold);
+    let ellipsis_w = estimate_text_width(ellipsis, size, face);
     let mut out = String::new();
     for ch in word.chars() {
         let mut next = out.clone();
         next.push(ch);
-        if !out.is_empty() && estimate_text_width(&next, size, bold) + ellipsis_w > max_w {
+        if !out.is_empty() && estimate_text_width(&next, size, face) + ellipsis_w > max_w {
             break;
         }
         out = next;
     }
-    if estimate_text_width(&out, size, bold) + ellipsis_w <= max_w {
+    if estimate_text_width(&out, size, face) + ellipsis_w <= max_w {
         out.push_str(ellipsis);
     }
     out
 }
 
-fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) -> Vec<String> {
+fn wrap_text(
+    text: &str,
+    max_w: f32,
+    size: f32,
+    face: PdfFontFace,
+    max_lines: usize,
+) -> Vec<String> {
     if max_lines == 0 || max_w <= 0.0 {
         return Vec::new();
     }
@@ -1252,11 +2063,11 @@ fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) ->
     let mut cur = String::new();
     for word in text.split_whitespace() {
         if cur.is_empty() {
-            cur = truncate_word_to_width(word, max_w, size, bold);
+            cur = truncate_word_to_width(word, max_w, size, face);
             continue;
         }
         let candidate = format!("{cur} {word}");
-        if estimate_text_width(&candidate, size, bold) <= max_w {
+        if estimate_text_width(&candidate, size, face) <= max_w {
             cur = candidate;
         } else {
             lines.push(cur);
@@ -1266,19 +2077,19 @@ fn wrap_text(text: &str, max_w: f32, size: f32, bold: bool, max_lines: usize) ->
                     && !last.ends_with("...")
                 {
                     let ellipsis = "...";
-                    let ellipsis_w = estimate_text_width(ellipsis, size, bold);
+                    let ellipsis_w = estimate_text_width(ellipsis, size, face);
                     while !last.is_empty()
-                        && estimate_text_width(last, size, bold) + ellipsis_w > max_w
+                        && estimate_text_width(last, size, face) + ellipsis_w > max_w
                     {
                         last.pop();
                     }
-                    if estimate_text_width(last, size, bold) + ellipsis_w <= max_w {
+                    if estimate_text_width(last, size, face) + ellipsis_w <= max_w {
                         last.push_str(ellipsis);
                     }
                 }
                 return lines;
             }
-            cur = truncate_word_to_width(word, max_w, size, bold);
+            cur = truncate_word_to_width(word, max_w, size, face);
         }
     }
     if !cur.is_empty() && lines.len() < max_lines {
@@ -1321,7 +2132,11 @@ fn pdf_utf16be_hex(s: &str) -> String {
     out.push_str("FEFF");
     let mut buf = [0u16; 2];
     for ch in s.chars() {
-        let ch = if matches!(ch, '\t' | '\n' | '\r') { ' ' } else { ch };
+        let ch = if matches!(ch, '\t' | '\n' | '\r') {
+            ' '
+        } else {
+            ch
+        };
         for unit in ch.encode_utf16(&mut buf) {
             out.push_str(&format!("{unit:04X}"));
         }
@@ -1335,9 +2150,9 @@ fn compress_stream(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
-/// Assembles a valid PDF 1.4 binary with Catalog, Pages, Helvetica + Helvetica-Bold fonts,
-/// embedded Image XObjects (JPEG / Flate RGB + optional SMask alpha), and Flate-compressed
-/// 16:9 slide pages.
+/// Assembles a valid PDF 1.4 binary with Catalog, Pages, 8 Standard 14 Type1 fonts
+/// (Helvetica / Times / Courier families), embedded Image XObjects (JPEG / Flate RGB + optional
+/// SMask alpha), and Flate-compressed 16:9 slide pages.
 fn assemble_pdf(
     title: &str,
     pages: &[(Vec<u8>, Vec<String>)],
@@ -1346,12 +2161,23 @@ fn assemble_pdf(
     // Object layout:
     // 1: Catalog
     // 2: Pages
-    // 3: Font F1 (Helvetica, WinAnsiEncoding)
-    // 4: Font F2 (Helvetica-Bold, WinAnsiEncoding)
-    // 5: Info dict
+    // 3..=10: Standard 14 Type1 Fonts F1..F8
+    // 11: Info dict
     // Next: embedded image XObjects (plus optional SMask objects)
     // Next: per-slide Page + Content stream pairs
-    let mut next_id = 6usize;
+    let font_defs: [(&str, &str); 8] = [
+        ("F1", "Helvetica"),
+        ("F2", "Helvetica-Bold"),
+        ("F3", "Helvetica-Oblique"),
+        ("F4", "Times-Roman"),
+        ("F5", "Times-Bold"),
+        ("F6", "Times-Italic"),
+        ("F7", "Courier"),
+        ("F8", "Courier-Bold"),
+    ];
+    let info_obj_id = 3 + font_defs.len(); // 11
+    let mut next_id = info_obj_id + 1; // 12
+
     let mut img_obj_ids: HashMap<String, (usize, Option<usize>)> = HashMap::new();
     for im in images {
         let img_id = next_id;
@@ -1400,23 +2226,22 @@ fn assemble_pdf(
     );
     write_obj(&mut out, &mut offsets, 2, pages_dict.as_bytes());
 
-    write_obj(
-        &mut out,
-        &mut offsets,
-        3,
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
-    );
-    write_obj(
-        &mut out,
-        &mut offsets,
-        4,
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>",
-    );
+    let mut font_res_entries = Vec::with_capacity(font_defs.len());
+    for (idx, (res, base_font)) in font_defs.iter().enumerate() {
+        let obj_id = 3 + idx;
+        let body = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{base_font} /Encoding /WinAnsiEncoding >>"
+        );
+        write_obj(&mut out, &mut offsets, obj_id, body.as_bytes());
+        font_res_entries.push(format!("/{res} {obj_id} 0 R"));
+    }
+    let font_res_dict = font_res_entries.join(" ");
+
     let info_dict = format!(
         "<< /Title <{}> /Creator (Agent Superviser) >>",
         pdf_utf16be_hex(title)
     );
-    write_obj(&mut out, &mut offsets, 5, info_dict.as_bytes());
+    write_obj(&mut out, &mut offsets, info_obj_id, info_dict.as_bytes());
 
     // Emit image XObjects
     for im in images {
@@ -1473,7 +2298,7 @@ fn assemble_pdf(
             }
         };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobj_res} >> /Contents {content_id} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources << /Font << {font_res_dict} >>{xobj_res} >> /Contents {content_id} 0 R >>",
             PAGE_W, PAGE_H
         );
         write_obj(&mut out, &mut offsets, page_id, page_dict.as_bytes());
@@ -1498,7 +2323,7 @@ fn assemble_pdf(
     }
     out.extend_from_slice(
         format!(
-            "trailer\n<< /Size {} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            "trailer\n<< /Size {} /Root 1 0 R /Info {info_obj_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
             total_objs + 1
         )
         .as_bytes(),
@@ -1509,18 +2334,34 @@ fn assemble_pdf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deck::{
+        CanvasTextAlign, CanvasTextRole, DeckChart, DeckDatum, DeckTheme, PresentationDeck,
+        SlideCanvasElement, SlideLayoutOverrides, SlideRect, SlideSpec,
+    };
 
     #[test]
     fn truncate_word_and_wrap_respect_non_positive_and_tight_widths() {
-        assert_eq!(truncate_word_to_width("Revenue", 0.0, 10.0, false), "");
-        assert_eq!(truncate_word_to_width("Revenue", -5.0, 10.0, false), "");
-        assert!(wrap_text("Hello world", 0.0, 10.0, false, 2).is_empty());
+        assert_eq!(
+            truncate_word_to_width("Revenue", 0.0, 10.0, PdfFontFace::Sans),
+            ""
+        );
+        assert_eq!(
+            truncate_word_to_width("Revenue", -5.0, 10.0, PdfFontFace::Sans),
+            ""
+        );
+        assert!(wrap_text("Hello world", 0.0, 10.0, PdfFontFace::Sans, 2).is_empty());
 
         let max_w = 50.0;
-        let wrapped = wrap_text("Quarterly revenue forecast summary", max_w, 10.0, false, 1);
+        let wrapped = wrap_text(
+            "Quarterly revenue forecast summary",
+            max_w,
+            10.0,
+            PdfFontFace::Sans,
+            1,
+        );
         assert_eq!(wrapped.len(), 1);
         assert!(
-            estimate_text_width(&wrapped[0], 10.0, false) <= max_w + 0.01,
+            estimate_text_width(&wrapped[0], 10.0, PdfFontFace::Sans) <= max_w + 0.01,
             "wrapped line {:?} exceeded max_w={max_w}",
             wrapped[0]
         );
@@ -1528,7 +2369,6 @@ mod tests {
 
     #[test]
     fn negative_chart_values_render_distinct_bar_positions_and_footer_clips_long_title() {
-        use crate::deck::{DeckChart, DeckDatum, DeckTheme, PresentationDeck, SlideSpec};
         let long_title = "Very Long Quarterly Financial Analysis Deck Title That Would Otherwise Overlap The Slide Counter In The Bottom Right Corner Of The Widescreen Sixteen By Nine Slide Canvas When Unclipped In The Footer Area";
         let deck = PresentationDeck {
             title: long_title.to_string(),
@@ -1545,20 +2385,39 @@ mod tests {
                     subtitle: None,
                     unit: Some("M".to_string()),
                     items: vec![
-                        DeckDatum { label: "Q1".into(), value: -40.0, display: None, badge: None, color: None },
-                        DeckDatum { label: "Q2".into(), value: 60.0, display: None, badge: None, color: None },
+                        DeckDatum {
+                            label: "Q1".into(),
+                            value: -40.0,
+                            display: None,
+                            badge: None,
+                            color: None,
+                        },
+                        DeckDatum {
+                            label: "Q2".into(),
+                            value: 60.0,
+                            display: None,
+                            badge: None,
+                            color: None,
+                        },
                     ],
                 }],
                 ..SlideSpec::default()
             }],
         };
         let mut img_store = PdfImageStore::new(None);
-        let (ops, _) = render_slide_stream(&deck, &deck.slides[0], 1, 1, pdf_theme(deck.theme), &mut img_store);
-        // Long title must be clipped rather than emitted verbatim across the slide counter.
-        assert!(!ops.contains(long_title), "long footer title should be clipped");
-        // Negative bar (-40) must NOT collapse to the same height as a 0-value bar (3.0pt).
+        let (ops, _) = render_slide_stream(
+            &deck,
+            &deck.slides[0],
+            1,
+            1,
+            pdf_theme(deck.theme),
+            &mut img_store,
+        );
+        assert!(
+            !ops.contains(long_title),
+            "long footer title should be clipped"
+        );
         assert!(ops.contains("-40M"), "negative value label missing");
-        // Check that there are two distinct large bar rects (> 20pt tall) for -40 and +60.
         let rect_heights: Vec<f32> = ops
             .lines()
             .filter_map(|l| l.strip_suffix(" re f"))
@@ -1569,5 +2428,86 @@ mod tests {
             rect_heights.len() >= 2,
             "expected distinct tall bars for both negative and positive values, got {rect_heights:?}"
         );
+    }
+
+    #[test]
+    fn all_themes_use_expected_font_faces_and_export_canvas_elements() {
+        for &theme in DeckTheme::all() {
+            let deck = PresentationDeck {
+                title: format!("Deck {}", theme.label()),
+                subtitle: Some("Typographic Showcase".into()),
+                author: Some("Team".into()),
+                date: Some("2026".into()),
+                theme,
+                slides: vec![
+                    SlideSpec {
+                        layout: SlideLayout::Title,
+                        kicker: Some("Overview".into()),
+                        title: "Keynote Title".into(),
+                        ..SlideSpec::default()
+                    },
+                    SlideSpec {
+                        layout: SlideLayout::Bullets,
+                        title: "Custom Canvas Slide".into(),
+                        bullets: vec!["First key point".into(), "Second key point".into()],
+                        layout_overrides: Some(SlideLayoutOverrides {
+                            header: Some(SlideRect::new(0.06, 0.07, 0.88, 0.16)),
+                            body: Some(SlideRect::new(0.06, 0.28, 0.45, 0.52)),
+                            ..SlideLayoutOverrides::default()
+                        }),
+                        elements: vec![SlideCanvasElement::Text {
+                            id: "note-1".into(),
+                            text: "Floating annotation box".into(),
+                            role: CanvasTextRole::Callout,
+                            align: CanvasTextAlign::Center,
+                            font_scale: Some(1.1),
+                            rect: SlideRect::new(0.55, 0.30, 0.38, 0.20),
+                        }],
+                        ..SlideSpec::default()
+                    },
+                ],
+            };
+            let mut img_store = PdfImageStore::new(None);
+            let (ops0, _) = render_slide_stream(
+                &deck,
+                &deck.slides[0],
+                1,
+                2,
+                pdf_theme(theme),
+                &mut img_store,
+            );
+            let (ops1, _) = render_slide_stream(
+                &deck,
+                &deck.slides[1],
+                2,
+                2,
+                pdf_theme(theme),
+                &mut img_store,
+            );
+            assert!(ops1.contains("Floating annotation box"));
+            match theme {
+                DeckTheme::Editorial | DeckTheme::Warm | DeckTheme::Forest => {
+                    assert!(ops0.contains("/F5 "), "expected Times-Bold (/F5) for {theme:?}");
+                }
+                DeckTheme::Terminal => {
+                    assert!(ops0.contains("/F8 "), "expected Courier-Bold (/F8) for {theme:?}");
+                }
+                _ => {
+                    assert!(ops0.contains("/F2 "), "expected Helvetica-Bold (/F2) for {theme:?}");
+                }
+            }
+            let bytes = assemble_pdf(
+                &deck.title,
+                &[
+                    (compress_stream(ops0.as_bytes()).unwrap(), vec![]),
+                    (compress_stream(ops1.as_bytes()).unwrap(), vec![]),
+                ],
+                &img_store.images,
+            );
+            assert!(bytes.starts_with(b"%PDF-1.4"));
+            let raw = String::from_utf8_lossy(&bytes);
+            assert!(raw.contains("/BaseFont /Times-Bold"));
+            assert!(raw.contains("/BaseFont /Courier-Bold"));
+        }
     }
 }

@@ -190,6 +190,9 @@ pub struct ChatWindow {
     pres_edit_title_input: Entity<InputState>,
     pres_edit_bullets_input: Entity<TextareaState>,
     pres_edit_notes_input: Entity<TextareaState>,
+    _pres_edit_notes_sub: Subscription,
+    pres_edit_element_text_input: Entity<TextareaState>,
+    pres_edit_image_caption_input: Entity<InputState>,
     presentation_load_gen: u64,
     desk_detail_gen: u64,
     memory_load_gen: u64,
@@ -695,7 +698,24 @@ impl ChatWindow {
         let pres_edit_bullets_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("One bullet per line…"));
         let pres_edit_notes_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("Speaker notes…"));
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Click to type speaker notes for this slide…"));
+        let pres_edit_notes_sub = cx.subscribe_in(
+            &pres_edit_notes_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.on_presentation_notes_changed(cx);
+                }
+                InputEvent::Blur => {
+                    this.flush_presentation_notes_save(cx);
+                }
+                _ => {}
+            },
+        );
+        let pres_edit_element_text_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Text block content…"));
+        let pres_edit_image_caption_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional image caption…"));
         let initial_desk_mode = selected_project
             .as_deref()
             .and_then(|pid| backend.app.project(pid))
@@ -1060,6 +1080,9 @@ impl ChatWindow {
             pres_edit_title_input,
             pres_edit_bullets_input,
             pres_edit_notes_input,
+            _pres_edit_notes_sub: pres_edit_notes_sub,
+            pres_edit_element_text_input,
+            pres_edit_image_caption_input,
             presentation_load_gen: 0,
             desk_detail_gen: 0,
             memory_load_gen: 0,

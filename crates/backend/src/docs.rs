@@ -403,7 +403,7 @@ impl DocsToolProvider {
             ""
         } else {
             "\n- You may also pass `save_as` to `read_document_image` to extract an embedded document figure into `presentations/assets/<slug>.<ext>` for reuse in a slide deck.\n\
-             - Use `create_presentation` when asked to make a slide deck or presentation. Mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), `image` (or attach `image: { path, alt, caption, fit }` to `title`, `bullets`, `two_column`, or `visual` slides using relative project image paths), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF with embedded images.\n\
+             - Use `create_presentation` when asked to make a slide deck or presentation. Pick a fitting visual style (`dark`, `light`, `slate`, `forest`, `editorial`, `swiss`, `terminal`, or `warm`) and mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), `image` (or attach `image: { path, alt, caption, fit }` to `title`, `bullets`, `two_column`, or `visual` slides using relative project image paths), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF with style-matched typography and embedded images.\n\
              - Use `export_docx` when the user specifically wants a Word `.docx` document generated from Markdown."
         };
         format!(
@@ -707,8 +707,8 @@ impl ToolProvider for DocsToolProvider {
                             "date": { "type": "string", "description": "Optional presentation date." },
                             "theme": {
                                 "type": "string",
-                                "enum": ["dark", "light", "slate", "forest"],
-                                "description": "Visual theme (default: 'dark')."
+                                "enum": ["dark", "light", "slate", "forest", "editorial", "swiss", "terminal", "warm"],
+                                "description": "Visual & typographic style (default: 'dark'). Choices: 'dark' (Studio Dark sans), 'light' (Studio Light sans), 'slate' (Executive Slate navy + left rail), 'forest' (Botanical serif+sans), 'editorial' (Editorial Serif warm ivory), 'swiss' (Swiss Grid high-contrast grotesque), 'terminal' (Blueprint Mono technical dark), 'warm' (Sandstone executive serif+sans)."
                             },
                             "filename": {
                                 "type": "string",
@@ -895,43 +895,46 @@ fn validate_deck_slide_images(project_root: &Path, deck: &PresentationDeck) -> a
     let canon_root = std::fs::canonicalize(project_root)
         .with_context(|| format!("locating project root {}", project_root.display()))?;
     for (idx, slide) in deck.slides.iter().enumerate() {
-        let Some(img) = &slide.image else {
-            continue;
-        };
-        let rel = Path::new(img.path.trim());
-        let joined = canon_root.join(rel);
-        let meta = std::fs::symlink_metadata(&joined).with_context(|| {
-            format!(
-                "Slide {} image '{}' was not found inside the project workspace.",
-                idx + 1,
-                img.path
-            )
-        })?;
-        if meta.file_type().is_symlink() {
-            bail!(
-                "Slide {} image '{}' refuses symlinked path.",
-                idx + 1,
-                img.path
-            );
-        }
-        if !meta.is_file() {
-            bail!("Slide {} image '{}' is not a regular file.", idx + 1, img.path);
-        }
-        let canon = std::fs::canonicalize(&joined)
-            .with_context(|| format!("resolving slide {} image '{}'", idx + 1, img.path))?;
-        if !canon.starts_with(&canon_root) {
-            bail!(
-                "Slide {} image '{}' escapes the project workspace.",
-                idx + 1,
-                img.path
-            );
-        }
-        if !is_supported_image_file(&canon) {
-            bail!(
-                "Slide {} image '{}' is not a supported image format (png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
-                idx + 1,
-                img.path
-            );
+        for img_path in slide.image_paths() {
+            let rel = Path::new(img_path.trim());
+            let joined = canon_root.join(rel);
+            let meta = std::fs::symlink_metadata(&joined).with_context(|| {
+                format!(
+                    "Slide {} image '{}' was not found inside the project workspace.",
+                    idx + 1,
+                    img_path
+                )
+            })?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "Slide {} image '{}' refuses symlinked path.",
+                    idx + 1,
+                    img_path
+                );
+            }
+            if !meta.is_file() {
+                bail!(
+                    "Slide {} image '{}' is not a regular file.",
+                    idx + 1,
+                    img_path
+                );
+            }
+            let canon = std::fs::canonicalize(&joined)
+                .with_context(|| format!("resolving slide {} image '{}'", idx + 1, img_path))?;
+            if !canon.starts_with(&canon_root) {
+                bail!(
+                    "Slide {} image '{}' escapes the project workspace.",
+                    idx + 1,
+                    img_path
+                );
+            }
+            if !is_supported_image_file(&canon) {
+                bail!(
+                    "Slide {} image '{}' is not a supported image format (png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
+                    idx + 1,
+                    img_path
+                );
+            }
         }
     }
     Ok(())

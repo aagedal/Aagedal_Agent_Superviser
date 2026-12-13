@@ -364,6 +364,118 @@ pub fn copy_image_into_project(
     Ok((dest, rel))
 }
 
+/// Collision-safely copies a local image file on disk into `<project_root>/assets/` so slide decks
+/// and sandboxed agents can reference it via a workspace-relative path.
+///
+/// - Rejects non-files, oversized files (> 20 MiB), and files whose extension or magic bytes do
+///   not match a supported image format.
+/// - If `source_path` is already strictly inside `project_root` (and not an escaping symlink),
+///   returns the existing path without duplicating it.
+pub fn copy_image_path_into_project(
+    source_path: &Path,
+    project_root: &Path,
+) -> anyhow::Result<(PathBuf, String)> {
+    use std::io::Read as _;
+
+    if !is_supported_image_path(source_path) {
+        bail!(
+            "{} is not a supported image format (png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
+            source_path.display()
+        );
+    }
+    let meta = std::fs::metadata(source_path)
+        .with_context(|| format!("inspecting image {}", source_path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file.", source_path.display());
+    }
+    if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+        bail!(
+            "{} exceeds the {} MiB image size limit (or is empty).",
+            source_path.display(),
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+
+    let mut header = Vec::with_capacity(64);
+    std::fs::File::open(source_path)
+        .with_context(|| format!("reading image {}", source_path.display()))?
+        .take(64)
+        .read_to_end(&mut header)
+        .with_context(|| format!("reading image header {}", source_path.display()))?;
+    let detected_mime = superviser_docs::detect_image_mime(&header).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} does not have a recognized image file signature.",
+            source_path.display()
+        )
+    })?;
+
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    if let Ok(sym_meta) = std::fs::symlink_metadata(source_path)
+        && !sym_meta.file_type().is_symlink()
+        && let Ok(canon_src) = std::fs::canonicalize(source_path)
+        && let Ok(rel) = canon_src.strip_prefix(&canon_root)
+    {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return Ok((canon_src, rel_str));
+        }
+    }
+
+    let assets_dir = canon_root.join("assets");
+    if let Ok(a_meta) = std::fs::symlink_metadata(&assets_dir)
+        && a_meta.file_type().is_symlink()
+    {
+        bail!("Refusing to copy image into symlinked assets/ folder.");
+    }
+    std::fs::create_dir_all(&assets_dir)
+        .with_context(|| format!("could not create {}", assets_dir.display()))?;
+    let canon_assets = std::fs::canonicalize(&assets_dir)
+        .with_context(|| format!("resolving {}", assets_dir.display()))?;
+    if !canon_assets.starts_with(&canon_root) {
+        bail!("Refusing to copy image outside project workspace.");
+    }
+
+    let stem = sanitize_asset_stem(
+        source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image"),
+    );
+    let ext = source_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| match detected_mime {
+            "image/avif" => "avif".to_string(),
+            "image/jxl" => "jxl".to_string(),
+            other => extension_for_mime(other).to_string(),
+        });
+
+    let mut dest = canon_assets.join(format!("{stem}.{ext}"));
+    let mut suffix = 2u32;
+    while dest.exists() {
+        dest = canon_assets.join(format!("{stem}-{suffix}.{ext}"));
+        suffix += 1;
+    }
+
+    std::fs::copy(source_path, &dest).with_context(|| {
+        format!(
+            "could not copy {} into {}",
+            source_path.display(),
+            dest.display()
+        )
+    })?;
+
+    let rel = dest
+        .strip_prefix(&canon_root)
+        .unwrap_or(&dest)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((dest, rel))
+}
+
 /// Formats a metadata note listing the local file paths of dragged/picked images so the agent
 /// can inspect metadata (EXIF, dimensions), embed workspace assets, or run local image tools.
 pub fn format_image_paths_note(
@@ -721,6 +833,27 @@ mod tests {
             std::fs::canonicalize(same_dest).unwrap(),
             std::fs::canonicalize(dest).unwrap()
         );
+
+        // Disk-path helper copies external image collision-safely, reuses workspace image, rejects fake PNG
+        let ext_dir = dir.join("external");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let ext_png = ext_dir.join("Hero Shot.png");
+        std::fs::write(&ext_png, TINY_PNG).unwrap();
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let (copied_abs, copied_rel) = copy_image_path_into_project(&ext_png, &proj_dir).unwrap();
+        assert_eq!(copied_rel, "assets/Hero-Shot.png");
+        assert!(copied_abs.is_file());
+        let (reused_abs, reused_rel) = copy_image_path_into_project(&copied_abs, &proj_dir).unwrap();
+        assert_eq!(reused_rel, "assets/Hero-Shot.png");
+        assert_eq!(
+            std::fs::canonicalize(reused_abs).unwrap(),
+            std::fs::canonicalize(copied_abs).unwrap()
+        );
+        let fake_png = ext_dir.join("not-a-png.png");
+        std::fs::write(&fake_png, b"plain text pretending to be png").unwrap();
+        assert!(copy_image_path_into_project(&fake_png, &proj_dir).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
