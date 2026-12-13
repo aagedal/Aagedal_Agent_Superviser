@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(updated.steps.len(), 2);
         assert_eq!(updated.steps[0].verb, "Grep");
         assert_eq!(updated.result.as_deref(), Some("JWT checks live in src/auth.rs."));
-        assert!(matches!(rx.try_recv(), Ok(AppEvent::Subagent(_))));
+        assert!(matches!(rx.try_recv().as_deref(), Ok(AppEvent::Subagent(_))));
     }
 
     #[test]

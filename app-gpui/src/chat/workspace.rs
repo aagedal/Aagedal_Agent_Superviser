@@ -622,6 +622,7 @@ impl ChatWindow {
         if let Some(sc) = scope {
             self.diff_scope = sc;
             self.show_diff_drawer = true;
+            self.show_desk_drawer = false;
             self.inspected_subagent = None;
             self.subagent_full_view = false;
             self.refresh_diff_drawer(cx);
@@ -712,12 +713,34 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Opens the Diff Review Drawer directly focused on `path`.
+    pub(super) fn open_diff_drawer_for_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.diff_expanded_files.insert(path);
+        self.show_diff_drawer = true;
+        self.show_desk_drawer = false;
+        self.inspected_subagent = None;
+        self.subagent_full_view = false;
+        self.refresh_diff_drawer(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(super) fn diff_drawer_width_bounds(viewport_w: f32) -> (f32, f32) {
-        // Reserve room for the left sidebar (288px) and a usable chat composer (~372px+)
-        // so opening Diff Review on the default 1080px window never crushes the chat input.
-        let max_w = (viewport_w - 660.0).clamp(260.0, 820.0);
+        Self::diff_drawer_width_bounds_for(viewport_w, 308.0)
+    }
+
+    pub(super) fn diff_drawer_width_bounds_for(viewport_w: f32, sidebar_w: f32) -> (f32, f32) {
+        // Reserve room for the active sidebar (308px when open, 0 when collapsed) plus a
+        // comfortable chat column (~352px+, 660px total when sidebar is open) so opening
+        // Diff/Desk on the default 1080px window leaves a usable composer without cramping.
+        let max_w = (viewport_w - sidebar_w - 352.0).clamp(260.0, 820.0);
         let min_w = 240.0_f32.min(max_w);
         (min_w, max_w)
+    }
+
+    pub(super) fn active_drawer_width_bounds(&self, viewport_w: f32) -> (f32, f32) {
+        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { 308.0 };
+        Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w)
     }
 
     pub(super) fn render_diff_drawer(
@@ -748,7 +771,7 @@ impl ChatWindow {
         let visible_paths_for_toggle: Vec<String> =
             visible_files.iter().map(|f| f.path.clone()).collect();
         let (min_w, max_w) =
-            Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+            self.active_drawer_width_bounds(window.viewport_size().width.as_f32());
         let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
         let is_resizing = self.diff_resizing.is_some();
         let modified_blue: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();

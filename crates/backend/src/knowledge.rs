@@ -1068,84 +1068,17 @@ impl KnowledgeManager {
         project_allows_knowledge: bool,
         body: &[u8],
     ) -> (u16, Option<Value>) {
-        let msg: Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    400,
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                    })),
-                );
-            }
-        };
+        use crate::mcp_rpc::{McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, parse_mcp_request};
 
-        if !msg.is_object() || msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return (
-                400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32600, "message": "Invalid Request: expected JSON-RPC 2.0 object" }
-                })),
-            );
-        }
-
-        let id = msg.get("id").cloned();
-        if let Some(ref req_id) = id
-            && !(req_id.is_string() || req_id.is_number())
-        {
-            return (
-                400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32600, "message": "Invalid Request: id must be a string or number" }
-                })),
-            );
-        }
-        let Some(method) = msg.get("method").and_then(Value::as_str) else {
-            return (
-                400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id.unwrap_or(Value::Null),
-                    "error": { "code": -32600, "message": "Invalid Request: missing method" }
-                })),
-            );
+        let req = match parse_mcp_request(body, true) {
+            McpParseOutcome::Request(r) => r,
+            McpParseOutcome::Response(resp) => return resp,
         };
+        let req_id = &req.id;
 
-        // JSON-RPC notifications (no `id`) receive 202 Accepted with no body per Streamable HTTP MCP.
-        let Some(req_id) = id else {
-            return (202, None);
-        };
-
-        let ok = |result: Value| {
-            (
-                200,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": result
-                })),
-            )
-        };
-        let err = |code: i64, message: String| {
-            (
-                200,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": { "code": code, "message": message }
-                })),
-            )
-        };
-
-        match method {
+        match req.method.as_str() {
             "initialize" => {
-                let protocol_version = msg["params"]["protocolVersion"]
+                let protocol_version = req.params["protocolVersion"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("2025-03-26");
@@ -1172,17 +1105,19 @@ impl KnowledgeManager {
                 if !instructions.is_empty() {
                     res["instructions"] = Value::String(instructions);
                 }
-                ok(res)
+                mcp_ok(req_id, res)
             }
-            "ping" => ok(json!({})),
+            "ping" => mcp_ok(req_id, json!({})),
             "tools/list" => {
                 if !project_allows_knowledge || !self.has_active_libraries() {
-                    return ok(json!({ "tools": [] }));
+                    return mcp_ok(req_id, json!({ "tools": [] }));
                 }
                 let active_summary = self.mcp_active_summary();
-                ok(json!({
-                    "tools": [
-                        {
+                mcp_ok(
+                    req_id,
+                    json!({
+                        "tools": [
+                            {
                             "name": TOOL_KNOWLEDGE_SEARCH,
                             "description": format!(
                                 "Search local offline Agent Guide Packs and Kiwix reference libraries (read-only, 100% offline).{active_summary} Returns matching titles, book IDs, paths, and snippets; follow up with knowledge_read."
@@ -1245,31 +1180,23 @@ impl KnowledgeManager {
                             }
                         }
                     ]
-                }))
+                }),
+                )
             }
             "tools/call" => {
                 if !project_allows_knowledge {
-                    return ok(json!({
-                        "content": [{ "type": "text", "text": "Offline knowledge is disabled for this project." }],
-                        "isError": true
-                    }));
+                    return mcp_tool_text(req_id, "Offline knowledge is disabled for this project.", true);
                 }
-                let tool_name = msg["params"]["name"].as_str().unwrap_or("");
-                let args = &msg["params"]["arguments"];
+                let tool_name = req.params["name"].as_str().unwrap_or("");
+                let args = &req.params["arguments"];
                 match tool_name {
                     TOOL_KNOWLEDGE_SEARCH => {
                         let Some(query) = args.get("query").and_then(Value::as_str).map(str::trim)
                         else {
-                            return ok(json!({
-                                "content": [{ "type": "text", "text": "Missing required parameter `query`." }],
-                                "isError": true
-                            }));
+                            return mcp_tool_text(req_id, "Missing required parameter `query`.", true);
                         };
                         if query.is_empty() {
-                            return ok(json!({
-                                "content": [{ "type": "text", "text": "Parameter `query` must not be empty." }],
-                                "isError": true
-                            }));
+                            return mcp_tool_text(req_id, "Parameter `query` must not be empty.", true);
                         }
                         let library = args
                             .get("library")
@@ -1283,30 +1210,18 @@ impl KnowledgeManager {
                             .unwrap_or(DEFAULT_SEARCH_LIMIT);
 
                         match self.search_all(query, library, limit).await {
-                            Ok(res) => ok(json!({
-                                "content": [{ "type": "text", "text": format_search_results(query, &res) }],
-                                "isError": false
-                            })),
-                            Err(e) => ok(json!({
-                                "content": [{ "type": "text", "text": format!("Offline knowledge search failed: {e:#}") }],
-                                "isError": true
-                            })),
+                            Ok(res) => mcp_tool_text(req_id, format_search_results(query, &res), false),
+                            Err(e) => mcp_tool_text(req_id, format!("Offline knowledge search failed: {e:#}"), true),
                         }
                     }
                     TOOL_KNOWLEDGE_READ => {
                         let Some(book) = args.get("book").and_then(Value::as_str).map(str::trim)
                         else {
-                            return ok(json!({
-                                "content": [{ "type": "text", "text": "Missing required parameter `book`." }],
-                                "isError": true
-                            }));
+                            return mcp_tool_text(req_id, "Missing required parameter `book`.", true);
                         };
                         let Some(path) = args.get("path").and_then(Value::as_str).map(str::trim)
                         else {
-                            return ok(json!({
-                                "content": [{ "type": "text", "text": "Missing required parameter `path`." }],
-                                "isError": true
-                            }));
+                            return mcp_tool_text(req_id, "Missing required parameter `path`.", true);
                         };
                         let section = args
                             .get("section")
@@ -1340,21 +1255,19 @@ impl KnowledgeManager {
                                     excerpt: String::new(),
                                     local_file: None,
                                 };
-                                ok(json!({
-                                    "content": [{ "type": "text", "text": format_article_result(&citation, &article) }],
-                                    "isError": false
-                                }))
+                                mcp_tool_text(req_id, format_article_result(&citation, &article), false)
                             }
-                            Err(e) => ok(json!({
-                                "content": [{ "type": "text", "text": format!("Failed to read offline article `{book}/{path}`: {e:#}") }],
-                                "isError": true
-                            })),
+                            Err(e) => mcp_tool_text(
+                                req_id,
+                                format!("Failed to read offline article `{book}/{path}`: {e:#}"),
+                                true,
+                            ),
                         }
                     }
-                    other => err(-32602, format!("Unknown tool: {other}")),
+                    other => mcp_err(req_id, -32602, format!("Unknown tool: {other}")),
                 }
             }
-            other => err(-32601, format!("Method not found: {other}")),
+            other => mcp_err(req_id, -32601, format!("Method not found: {other}")),
         }
     }
 

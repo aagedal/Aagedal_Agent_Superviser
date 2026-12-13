@@ -596,6 +596,33 @@ impl ChatWindow {
     }
 
     pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // Save per-thread UI state (draft text, images, referenced threads, active skill,
+        // follow-up queue, scroll position) before switching away so nothing leaks or gets wiped.
+        let prev_key = (self.selected_project.clone(), self.active_session.clone());
+        let prev_draft = self.composer.read(cx).value().to_string();
+        let has_prev_state = !prev_draft.is_empty()
+            || !self.pending_images.is_empty()
+            || !self.pending_referenced_threads.is_empty()
+            || self.active_skill.is_some()
+            || !self.queued_followups.is_empty()
+            || !self.auto_scroll;
+        if has_prev_state {
+            self.thread_ui_states.insert(
+                prev_key,
+                ThreadUiState {
+                    draft_text: prev_draft,
+                    pending_images: std::mem::take(&mut self.pending_images),
+                    pending_referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
+                    active_skill: self.active_skill.take(),
+                    queued_followups: std::mem::take(&mut self.queued_followups),
+                    queue_paused: self.queue_paused,
+                    scroll_offset_y: (!self.auto_scroll).then(|| self.scroll_handle.offset().y),
+                },
+            );
+        } else {
+            self.thread_ui_states.remove(&prev_key);
+        }
+
         self.stash_busy_acp_blocks();
         self.chat_gen += 1;
         // Detach any pre-turn cancellation handle for the previous chat so pressing Stop
@@ -607,7 +634,29 @@ impl ChatWindow {
         let mine = self.chat_gen;
         let my_send = self.last_dispatch_gen;
         self.transcript_find_idx = 0;
+        self.last_esc_stop_prompt = None;
         self.active_session = session_id.clone();
+        if let Some(sid) = session_id.as_deref() {
+            self.done_sessions.remove(sid);
+            self.errored_sessions.remove(sid);
+        }
+        let next_key = (self.selected_project.clone(), session_id.clone());
+        let restored = self.thread_ui_states.remove(&next_key).unwrap_or_default();
+        self.composer
+            .update(cx, |s, cx| s.set_value(restored.draft_text, window, cx));
+        self.pending_images = restored.pending_images;
+        self.pending_referenced_threads = restored.pending_referenced_threads;
+        self.active_skill = restored.active_skill;
+        self.queued_followups = restored.queued_followups;
+        self.queue_paused = restored.queue_paused;
+        if let Some(saved_y) = restored.scroll_offset_y {
+            self.auto_scroll = false;
+            self.last_offset_y = saved_y;
+            let cur = self.scroll_handle.offset();
+            self.scroll_handle.set_offset(point(cur.x, saved_y));
+        } else {
+            self.auto_scroll = true;
+        }
         self.empty_chat_entered_at = Instant::now();
         self.empty_hint_phase = 0;
         self.draft_open = false;
@@ -648,7 +697,6 @@ impl ChatWindow {
         self.pending_harness_switch = None;
         self.mid_thread_model_warning = None;
         self.pending_handoff = None;
-        self.pending_images.clear();
         self.inspected_image = None;
         self.attach_notice = None;
         self.confirm_delete_chat = None;
@@ -664,8 +712,6 @@ impl ChatWindow {
         self.patch_notice.clear();
         self.expanded_patch_preview.clear();
         self.rewind_menu_msg = None;
-        self.queued_followups.clear();
-        self.queue_paused = false;
         self.subagents.clear();
         self.checkpoints.clear();
         self.can_redo = false;
@@ -1104,15 +1150,55 @@ impl ChatWindow {
             cx.notify();
             return;
         }
-        let key = (project_id, chat_id.clone());
+        let key = (project_id.clone(), chat_id.clone());
         if archive {
+            let title = self
+                .sessions
+                .iter()
+                .find(|s| s.project_id == project_id && s.id == chat_id)
+                .map(|s| self.display_session_title(s))
+                .unwrap_or_else(|| "chat".into());
             self.archived.insert(key);
+            self.show_toast(
+                format!("Archived “{}”", thought_preview(&title)),
+                Some((project_id, chat_id.clone())),
+                cx,
+            );
             if self.active_session.as_deref() == Some(chat_id.as_str()) {
                 self.show_chat(None, window, cx);
             }
         } else {
             self.archived.remove(&key);
         }
+        cx.notify();
+    }
+
+    pub(super) fn show_toast(
+        &mut self,
+        message: String,
+        undo_archive: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let created_at = Instant::now();
+        self.toast = Some(ChatToast {
+            message,
+            undo_archive,
+            created_at,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .toast
+                    .as_ref()
+                    .is_some_and(|t| t.created_at == created_at)
+                {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 

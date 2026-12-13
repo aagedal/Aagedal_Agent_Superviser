@@ -1485,15 +1485,5 @@ fn format_age_days(days: u32) -> String {
 }
 
 fn format_bytes(bytes: u64) -> String {
-    const GB: f64 = 1_000_000_000.0;
-    const MB: f64 = 1_000_000.0;
-    if bytes as f64 >= GB {
-        format!("{:.1} GB", bytes as f64 / GB)
-    } else if bytes as f64 >= MB {
-        format!("{:.0} MB", bytes as f64 / MB)
-    } else if bytes >= 1_000 {
-        format!("{} KB", bytes / 1_000)
-    } else {
-        format!("{bytes} B")
-    }
+    crate::format::format_bytes_compact(bytes)
 }

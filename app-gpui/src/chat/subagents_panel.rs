@@ -197,6 +197,7 @@ impl ChatWindow {
         } else {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
+            self.show_desk_drawer = false;
             self.subagent_followup_error = None;
             self.ensure_inspected_patch_loaded(cx);
         }
@@ -220,6 +221,7 @@ impl ChatWindow {
         if let Some(id) = target {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
+            self.show_desk_drawer = false;
             self.subagent_followup_error = None;
             self.ensure_inspected_patch_loaded(cx);
             cx.notify();
@@ -241,6 +243,7 @@ impl ChatWindow {
         };
         self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
         self.show_diff_drawer = false;
+        self.show_desk_drawer = false;
         self.subagent_followup_error = None;
         self.ensure_inspected_patch_loaded(cx);
         cx.notify();

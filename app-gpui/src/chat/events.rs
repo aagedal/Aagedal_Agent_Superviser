@@ -587,7 +587,18 @@ impl ChatWindow {
                     self.acp_live_blocks.remove(&acp_key);
                     self.acp_bg_updates.remove(&acp_key);
                     if error.is_none() && stop_reason.as_deref() != Some("cancelled") {
-                        self.done_sessions.insert(session.clone());
+                        let is_active = self.selected_project.as_deref() == Some(project.as_str())
+                            && self.active_session.as_deref() == Some(session.as_str());
+                        if !is_active {
+                            self.done_sessions.insert(session.clone());
+                        }
+                        self.errored_sessions.remove(&session);
+                    } else if error.is_some() {
+                        let is_active = self.selected_project.as_deref() == Some(project.as_str())
+                            && self.active_session.as_deref() == Some(session.as_str());
+                        if !is_active {
+                            self.errored_sessions.insert(session.clone());
+                        }
                     }
                     if self.selected_project.as_deref() == Some(project.as_str())
                         && self.active_session.as_deref() == Some(session.as_str())
@@ -863,12 +874,17 @@ impl ChatWindow {
                     self.working_since_by_session.remove(&chat);
                     self.working_phase_by_session.remove(&chat);
                     self.clear_session_approvals(&chat);
+                    let is_active = self.engine == ChatEngine::Builtin
+                        && self.active_session.as_deref() == Some(chat.as_str());
                     if error.is_none() {
-                        self.done_sessions.insert(chat.clone());
+                        if !is_active {
+                            self.done_sessions.insert(chat.clone());
+                        }
+                        self.errored_sessions.remove(&chat);
+                    } else if !is_active {
+                        self.errored_sessions.insert(chat.clone());
                     }
-                    if self.engine != ChatEngine::Builtin
-                        || self.active_session.as_deref() != Some(chat.as_str())
-                    {
+                    if !is_active {
                         self.refresh_sessions(cx);
                         cx.notify();
                         return;
@@ -982,7 +998,10 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.stream_notify_pending = false;
-        self.clear_file_caches();
+        // Refresh path existence & context breakdown without wiping parsed visual/mention caches
+        // for unchanged historical blocks (which are content-addressed by `(block_id, len, hash)`).
+        self.project_file_cache.borrow_mut().clear();
+        *self.context_breakdown_cache.borrow_mut() = None;
         if let Some(sid) = &self.active_session {
             self.working_since_by_session.remove(sid);
             self.working_phase_by_session.remove(sid);

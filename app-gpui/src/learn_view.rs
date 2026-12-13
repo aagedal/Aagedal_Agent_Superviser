@@ -20,6 +20,8 @@ use superviser_backend::explain::{self, TokenKind};
 use crate::learn;
 use crate::main_window::{NavView, UNIFIED_TOOLBAR_HEIGHT, render_mode_switcher};
 use crate::theme::palette;
+use crate::windows::close_settings_overlay;
+use crate::{Dismiss, FocusSearch, SelectTab1, SelectTab2};
 
 const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
     (
@@ -203,6 +205,39 @@ impl Render for LearnView {
             .bg(p.bg)
             .text_color(p.text)
             .track_focus(&self.focus_handle)
+            .key_context("LearnWindow")
+            .on_action(cx.listener(|this, _: &SelectTab1, _window, cx| {
+                this.section = LearnSection::Concepts;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                this.section = LearnSection::Commands;
+                this.cmd_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                match this.section {
+                    LearnSection::Concepts => {
+                        this.filter_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    LearnSection::Commands => {
+                        this.cmd_input.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.section == LearnSection::Concepts
+                    && !this.filter_input.read(cx).value().trim().is_empty()
+                {
+                    this.filter_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                } else {
+                    close_settings_overlay(cx);
+                }
+            }))
             // Left pane: full-height recessed sidebar with top mode switcher + concept stack
             .child(
                 v_flex()

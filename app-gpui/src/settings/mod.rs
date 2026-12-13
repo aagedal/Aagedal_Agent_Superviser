@@ -75,7 +75,7 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, ToggleShortcutsHelp,
+    SelectTab5, ToggleShortcutsHelp,
 };
 
 /// Which top-level full-window view is hosting [`SettingsWindow`].
@@ -500,13 +500,28 @@ impl SettingsWindow {
             downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
         }
 
-        // Live updates from shared backend EventBus.
-        let mut rx = backend.app.bus.subscribe();
+        // Live updates from shared backend EventBus (filtered to exclude chat/ACP streaming).
+        let mut rx = backend.app.bus.subscribe_filtered(
+            superviser_backend::EventMask::DOWNLOAD
+                | superviser_backend::EventMask::LOAD_PROGRESS
+                | superviser_backend::EventMask::PROXY_STATS
+                | superviser_backend::EventMask::MODE
+                | superviser_backend::EventMask::STATUS
+                | superviser_backend::EventMask::DISCOVERY
+                | superviser_backend::EventMask::PROJECTS
+                | superviser_backend::EventMask::GUARD
+                | superviser_backend::EventMask::PROVIDERS
+                | superviser_backend::EventMask::JUDGE
+                | superviser_backend::EventMask::REASONING
+                | superviser_backend::EventMask::KNOWLEDGE
+                | superviser_backend::EventMask::SPEECH,
+        );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| match event {
+                    .update_in(cx, |this, window, cx| match event.as_ref() {
                     AppEvent::Download(dl) => {
+                        let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
                             this.downloads.remove(&dl.id);
@@ -537,7 +552,7 @@ impl SettingsWindow {
                         this.schedule_progress_notify(cx);
                     }
                     AppEvent::Mode(mode) => {
-                        this.on_mode_changed(mode, cx);
+                        this.on_mode_changed(*mode, cx);
                     }
                     AppEvent::Status(_) | AppEvent::Discovery => {
                         if this.initial_probes_started {
@@ -1831,9 +1846,20 @@ impl SettingsWindow {
         self.focus_handle.focus(window, cx);
     }
 
+    pub fn focus_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = SettingsTab::Models;
+        self.last_settings_tab = SettingsTab::Models;
+        if self.models_view == ModelsView::Cloud {
+            self.models_view = ModelsView::Discover;
+        }
+        self.search_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
+            self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.notice.take().is_some()
             || self.confirm_delete_model.take().is_some()
@@ -1848,6 +1874,10 @@ impl SettingsWindow {
             || std::mem::take(&mut self.show_memory_reserve_popover)
             || self.pending_core_folder_warning.take().is_some()
         {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.active_tab == SettingsTab::Projects && self.editing_project.is_some() {
+            self.editing_project = None;
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.active_tab == SettingsTab::Models && self.models_show_engine {
@@ -2500,8 +2530,9 @@ impl SettingsWindow {
         let reserved_share = (1.0 - ai_share - judge_share).max(0.0);
 
         // Live catalog fit count so users immediately see how this knob filters Discover.
-        let fitting_count = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
-        let total_catalog_count = {
+        // Only compute when the popover is open so background/download repaints stay cheap.
+        let (fitting_count, total_catalog_count) = if self.show_memory_reserve_popover {
+            let fitting = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
             let names: HashSet<String> = self
                 .backend
                 .app
@@ -2515,7 +2546,9 @@ impl SettingsWindow {
                 })
                 .map(|m| m.name.to_ascii_lowercase())
                 .collect();
-            names.len()
+            (fitting, names.len())
+        } else {
+            (0, 0)
         };
 
         let active_summary = options
@@ -3443,9 +3476,6 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
                 this.select_tab_index(4, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
-                this.select_tab_index(5, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
             }))
@@ -3454,7 +3484,7 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.surface == SettingsSurface::Server {
-                    open_settings(Some(SettingsTab::Models), cx);
+                    crate::windows::open_settings_models_search(cx);
                     return;
                 }
                 match this.active_tab {
@@ -3465,12 +3495,8 @@ impl Render for SettingsWindow {
                         this.safety_search_input.update(cx, |s, cx| s.focus(window, cx));
                     }
                     _ => {
-                        this.active_tab = SettingsTab::Models;
-                        this.last_settings_tab = SettingsTab::Models;
-                        if this.models_view == ModelsView::Cloud {
-                            this.models_view = ModelsView::Discover;
-                        }
-                        this.search_input.update(cx, |s, cx| s.focus(window, cx));
+                        this.focus_models_search(window, cx);
+                        return;
                     }
                 }
                 cx.notify();
@@ -3580,10 +3606,10 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match surface {
                     SettingsSurface::Settings => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search models · ⌘S / ⌘↵ save project · Esc / ⌘, return · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
                     }
                     SettingsSurface::Server => {
-                        "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, open Settings · ⌘F search models · Tab / ⇧Tab move focus"
+                        "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, Settings · ⌘F search models · PgUp/PgDn scroll · ⌘/ shortcuts"
                     }
                 };
                 col.child(

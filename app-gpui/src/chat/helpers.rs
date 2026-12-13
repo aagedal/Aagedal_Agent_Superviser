@@ -720,13 +720,7 @@ pub(super) fn est_str_tokens(text: &str) -> u64 {
 }
 
 pub(super) fn format_tokens(tokens: u64) -> String {
-    if tokens >= 100_000 {
-        format!("{}k", (tokens + 500) / 1_000)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
+    crate::format::format_tokens_compact(tokens)
 }
 
 /// Smoothly shifts ring color from green (low usage) → amber (~55%) → red (90%+).
@@ -1177,14 +1171,7 @@ pub(super) fn work_group_live_hint(blocks: &[ChatBlock], subagents: &[SubagentRe
 }
 
 pub(super) fn format_duration_ms(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
-    } else {
-        let secs = ms / 1_000;
-        format!("{}m {}s", secs / 60, secs % 60)
-    }
+    crate::format::format_duration_ms(ms)
 }
 
 pub(super) fn format_turn_metrics_pill(m: &TurnMetrics) -> Option<String> {

@@ -545,17 +545,25 @@ impl PrWatcher {
         self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn persist_locked(&self, map: &HashMap<String, PrWatchRecord>) {
+    fn snapshot_for_persist(map: &HashMap<String, PrWatchRecord>) -> Option<Vec<u8>> {
         let mut items: Vec<&PrWatchRecord> = map.values().collect();
         items.sort_by_key(|w| std::cmp::Reverse(w.updated_at));
-        if let Some(parent) = self.store_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        match serde_json::to_vec_pretty(&items) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!("failed to serialize PR watches: {e}");
+                None
+            }
         }
-        let tmp = self.store_path.with_extension("json.tmp");
-        if let Ok(bytes) = serde_json::to_vec_pretty(&items)
-            && std::fs::write(&tmp, bytes).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &self.store_path);
+    }
+
+    fn persist_bytes(&self, bytes: Option<Vec<u8>>) {
+        let Some(bytes) = bytes else { return };
+        if let Err(e) = superviser_core::paths::write_private(&self.store_path, &bytes) {
+            tracing::warn!(
+                path = %self.store_path.display(),
+                "failed to persist PR watches: {e}"
+            );
         }
     }
 
@@ -712,8 +720,9 @@ impl PrWatcher {
                 rec
             }
         };
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(
             record.clone(),
         ))));
@@ -738,8 +747,9 @@ impl PrWatcher {
         }
         rec.updated_at = now;
         let out = rec.clone();
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         if rearm {
@@ -762,8 +772,9 @@ impl PrWatcher {
         }
         rec.updated_at = now;
         let out = rec.clone();
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         self.clear_error_notified(watch_id);
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
@@ -775,8 +786,9 @@ impl PrWatcher {
     pub fn unwatch(&self, watch_id: &str) -> Option<PrWatchRecord> {
         let mut map = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         let removed = map.remove(watch_id)?;
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         self.clear_error_notified(watch_id);
         self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
             watch_id: removed.id.clone(),
@@ -802,8 +814,9 @@ impl PrWatcher {
             return;
         }
         map.retain(|_, w| w.project_id != project_id);
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         for rec in removed {
             self.clear_error_notified(&rec.id);
             self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
@@ -823,8 +836,9 @@ impl PrWatcher {
         f(rec);
         rec.updated_at = now_unix_secs();
         let out = rec.clone();
-        self.persist_locked(&map);
+        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
+        self.persist_bytes(bytes);
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         Some(out)
@@ -2788,48 +2802,6 @@ impl ToolProvider for PrWatchToolProvider {
     }
 }
 
-/// Parses query parameters from `/projects/<id>/pr/mcp?backend=...&session=...`.
-#[cfg(test)]
-pub(crate) fn parse_mcp_query_params(path_and_query: &str) -> (Option<String>, Option<String>) {
-    let Some((_, query)) = path_and_query.split_once('?') else {
-        return (None, None);
-    };
-    let mut backend = None;
-    let mut session = None;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let decoded = percent_decode_simple(v);
-            match k {
-                "backend" if !decoded.is_empty() => backend = Some(decoded),
-                "session" if !decoded.is_empty() => session = Some(decoded),
-                _ => {}
-            }
-        }
-    }
-    (backend, session)
-}
-
-#[cfg(test)]
-fn percent_decode_simple(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex_str, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Handles stateless Streamable HTTP MCP JSON-RPC requests for `/projects/<id>/pr/mcp` (and `/pr/mcp`)
 /// so external ACP harnesses (OpenCode, Claude, Codex, Antigravity) share the exact same host-side
 /// PR watching & gated merge/push tools as the built-in Entropy harness.
@@ -2843,155 +2815,79 @@ pub async fn handle_pr_mcp_jsonrpc(
     presented_token: Option<&str>,
     body: &[u8],
 ) -> (u16, Option<Value>) {
-    let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) else {
-        return (
-            401,
-            Some(json!({
-                "error": {
-                    "message": "PR MCP requires a project-scoped capability endpoint (/projects/<id>/pr/mcp).",
-                    "type": "guard_error"
-                }
-            })),
-        );
-    };
-    let Some(cap) = presented_token
-        .and_then(|tok| app.mcp_caps.verify(tok, McpEndpointKind::Pr, pid))
-    else {
-        return (
-            401,
-            Some(json!({
-                "error": {
-                    "message": "missing or invalid MCP capability token for /pr/mcp",
-                    "type": "guard_error"
-                }
-            })),
-        );
+    use crate::mcp_rpc::{
+        McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, negotiate_protocol_version,
+        parse_mcp_request, resolve_capability_session_id, verify_project_capability,
     };
 
-    let msg: Value = match serde_json::from_slice(body) {
+    let (pid, cap) = match verify_project_capability(
+        app,
+        McpEndpointKind::Pr,
+        "/pr/mcp",
+        project_id,
+        presented_token,
+    ) {
         Ok(v) => v,
-        Err(e) => {
-            return (
-                400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })),
-            );
-        }
-    };
-    let id = msg.get("id").cloned();
-    let Some(method) = msg["method"].as_str() else {
-        return (
-            400,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id.unwrap_or(Value::Null),
-                "error": { "code": -32600, "message": "Invalid Request: missing method" }
-            })),
-        );
-    };
-    let Some(id) = id else {
-        // JSON-RPC notification (no id): acknowledge with 202 Accepted.
-        return (202, None);
+        Err(resp) => return resp,
     };
 
-    let ok = |result: Value| (200, Some(json!({ "jsonrpc": "2.0", "id": id, "result": result })));
-    let err = |code: i64, message: String| {
-        (
-            200,
-            Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })),
-        )
+    let req = match parse_mcp_request(body, false) {
+        McpParseOutcome::Request(r) => r,
+        McpParseOutcome::Response(resp) => return resp,
     };
+    let id = &req.id;
+    let project_allowed = app.project(&pid).is_some_and(|p| p.allows("pr"));
 
-    let project_allowed = match project_id {
-        Some(pid) => app.project(pid).is_some_and(|p| p.allows("pr")),
-        None => false,
-    };
-
-    match method {
+    match req.method.as_str() {
         "initialize" => {
-            let requested = msg["params"]["protocolVersion"].as_str().unwrap_or("2026-07-28");
-            let protocol_version = match requested {
-                "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" | "2026-07-28" => {
-                    requested
-                }
-                _ => "2026-07-28",
-            };
-            ok(json!({
-                "protocolVersion": protocol_version,
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": "superviser-pr",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": "Host-side GitHub pull request watching, CI log inspection, and gated push/merge tools managed by Agent Superviser. Use `watch_pull_request` instead of polling with sleep."
-            }))
+            let protocol_version = negotiate_protocol_version(&req.params, "2026-07-28");
+            mcp_ok(
+                id,
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": {
+                        "name": "superviser-pr",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Host-side GitHub pull request watching, CI log inspection, and gated push/merge tools managed by Agent Superviser. Use `watch_pull_request` instead of polling with sleep."
+                }),
+            )
         }
-        "ping" => ok(json!({})),
+        "ping" => mcp_ok(id, json!({})),
         "tools/list" => {
             if !project_allowed {
-                return ok(json!({ "tools": [] }));
+                return mcp_ok(id, json!({ "tools": [] }));
             }
-            ok(json!({ "tools": pr_tool_definitions_mcp() }))
+            mcp_ok(id, json!({ "tools": pr_tool_definitions_mcp() }))
         }
         "tools/call" => {
-            let Some(pid) = project_id else {
-                return ok(json!({
-                    "content": [{ "type": "text", "text": "PR tools require a project-scoped endpoint (/projects/<id>/pr/mcp)." }],
-                    "isError": true
-                }));
-            };
             if !project_allowed {
-                return ok(json!({
-                    "content": [{ "type": "text", "text": "Pull request tools are disabled for this project." }],
-                    "isError": true
-                }));
+                return mcp_tool_text(id, "Pull request tools are disabled for this project.", true);
             }
-            let Some(project) = app.project(pid) else {
-                return ok(json!({
-                    "content": [{ "type": "text", "text": "Project no longer exists." }],
-                    "isError": true
-                }));
+            let Some(project) = app.project(&pid) else {
+                return mcp_tool_text(id, "Project no longer exists.", true);
             };
-            let tool_name = msg["params"]["name"].as_str().unwrap_or("");
+            let tool_name = req.params["name"].as_str().unwrap_or("");
             if !ALL_PR_TOOL_NAMES.contains(&tool_name) {
-                return err(-32602, format!("Unknown tool: {tool_name}"));
+                return mcp_err(id, -32602, format!("Unknown tool: {tool_name}"));
             }
-            let args = &msg["params"]["arguments"];
+            let args = &req.params["arguments"];
             let harness = PrWatchHarness::Acp { backend: cap.backend };
-            // Derive calling ACP session strictly from the host-verified capability token
-            // (falling back to the currently busy session on that backend scoped to this project
-            // only if the token hasn't been bound to a session yet).
-            let session_id = cap
-                .session_id
-                .clone()
-                .or_else(|| {
-                    app.engines
-                        .busy_for(cap.backend, pid)
-                        .into_iter()
-                        .max_by_key(|(_, started)| *started)
-                        .map(|(sid, _)| sid)
-                })
-                .unwrap_or_default();
-            let model_id = if !session_id.is_empty() {
-                app.chat_model(pid, &session_id)
-            } else {
-                None
-            };
-            let worktree = if !session_id.is_empty() {
-                app.chat_worktree(pid, &session_id).map(|w| w.path)
-            } else {
-                None
-            };
+            let session_id = resolve_capability_session_id(app, &cap, &pid);
+            let model_id = (!session_id.is_empty())
+                .then(|| app.chat_model(&pid, &session_id))
+                .flatten();
+            let worktree = (!session_id.is_empty())
+                .then(|| app.chat_worktree(&pid, &session_id).map(|w| w.path))
+                .flatten();
             let root = worktree
                 .clone()
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| project.main().to_path_buf());
 
             let ctx = PrToolContext {
-                project_id: pid.to_string(),
+                project_id: pid,
                 session_id,
                 harness,
                 model_id,
@@ -3000,12 +2896,9 @@ pub async fn handle_pr_mcp_jsonrpc(
                 from_mcp: true,
             };
             let (text, is_error) = execute_pr_tool(app, &ctx, tool_name, args).await;
-            ok(json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": is_error
-            }))
+            mcp_tool_text(id, text, is_error)
         }
-        other => err(-32601, format!("Method not found: {other}")),
+        other => mcp_err(id, -32601, format!("Method not found: {other}")),
     }
 }
 
@@ -3190,19 +3083,6 @@ mod tests {
         assert!(reloaded.for_pr("proj1", 17).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_mcp_query_params() {
-        let (b, s) = parse_mcp_query_params("/projects/p1/pr/mcp?backend=claude&session=ses%2D42");
-        assert_eq!(b.as_deref(), Some("claude"));
-        assert_eq!(s.as_deref(), Some("ses-42"));
-
-        let (b2, s2) = parse_mcp_query_params(
-            "/projects/p1/pr/mcp?backend=antigravity&session=a%26b%3Dc%23d",
-        );
-        assert_eq!(b2.as_deref(), Some("antigravity"));
-        assert_eq!(s2.as_deref(), Some("a&b=c#d"));
     }
 
     #[test]

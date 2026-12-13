@@ -113,13 +113,50 @@ impl ChatWindow {
         }
     }
 
+    pub(super) fn display_session_title(&self, s: &SessionMeta) -> String {
+        self.backend
+            .app
+            .chat_title(&s.project_id, &s.id)
+            .unwrap_or_else(|| s.title.clone())
+    }
+
     pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
         let (active, archived) = self.filtered_sessions(cx);
+        let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
+        let group_by_project =
+            self.sidebar_group_by_project && search_empty && self.filter_project.is_none();
+
+        let mut out: Vec<SessionMeta> = if group_by_project {
+            // Match the exact visual grouping order rendered in the sidebar, skipping collapsed groups.
+            let mut project_order: Vec<String> = Vec::new();
+            for (s, _) in &active {
+                if !project_order.iter().any(|pid| pid == &s.project_id) {
+                    project_order.push(s.project_id.clone());
+                }
+            }
+            let mut grouped = Vec::with_capacity(active.len());
+            for pid in project_order {
+                let has_draft_here = self.active_session.is_none()
+                    && self.draft_open
+                    && self.selected_project.as_deref() == Some(pid.as_str());
+                if self.collapsed_projects.contains(&pid) && !has_draft_here {
+                    continue;
+                }
+                for (s, _) in &active {
+                    if s.project_id == pid {
+                        grouped.push(s.clone());
+                    }
+                }
+            }
+            grouped
+        } else {
+            active.into_iter().map(|(s, _)| s).collect()
+        };
+
         let archived_expanded = self.show_archived
             || archived
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let mut out: Vec<SessionMeta> = active.into_iter().map(|(s, _)| s).collect();
         if archived_expanded {
             out.extend(archived.into_iter().map(|(s, _)| s));
         }
@@ -583,10 +620,26 @@ impl ChatWindow {
     }
 
     pub(super) fn respond_pending_permission(&mut self, allow: bool, cx: &mut Context<Self>) -> bool {
+        self.respond_pending_permission_mode(allow, false, cx)
+    }
+
+    pub(super) fn respond_pending_permission_mode(
+        &mut self,
+        allow: bool,
+        always: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let found = self.blocks.iter().find_map(|b| match b {
             ChatBlock::ToolCall(tc) => {
                 let pending = tc.approval.as_ref()?;
-                let opt = if allow {
+                let opt = if allow && always {
+                    pending
+                        .options
+                        .iter()
+                        .find(|o| o.kind == "allow_always" || o.kind.starts_with("allow_session"))
+                        .or_else(|| pending.options.iter().find(|o| o.kind == "allow_once"))
+                        .or_else(|| pending.options.first())
+                } else if allow {
                     pending
                         .options
                         .iter()
@@ -611,6 +664,177 @@ impl ChatWindow {
         }
     }
 
+    /// Starts a new draft immediately in the active (or sole) project; falls back to the project
+    /// picker modal only when multiple projects exist and none is currently active.
+    pub(super) fn start_quick_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pid) = self.selected_project.clone() {
+            self.start_new_chat_in_project(pid, window, cx);
+            return;
+        }
+        let projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        if projects.len() == 1 {
+            self.start_new_chat_in_project(projects[0].id.clone(), window, cx);
+        } else {
+            self.open_new_chat_modal(window, cx);
+        }
+    }
+
+    pub(super) fn cycle_chat_mode(&mut self, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            return;
+        }
+        let next = match self.chat_mode {
+            ChatMode::Build => ChatMode::Plan,
+            ChatMode::Plan => ChatMode::Desk,
+            ChatMode::Desk => ChatMode::Build,
+        };
+        self.set_chat_mode(next, cx);
+    }
+
+    pub(super) fn toggle_info_panel_drawer(&mut self, cx: &mut Context<Self>) {
+        self.show_info_panel = !self.show_info_panel;
+        if self.show_info_panel {
+            // Avoid right-side drawer collision on standard widths.
+            self.show_diff_drawer = false;
+            self.show_desk_drawer = false;
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn copy_last_assistant_reply(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let last = self.blocks.iter().rev().find_map(|b| match b {
+            ChatBlock::Assistant { id, text, .. } if !text.trim().is_empty() => {
+                Some((*id, text.clone()))
+            }
+            _ => None,
+        });
+        if let Some((block_id, text)) = last {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.copied_block = Some(block_id);
+            self.show_toast("Copied last assistant reply".into(), None, cx);
+        }
+    }
+
+    pub(super) fn begin_rename_session(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .sessions
+            .iter()
+            .find(|s| s.project_id == project_id && s.id == session_id)
+            .map(|s| self.display_session_title(s))
+            .unwrap_or_default();
+        self.renaming_session = Some((project_id, session_id));
+        self.rename_session_input.update(cx, |s, cx| {
+            s.set_value(current, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn commit_rename_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((pid, sid)) = self.renaming_session.take() else {
+            return;
+        };
+        let next = self.rename_session_input.read(cx).value().trim().to_string();
+        let title_opt = (!next.is_empty()).then_some(next);
+        if let Err(e) = self.backend.app.set_chat_title(&pid, &sid, title_opt) {
+            tracing::warn!("failed to save custom chat title: {e:#}");
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_rename_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming_session.take().is_some() {
+            self.focus_composer(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn cycle_reasoning_level(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if let Some(provider) = self.engine.subscription() {
+            let Some(res) = self.resolved_cloud_model(provider) else {
+                return false;
+            };
+            if res.supported_reasoning.is_empty() {
+                return false;
+            }
+            let mut options = Vec::with_capacity(res.supported_reasoning.len() + 1);
+            options.push(ReasoningLevel::Default);
+            options.extend(res.supported_reasoning);
+            let cur = self.backend.app.subscription_reasoning(provider, &res.family_id);
+            let idx = options.iter().position(|&l| l == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(options.len() as isize)) as usize;
+            let _ = self
+                .backend
+                .app
+                .set_subscription_reasoning(provider, &res.family_id, options[next]);
+            cx.notify();
+            true
+        } else if let Some(mid) = self.selected_model.clone() {
+            let options = [
+                ReasoningLevel::Default,
+                ReasoningLevel::Off,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::Max,
+            ];
+            let cur = self.backend.app.model_reasoning(&mid);
+            let idx = options.iter().position(|&l| l == cur).unwrap_or(0);
+            let next = ((idx as isize + delta).rem_euclid(options.len() as isize)) as usize;
+            let _ = self.backend.app.set_model_reasoning(&mid, options[next]);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cycle_local_model_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        if self.engine.is_subscription() {
+            return false;
+        }
+        let ids: Vec<String> = self
+            .backend
+            .app
+            .installed()
+            .into_iter()
+            .filter(|m| self.backend.app.fit(&m.model).is_some())
+            .map(|m| m.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let idx = self
+            .selected_model
+            .as_deref()
+            .and_then(|cur| ids.iter().position(|id| id == cur))
+            .unwrap_or(0);
+        let next = ((idx as isize + delta).rem_euclid(ids.len() as isize)) as usize;
+        self.select_model(ids[next].clone(), cx);
+        true
+    }
+
     /// Runs inside `App::intercept_keystrokes` (before GPUI action dispatch and `Input`/`Textarea`
     /// bindings) so modal/popout navigation, `/slash` & `@file` autocomplete, sidebar search `↓`,
     /// follow-up queueing, panel/approval `⌘↵`, and `⌘⌫` permission deny work even when an input
@@ -632,6 +856,10 @@ impl ChatWindow {
             if is_editing {
                 if key == "escape" && !mods.platform && !mods.control && !mods.alt {
                     self.toggle_presentation_edit(window, cx);
+                    return true;
+                }
+                if (mods.platform || mods.control) && !mods.alt && (key == "enter" || key == "s") {
+                    self.save_presentation_slide_edit(window, cx);
                     return true;
                 }
                 return false;
@@ -705,10 +933,102 @@ impl ChatWindow {
             return !mods.platform && !mods.control;
         }
 
+        // -2.8. Command Palette (`⌘K`) navigation and key trapping.
+        if self.show_command_palette {
+            let entries = self.command_palette_entries(cx);
+            let total = entries.len();
+            if (mods.platform || mods.control) && !mods.shift && !mods.alt && key == "k" {
+                self.close_command_palette(window, cx);
+                return true;
+            }
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if total > 0 => {
+                        self.command_palette_selected = (self.command_palette_selected + 1) % total;
+                        self.command_palette_scroll
+                            .scroll_to_item(self.command_palette_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "up" if total > 0 => {
+                        self.command_palette_selected = if self.command_palette_selected == 0 {
+                            total - 1
+                        } else {
+                            self.command_palette_selected - 1
+                        };
+                        self.command_palette_scroll
+                            .scroll_to_item(self.command_palette_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "pagedown" if total > 0 => {
+                        self.command_palette_selected =
+                            (self.command_palette_selected + 6).min(total - 1);
+                        self.command_palette_scroll
+                            .scroll_to_item(self.command_palette_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "pageup" if total > 0 => {
+                        self.command_palette_selected =
+                            self.command_palette_selected.saturating_sub(6);
+                        self.command_palette_scroll
+                            .scroll_to_item(self.command_palette_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "enter" => {
+                        if let Some(entry) = entries.get(self.command_palette_selected) {
+                            self.execute_command_palette_action(entry.action.clone(), window, cx);
+                        }
+                        return true;
+                    }
+                    "escape" => {
+                        self.close_command_palette(window, cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+
+        // -2.7. Shortcuts help modal traps non-dismiss keys.
+        if self.show_shortcuts_help {
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                self.show_shortcuts_help = false;
+                self.focus_composer(window, cx);
+                cx.notify();
+                return true;
+            }
+            if (mods.platform || mods.control) && key == "/" {
+                self.show_shortcuts_help = false;
+                self.focus_composer(window, cx);
+                cx.notify();
+                return true;
+            }
+            return !mods.platform && !mods.control;
+        }
+
+        // -2.6. Inline thread rename input: Escape cancels cleanly.
+        if self.renaming_session.is_some()
+            && key == "escape"
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+        {
+            self.cancel_rename_session(window, cx);
+            return true;
+        }
+
         // -2.5. New Project modal traps global shortcuts (Cmd+Enter/Cmd+Backspace) while open.
         if self.show_new_project_modal {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                self.close_new_project_modal(window, cx);
+                if self.pending_core_folder_warning.take().is_some() {
+                    cx.notify();
+                } else {
+                    self.close_new_project_modal(window, cx);
+                }
                 return true;
             }
             return false;
@@ -798,6 +1118,57 @@ impl ChatWindow {
             return false;
         }
 
+        // -0.5. Keyboard navigation inside open Model & Reasoning pickers.
+        if self.show_reasoning_popover && !mods.platform && !mods.control && !mods.alt {
+            match key {
+                "down" | "right" => {
+                    return self.cycle_reasoning_level(1, cx);
+                }
+                "up" | "left" => {
+                    return self.cycle_reasoning_level(-1, cx);
+                }
+                "enter" | "escape" => {
+                    self.close_all_header_popovers();
+                    self.focus_composer(window, cx);
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.show_model_popover && !mods.platform && !mods.control && !mods.alt {
+            match key {
+                "down" => {
+                    return self.cycle_local_model_selection(1, cx);
+                }
+                "up" => {
+                    return self.cycle_local_model_selection(-1, cx);
+                }
+                "enter" | "escape" => {
+                    self.close_all_header_popovers();
+                    self.focus_composer(window, cx);
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // -0.25. Shift+Tab cycles Build / Plan / Desk mode (built-in harness) even from composer.
+        if key == "tab"
+            && mods.shift
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+            && self.engine == ChatEngine::Builtin
+            && self.skill_editor.is_none()
+            && self.git_panel.is_none()
+            && self.renaming_session.is_none()
+        {
+            self.cycle_chat_mode(cx);
+            return true;
+        }
+
         // 0. Arrow-down from sidebar search moves focus directly to the first matching chat card.
         if key == "down"
             && !mods.platform
@@ -822,6 +1193,7 @@ impl ChatWindow {
                 match key {
                     "down" if !items.is_empty() => {
                         self.slash_selected = (self.slash_selected + 1) % items.len();
+                        self.slash_menu_scroll.scroll_to_item(self.slash_selected + 1);
                         cx.notify();
                         return true;
                     }
@@ -831,6 +1203,7 @@ impl ChatWindow {
                         } else {
                             self.slash_selected - 1
                         };
+                        self.slash_menu_scroll.scroll_to_item(self.slash_selected + 1);
                         cx.notify();
                         return true;
                     }
@@ -964,21 +1337,28 @@ impl ChatWindow {
         }
 
         // 2. Cmd+Enter / Ctrl+Enter panel & confirmation submission shortcuts.
-        if (mods.platform || mods.control) && key == "enter" {
+        //    In Git Commit: `⌘↵` commits & pushes (when remote exists); `⌘⇧↵` commits locally only.
+        //    On pending tool approvals: `⌘↵` allows once, `⌘⇧↵` allows always (even with composer draft).
+        if (mods.platform || mods.control) && !mods.alt && key == "enter" {
             if self.skill_editor.is_some() {
                 self.save_skill_editor(window, cx);
                 return true;
             }
             if matches!(self.git_panel, Some(GitPanel::Commit { .. })) {
-                let can_push = self
-                    .git_status
-                    .as_ref()
-                    .is_some_and(|s| s.has_remote && !s.detached);
-                self.submit_commit(can_push, window, cx);
+                let push = !mods.shift
+                    && self
+                        .git_status
+                        .as_ref()
+                        .is_some_and(|s| s.has_remote && !s.detached);
+                self.submit_commit(push, window, cx);
                 return true;
             }
             if matches!(self.git_panel, Some(GitPanel::Pr { .. })) {
                 self.submit_pr(window, cx);
+                return true;
+            }
+            if matches!(self.git_panel, Some(GitPanel::Publish { .. })) {
+                self.submit_publish_github(window, cx);
                 return true;
             }
             if let Some(pending) = self.pending_send.take() {
@@ -1002,23 +1382,24 @@ impl ChatWindow {
             }
             if self.skill_editor.is_none()
                 && self.git_panel.is_none()
-                && self.composer.read(cx).value().trim().is_empty()
-                && self.respond_pending_permission(true, cx)
+                && self.respond_pending_permission_mode(true, mods.shift, cx)
             {
                 return true;
             }
         }
 
-        // 3. Cmd+Backspace denies a pending permission prompt when composer is empty.
+        // 3. Cmd+Backspace (composer empty) or Cmd+Shift+Backspace (anytime) denies a pending permission prompt.
         (mods.platform || mods.control)
+            && !mods.alt
             && key == "backspace"
             && self.skill_editor.is_none()
             && self.git_panel.is_none()
-            && self.composer.read(cx).value().trim().is_empty()
-            && self.respond_pending_permission(false, cx)
+            && (mods.shift || self.composer.read(cx).value().trim().is_empty())
+            && self.respond_pending_permission_mode(false, false, cx)
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Top-level modals in strict front-to-back z-order.
         if self.active_presentation.is_some() {
             self.close_presentation(window, cx);
             return;
@@ -1029,16 +1410,41 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.show_command_palette {
+            self.close_command_palette(window, cx);
+            return;
+        }
+        if self.show_shortcuts_help {
+            self.show_shortcuts_help = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.show_new_project_modal {
+            if self.pending_core_folder_warning.take().is_some() {
+                cx.notify();
+            } else {
+                self.close_new_project_modal(window, cx);
+            }
+            return;
+        }
+        if self.show_new_chat_modal {
+            self.close_new_chat_modal(window, cx);
+            return;
+        }
+        if self.show_projects_popout {
+            self.close_projects_popout(window, cx);
+            return;
+        }
+        if self.renaming_session.is_some() {
+            self.cancel_rename_session(window, cx);
+            return;
+        }
         if self.backend.app.speech.is_dictating() {
             self.cancel_composer_dictation(window, cx);
             return;
         }
-        if self.desk_renaming_speaker.take().is_some()
-            || self.desk_editing_segment.take().is_some()
-        {
-            cx.notify();
-            return;
-        }
+        // 2. Composer autocomplete menus.
         if self.composer.read(cx).focus_handle(cx).is_focused(window) {
             if let Some(query) = self.active_slash_query(cx) {
                 self.show_slash_menu = false;
@@ -1052,31 +1458,9 @@ impl ChatWindow {
                 return;
             }
         }
-        if self.show_new_project_modal {
-            self.close_new_project_modal(window, cx);
-        } else if self.show_new_chat_modal {
-            self.close_new_chat_modal(window, cx);
-        } else if self.show_projects_popout {
-            self.close_projects_popout(window, cx);
-        } else if self.show_model_popover || self.show_reasoning_popover || self.show_context_popover {
-            self.show_model_popover = false;
-            self.show_reasoning_popover = false;
-            self.show_context_popover = false;
-            self.show_spec_how_explainer = false;
-            self.focus_composer(window, cx);
-            cx.notify();
-        } else if self.show_shortcuts_help {
-            self.show_shortcuts_help = false;
-            self.focus_composer(window, cx);
-            cx.notify();
-        } else if self
-            .sidebar_search
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
-        {
-            self.sidebar_search
-                .update(cx, |s, cx| s.set_value("", window, cx));
+        // 3. Header popovers, inline panels, and nested confirmations before drawers.
+        if self.show_model_popover || self.show_reasoning_popover || self.show_context_popover {
+            self.close_all_header_popovers();
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.skill_editor.is_some() {
@@ -1084,13 +1468,17 @@ impl ChatWindow {
             self.skill_notice = None;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.confirm_delete_skill.take().is_some() {
+            cx.notify();
         } else if self.show_skills_panel {
             self.show_skills_panel = false;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.confirm_clear_memory {
+            self.confirm_clear_memory = false;
+            cx.notify();
         } else if self.show_memory_panel {
             self.show_memory_panel = false;
-            self.confirm_clear_memory = false;
             self.memory_notice = None;
             self.focus_composer(window, cx);
             cx.notify();
@@ -1108,8 +1496,19 @@ impl ChatWindow {
             self.git_panel = None;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.show_diff_drawer && self.diff_show_filter {
+            self.diff_show_filter = false;
+            self.diff_filter_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.show_diff_drawer {
             self.show_diff_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.desk_renaming_speaker.take().is_some()
+            || self.desk_editing_segment.take().is_some()
+        {
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.desk_editing_title {
@@ -1118,9 +1517,11 @@ impl ChatWindow {
                 self.desk_detail_title_input
                     .update(cx, |s, cx| s.set_value(title, window, cx));
             }
+            self.focus_composer(window, cx);
             cx.notify();
         } else if self.desk_confirm_delete_meeting.take().is_some()
             || self.desk_confirm_delete_deck.take().is_some()
+            || self.desk_inspecting_doc.take().is_some()
         {
             cx.notify();
         } else if self.desk_selected_meeting.is_some() {
@@ -1132,6 +1533,7 @@ impl ChatWindow {
             cx.notify();
         } else if self.subagent_full_view {
             self.subagent_full_view = false;
+            self.focus_composer(window, cx);
             cx.notify();
         } else if self.inspected_subagent.is_some() {
             self.inspected_subagent = None;
@@ -1145,12 +1547,19 @@ impl ChatWindow {
         } else if self.confirm_delete_chat.take().is_some()
             || self.pending_harness_switch.take().is_some()
             || self.mid_thread_model_warning.take().is_some()
+            || self.pending_handoff.take().is_some()
         {
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.attach_notice.take().is_some() {
             cx.notify();
-        } else if !self.sidebar_search.read(cx).value().trim().is_empty() {
+        } else if self
+            .sidebar_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || !self.sidebar_search.read(cx).value().trim().is_empty()
+        {
             self.sidebar_search
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_composer(window, cx);
@@ -1159,7 +1568,17 @@ impl ChatWindow {
             self.active_skill = None;
             cx.notify();
         } else if self.busy && self.composer.read(cx).value().trim().is_empty() {
-            self.stop_current(cx);
+            // Require double-Esc within 1.5s to abort active generation (⌘. still stops immediately).
+            let armed = self
+                .last_esc_stop_prompt
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+            if armed {
+                self.last_esc_stop_prompt = None;
+                self.stop_current(cx);
+            } else {
+                self.last_esc_stop_prompt = Some(Instant::now());
+                cx.notify();
+            }
         }
     }
 
@@ -1232,8 +1651,51 @@ impl ChatWindow {
             .collect()
     }
 
-    pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes every top-level modal overlay so mutually exclusive modals can never stack.
+    pub(super) fn close_all_modals(&mut self) {
+        self.show_command_palette = false;
         self.show_new_chat_modal = false;
+        self.show_new_project_modal = false;
+        self.show_projects_popout = false;
+        self.show_shortcuts_help = false;
+        self.inspected_image = None;
+        self.new_project_error = None;
+        self.pending_core_folder_warning = None;
+    }
+
+    /// Resets every inline popover explainer flag so dismissing a popover never leaves stale state.
+    pub(super) fn clear_all_explainers(&mut self) {
+        self.show_spec_how_explainer = false;
+        self.show_kv_cache_explainer = false;
+        self.show_tokens_explainer = false;
+        self.show_worktree_explainer = false;
+        self.show_judge_explainer = false;
+        self.show_isolation_explainer = false;
+    }
+
+    /// Closes all header/composer popovers and their explainers in one atomic step.
+    pub(super) fn close_all_header_popovers(&mut self) {
+        self.show_model_popover = false;
+        self.show_reasoning_popover = false;
+        self.show_context_popover = false;
+        self.expanded_family_versions = None;
+        self.clear_all_explainers();
+    }
+
+    /// Returns `true` when any full-window modal overlay is open and should trap `ChatWindow` actions.
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.active_presentation.is_some()
+            || self.inspected_image.is_some()
+            || self.show_command_palette
+            || self.show_new_project_modal
+            || self.show_new_chat_modal
+            || self.show_projects_popout
+            || self.show_shortcuts_help
+    }
+
+    pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_projects_popout = true;
         self.projects_popout_selected = 1; // highlight "All projects" by default
         self.projects_popout_search.update(cx, |s, cx| {
@@ -1273,8 +1735,8 @@ impl ChatWindow {
             self.open_new_project_modal(window, cx);
             return;
         }
-        self.show_projects_popout = false;
-        self.show_new_project_modal = false;
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_new_chat_modal = true;
         self.new_chat_selected = 0;
         self.new_chat_search.update(cx, |s, cx| {
@@ -1317,11 +1779,9 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.new_project_kind = kind;
-        self.show_projects_popout = false;
-        self.show_new_chat_modal = false;
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_new_project_modal = true;
-        self.new_project_error = None;
-        self.pending_core_folder_warning = None;
         self.new_project_name_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);

@@ -340,6 +340,7 @@ impl IntoElement for ModelThinkingTrigger {
 
 pub(super) struct ReasoningTrigger {
     pub(super) id: SharedString,
+    pub(super) label: Option<SharedString>,
     pub(super) icon_color: Hsla,
     pub(super) bg_color: Hsla,
     pub(super) border_color: Hsla,
@@ -368,13 +369,17 @@ impl IntoElement for ReasoningTrigger {
         let hover_bg = self.hover_bg;
         let tip = self.tooltip;
         let sz = if self.compact { 26.0 } else { 28.0 };
+        let has_label = self.label.is_some();
         div()
             .id(self.id)
-            .size(px(sz))
+            .h(px(sz))
+            .when(!has_label, |d| d.w(px(sz)))
+            .when(has_label, |d| d.px_2())
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
+            .gap_1()
             .rounded(px(if self.compact { 7.0 } else { 6.0 }))
             .cursor_pointer()
             .bg(if self.selected {
@@ -397,7 +402,37 @@ impl IntoElement for ReasoningTrigger {
                     .size(px(13.5))
                     .text_color(self.icon_color),
             )
+            .when_some(self.label, |row, lbl| {
+                row.child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(self.icon_color)
+                        .child(lbl),
+                )
+            })
     }
+}
+
+/// Per-thread UI state preserved across thread switches so drafts, attachments,
+/// follow-up queues, and scroll positions are never leaked or lost.
+#[derive(Clone, Default)]
+pub(super) struct ThreadUiState {
+    pub(super) draft_text: String,
+    pub(super) pending_images: Vec<AttachedImage>,
+    pub(super) pending_referenced_threads: Vec<superviser_backend::ReferencedThread>,
+    pub(super) active_skill: Option<superviser_backend::skills::Skill>,
+    pub(super) queued_followups: Vec<QueuedFollowup>,
+    pub(super) queue_paused: bool,
+    pub(super) scroll_offset_y: Option<Pixels>,
+}
+
+/// Calm non-blocking toast shown at the bottom-right of the chat pane (with optional Undo action).
+#[derive(Clone)]
+pub(super) struct ChatToast {
+    pub(super) message: String,
+    pub(super) undo_archive: Option<(String, String)>,
+    pub(super) created_at: std::time::Instant,
 }
 
 /// Floating drag preview shown while dragging a thread card from the sidebar into the chat.

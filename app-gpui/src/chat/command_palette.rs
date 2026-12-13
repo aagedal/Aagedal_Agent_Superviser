@@ -1,0 +1,846 @@
+//! Keyboard-first Command Palette (`⌘K`) for jumping to threads, projects, models, and actions.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
+use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::{
+    App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use superviser_backend::{AppMode, LoadState};
+
+use super::*;
+
+#[derive(Clone)]
+pub(super) enum PaletteAction {
+    NewChatQuick,
+    NewChatPickProject,
+    ToggleSidebar,
+    ToggleDiffDrawer,
+    ToggleInfoPanel,
+    ToggleDeskDrawer,
+    CycleChatMode,
+    OpenModelPicker,
+    OpenReasoningPicker,
+    OpenProjectFilter,
+    ToggleGitCommit,
+    ToggleSkills,
+    ToggleMemory,
+    CopyLastReply,
+    ArchiveCurrentChat,
+    RenameCurrentChat,
+    UndoCheckpoint,
+    RedoCheckpoint,
+    CompactContext,
+    OpenTranscriptFind,
+    ToggleAllTools,
+    ToggleAllThinking,
+    ToggleShortcutsHelp,
+    OpenSettings,
+    OpenLearn,
+    SwitchToServerMode,
+    OpenThread {
+        project_id: String,
+        session_id: String,
+        engine: ChatEngine,
+    },
+    FilterProject(String),
+    SelectModel(String),
+}
+
+#[derive(Clone)]
+pub(super) struct PaletteEntry {
+    pub(super) category: &'static str,
+    pub(super) title: String,
+    pub(super) subtitle: Option<String>,
+    pub(super) shortcut: Option<&'static str>,
+    pub(super) icon: IconName,
+    pub(super) badge: Option<(&'static str, bool)>,
+    pub(super) action: PaletteAction,
+    pub(super) score: i32,
+}
+
+fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let h = haystack.to_ascii_lowercase();
+    let q = query.to_ascii_lowercase();
+    if h == q {
+        return Some(1000);
+    }
+    if h.starts_with(&q) {
+        return Some(700 - (h.len() as i32).min(200));
+    }
+    if let Some(pos) = h.find(&q) {
+        let word_bonus = if pos == 0 || !h.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+            150
+        } else {
+            0
+        };
+        return Some(450 + word_bonus - (pos as i32).min(150));
+    }
+    // Subsequence match
+    let mut hi = h.chars();
+    let mut matched = 0i32;
+    for qc in q.chars() {
+        if hi.any(|c| c == qc) {
+            matched += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(100 + matched * 8 - (h.len() as i32).min(120))
+}
+
+impl ChatWindow {
+    pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.close_all_header_popovers();
+        self.show_command_palette = true;
+        self.command_palette_selected = 0;
+        self.command_palette_search.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_command_palette = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn command_palette_entries(&self, cx: &App) -> Vec<PaletteEntry> {
+        let query = self.command_palette_search.read(cx).value().trim().to_string();
+        let mut entries: Vec<PaletteEntry> = Vec::new();
+
+        let mut push_action = |title: &str,
+                               subtitle: Option<&str>,
+                               shortcut: Option<&'static str>,
+                               icon: IconName,
+                               keywords: &str,
+                               action: PaletteAction,
+                               base_priority: i32| {
+            let search_text = format!("{title} {} {keywords}", subtitle.unwrap_or(""));
+            if let Some(s) = fuzzy_score(&search_text, &query) {
+                entries.push(PaletteEntry {
+                    category: "Action",
+                    title: title.to_string(),
+                    subtitle: subtitle.map(str::to_string),
+                    shortcut,
+                    icon,
+                    badge: None,
+                    action,
+                    score: if query.is_empty() { base_priority } else { s + 120 },
+                });
+            }
+        };
+
+        push_action(
+            "New chat in current project",
+            Some("Start a fresh draft thread immediately"),
+            Some("⌘N"),
+            IconName::Plus,
+            "new thread draft create",
+            PaletteAction::NewChatQuick,
+            950,
+        );
+        push_action(
+            "New chat (choose project)…",
+            Some("Pick which project to start a thread in"),
+            Some("⌘⇧N"),
+            IconName::FolderOpen,
+            "new thread project picker",
+            PaletteAction::NewChatPickProject,
+            940,
+        );
+        push_action(
+            if self.sidebar_collapsed { "Show sidebar" } else { "Hide sidebar" },
+            Some("Toggle the left thread & project sidebar"),
+            Some("⌘B"),
+            IconName::PanelLeft,
+            "sidebar panel collapse",
+            PaletteAction::ToggleSidebar,
+            930,
+        );
+        push_action(
+            if self.show_diff_drawer { "Close Diff Review Drawer" } else { "Open Diff Review Drawer" },
+            Some("Inspect working tree and chat diffs"),
+            Some("⌘⇧D"),
+            IconName::GitCompare,
+            "diff review changes git",
+            PaletteAction::ToggleDiffDrawer,
+            920,
+        );
+        push_action(
+            if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
+            Some("Toggle workspace status, Git, tasks & context inspector"),
+            Some("⌘I"),
+            IconName::PanelRight,
+            "inspector info panel right",
+            PaletteAction::ToggleInfoPanel,
+            910,
+        );
+        if self.engine == ChatEngine::Builtin {
+            let next_mode = match self.chat_mode {
+                ChatMode::Build => "Plan (read-only)",
+                ChatMode::Plan => "Desk (meetings & docs)",
+                ChatMode::Desk => "Build (edit & run)",
+            };
+            push_action(
+                &format!("Switch chat mode → {next_mode}"),
+                Some("Cycle Build / Plan / Desk modes"),
+                Some("⇧Tab"),
+                IconName::Sparkles,
+                "mode build plan desk toggle",
+                PaletteAction::CycleChatMode,
+                905,
+            );
+            push_action(
+                if self.show_desk_drawer { "Close Desk Drawer" } else { "Open Desk Drawer" },
+                Some("Meetings, audio transcription, documents & slides"),
+                Some("⌘⇧J"),
+                IconName::FileText,
+                "desk meetings audio docs slides",
+                PaletteAction::ToggleDeskDrawer,
+                900,
+            );
+        }
+        push_action(
+            "Switch model / harness",
+            Some("Open local models and cloud subscription selector"),
+            Some("⌘⇧M"),
+            IconName::Bot,
+            "model harness provider claude codex",
+            PaletteAction::OpenModelPicker,
+            890,
+        );
+        push_action(
+            "Change reasoning effort",
+            Some("Adjust thinking / reasoning depth"),
+            Some("⌘⇧R"),
+            IconName::Sparkles,
+            "reasoning thinking effort",
+            PaletteAction::OpenReasoningPicker,
+            885,
+        );
+        push_action(
+            "Filter sidebar by project",
+            Some("Open project filter popout"),
+            Some("⌘⇧P"),
+            IconName::Folder,
+            "project filter switch",
+            PaletteAction::OpenProjectFilter,
+            880,
+        );
+        if self.selected_project.is_some() {
+            push_action(
+                "Git commit changes",
+                Some("Stage, draft commit message, and commit or push"),
+                Some("⌘⇧G"),
+                IconName::GitCommitHorizontal,
+                "git commit push stage",
+                PaletteAction::ToggleGitCommit,
+                875,
+            );
+            push_action(
+                "Find in current transcript",
+                Some("Search messages in the active conversation"),
+                Some("⌘⌥F"),
+                IconName::Search,
+                "find search transcript",
+                PaletteAction::OpenTranscriptFind,
+                860,
+            );
+            push_action(
+                "Copy last assistant reply",
+                Some("Copy the latest response markdown to clipboard"),
+                Some("⌘⇧C"),
+                IconName::Copy,
+                "copy clipboard reply answer",
+                PaletteAction::CopyLastReply,
+                855,
+            );
+        }
+        if self.active_session.is_some() {
+            push_action(
+                "Rename current thread",
+                Some("Give this conversation a custom title"),
+                Some("⌘⇧U"),
+                IconName::Pencil,
+                "rename title thread chat",
+                PaletteAction::RenameCurrentChat,
+                852,
+            );
+            push_action(
+                "Archive current thread",
+                Some("Move this thread to Archived (undoable)"),
+                Some("⌘⇧A"),
+                IconName::Archive,
+                "archive hide thread",
+                PaletteAction::ArchiveCurrentChat,
+                850,
+            );
+        }
+        if self.engine == ChatEngine::Builtin && self.selected_project.is_some() {
+            push_action(
+                "Manage Skills",
+                Some("Browse, create, or edit SKILL.md workflows"),
+                None,
+                IconName::Sparkles,
+                "skills slash",
+                PaletteAction::ToggleSkills,
+                840,
+            );
+            push_action(
+                "Project Memory",
+                Some("View or edit .entropy/MEMORY.md"),
+                None,
+                IconName::BookOpen,
+                "memory notes context",
+                PaletteAction::ToggleMemory,
+                835,
+            );
+            if !self.checkpoints.is_empty() && !self.busy {
+                push_action(
+                    "Undo last workspace checkpoint",
+                    Some("Restore files from the previous turn checkpoint"),
+                    None,
+                    IconName::Undo2,
+                    "undo checkpoint rewind",
+                    PaletteAction::UndoCheckpoint,
+                    830,
+                );
+            }
+            if self.can_redo && !self.busy {
+                push_action(
+                    "Redo workspace checkpoint",
+                    Some("Re-apply the undone checkpoint"),
+                    None,
+                    IconName::Redo2,
+                    "redo checkpoint",
+                    PaletteAction::RedoCheckpoint,
+                    828,
+                );
+            }
+            if self.active_session.is_some() && !self.busy && !self.blocks.is_empty() {
+                push_action(
+                    "Compact conversation context",
+                    Some("Summarize older turns to free context window"),
+                    None,
+                    IconName::Minimize2,
+                    "compact context tokens",
+                    PaletteAction::CompactContext,
+                    825,
+                );
+            }
+        }
+        push_action(
+            "Expand / collapse all tool cards",
+            None,
+            Some("⌘⇧E"),
+            IconName::ChevronsUpDown,
+            "tools expand collapse",
+            PaletteAction::ToggleAllTools,
+            815,
+        );
+        push_action(
+            "Expand / collapse all thinking blocks",
+            None,
+            Some("⌘⇧T"),
+            IconName::ChevronsUpDown,
+            "thinking reasoning expand collapse",
+            PaletteAction::ToggleAllThinking,
+            810,
+        );
+        push_action(
+            "Keyboard Shortcuts",
+            Some("View full keyboard shortcut reference"),
+            Some("⌘/"),
+            IconName::Keyboard,
+            "shortcuts help keys hotkeys",
+            PaletteAction::ToggleShortcutsHelp,
+            805,
+        );
+        push_action(
+            "Open Settings",
+            Some("Models, Projects, Knowledge, Speech & Safety"),
+            Some("⌘,"),
+            IconName::Settings,
+            "settings preferences models safety",
+            PaletteAction::OpenSettings,
+            800,
+        );
+        push_action(
+            "Open Learn",
+            Some("Interactive concept map & shell command explainer"),
+            Some("⌘⇧L"),
+            IconName::BookOpen,
+            "learn docs concepts explain",
+            PaletteAction::OpenLearn,
+            795,
+        );
+        push_action(
+            "Switch to Server Mode",
+            Some("Guarded local API for external harnesses"),
+            None,
+            IconName::Globe,
+            "server api mode external",
+            PaletteAction::SwitchToServerMode,
+            790,
+        );
+
+        // Threads across all projects (active first; archived included when searching).
+        let mut thread_count = 0usize;
+        let max_threads = if query.is_empty() { 10 } else { 24 };
+        for s in &self.sessions {
+            let archived = self.is_archived(&s.project_id, &s.id);
+            if archived && query.is_empty() {
+                continue;
+            }
+            let display_title = self.display_session_title(s);
+            let search_haystack = format!(
+                "{} {} {}",
+                display_title,
+                s.project_name,
+                s.worktree_branch.as_deref().unwrap_or("")
+            );
+            let Some(score) = fuzzy_score(&search_haystack, &query) else {
+                continue;
+            };
+            let needs_approval = self
+                .pending_approvals_by_session
+                .get(&s.id)
+                .is_some_and(|v| !v.is_empty());
+            let is_busy = self.working_since_by_session.contains_key(&s.id);
+            let badge = if needs_approval {
+                Some(("Approval", true))
+            } else if is_busy {
+                Some(("Running", false))
+            } else if archived {
+                Some(("Archived", false))
+            } else {
+                None
+            };
+            let mut sub = s.project_name.clone();
+            if let Some(br) = s.worktree_branch.as_deref() {
+                sub.push_str(" · ");
+                sub.push_str(br);
+            }
+            entries.push(PaletteEntry {
+                category: "Thread",
+                title: display_title,
+                subtitle: Some(sub),
+                shortcut: None,
+                icon: IconName::MessageSquare,
+                badge,
+                action: PaletteAction::OpenThread {
+                    project_id: s.project_id.clone(),
+                    session_id: s.id.clone(),
+                    engine: s.engine,
+                },
+                score: if query.is_empty() {
+                    if needs_approval {
+                        990
+                    } else if is_busy {
+                        960
+                    } else {
+                        760 - (thread_count as i32)
+                    }
+                } else {
+                    score + if needs_approval { 180 } else { 90 }
+                },
+            });
+            thread_count += 1;
+            if query.is_empty() && thread_count >= max_threads {
+                break;
+            }
+        }
+
+        // Projects (always searchable, shown when querying or when few threads).
+        if !query.is_empty() {
+            let projects = self.ordered_projects("");
+            for pr in projects {
+                let hay = format!("{} {}", pr.name, pr.main().display());
+                if let Some(score) = fuzzy_score(&hay, &query) {
+                    let path_str = pr.main().display().to_string();
+                    entries.push(PaletteEntry {
+                        category: "Project",
+                        title: pr.name,
+                        subtitle: Some(path_str),
+                        shortcut: None,
+                        icon: IconName::Folder,
+                        badge: None,
+                        action: PaletteAction::FilterProject(pr.id),
+                        score: score + 40,
+                    });
+                }
+            }
+
+            // Installed local models
+            let loaded = self.backend.app.models();
+            for m in self.backend.app.installed() {
+                if self.backend.app.fit(&m.model).is_none() {
+                    continue;
+                }
+                if let Some(score) = fuzzy_score(&m.model.name, &query) {
+                    let running = loaded
+                        .iter()
+                        .any(|l| l.id == m.id && matches!(l.state, LoadState::Running { .. }));
+                    entries.push(PaletteEntry {
+                        category: "Model",
+                        title: m.model.name,
+                        subtitle: Some(m.model.quant.label),
+                        shortcut: None,
+                        icon: IconName::Cpu,
+                        badge: running.then_some(("Running", false)),
+                        action: PaletteAction::SelectModel(m.id),
+                        score: score + 20,
+                    });
+                }
+            }
+        }
+
+        entries.sort_by_key(|a| std::cmp::Reverse(a.score));
+        entries.truncate(30);
+        entries
+    }
+
+    pub(super) fn execute_command_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_command_palette = false;
+        match action {
+            PaletteAction::NewChatQuick => self.start_quick_new_chat(window, cx),
+            PaletteAction::NewChatPickProject => self.open_new_chat_modal(window, cx),
+            PaletteAction::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                self.focus_composer(window, cx);
+                cx.notify();
+            }
+            PaletteAction::ToggleDiffDrawer => {
+                self.toggle_diff_drawer(None, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleInfoPanel => {
+                self.toggle_info_panel_drawer(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleDeskDrawer => {
+                if !self.chat_mode.is_desk() && self.engine == ChatEngine::Builtin {
+                    self.set_chat_mode(ChatMode::Desk, cx);
+                } else {
+                    self.toggle_desk_drawer(cx);
+                }
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::CycleChatMode => {
+                self.cycle_chat_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::OpenModelPicker => {
+                self.close_all_header_popovers();
+                self.show_model_popover = true;
+                self.refresh_enabled_provider_usage(false, cx);
+                cx.notify();
+            }
+            PaletteAction::OpenReasoningPicker => {
+                self.close_all_header_popovers();
+                self.show_reasoning_popover = true;
+                cx.notify();
+            }
+            PaletteAction::OpenProjectFilter => self.open_projects_popout(window, cx),
+            PaletteAction::ToggleGitCommit => self.toggle_commit_panel(window, cx),
+            PaletteAction::ToggleSkills => {
+                self.show_skills_panel = !self.show_skills_panel;
+                self.focus_composer(window, cx);
+                cx.notify();
+            }
+            PaletteAction::ToggleMemory => {
+                self.show_memory_panel = !self.show_memory_panel;
+                if self.show_memory_panel {
+                    self.refresh_project_memory(cx);
+                } else {
+                    self.focus_composer(window, cx);
+                }
+                cx.notify();
+            }
+            PaletteAction::CopyLastReply => {
+                self.copy_last_assistant_reply(window, cx);
+            }
+            PaletteAction::ArchiveCurrentChat => {
+                if let (Some(pid), Some(sid)) =
+                    (self.selected_project.clone(), self.active_session.clone())
+                    && !self.is_archived(&pid, &sid)
+                {
+                    self.archive_chat(pid, sid, true, window, cx);
+                }
+            }
+            PaletteAction::RenameCurrentChat => {
+                if let (Some(pid), Some(sid)) =
+                    (self.selected_project.clone(), self.active_session.clone())
+                {
+                    self.begin_rename_session(pid, sid, window, cx);
+                }
+            }
+            PaletteAction::UndoCheckpoint => {
+                self.undo_latest_checkpoint(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::RedoCheckpoint => {
+                self.redo_checkpoint(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::CompactContext => {
+                self.compact_current_chat(window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::OpenTranscriptFind => self.toggle_transcript_find(window, cx),
+            PaletteAction::ToggleAllTools => {
+                self.toggle_all_tools(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleAllThinking => {
+                self.toggle_all_thinking(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleShortcutsHelp => {
+                self.show_shortcuts_help = true;
+                cx.notify();
+            }
+            PaletteAction::OpenSettings => {
+                crate::windows::open_settings(None, cx);
+            }
+            PaletteAction::OpenLearn => {
+                crate::windows::open_learn(cx);
+            }
+            PaletteAction::SwitchToServerMode => {
+                crate::windows::switch_mode(AppMode::Server, false, cx);
+            }
+            PaletteAction::OpenThread {
+                project_id,
+                session_id,
+                engine,
+            } => {
+                self.open_session(project_id, session_id, engine, window, cx);
+            }
+            PaletteAction::FilterProject(pid) => {
+                self.filter_project = Some(pid);
+                self.refresh_sidebar_search(cx);
+                self.focus_composer(window, cx);
+                cx.notify();
+            }
+            PaletteAction::SelectModel(mid) => {
+                self.select_model(mid, cx);
+                self.focus_composer(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn render_command_palette(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let entries = self.command_palette_entries(cx);
+        let selected = if entries.is_empty() {
+            0
+        } else {
+            self.command_palette_selected.min(entries.len() - 1)
+        };
+        let view_close = cx.entity().downgrade();
+
+        crate::ui::modal_backdrop("command-palette-backdrop", is_dark, move |window, cx| {
+            if let Some(view) = view_close.upgrade() {
+                view.update(cx, |this, cx| this.close_command_palette(window, cx));
+            }
+        })
+        .items_start()
+        .pt(px(72.0))
+        .child(
+            v_flex()
+                .id("command-palette-card")
+                .w(px(560.0))
+                .max_w(px(620.0))
+                .max_h(px(460.0))
+                .rounded(crate::design::radius::XL)
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.line)
+                .shadow(crate::design::shadow::dialog(is_dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // Search header
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_2p5()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(Icon::new(IconName::Search).size(px(14.0)).text_color(p.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.command_palette_search).small()),
+                        )
+                        .child(crate::ui::kbd_badge("Esc", p)),
+                )
+                // Result rows
+                .child(
+                    div()
+                        .id("command-palette-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.command_palette_scroll)
+                        .p_1p5()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap(px(2.0))
+                                .when(entries.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .py_6()
+                                            .px_3()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("No matching commands, threads, projects, or models."),
+                                    )
+                                })
+                                .children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                                    let is_sel = idx == selected;
+                                    let action = entry.action.clone();
+                                    let title: SharedString = entry.title.into();
+                                    let cat: SharedString = entry.category.into();
+                                    h_flex()
+                                        .id(("cmd-palette-row", idx))
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .rounded(crate::design::radius::MD)
+                                        .cursor_pointer()
+                                        .bg(if is_sel {
+                                            p.selected
+                                        } else {
+                                            hsla(0.0, 0.0, 0.0, 0.0)
+                                        })
+                                        .hover(|d| d.bg(p.hover))
+                                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                            if this.command_palette_selected != idx {
+                                                this.command_palette_selected = idx;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.execute_command_palette_action(
+                                                action.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            Icon::new(entry.icon)
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(if is_sel { p.accent } else { p.muted }),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(1.0))
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(if is_sel {
+                                                            gpui_kit::FontWeight::MEDIUM
+                                                        } else {
+                                                            gpui_kit::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(p.text)
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .when_some(entry.subtitle, |col, sub| {
+                                                    col.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .truncate()
+                                                            .child(sub),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(entry.badge, |row, (label, is_warn)| {
+                                            row.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(crate::design::radius::XS)
+                                                    .bg(if is_warn {
+                                                        p.warn.opacity(0.18)
+                                                    } else {
+                                                        p.accent.opacity(0.14)
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(if is_warn { p.warn } else { p.accent })
+                                                    .child(label),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted.opacity(0.8))
+                                                .child(cat),
+                                        )
+                                        .when_some(entry.shortcut, |row, keys| {
+                                            row.child(crate::ui::kbd_badge(keys, p))
+                                        })
+                                })),
+                        ),
+                )
+                // Footer hint
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(p.line.opacity(0.75))
+                        .bg(p.bg.opacity(0.45))
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child("↑↓ navigate · ↵ run · Esc close")
+                        .child("Threads, projects, models & commands"),
+                ),
+        )
+    }
+}

@@ -13,6 +13,7 @@ mod about;
 mod backend;
 mod chat;
 mod design;
+mod format;
 mod learn;
 mod learn_view;
 mod main_window;
@@ -20,10 +21,11 @@ mod settings;
 mod setup;
 mod theme;
 mod tray;
+mod ui;
 mod windows;
 
 use gpui_kit::{ActivationPolicy, KeyBinding, Menu, MenuItem, QuitMode};
-use superviser_backend::{AppEvent, AppMode};
+use superviser_backend::{AppEvent, AppMode, EventMask};
 use superviser_guard::Verdict;
 
 use crate::backend::Backend;
@@ -72,12 +74,20 @@ gpui_kit::actions!(
         OpenSettingsAction,
         OpenChatAction,
         OpenSetupAction,
+        OpenLearnAction,
         OpenLogsFolder,
         SwitchModeAction,
+        OpenCommandPalette,
         NewChat,
+        NewChatPickProject,
         AddProject,
         AttachImage,
         ToggleDictation,
+        ToggleSidebar,
+        ToggleInfoPanel,
+        ToggleDeskDrawer,
+        CopyLastReply,
+        RenameActiveChat,
         FocusChatSearch,
         FocusComposer,
         PrevChat,
@@ -95,7 +105,6 @@ gpui_kit::actions!(
         SelectTab3,
         SelectTab4,
         SelectTab5,
-        SelectTab6,
         PrevTab,
         NextTab,
         FocusSearch,
@@ -163,6 +172,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 disabled: false,
                 items: vec![
                     MenuItem::action("New Chat", NewChat),
+                    MenuItem::action("New Chat (Choose Project)…", NewChatPickProject),
                     MenuItem::action("Add Project Folder…", AddProject),
                     MenuItem::action("Open Chat", OpenChatAction),
                     MenuItem::separator(),
@@ -173,7 +183,12 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 name: "Chat".into(),
                 disabled: false,
                 items: vec![
+                    MenuItem::action("Command Palette…", OpenCommandPalette),
                     MenuItem::action("Focus Composer", FocusComposer),
+                    MenuItem::separator(),
+                    MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                    MenuItem::action("Toggle Workspace Inspector", ToggleInfoPanel),
+                    MenuItem::action("Toggle Desk Drawer", ToggleDeskDrawer),
                     MenuItem::separator(),
                     MenuItem::action("Previous Chat", PrevChat),
                     MenuItem::action("Next Chat", NextChat),
@@ -182,6 +197,8 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                     MenuItem::action("Switch Model", FocusModelPicker),
                     MenuItem::action("Switch Reasoning", FocusReasoningPicker),
                     MenuItem::separator(),
+                    MenuItem::action("Copy Last Reply", CopyLastReply),
+                    MenuItem::action("Rename Chat…", RenameActiveChat),
                     MenuItem::action("Commit Changes…", ToggleGitCommit),
                     MenuItem::action("Archive Chat", ArchiveActiveChat),
                     MenuItem::action("Stop Generation", StopGeneration),
@@ -300,6 +317,9 @@ fn main() {
             cx.on_action(|_: &OpenSetupAction, cx| {
                 open_setup(cx);
             });
+            cx.on_action(|_: &OpenLearnAction, cx| {
+                crate::windows::open_learn(cx);
+            });
             cx.on_action(|_: &OpenLogsFolder, cx| {
                 open_logs_folder(cx);
             });
@@ -357,7 +377,19 @@ fn main() {
             .detach();
 
             // Refresh the macOS tray menu whenever backend state changes (coalescing rapid ProxyStats).
-            let mut event_rx = backend.app.bus.subscribe();
+            let mut event_rx = backend.app.bus.subscribe_filtered(
+                EventMask::STATUS
+                    | EventMask::DISCOVERY
+                    | EventMask::PROJECTS
+                    | EventMask::JUDGE
+                    | EventMask::KNOWLEDGE
+                    | EventMask::SPEECH
+                    | EventMask::MODE
+                    | EventMask::GUARD
+                    | EventMask::DOWNLOAD
+                    | EventMask::PROXY_STATS
+                    | EventMask::PR_WATCH,
+            );
             let tray_app = backend.app.clone();
             let tray_tokio = backend.tokio.handle().clone();
             cx.spawn(async move |cx| {
@@ -366,14 +398,14 @@ fn main() {
                     .unwrap_or_else(std::time::Instant::now);
                 let mut stats_refresh_pending = false;
                 while let Some(event) = event_rx.recv().await {
-                    if let AppEvent::Mode(mode) = event {
+                    if let AppEvent::Mode(mode) = *event {
                         cx.update(|cx| {
                             apply_app_menus(mode, cx);
                             cx.global::<AppGlobals>().refresh_tray();
                         });
                         continue;
                     }
-                    let refresh = match &event {
+                    let refresh = match event.as_ref() {
                         AppEvent::Status(_)
                         | AppEvent::Discovery
                         | AppEvent::Projects
@@ -567,29 +599,49 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
-        KeyBinding::new("cmd-n", OpenChatAction, None),
-        // Chat window shortcuts
+        KeyBinding::new("cmd-shift-l", OpenLearnAction, None),
+        // Chat window shortcuts (include `ChatWindow > Input` overrides where `Input` would shadow)
+        KeyBinding::new("cmd-k", OpenCommandPalette, Some("ChatWindow")),
+        KeyBinding::new("cmd-k", OpenCommandPalette, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-n", NewChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-n", NewChat, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-shift-n", NewChatPickProject, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-n", NewChatPickProject, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some("ChatWindow")),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-i", ToggleInfoPanel, Some("ChatWindow")),
+        KeyBinding::new("cmd-i", ToggleInfoPanel, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-shift-j", ToggleDeskDrawer, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-j", ToggleDeskDrawer, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-shift-c", CopyLastReply, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-c", CopyLastReply, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-shift-u", RenameActiveChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-u", RenameActiveChat, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-shift-o", AddProject, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-i", AttachImage, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-v", ToggleDictation, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-v", ToggleDictation, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow")),
+        KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow")),
-        KeyBinding::new("cmd-k", FocusComposer, Some("ChatWindow")),
+        KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow")),
         KeyBinding::new("cmd-alt-up", PrevChat, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-[", PrevChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-[", PrevChat, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow")),
         KeyBinding::new("cmd-alt-down", NextChat, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-]", NextChat, Some("ChatWindow")),
+        KeyBinding::new("cmd-]", NextChat, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-shift-p", FocusProjectPicker, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-m", FocusModelPicker, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-r", FocusReasoningPicker, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-a", ArchiveActiveChat, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-g", ToggleGitCommit, Some("ChatWindow")),
         KeyBinding::new("cmd-.", StopGeneration, Some("ChatWindow")),
+        KeyBinding::new("cmd-.", StopGeneration, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("ChatWindow")),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("ChatWindow > Input")),
         KeyBinding::new("escape", Dismiss, Some("ChatWindow")),
         // Settings / Server window shortcuts
         KeyBinding::new("cmd-1", SelectTab1, Some("SettingsWindow")),
@@ -597,14 +649,20 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", SelectTab3, Some("SettingsWindow")),
         KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
         KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
-        KeyBinding::new("cmd-6", SelectTab6, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),
         KeyBinding::new("ctrl-tab", NextTab, Some("SettingsWindow")),
         KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow > Input")),
         KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("SettingsWindow")),
         KeyBinding::new("escape", Dismiss, Some("SettingsWindow")),
+        // Learn view shortcuts
+        KeyBinding::new("cmd-1", SelectTab1, Some("LearnWindow")),
+        KeyBinding::new("cmd-2", SelectTab2, Some("LearnWindow")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("LearnWindow")),
+        KeyBinding::new("cmd-f", FocusSearch, Some("LearnWindow > Input")),
+        KeyBinding::new("escape", Dismiss, Some("LearnWindow")),
         // Setup window shortcuts
         KeyBinding::new("cmd-1", SelectStep1, Some("SetupWindow")),
         KeyBinding::new("cmd-2", SelectStep2, Some("SetupWindow")),

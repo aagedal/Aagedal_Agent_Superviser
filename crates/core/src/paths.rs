@@ -107,6 +107,11 @@ impl Paths {
         self.data.join("chat-worktrees.json")
     }
 
+    /// Custom user-assigned chat thread titles (`project/chat` → title).
+    pub fn chat_titles(&self) -> PathBuf {
+        self.data.join("chat-titles.json")
+    }
+
     /// Root folder where per-thread Git worktrees are checked out. Kept outside `paths.data` and
     /// `paths.cache` (which macOS Seatbelt hides from the sandbox) so sandboxed agents can read,
     /// edit, and build inside their own worktree while the main checkout stays untouched.

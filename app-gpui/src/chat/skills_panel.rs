@@ -300,6 +300,7 @@ impl ChatWindow {
 
         v_flex()
             .id("slash-menu-scroll")
+            .track_scroll(&self.slash_menu_scroll)
             .flex_shrink_0()
             .mx_4()
             .mb_1()

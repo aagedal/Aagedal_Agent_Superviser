@@ -18,7 +18,7 @@ use gpui_kit::{
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
     hsla, px,
 };
-use superviser_backend::{AppEvent, AppMode, LoadState, ReasoningLevel};
+use superviser_backend::{AppEvent, AppMode, EventMask, LoadState, ReasoningLevel};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
@@ -132,7 +132,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             IconName::Settings,
             (active == NavView::Settings).then_some("Settings"),
             active == NavView::Settings,
-            "Settings: models, projects, knowledge & safety (⌘,)",
+            "Settings: models, projects, knowledge, speech & safety (⌘,)",
             NavView::Settings,
         ))
         .child(segment(
@@ -140,7 +140,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             IconName::BookOpen,
             (active == NavView::Learn).then_some("Learn"),
             active == NavView::Learn,
-            "Learn: interactive concept map & shell command explainer",
+            "Learn: interactive concept map & shell command explainer (⌘⇧L)",
             NavView::Learn,
         ))
 }
@@ -277,7 +277,20 @@ impl MainWindow {
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
         // Uses trailing-edge coalescing so fast (<100ms) ProxyStats / LoadProgress completions
         // are never dropped.
-        let mut rx = backend.app.bus.subscribe();
+        let mut rx = backend.app.bus.subscribe_filtered(
+            EventMask::STATUS
+                | EventMask::LOAD_PROGRESS
+                | EventMask::PROXY_STATS
+                | EventMask::DOWNLOAD
+                | EventMask::GUARD
+                | EventMask::DISCOVERY
+                | EventMask::PROJECTS
+                | EventMask::JUDGE
+                | EventMask::REASONING
+                | EventMask::KNOWLEDGE
+                | EventMask::SPEECH
+                | EventMask::MODE,
+        );
         let tokio_handle = backend.tokio.handle().clone();
         cx.spawn(async move |this, cx| {
             let mut last_progress = std::time::Instant::now()
@@ -288,7 +301,7 @@ impl MainWindow {
                 if this.upgrade().is_none() {
                     break;
                 }
-                let notify = match &event {
+                let notify = match event.as_ref() {
                     AppEvent::LoadProgress { .. } | AppEvent::ProxyStats => {
                         if last_progress.elapsed().as_millis() >= 100 {
                             last_progress = std::time::Instant::now();
@@ -335,7 +348,7 @@ impl MainWindow {
                     trailing_pending = false;
                     let alive = this
                         .update(cx, |this, cx| {
-                            if let AppEvent::Mode(mode) = event {
+                            if let AppEvent::Mode(mode) = *event {
                                 if mode == AppMode::Server {
                                     this.secondary_nav = None;
                                     this.settings.update(cx, |view, cx| {
@@ -466,7 +479,7 @@ impl MainWindow {
     }
 
     pub fn close_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.secondary_nav != Some(SecondaryNav::Settings) {
+        if self.secondary_nav.is_none() {
             return;
         }
         self.secondary_nav = None;
@@ -485,6 +498,13 @@ impl MainWindow {
             }
         }
         cx.notify();
+    }
+
+    pub fn open_settings_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_view(Some(SettingsTab::Models), window, cx);
+        self.settings.update(cx, |view, cx| {
+            view.focus_models_search(window, cx);
+        });
     }
 
     pub fn open_project_settings(
@@ -552,48 +572,51 @@ impl MainWindow {
             loading_label: String,
         }
 
-        let rows: Vec<ServerModelRow> = self
-            .backend
-            .app
-            .installed()
-            .into_iter()
-            .filter_map(|m| {
-                let fit = self.backend.app.fit(&m.model)?;
-                let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
-                let running = matches!(state, Some(LoadState::Running { .. }));
-                let loading = matches!(state, Some(LoadState::Loading { .. }));
-                let loading_label = match state {
-                    Some(LoadState::Loading {
-                        progress: Some(frac),
-                        ..
-                    }) => format!("Loading {:.0}%", frac * 100.0),
-                    Some(LoadState::Loading { .. }) => "Loading…".into(),
-                    _ => String::new(),
-                };
-                let ctx_label = match state {
-                    Some(LoadState::Running { context }) => {
-                        superviser_core::catalog::format_context(*context)
-                    }
-                    _ => superviser_core::catalog::format_context(fit.context),
-                };
-                let fmt_tag = if m.model.format.is_mlx() {
-                    " · MLX"
-                } else if fit.kv_in_ram {
-                    " · KV RAM"
-                } else {
-                    ""
-                };
-                let meta = format!("{} · {ctx_label}{fmt_tag}", m.model.quant.label);
-                Some(ServerModelRow {
-                    id: m.id,
-                    name: m.model.name,
-                    meta,
-                    running,
-                    loading,
-                    loading_label,
+        let rows: Vec<ServerModelRow> = if self.show_server_model_popover {
+            self.backend
+                .app
+                .installed()
+                .into_iter()
+                .filter_map(|m| {
+                    let fit = self.backend.app.fit(&m.model)?;
+                    let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
+                    let running = matches!(state, Some(LoadState::Running { .. }));
+                    let loading = matches!(state, Some(LoadState::Loading { .. }));
+                    let loading_label = match state {
+                        Some(LoadState::Loading {
+                            progress: Some(frac),
+                            ..
+                        }) => format!("Loading {:.0}%", frac * 100.0),
+                        Some(LoadState::Loading { .. }) => "Loading…".into(),
+                        _ => String::new(),
+                    };
+                    let ctx_label = match state {
+                        Some(LoadState::Running { context }) => {
+                            superviser_core::catalog::format_context(*context)
+                        }
+                        _ => superviser_core::catalog::format_context(fit.context),
+                    };
+                    let fmt_tag = if m.model.format.is_mlx() {
+                        " · MLX"
+                    } else if fit.kv_in_ram {
+                        " · KV RAM"
+                    } else {
+                        ""
+                    };
+                    let meta = format!("{} · {ctx_label}{fmt_tag}", m.model.quant.label);
+                    Some(ServerModelRow {
+                        id: m.id,
+                        name: m.model.name,
+                        meta,
+                        running,
+                        loading,
+                        loading_label,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let running: Vec<_> = loaded
             .iter()

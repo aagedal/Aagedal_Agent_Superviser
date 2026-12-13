@@ -540,10 +540,6 @@ impl ChatWindow {
         let group_open = self.expanded_work_groups.contains(&group_id) || has_pending_approval;
 
         let pure_cli = all_same_cli(blocks);
-        let pure_thought = !blocks.is_empty()
-            && blocks
-                .iter()
-                .all(|b| matches!(b, ChatBlock::Thinking { .. }));
         let any_running = blocks
             .iter()
             .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
@@ -626,20 +622,7 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .text_color(icon_color),
             )
-            .child(if pure_thought && !group_open {
-                crate::learn::inline_explainer_popover(
-                    format!("wg-thought-exp-{group_id}"),
-                    summary,
-                    &crate::learn::THOUGHT_CONCEPT,
-                    None,
-                    px(12.0),
-                    gpui_kit::FontWeight::NORMAL,
-                    p.muted,
-                    p.muted.opacity(0.55),
-                    p,
-                )
-                .into_any_element()
-            } else {
+            .child(
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -653,9 +636,8 @@ impl ChatWindow {
                     } else {
                         p.muted
                     })
-                    .child(summary)
-                    .into_any_element()
-            })
+                    .child(summary),
+            )
             .when_some(live_hint, |row, hint| {
                 row.child(
                     div()
@@ -1385,17 +1367,14 @@ impl ChatWindow {
                             .text_color(icon_color),
                     )
                     .when(is_execute, |row| {
-                        row.child(crate::learn::inline_explainer_popover(
-                            format!("tool-exp-{block_id}"),
-                            "Run",
-                            tool_guide,
-                            tool_context_note.clone(),
-                            px(12.0),
-                            gpui_kit::FontWeight::MEDIUM,
-                            verb_text_color,
-                            verb_underline_color,
-                            p,
-                        ))
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(verb_text_color)
+                                .child("Run"),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1407,18 +1386,28 @@ impl ChatWindow {
                                 .child(thought_preview(subject)),
                         )
                     })
-                    .when(!is_execute, |row| {
+                    .when(is_open, |row| {
                         row.child(crate::learn::inline_explainer_popover(
                             format!("tool-exp-{block_id}"),
-                            verb.clone(),
+                            "?",
                             tool_guide,
                             tool_context_note.clone(),
-                            px(12.0),
+                            px(11.0),
                             gpui_kit::FontWeight::MEDIUM,
-                            verb_text_color,
+                            p.muted,
                             verb_underline_color,
                             p,
                         ))
+                    })
+                    .when(!is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(verb_text_color)
+                                .child(verb.clone()),
+                        )
                         .when(!subject.is_empty(), |row| {
                             row.child(
                                 div()
@@ -1578,15 +1567,28 @@ impl ChatWindow {
                                                     .child(rendered)
                                             }))
                                             .when(omitted > 0, |col| {
+                                                let diff_target = subject.to_string();
                                                 col.child(
-                                                    div()
+                                                    h_flex()
+                                                        .id(("open-full-diff", block_id))
                                                         .flex_shrink_0()
                                                         .px_2()
                                                         .py_1()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .cursor_pointer()
                                                         .text_xs()
-                                                        .text_color(p.muted)
+                                                        .text_color(p.accent)
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_diff_drawer_for_file(
+                                                                diff_target.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
                                                         .child(format!(
-                                                            "… {omitted} more diff lines omitted (open Diff Review Drawer for full view)"
+                                                            "… {omitted} more diff lines omitted — Open in Diff Review →"
                                                         )),
                                                 )
                                             }),
@@ -1739,6 +1741,7 @@ impl ChatWindow {
 
     pub(super) fn render_block(
         &self,
+        block_idx: usize,
         block: &ChatBlock,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1850,11 +1853,6 @@ impl ChatWindow {
                             .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
                     )
                     .when(!text.is_empty() || cp_idx.is_some(), |col| {
-                        let block_idx = self
-                            .blocks
-                            .iter()
-                            .position(|b| std::ptr::eq(b, block))
-                            .unwrap_or(0);
                         let user_copy_id = 500_000 + block_idx;
                         let copied_user = self.copied_block == Some(user_copy_id);
                         let copy_text = text.clone();
@@ -2791,6 +2789,7 @@ impl ChatWindow {
             .get(&s.id)
             .map(|since| format_working_compact(since.elapsed().as_secs()));
         let is_done = self.done_sessions.contains(&s.id);
+        let is_errored = self.errored_sessions.contains(&s.id);
         let rel_time = s.updated_at.map(format_relative_time);
         let monogram = project_monogram(&s.project_name);
         let (badge_bg, badge_fg) = project_badge_colors(&s.project_id, is_dark);
@@ -2856,11 +2855,14 @@ impl ChatWindow {
             ChatEngine::OpenCode => "opencode".to_string(),
             ChatEngine::Subscription(pr) => pr.id().to_string(),
         };
+        let display_title = self.display_session_title(s);
+        let is_renaming = self.renaming_session.as_ref()
+            == Some(&(s.project_id.clone(), s.id.clone()));
         let drag_ref = ReferencedThread {
             project_id: s.project_id.clone(),
             project_name: s.project_name.clone(),
             session_id: s.id.clone(),
-            title: s.title.clone(),
+            title: display_title.clone(),
             harness: harness_key_for_drag,
             worktree_branch: s.worktree_branch.clone(),
         };
@@ -2922,6 +2924,35 @@ impl ChatWindow {
                         cx.stop_propagation();
                         this.focus_edge_session_row(false, window, cx);
                     }
+                    "a" => {
+                        cx.stop_propagation();
+                        let archived = this.is_archived(&pid_key, &sid_key);
+                        this.archive_chat(pid_key.clone(), sid_key.clone(), !archived, window, cx);
+                    }
+                    "r" => {
+                        cx.stop_propagation();
+                        this.begin_rename_session(pid_key.clone(), sid_key.clone(), window, cx);
+                    }
+                    "backspace" | "delete" => {
+                        cx.stop_propagation();
+                        let already_armed = this
+                            .confirm_delete_chat
+                            .as_ref()
+                            .is_some_and(|(p, s, _, _)| p == &pid_key && s == &sid_key);
+                        if already_armed {
+                            this.delete_chat(pid_key.clone(), sid_key.clone(), engine_key, window, cx);
+                        } else {
+                            let title = this
+                                .sessions
+                                .iter()
+                                .find(|s| s.project_id == pid_key && s.id == sid_key)
+                                .map(|s| this.display_session_title(s))
+                                .unwrap_or_default();
+                            this.confirm_delete_chat =
+                                Some((pid_key.clone(), sid_key.clone(), title, engine_key));
+                            cx.notify();
+                        }
+                    }
                     _ => {}
                 }
             }))
@@ -2954,6 +2985,14 @@ impl ChatWindow {
                                 .text_color(p.accent)
                                 .child(format!("Working {elapsed}")),
                         )
+                        .into_any_element()
+                } else if is_errored {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.bad)
+                        .child("✕ Error")
                         .into_any_element()
                 } else if is_done {
                     div()
@@ -3011,7 +3050,14 @@ impl ChatWindow {
                         )
                         .child(status_right),
                 )
-                .child(
+                .child(if is_renaming {
+                    div()
+                        .id(("rename-flat", idx))
+                        .w_full()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(&self.rename_session_input).small())
+                        .into_any_element()
+                } else {
                     div()
                         .w_full()
                         .text_sm()
@@ -3024,8 +3070,9 @@ impl ChatWindow {
                         } else {
                             gpui_kit::FontWeight::MEDIUM
                         })
-                        .child(s.title.clone()),
-                )
+                        .child(display_title.clone())
+                        .into_any_element()
+                })
             })
             .when(!show_project_header, |card| {
                 let status_right = if awaiting_approval {
@@ -3049,6 +3096,14 @@ impl ChatWindow {
                                 .text_color(p.accent)
                                 .child(elapsed),
                         )
+                        .into_any_element()
+                } else if is_errored {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.bad)
+                        .child("✕ Error")
                         .into_any_element()
                 } else if is_done {
                     div()
@@ -3074,7 +3129,15 @@ impl ChatWindow {
                         .items_start()
                         .justify_between()
                         .gap_2()
-                        .child(
+                        .child(if is_renaming {
+                            div()
+                                .id(("rename-grp", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(Input::new(&self.rename_session_input).small())
+                                .into_any_element()
+                        } else {
                             div()
                                 .flex_1()
                                 .min_w_0()
@@ -3087,8 +3150,9 @@ impl ChatWindow {
                                     gpui_kit::FontWeight::MEDIUM
                                 })
                                 .truncate()
-                                .child(s.title.clone()),
-                        )
+                                .child(display_title.clone())
+                                .into_any_element()
+                        })
                         .child(status_right),
                 )
             })
