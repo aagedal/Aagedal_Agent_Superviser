@@ -73,23 +73,15 @@ impl IntoElement for SpeechDropdownTrigger {
     }
 }
 
-fn format_size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
-    } else if bytes >= 1_000_000 {
-        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
-    } else {
-        format!("{:.0} KB", (bytes as f64 / 1_000.0).max(1.0))
-    }
-}
-
 impl SettingsWindow {
     /// Refreshes microphone device list and rescans managed + external (Handy) speech models on
     /// a background thread so `render_speech_tab()` never blocks scrolling with CoreAudio/disk I/O.
     pub(super) fn refresh_speech_tab_data(&mut self, notify_user: bool, cx: &mut Context<Self>) {
         self.speech_devices_loaded = true;
+        self.speech_rescanning = true;
         self.speech_refresh_gen = self.speech_refresh_gen.wrapping_add(1);
         let refresh_gen = self.speech_refresh_gen;
+        cx.notify();
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
@@ -98,11 +90,13 @@ impl SettingsWindow {
             let _ = tx.send(devices);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(devices) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.speech_refresh_gen != refresh_gen {
-                        return;
-                    }
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.speech_refresh_gen != refresh_gen {
+                    return;
+                }
+                this.speech_rescanning = false;
+                if let Ok(devices) = res {
                     this.speech_input_devices = devices;
                     if notify_user {
                         this.set_notice(
@@ -111,9 +105,9 @@ impl SettingsWindow {
                             cx,
                         );
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -129,11 +123,21 @@ impl SettingsWindow {
         let external_models = speech.discovered_external_models();
         let input_devices = &self.speech_input_devices;
 
-        let visible_langs: Vec<_> = if self.show_all_speech_languages {
+        let mut visible_langs: Vec<_> = if self.show_all_speech_languages {
             LANGUAGES.iter().collect()
         } else {
             LANGUAGES.iter().take(12).collect()
         };
+        if !self.show_all_speech_languages
+            && !visible_langs
+                .iter()
+                .any(|l| l.code.eq_ignore_ascii_case(&selected_lang))
+            && let Some(cur) = LANGUAGES
+                .iter()
+                .find(|l| l.code.eq_ignore_ascii_case(&selected_lang))
+        {
+            visible_langs.push(cur);
+        }
 
         // 1. Models already detected in external apps (e.g. Handy) — ready to use in place!
         let mut external_section = v_flex().gap_2();
@@ -162,7 +166,7 @@ impl SettingsWindow {
                     div()
                         .text_xs()
                         .text_color(p.muted)
-                        .child(format_size(ext.size_bytes)),
+                        .child(crate::format::format_bytes_compact(ext.size_bytes)),
                 );
             }
             if !supports_lang {
@@ -173,7 +177,7 @@ impl SettingsWindow {
                 );
             }
             if is_active {
-                badges = badges.child(Tag::info().small().child("Active"));
+                badges = badges.child(Tag::success().small().child("Active"));
             }
 
             external_section = external_section.child(
@@ -183,7 +187,7 @@ impl SettingsWindow {
                     .items_center()
                     .gap_2()
                     .rounded(crate::design::radius::MD)
-                    .bg(p.bg)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(if is_active { p.accent } else { p.line })
                     .child(
@@ -250,14 +254,17 @@ impl SettingsWindow {
 
             let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
             if spec.recommended {
-                badges = badges.child(Tag::info().small().child("Recommended"));
+                badges = badges.child(Tag::secondary().small().child("Recommended"));
             }
             badges = badges.child(Tag::secondary().small().child(spec.backend.hardware_badge()));
             badges = badges.child(
                 div()
                     .text_xs()
                     .text_color(p.muted)
-                    .child(format!("~{}", format_size(spec.approx_bytes))),
+                    .child(format!(
+                        "~{}",
+                        crate::format::format_bytes_compact(spec.approx_bytes)
+                    )),
             );
             if let Some(ref resolved) = loc {
                 match &resolved.source {
@@ -274,7 +281,7 @@ impl SettingsWindow {
                 }
             }
             if is_active {
-                badges = badges.child(Tag::info().small().child("Active"));
+                badges = badges.child(Tag::success().small().child("Active"));
             }
 
             let mut actions = h_flex().gap_1p5().items_center();
@@ -318,36 +325,77 @@ impl SettingsWindow {
                     );
                 }
                 if resolved.source == SpeechModelSource::Managed {
+                    let confirming_del =
+                        self.confirm_delete_speech_model.as_deref() == Some(spec.id);
+                    let deleting = self.deleting_speech_models.contains(spec.id);
                     let id_del = spec_id.clone();
                     let name_del = spec_name.clone();
-                    actions = actions.child(
-                        Button::new(SharedString::from(format!("speech-del-{spec_id}")))
-                            .small()
-                            .ghost()
-                            .label("Delete")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let rx = this.backend.delete_speech_model(id_del.clone());
-                                let name_done = name_del.clone();
-                                cx.spawn(async move |this, cx| {
-                                    let res = rx
-                                        .await
-                                        .unwrap_or_else(|_| Err("Delete cancelled".into()));
-                                    let _ = this.update(cx, |this, cx| match res {
-                                        Ok(()) => this.set_notice(
-                                            format!("Deleted {name_done}."),
-                                            false,
-                                            cx,
-                                        ),
-                                        Err(e) => this.set_notice(
-                                            format!("Could not delete {name_done}: {e}"),
-                                            true,
-                                            cx,
-                                        ),
-                                    });
-                                })
-                                .detach();
-                            })),
-                    );
+                    if confirming_del {
+                        actions = actions
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "speech-del-yes-{spec_id}"
+                                )))
+                                .small()
+                                .danger()
+                                .disabled(deleting)
+                                .label(if deleting { "Deleting…" } else { "Confirm" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_speech_model = None;
+                                    this.deleting_speech_models.insert(id_del.clone());
+                                    cx.notify();
+                                    let rx = this.backend.delete_speech_model(id_del.clone());
+                                    let id_done = id_del.clone();
+                                    let name_done = name_del.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = rx
+                                            .await
+                                            .unwrap_or_else(|_| Err("Delete cancelled".into()));
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.deleting_speech_models.remove(&id_done);
+                                            match res {
+                                                Ok(()) => this.set_notice(
+                                                    format!("Deleted {name_done}."),
+                                                    false,
+                                                    cx,
+                                                ),
+                                                Err(e) => this.set_notice(
+                                                    format!("Could not delete {name_done}: {e}"),
+                                                    true,
+                                                    cx,
+                                                ),
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "speech-del-no-{spec_id}"
+                                )))
+                                .small()
+                                .ghost()
+                                .disabled(deleting)
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete_speech_model = None;
+                                    cx.notify();
+                                })),
+                            );
+                    } else {
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("speech-del-{spec_id}")))
+                                .small()
+                                .ghost()
+                                .disabled(deleting)
+                                .label(if deleting { "Deleting…" } else { "Delete" })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete_speech_model = Some(id_del.clone());
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
             } else {
                 let id_dl = spec_id.clone();
@@ -378,7 +426,7 @@ impl SettingsWindow {
                 .p_3()
                 .gap_1p5()
                 .rounded(crate::design::radius::MD)
-                .bg(p.bg)
+                .bg(p.surface_subtle)
                 .border_1()
                 .border_color(if is_active { p.accent } else { p.line })
                 .child(
@@ -432,10 +480,13 @@ impl SettingsWindow {
                     })
                     .text_color(if is_sel { p.accent } else { p.text })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let _ = this.backend.app.speech.update_settings(|s| {
+                        if let Err(e) = this.backend.app.speech.update_settings(|s| {
                             s.language = code.clone();
-                        });
-                        cx.notify();
+                        }) {
+                            this.set_notice(format!("{e:#}"), true, cx);
+                        } else {
+                            cx.notify();
+                        }
                     }))
                     .child(lang.label),
             );
@@ -508,16 +559,31 @@ impl SettingsWindow {
                             .rounded(crate::design::radius::SM)
                             .when(is_sel, |d| d.bg(p.selected))
                             .when(!disabled, |d| d.hover(move |h| h.bg(p.hover)))
+                            .when(disabled, |d| {
+                                d.tooltip(|w, cx| {
+                                    Tooltip::new(if cfg!(target_os = "macos") {
+                                        "System audio capture requires macOS 14.2 or later"
+                                    } else {
+                                        "System audio capture requires PipeWire on Linux"
+                                    })
+                                    .build(w, cx)
+                                })
+                            })
                             .when(!disabled, |d| {
                                 d.on_click(move |_, window, cx| {
                                     if let Some(pop) = pop_pick.upgrade() {
                                         pop.update(cx, |s, cx| s.dismiss(window, cx));
                                     }
                                     ent_pick.update(cx, |this, cx| {
-                                        let _ = this.backend.app.speech.update_settings(|s| {
-                                            s.capture_source = src;
-                                        });
-                                        cx.notify();
+                                        if let Err(e) =
+                                            this.backend.app.speech.update_settings(|s| {
+                                                s.capture_source = src;
+                                            })
+                                        {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     });
                                 })
                             })
@@ -553,11 +619,19 @@ impl SettingsWindow {
 
         // Microphone device dropdown (System default + cached input devices)
         let active_mic = settings.mic_device.clone();
+        let mic_disconnected = active_mic.as_deref().is_some_and(|name| {
+            self.speech_devices_loaded
+                && !self.speech_rescanning
+                && !input_devices.iter().any(|d| d.name == name)
+        });
+        let mic_disabled = active_source == CaptureSource::SystemOnly;
+        let aec_applicable = active_source == CaptureSource::MicAndSystem;
         let active_mic_label: SharedString = active_mic
             .as_deref()
             .unwrap_or("System default")
             .to_string()
             .into();
+        let active_mic_label_disabled = active_mic_label.clone();
         let devices_for_menu = input_devices.clone();
         let ent_mic = cx.entity();
         let mic_dropdown = Popover::new("speech-mic-dropdown")
@@ -612,10 +686,13 @@ impl SettingsWindow {
                                 }
                                 let chosen = val.clone();
                                 ent_pick.update(cx, |this, cx| {
-                                    let _ = this.backend.app.speech.update_settings(|s| {
+                                    if let Err(e) = this.backend.app.speech.update_settings(|s| {
                                         s.mic_device = chosen.clone();
-                                    });
-                                    cx.notify();
+                                    }) {
+                                        this.set_notice(format!("{e:#}"), true, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 });
                             })
                             .child(
@@ -669,7 +746,12 @@ impl SettingsWindow {
                     .child(
                         Button::new("speech-rescan-btn")
                             .small()
-                            .label("Rescan Handy & Mics")
+                            .disabled(self.speech_rescanning)
+                            .label(if self.speech_rescanning {
+                                "Rescanning…"
+                            } else {
+                                "Rescan Handy & Mics"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_speech_tab_data(true, cx);
                             })),
@@ -681,7 +763,7 @@ impl SettingsWindow {
                     .p_4()
                     .gap_2p5()
                     .rounded(crate::design::radius::LG)
-                    .bg(p.surface_subtle)
+                    .bg(p.panel)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -714,7 +796,7 @@ impl SettingsWindow {
                     .p_4()
                     .gap_2p5()
                     .rounded(crate::design::radius::LG)
-                    .bg(p.surface_subtle)
+                    .bg(p.panel)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -753,7 +835,7 @@ impl SettingsWindow {
                     .p_4()
                     .gap_3()
                     .rounded(crate::design::radius::LG)
-                    .bg(p.surface_subtle)
+                    .bg(p.panel)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -785,7 +867,7 @@ impl SettingsWindow {
                     .p_4()
                     .gap_2()
                     .rounded(crate::design::radius::LG)
-                    .bg(p.surface_subtle)
+                    .bg(p.panel)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -799,10 +881,15 @@ impl SettingsWindow {
                                     .checked(settings.use_vad)
                                     .label("Remove silence with Silero VAD before transcribing")
                                     .on_click(cx.listener(|this, checked, _, cx| {
-                                        let _ = this.backend.app.speech.update_settings(|s| {
-                                            s.use_vad = *checked;
-                                        });
-                                        cx.notify();
+                                        if let Err(e) =
+                                            this.backend.app.speech.update_settings(|s| {
+                                                s.use_vad = *checked;
+                                            })
+                                        {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(Tag::success().small().child("Silero VAD v4 · Built-in")),
@@ -819,7 +906,7 @@ impl SettingsWindow {
                     .p_4()
                     .gap_3()
                     .rounded(crate::design::radius::LG)
-                    .bg(p.surface_subtle)
+                    .bg(p.panel)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -855,13 +942,72 @@ impl SettingsWindow {
                                     .min_w(px(190.0))
                                     .gap_1()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(p.muted)
-                                            .child("Microphone"),
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.muted)
+                                                    .child("Microphone"),
+                                            )
+                                            .when(mic_disconnected && !mic_disabled, |row| {
+                                                row.child(
+                                                    Tag::warning().small().child("Not connected"),
+                                                )
+                                            }),
                                     )
-                                    .child(mic_dropdown),
+                                    .child(if mic_disabled {
+                                        h_flex()
+                                            .w_full()
+                                            .min_w(px(190.0))
+                                            .px_2p5()
+                                            .py(px(6.0))
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .rounded(crate::design::radius::SM)
+                                            .bg(p.surface_subtle)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .opacity(0.55)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(active_mic_label_disabled),
+                                            )
+                                            .child(
+                                                Icon::new(IconName::ChevronDown)
+                                                    .size(px(12.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(p.muted),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        mic_dropdown.into_any_element()
+                                    })
+                                    .when(mic_disabled, |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child("Not used in System only mode."),
+                                        )
+                                    })
+                                    .when(mic_disconnected && !mic_disabled, |col| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.warn)
+                                                .child("Saved microphone is not connected — System default will be used until reconnected."),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -869,32 +1015,57 @@ impl SettingsWindow {
                             .checked(settings.keep_raw_audio)
                             .label("Also save raw 16 kHz .wav audio alongside Markdown transcripts in meetings/ (stereo L/R for Mic + System)")
                             .on_click(cx.listener(|this, checked, _, cx| {
-                                let _ = this.backend.app.speech.update_settings(|s| {
+                                if let Err(e) = this.backend.app.speech.update_settings(|s| {
                                     s.keep_raw_audio = *checked;
-                                });
-                                cx.notify();
+                                }) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(
-                        Checkbox::new("speech-enable-aec")
-                            .checked(settings.enable_aec)
-                            .label("Cancel speaker echo (AEC) during Mic + System recordings")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                let _ = this.backend.app.speech.update_settings(|s| {
-                                    s.enable_aec = *checked;
-                                });
-                                cx.notify();
-                            })),
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                Checkbox::new("speech-enable-aec")
+                                    .checked(settings.enable_aec)
+                                    .disabled(!aec_applicable)
+                                    .label("Cancel speaker echo (AEC) during Mic + System recordings")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        if let Err(e) =
+                                            this.backend.app.speech.update_settings(|s| {
+                                                s.enable_aec = *checked;
+                                            })
+                                        {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .when(!aec_applicable, |col| {
+                                col.child(
+                                    div()
+                                        .pl_5()
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted)
+                                        .child("Only applies when recording Mic + System audio."),
+                                )
+                            }),
                     )
                     .child(
                         Checkbox::new("speech-notify-call")
                             .checked(settings.notify_on_call_detected)
                             .label("Notify me when a video or audio call starts (optional reminder — never auto-records)")
                             .on_click(cx.listener(|this, checked, _, cx| {
-                                let _ = this.backend.app.speech.update_settings(|s| {
+                                if let Err(e) = this.backend.app.speech.update_settings(|s| {
                                     s.notify_on_call_detected = *checked;
-                                });
-                                cx.notify();
+                                }) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(

@@ -181,6 +181,7 @@ pub(super) enum ProjectsSelection {
 
 pub(super) struct ProjectEditor {
     pub(super) project: Project,
+    pub(super) original: Project,
     pub(super) tab: ProjectEditorTab,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) show_common_dirs_detail: bool,
@@ -194,6 +195,28 @@ pub(super) struct ProjectEditor {
     /// Cached OpenCode MCP server names (read off the UI thread).
     pub(super) mcp_servers: Vec<String>,
     pub(super) _subs: Vec<Subscription>,
+}
+
+impl ProjectEditor {
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.project.folders != self.original.folders
+            || self.project.isolation != self.original.isolation
+            || self.project.network != self.original.network
+            || self.project.tools_off != self.original.tools_off
+            || self.project.allow_common_dirs != self.original.allow_common_dirs
+            || self.project.judge != self.original.judge
+            || self.project.mcp_off != self.original.mcp_off
+            || self.project.approvals != self.original.approvals
+            || self.name_input.read(cx).value().trim() != self.original.name.trim()
+            || split_tokens(&self.hosts_input.read(cx).value())
+                != split_tokens(&self.original.allowed_hosts.join(", "))
+            || split_comma_list(&self.allowed_commands_input.read(cx).value())
+                != split_comma_list(&self.original.allowed_commands.join(", "))
+            || split_tokens(&self.programs_input.read(cx).value())
+                != split_tokens(&self.original.blocked_programs.join(", "))
+            || self.custom_prompt_input.read(cx).value().trim()
+                != self.original.custom_system_prompt.trim()
+    }
 }
 
 /// Cached Connect-tab environment & keychain state so `render()` never spawns
@@ -307,6 +330,7 @@ pub struct SettingsWindow {
     search_format: SearchFormat,
     search_results: Vec<SearchHit>,
     search_error: Option<String>,
+    last_hf_query: Option<String>,
     installing_mlx: bool,
     mlx_status: MlxRuntimeStatus,
     splash_status: SplashRuntimeStatus,
@@ -325,20 +349,31 @@ pub struct SettingsWindow {
     fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
     installed_companions: HashMap<String, InstalledCompanions>,
     downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
+    cancelling_downloads: HashSet<String>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
+    confirm_remove_addon: Option<String>,
     confirm_delete_project: Option<String>,
+    confirm_update_all_projects: bool,
+    linux_vm_unavailable: Option<String>,
     new_project_name_input: Entity<InputState>,
     new_project_kind: ProjectKind,
     show_all_speech_languages: bool,
     speech_input_devices: Vec<superviser_speech::InputDeviceInfo>,
     speech_devices_loaded: bool,
+    speech_rescanning: bool,
     speech_refresh_gen: u64,
+    confirm_delete_speech_model: Option<String>,
+    deleting_speech_models: HashSet<String>,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    pending_related_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
     confirm_clear_convs: bool,
     confirm_regen_key: bool,
     confirm_stop_server: bool,
+    confirm_quit_app: bool,
+    judge_saving: bool,
+    confirm_clear_guard_feed: bool,
     server_transitioning: bool,
     launch_at_login: bool,
     launch_at_login_saving: bool,
@@ -361,9 +396,10 @@ pub struct SettingsWindow {
     show_all_requests: bool,
     live_stats_ticker: bool,
     notice: Option<(String, bool)>, // (message, is_error)
+    notice_gen: u64,
     rescanning: bool,
     reveal_key: bool,
-    copied_field: Option<&'static str>,
+    copied_field: Option<String>,
     show_shortcuts_help: bool,
     show_memory_reserve_popover: bool,
     live_free_memory_bytes: Option<u64>,
@@ -373,10 +409,13 @@ pub struct SettingsWindow {
     knowledge_search_gen: u64,
     knowledge_search_results: Vec<superviser_core::knowledge::RemoteLibrary>,
     knowledge_search_error: Option<String>,
+    last_knowledge_query: Option<String>,
     knowledge_checking_updates: bool,
     knowledge_auto_checked: bool,
     confirm_delete_knowledge: Option<String>,
     confirm_delete_pack: Option<String>,
+    confirm_clean_old_knowledge: Option<String>,
+    confirm_delete_knowledge_snapshot: Option<(String, String)>,
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
     kiwix_info: Option<superviser_core::knowledge::KiwixRuntimeInfo>,
     _subscriptions: Vec<Subscription>,
@@ -421,8 +460,10 @@ impl SettingsWindow {
                 InputEvent::Change => {
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if this.active_tab == SettingsTab::Models => {
-                    this.models_view = ModelsView::Discover;
+                InputEvent::PressEnter { .. }
+                    if this.active_tab == SettingsTab::Models
+                        && this.models_view == ModelsView::Discover =>
+                {
                     this.models_show_engine = false;
                     this.run_hf_search(cx);
                 }
@@ -432,10 +473,14 @@ impl SettingsWindow {
         let hf_sub = cx.subscribe_in(
             &hf_token_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     this.save_hf_token(window, cx);
                 }
+                _ => {}
             },
         );
         let safety_sub = cx.subscribe_in(
@@ -450,10 +495,14 @@ impl SettingsWindow {
         let knowledge_sub = cx.subscribe_in(
             &knowledge_search_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     this.run_knowledge_search(cx);
                 }
+                _ => {}
             },
         );
         let new_project_name_input =
@@ -525,10 +574,13 @@ impl SettingsWindow {
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
                             this.downloads.remove(&dl.id);
+                            this.cancelling_downloads.remove(&dl.id);
+                            this.cancelling_downloads
+                                .retain(|id| this.downloads.contains_key(id));
                             if let Some(err) = dl.error {
-                                this.notice = Some((format!("{}: {err}", dl.name), true));
+                                this.set_notice(format!("{}: {err}", dl.name), true, cx);
                             } else {
-                                this.notice = Some((format!("Downloaded {}.", dl.name), false));
+                                this.set_notice(format!("Downloaded {}.", dl.name), false, cx);
                                 this.refresh_installed_companions(cx);
                             }
                             this.last_progress_notify = Instant::now();
@@ -642,6 +694,7 @@ impl SettingsWindow {
             search_format: SearchFormat::All,
             search_results: Vec::new(),
             search_error: None,
+            last_hf_query: None,
             installing_mlx: false,
             mlx_status: if mlx::is_supported_platform() {
                 MlxRuntimeStatus::NotInstalled { has_uv: false, has_python: false }
@@ -666,20 +719,31 @@ impl SettingsWindow {
             fetched_addons: HashMap::new(),
             installed_companions: HashMap::new(),
             downloads,
+            cancelling_downloads: HashSet::new(),
             pending_load: None,
             confirm_delete_model: None,
+            confirm_remove_addon: None,
             confirm_delete_project: None,
+            confirm_update_all_projects: false,
+            linux_vm_unavailable: None,
             new_project_name_input,
             new_project_kind: ProjectKind::Develop,
             show_all_speech_languages: false,
             speech_input_devices: Vec::new(),
             speech_devices_loaded: false,
+            speech_rescanning: false,
             speech_refresh_gen: 0,
+            confirm_delete_speech_model: None,
+            deleting_speech_models: HashSet::new(),
             pending_core_folder_warning: None,
+            pending_related_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
             confirm_clear_convs: false,
             confirm_regen_key: false,
             confirm_stop_server: false,
+            confirm_quit_app: false,
+            judge_saving: false,
+            confirm_clear_guard_feed: false,
             server_transitioning: false,
             launch_at_login: initial_launch_at_login,
             launch_at_login_saving: false,
@@ -705,6 +769,7 @@ impl SettingsWindow {
             show_all_requests: false,
             live_stats_ticker: false,
             notice: None,
+            notice_gen: 0,
             rescanning: false,
             reveal_key: false,
             copied_field: None,
@@ -717,10 +782,13 @@ impl SettingsWindow {
             knowledge_search_gen: 0,
             knowledge_search_results: Vec::new(),
             knowledge_search_error: None,
+            last_knowledge_query: None,
             knowledge_checking_updates: false,
             knowledge_auto_checked: false,
             confirm_delete_knowledge: None,
             confirm_delete_pack: None,
+            confirm_clean_old_knowledge: None,
+            confirm_delete_knowledge_snapshot: None,
             pending_knowledge_swap: None,
             kiwix_info: None,
             _subscriptions: vec![
@@ -849,6 +917,7 @@ impl SettingsWindow {
                     superviser_core::knowledge::resolve_kiwix_serve(),
                     companions,
                     app.launch_at_login_enabled(),
+                    sandbox::backend(Isolation::LinuxVm).available().err(),
                 )
             })
             .await;
@@ -867,6 +936,7 @@ impl SettingsWindow {
                 kiwix_info,
                 installed_companions,
                 launch_at_login,
+                linux_vm_unavailable,
             )) = rx.await
             {
                 let _ = this.update(cx, |this, cx| {
@@ -878,6 +948,7 @@ impl SettingsWindow {
                     this.conv_summary = conv_summary;
                     this.kiwix_info = kiwix_info;
                     this.installed_companions = installed_companions;
+                    this.linux_vm_unavailable = linux_vm_unavailable;
                     if !this.launch_at_login_saving {
                         this.launch_at_login = launch_at_login;
                     }
@@ -1252,12 +1323,20 @@ impl SettingsWindow {
 
     pub fn set_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         let next = tab.coerce_for_surface(self.surface);
+        let tab_changed = next != self.active_tab;
         let switched_to_status = next == SettingsTab::Status && self.active_tab != SettingsTab::Status;
         let switched_to_connect = next == SettingsTab::Connect && self.active_tab != SettingsTab::Connect;
         let switched_to_knowledge =
             next == SettingsTab::Knowledge && self.active_tab != SettingsTab::Knowledge;
         let switched_to_speech =
             next == SettingsTab::Speech && self.active_tab != SettingsTab::Speech;
+        if tab_changed {
+            self.scroll_handle
+                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+        }
+        if self.notice.as_ref().is_some_and(|(_, is_err)| !*is_err) {
+            self.notice = None;
+        }
         self.active_tab = next;
         match self.surface {
             SettingsSurface::Server => self.last_server_tab = next,
@@ -1337,6 +1416,7 @@ impl SettingsWindow {
     }
 
     pub(super) fn save_all_projects_defaults(&mut self, cx: &mut Context<Self>) {
+        self.confirm_update_all_projects = false;
         match self.backend.app.set_project_defaults(self.all_projects_draft) {
             Ok(()) => {
                 self.set_notice(
@@ -1356,6 +1436,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_update_all_projects = false;
         let defaults = self.all_projects_draft;
         let project_ids: Vec<String> = self
             .backend
@@ -1863,21 +1944,40 @@ impl SettingsWindow {
             cx.notify();
         } else if self.notice.take().is_some()
             || self.confirm_delete_model.take().is_some()
+            || self.confirm_remove_addon.take().is_some()
             || self.confirm_delete_project.take().is_some()
+            || std::mem::take(&mut self.confirm_update_all_projects)
+            || self.confirm_delete_speech_model.take().is_some()
             || self.confirm_delete_knowledge.take().is_some()
             || self.confirm_delete_pack.take().is_some()
+            || self.confirm_clean_old_knowledge.take().is_some()
+            || self.confirm_delete_knowledge_snapshot.take().is_some()
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
             || std::mem::take(&mut self.confirm_regen_key)
             || std::mem::take(&mut self.confirm_stop_server)
+            || std::mem::take(&mut self.confirm_quit_app)
+            || std::mem::take(&mut self.confirm_clear_guard_feed)
             || std::mem::take(&mut self.show_memory_reserve_popover)
             || self.pending_core_folder_warning.take().is_some()
+            || self.pending_related_core_folder_warning.take().is_some()
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
-        } else if self.active_tab == SettingsTab::Projects && self.editing_project.is_some() {
-            self.editing_project = None;
+        } else if self.active_tab == SettingsTab::Projects
+            && self
+                .editing_project
+                .as_ref()
+                .is_some_and(|ed| ed.is_dirty(cx))
+        {
+            if let Some(ed) = self.editing_project.as_ref() {
+                let pid = ed.project.id.clone();
+                let tab = ed.tab;
+                if let Some(fresh) = self.backend.app.project(&pid) {
+                    self.start_editing_project(fresh, tab, window, cx);
+                }
+            }
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.active_tab == SettingsTab::Models && self.models_show_engine {
@@ -1915,8 +2015,26 @@ impl SettingsWindow {
     }
 
     fn set_notice(&mut self, msg: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        self.notice_gen = self.notice_gen.wrapping_add(1);
+        let my_gen = self.notice_gen;
         self.notice = Some((msg.into(), is_error));
         cx.notify();
+        if !is_error {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(4500))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.notice_gen == my_gen
+                        && this.notice.as_ref().is_some_and(|(_, err)| !*err)
+                    {
+                        this.notice = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn run_hf_search(&mut self, cx: &mut Context<Self>) {
@@ -1930,6 +2048,7 @@ impl SettingsWindow {
         self.search_error = None;
         cx.notify();
 
+        let query_done = query.clone();
         let rx = self.backend.search_hf(query, self.search_format);
         cx.spawn(async move |this, cx| {
             let result = rx.await.unwrap_or_else(|_| Err("search cancelled".into()));
@@ -1945,10 +2064,12 @@ impl SettingsWindow {
                                 Some(DiscoverSelection::HuggingFace(first.id.clone()));
                         }
                         this.search_results = hits;
+                        this.last_hf_query = Some(query_done);
                     }
                     Err(e) => {
                         this.search_results.clear();
                         this.search_error = Some(e);
+                        this.last_hf_query = None;
                     }
                 }
                 cx.notify();
@@ -2073,12 +2194,12 @@ impl SettingsWindow {
         match self.backend.start_download_model(model) {
             Ok(_) => {
                 self.notice = None;
+                cx.notify();
             }
             Err(e) => {
-                self.notice = Some((e, true));
+                self.set_notice(e, true, cx);
             }
         }
-        cx.notify();
     }
 
     pub(super) fn fetch_model_addons(&mut self, model_id: String, cx: &mut Context<Self>) {
@@ -2193,8 +2314,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(Err(err)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.notice = Some((err, true));
-                    cx.notify();
+                    this.set_notice(err, true, cx);
                 });
             }
         })
@@ -2289,27 +2409,36 @@ impl SettingsWindow {
         let hosts_sub = cx.subscribe_in(
             &hosts_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(window, cx);
-                }
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
             },
         );
         let allowed_cmds_sub = cx.subscribe_in(
             &allowed_commands_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(window, cx);
-                }
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
             },
         );
         let programs_sub = cx.subscribe_in(
             &programs_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    this.save_editing_project(window, cx);
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
+        let custom_prompt_sub = cx.subscribe_in(
+            &custom_prompt_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
                 }
             },
         );
@@ -2332,8 +2461,10 @@ impl SettingsWindow {
             },
         ];
 
+        let original = project.clone();
         self.editing_project = Some(ProjectEditor {
             project,
+            original,
             tab: initial_tab,
             scroll_handle: ScrollHandle::new(),
             show_common_dirs_detail: false,
@@ -2344,9 +2475,16 @@ impl SettingsWindow {
             custom_prompt_input,
             isolation_choices: initial_choices,
             mcp_servers: Vec::new(),
-            _subs: vec![name_sub, hosts_sub, allowed_cmds_sub, programs_sub],
+            _subs: vec![
+                name_sub,
+                hosts_sub,
+                allowed_cmds_sub,
+                programs_sub,
+                custom_prompt_sub,
+            ],
         });
         self.confirm_delete_project = None;
+        self.pending_related_core_folder_warning = None;
         cx.notify();
 
         // Probe sandbox choices and OpenCode MCP servers off the UI thread once per edit session.
@@ -2403,7 +2541,9 @@ impl SettingsWindow {
             Ok(saved) => {
                 if let Some(ed) = self.editing_project.as_mut() {
                     ed.project = saved.clone();
+                    ed.original = saved.clone();
                 }
+                self.pending_related_core_folder_warning = None;
                 let app = self.backend.app.clone();
                 self.backend.tokio.spawn(async move {
                     app.sync_judge().await;
@@ -2421,16 +2561,17 @@ impl SettingsWindow {
         self.set_notice(msg, is_error, cx);
     }
 
-    fn copy_text(&mut self, field: &'static str, text: String, cx: &mut Context<Self>) {
+    fn copy_text(&mut self, field: impl Into<String>, text: String, cx: &mut Context<Self>) {
+        let field = field.into();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied_field = Some(field);
+        self.copied_field = Some(field.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied_field == Some(field) {
+                if this.copied_field.as_deref() == Some(field.as_str()) {
                     this.copied_field = None;
                     cx.notify();
                 }
@@ -2959,7 +3100,7 @@ impl SettingsWindow {
         let card = if is_error {
             let (primary_text, log_path) = split_notice_log_path(&msg);
             let copy_msg = msg.clone();
-            let copied = self.copied_field == Some("notice");
+            let copied = self.copied_field.as_deref() == Some("notice");
             let has_log = log_path.is_some();
 
             v_flex()
@@ -2967,7 +3108,7 @@ impl SettingsWindow {
                 .occlude()
                 .w_full()
                 .min_w_0()
-                .max_w(px(660.0))
+                .max_w(px(560.0))
                 .rounded(crate::design::radius::LG)
                 .bg(p.panel)
                 .shadow(crate::design::shadow::notice(p.bad, is_dark))
@@ -3082,9 +3223,8 @@ impl SettingsWindow {
             h_flex()
                 .id("settings-notice-overlay")
                 .occlude()
-                .w_full()
                 .min_w_0()
-                .max_w(px(660.0))
+                .max_w(px(520.0))
                 .px_3()
                 .py_2()
                 .gap_2()
@@ -3110,14 +3250,16 @@ impl SettingsWindow {
                         ),
                 )
                 .child(
-                    Button::new("dismiss-notice")
-                        .ghost()
-                        .xsmall()
-                        .label("Dismiss")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
-                            cx.notify();
-                        })),
+                    div().flex_shrink_0().child(
+                        Button::new("dismiss-notice")
+                            .ghost()
+                            .xsmall()
+                            .label("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice = None;
+                                cx.notify();
+                            })),
+                    ),
                 )
                 .into_any_element()
         };
@@ -3125,10 +3267,10 @@ impl SettingsWindow {
         Some(
             h_flex()
                 .absolute()
-                .top(px(50.0))
+                .bottom_4()
                 .left_4()
                 .right_4()
-                .justify_center()
+                .justify_end()
                 .child(card),
         )
     }
@@ -3160,6 +3302,26 @@ impl SettingsWindow {
                     };
                     let eta = format_eta(dl.done, dl.total, started, baseline_done);
                     let dl_id = dl.id.clone();
+                    let cancelling = self.cancelling_downloads.contains(&dl.id);
+                    let status_text = if dl.total == 0 {
+                        if dl.done > 0 {
+                            format!(
+                                "Downloading {} — {}…",
+                                dl.name,
+                                crate::format::format_bytes_compact(dl.done)
+                            )
+                        } else {
+                            format!("Starting download — {}…", dl.name)
+                        }
+                    } else {
+                        format!(
+                            "Downloading {} — {} / {} ({:.0}%){eta}",
+                            dl.name,
+                            crate::format::format_bytes_compact(dl.done),
+                            crate::format::format_bytes_compact(dl.total),
+                            pct
+                        )
+                    };
                     v_flex()
                         .gap_1()
                         .child(
@@ -3169,23 +3331,29 @@ impl SettingsWindow {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .child(format!(
-                                            "Downloading {} — {} / {} ({:.0}%){eta}",
-                                            dl.name,
-                                            gib(dl.done),
-                                            gib(dl.total),
-                                            pct
-                                        )),
+                                        .child(status_text),
                                 )
                                 .child(
-                                    Button::new(("cancel-dl", i))
-                                        .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.backend.app.cancel_download(&dl_id);
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new(("cancel-dl", i))
+                                            .small()
+                                            .disabled(cancelling)
+                                            .label(if cancelling {
+                                                "Cancelling…"
+                                            } else {
+                                                "Cancel"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancelling_downloads.insert(dl_id.clone());
+                                                this.backend.app.cancel_download(&dl_id);
+                                                cx.notify();
+                                            })),
+                                    ),
                                 ),
                         )
                         .child(
@@ -3246,6 +3414,9 @@ impl SettingsWindow {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .child(format!(
@@ -3254,12 +3425,14 @@ impl SettingsWindow {
                                         )),
                                 )
                                 .child(
-                                    Button::new(("cancel-load", i))
-                                        .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dispatch_unload(Some(mid.clone()), cx);
-                                        })),
+                                    div().flex_shrink_0().child(
+                                        Button::new(("cancel-load", i))
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dispatch_unload(Some(mid.clone()), cx);
+                                            })),
+                                    ),
                                 ),
                         )
                         .child(
@@ -3418,8 +3591,12 @@ impl SettingsWindow {
         } else {
             let model_clone = catalog_model.clone();
             Button::new((key_prefix, idx))
+                .primary()
                 .small()
-                .label(format!("Download ({})", whole_gib(catalog_model.quant.size)))
+                .label(format!(
+                    "Download ({})",
+                    crate::format::format_bytes_compact(catalog_model.total_download_size())
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.start_download(model_clone.clone(), cx);
                 }))
@@ -3484,18 +3661,31 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.surface == SettingsSurface::Server {
-                    crate::windows::open_settings_models_search(cx);
                     return;
                 }
                 match this.active_tab {
+                    SettingsTab::Models => {
+                        this.focus_models_search(window, cx);
+                        return;
+                    }
                     SettingsTab::Knowledge => {
-                        this.knowledge_search_input.update(cx, |s, cx| s.focus(window, cx));
+                        let max = this.scroll_handle.max_offset();
+                        this.scroll_handle
+                            .set_offset(gpui_kit::point(px(0.0), -max.y));
+                        this.knowledge_search_input
+                            .update(cx, |s, cx| s.focus(window, cx));
                     }
                     SettingsTab::Safety => {
-                        this.safety_search_input.update(cx, |s, cx| s.focus(window, cx));
+                        let total_count = this.backend.app.events.lock_or_recover().len();
+                        if total_count > 0 {
+                            this.safety_search_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                        }
                     }
-                    _ => {
-                        this.focus_models_search(window, cx);
+                    SettingsTab::Projects
+                    | SettingsTab::Speech
+                    | SettingsTab::Status
+                    | SettingsTab::Connect => {
                         return;
                     }
                 }

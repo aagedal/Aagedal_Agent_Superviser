@@ -41,6 +41,7 @@ impl SettingsWindow {
                         this.projects_selection = ProjectsSelection::NewProject;
                         this.editing_project = None;
                         this.confirm_delete_project = None;
+                        this.confirm_update_all_projects = false;
                         this.projects_detail_scroll
                             .set_offset(gpui_kit::point(px(0.0), px(0.0)));
                         this.new_project_name_input
@@ -69,6 +70,7 @@ impl SettingsWindow {
                         this.projects_selection = ProjectsSelection::AllProjects;
                         this.editing_project = None;
                         this.confirm_delete_project = None;
+                        this.confirm_update_all_projects = false;
                         this.projects_detail_scroll
                             .set_offset(gpui_kit::point(px(0.0), px(0.0)));
                         cx.notify();
@@ -193,6 +195,7 @@ impl SettingsWindow {
                                                 this.projects_selection =
                                                     ProjectsSelection::Project(pid.clone());
                                                 this.confirm_delete_project = None;
+                                                this.confirm_update_all_projects = false;
                                                 this.start_editing_project(
                                                     proj_clone.clone(),
                                                     ProjectEditorTab::Folders,
@@ -314,6 +317,7 @@ impl SettingsWindow {
         let saved_defaults = self.backend.app.project_defaults();
         let defaults_dirty = draft != saved_defaults;
         let all_match_draft = count > 0 && projects.iter().all(|pr| draft.matches(pr));
+        let vm_unavailable = self.linux_vm_unavailable.as_deref();
 
         let iso_summary = if count == 0 {
             None
@@ -480,6 +484,12 @@ impl SettingsWindow {
                                             .child(
                                                 Button::new("bulk-iso-vm")
                                                     .small()
+                                                    .disabled(vm_unavailable.is_some())
+                                                    .when_some(vm_unavailable, |b, why| {
+                                                        b.tooltip(format!(
+                                                            "Linux VM unavailable: {why}"
+                                                        ))
+                                                    })
                                                     .when(
                                                         draft.isolation == Isolation::LinuxVm,
                                                         |b| b.primary(),
@@ -743,6 +753,8 @@ impl SettingsWindow {
                                                                     move |this, _, _, cx| {
                                                                         this.all_projects_draft =
                                                                             saved_defaults;
+                                                                        this.confirm_update_all_projects =
+                                                                            false;
                                                                         cx.notify();
                                                                     },
                                                                 )),
@@ -765,20 +777,70 @@ impl SettingsWindow {
                                                                 },
                                                             )),
                                                     )
-                                                    .child(
-                                                        Button::new("all-projects-update-all")
+                                                    .when(
+                                                        !self.confirm_update_all_projects
+                                                            || count == 0,
+                                                        |row| {
+                                                            row.child(
+                                                                Button::new(
+                                                                    "all-projects-update-all",
+                                                                )
+                                                                .small()
+                                                                .disabled(count == 0)
+                                                                .label(update_all_label)
+                                                                .tooltip(
+                                                                    "Apply these settings to all existing projects",
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.confirm_update_all_projects =
+                                                                            true;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                    .when(self.confirm_update_all_projects && count > 0, |card| {
+                                        card.child(
+                                            h_flex()
+                                                .w_full()
+                                                .px_3p5()
+                                                .py_2p5()
+                                                .gap_2()
+                                                .items_center()
+                                                .justify_between()
+                                                .flex_wrap()
+                                                .bg(p.warn.opacity(0.10))
+                                                .border_t_1()
+                                                .border_color(p.warn.opacity(0.4))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(180.0))
+                                                        .text_xs()
+                                                        .text_color(p.text)
+                                                        .child(format!(
+                                                            "Overwrite isolation, network, approvals, safety judge, and sandbox folder settings on all {count} existing project{}?",
+                                                            if count == 1 { "" } else { "s" }
+                                                        )),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            Button::new(
+                                                                "all-projects-update-confirm",
+                                                            )
+                                                            .danger()
                                                             .small()
-                                                            .when(
-                                                                !defaults_dirty
-                                                                    && count > 0
-                                                                    && !all_match_draft,
-                                                                |b| b.primary(),
-                                                            )
-                                                            .disabled(count == 0)
-                                                            .label(update_all_label)
-                                                            .tooltip(
-                                                                "Apply these settings to all existing projects",
-                                                            )
+                                                            .label(format!(
+                                                                "Update all {count}"
+                                                            ))
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.apply_all_projects_defaults(
@@ -786,9 +848,25 @@ impl SettingsWindow {
                                                                     );
                                                                 },
                                                             )),
-                                                    ),
-                                            ),
-                                    ),
+                                                        )
+                                                        .child(
+                                                            Button::new(
+                                                                "all-projects-update-cancel",
+                                                            )
+                                                            .ghost()
+                                                            .small()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.confirm_update_all_projects =
+                                                                        false;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                    }),
                             )
                             // Default code editor
                             .child(
@@ -1276,6 +1354,7 @@ impl SettingsWindow {
         let pid_del = pid.clone();
         let pid_reset = pid.clone();
         let confirming_del = self.confirm_delete_project.as_deref() == Some(pid.as_str());
+        let is_dirty = editor.is_dirty(cx);
         let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
         let mono = project_monogram(&display_name);
 
@@ -1342,12 +1421,22 @@ impl SettingsWindow {
                                     .min_w_0()
                                     .gap(px(1.0))
                                     .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(display_name.clone()),
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_base()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(display_name.clone()),
+                                            )
+                                            .when(is_dirty, |row| {
+                                                row.child(Tag::secondary().small().child("Unsaved"))
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1564,7 +1653,11 @@ impl SettingsWindow {
                         div()
                             .text_xs()
                             .text_color(p.muted)
-                            .child("⌘S to save changes"),
+                            .child(if is_dirty {
+                                "Unsaved changes · ⌘S to save"
+                            } else {
+                                "All changes saved"
+                            }),
                     )
                     .child(
                         h_flex()
@@ -1573,6 +1666,7 @@ impl SettingsWindow {
                                 Button::new("reset-edit-proj")
                                     .ghost()
                                     .small()
+                                    .disabled(!is_dirty)
                                     .label("Reset")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let tab = this
@@ -1589,8 +1683,9 @@ impl SettingsWindow {
                             )
                             .child(
                                 Button::new("save-edit-proj")
-                                    .primary()
                                     .small()
+                                    .when(is_dirty, |b| b.primary())
+                                    .disabled(!is_dirty)
                                     .label("Save changes")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_editing_project(window, cx);
@@ -1619,7 +1714,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_3()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -1737,7 +1832,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2p5()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -1771,25 +1866,140 @@ impl SettingsWindow {
                                             "Choose a related folder",
                                             move |folder, cx| {
                                                 let _ = view.update(cx, |this, cx| {
-                                                    if let Some(ed) = &mut this.editing_project
-                                                        && !ed
-                                                            .project
-                                                            .folders
-                                                            .iter()
-                                                            .any(|f| f.path == folder)
+                                                    let Some(ed) = &mut this.editing_project else {
+                                                        return;
+                                                    };
+                                                    if ed
+                                                        .project
+                                                        .folders
+                                                        .iter()
+                                                        .any(|f| f.path == folder)
                                                     {
-                                                        ed.project.folders.push(Folder {
-                                                            path: folder,
-                                                            writable: false,
-                                                        });
-                                                        cx.notify();
+                                                        this.set_notice(
+                                                            format!(
+                                                                "{} is already added to this project.",
+                                                                folder.display()
+                                                            ),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        return;
                                                     }
+                                                    if let Some(warning) =
+                                                        superviser_core::project::core_folder_warning(
+                                                            &folder,
+                                                        )
+                                                    {
+                                                        this.pending_related_core_folder_warning =
+                                                            Some((folder, warning));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    ed.project.folders.push(Folder {
+                                                        path: folder,
+                                                        writable: false,
+                                                    });
+                                                    this.pending_related_core_folder_warning = None;
+                                                    cx.notify();
                                                 });
                                             },
                                             cx,
                                         );
                                     })),
                             ),
+                    )
+                    .when_some(
+                        self.pending_related_core_folder_warning.clone(),
+                        |card, (folder, warning)| {
+                            let folder_confirm = folder.clone();
+                            card.child(
+                                v_flex()
+                                    .p_2p5()
+                                    .gap_2()
+                                    .rounded(crate::design::radius::MD)
+                                    .bg(p.warn.opacity(0.12))
+                                    .border_1()
+                                    .border_color(p.warn)
+                                    .child(
+                                        h_flex()
+                                            .items_start()
+                                            .gap_2()
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(15.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(p.warn),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child(format!(
+                                                                "Core folder selected: {}",
+                                                                folder.display()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.text.opacity(0.9))
+                                                            .child(warning),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("rel-core-cancel")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pending_related_core_folder_warning =
+                                                            None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("rel-core-add-anyway")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .label("Add anyway")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.pending_related_core_folder_warning =
+                                                                None;
+                                                            if let Some(ed) =
+                                                                &mut this.editing_project
+                                                                && !ed
+                                                                    .project
+                                                                    .folders
+                                                                    .iter()
+                                                                    .any(|f| {
+                                                                        f.path == folder_confirm
+                                                                    })
+                                                            {
+                                                                ed.project.folders.push(Folder {
+                                                                    path: folder_confirm.clone(),
+                                                                    writable: false,
+                                                                });
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                        },
                     )
                     // Main folder row
                     .child(
@@ -1870,6 +2080,7 @@ impl SettingsWindow {
                                     .ghost()
                                     .small()
                                     .label("×")
+                                    .tooltip("Remove folder")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(ed) = &mut this.editing_project
                                             && folder_idx < ed.project.folders.len()
@@ -1887,7 +2098,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -1986,7 +2197,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2p5()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -2097,7 +2308,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_3()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -2261,7 +2472,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2p5()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -2332,7 +2543,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -2410,7 +2621,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_2p5()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(
@@ -2515,7 +2726,7 @@ impl SettingsWindow {
                     .p_3()
                     .gap_3()
                     .rounded(px(10.0))
-                    .bg(p.panel)
+                    .bg(p.surface_subtle)
                     .border_1()
                     .border_color(p.line)
                     .child(

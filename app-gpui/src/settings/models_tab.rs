@@ -108,6 +108,7 @@ impl SettingsWindow {
             "Cloud".into()
         };
         let show_search = active_view != ModelsView::Cloud;
+        let query_empty = self.search_input.read(cx).value().trim().is_empty();
 
         h_flex()
             .flex_shrink_0()
@@ -172,7 +173,7 @@ impl SettingsWindow {
                                     search_row.child(
                                         Button::new("models-hf-search-btn")
                                             .small()
-                                            .disabled(self.searching)
+                                            .disabled(self.searching || query_empty)
                                             .icon(IconName::Search)
                                             .label(if self.searching {
                                                 "Searching…"
@@ -619,6 +620,7 @@ impl SettingsWindow {
                 this.models_selected_available = Some(AvailableSelection::Local(mid.clone()));
                 this.models_show_engine = false;
                 this.confirm_delete_model = None;
+                this.confirm_remove_addon = None;
                 this.models_detail_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(0.0)));
                 cx.notify();
@@ -712,6 +714,10 @@ impl SettingsWindow {
         });
         let model_hw = self.backend.app.model_hardware();
         let reserve_gb = self.backend.app.effective_reserved_ram_gb();
+        let failed_error: Option<String> = match loaded_entry.map(|l| &l.state) {
+            Some(LoadState::Failed { error }) => Some(error.clone()),
+            _ => None,
+        };
         let (status_text, status_color) = match loaded_entry.map(|l| &l.state) {
             Some(LoadState::Running { context }) => (
                 format!(
@@ -734,7 +740,7 @@ impl SettingsWindow {
                 };
                 (text, p.accent)
             }
-            Some(LoadState::Failed { error }) => (format!("Failed: {error}"), p.bad),
+            Some(LoadState::Failed { .. }) => ("Failed to load".into(), p.bad),
             None if fits => ("On this Mac · Ready to load".into(), p.muted),
             None => (
                 format!(
@@ -852,7 +858,13 @@ impl SettingsWindow {
                     .rounded(px(10.0))
                     .bg(p.panel)
                     .border_1()
-                    .border_color(if is_loaded { p.good.opacity(0.45) } else { p.line })
+                    .border_color(if failed_error.is_some() {
+                        p.bad.opacity(0.45)
+                    } else if is_loaded {
+                        p.good.opacity(0.45)
+                    } else {
+                        p.line
+                    })
                     .child(
                         h_flex()
                             .flex_1()
@@ -956,6 +968,93 @@ impl SettingsWindow {
                             }),
                     ),
             )
+            // Wrapped failed load error callout with Copy and Open logs
+            .when_some(failed_error, |col, err| {
+                let (primary_text, log_path) = split_notice_log_path(&err);
+                let has_log = log_path.is_some();
+                let copy_key = format!("model-load-err-{mid}");
+                let copied = self.copied_field.as_deref() == Some(copy_key.as_str());
+                let err_copy = err.clone();
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(8.0))
+                        .bg(p.bad.opacity(0.10))
+                        .border_1()
+                        .border_color(p.bad.opacity(0.4))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.bad)
+                                        .child("Model load failed"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(has_log, |row| {
+                                            row.child(
+                                                Button::new("detail-err-open-logs")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Open logs")
+                                                    .on_click(|_, _, cx| {
+                                                        open_logs_folder(cx);
+                                                    }),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("detail-err-copy")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Copy)
+                                                .label(if copied { "Copied" } else { "Copy" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_text(
+                                                        copy_key.clone(),
+                                                        err_copy.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(soft_break_long_tokens(&primary_text)),
+                        )
+                        .when_some(log_path, |card, path| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .text_size(px(11.0))
+                                    .font_family("Menlo")
+                                    .text_color(p.muted)
+                                    .child(format!("Log: {}", soft_break_long_tokens(&path))),
+                            )
+                        }),
+                )
+            })
             // Inline guidance when model exceeds current Reserve for other apps budget
             .when(!fits, |col| {
                 col.child(
@@ -1140,6 +1239,9 @@ impl SettingsWindow {
                         )
                         .when_some(installed_mmproj.as_ref(), |sec, path| {
                             let mid_rm = mid_box.clone();
+                            let addon_key = format!("{mid_box}:mmproj");
+                            let confirming = self.confirm_remove_addon.as_deref()
+                                == Some(addon_key.as_str());
                             let fname = path
                                 .file_name()
                                 .and_then(|n| n.to_str())
@@ -1156,29 +1258,81 @@ impl SettingsWindow {
                                     .bg(p.surface_subtle)
                                     .child(
                                         h_flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
                                             .child(Tag::success().small().child("Vision"))
-                                            .child(div().text_xs().text_color(p.text).child(fname)),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .child(fname),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new("detail-rm-mmproj")
-                                            .ghost()
-                                            .xsmall()
-                                            .disabled(is_loaded)
-                                            .label("Remove")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_companion_addon(
-                                                    mid_rm.clone(),
-                                                    false,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                    .child(if confirming {
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("detail-rm-mmproj-yes")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .disabled(is_loaded)
+                                                    .label("Confirm remove")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_remove_addon = None;
+                                                        this.remove_companion_addon(
+                                                            mid_rm.clone(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("detail-rm-mmproj-no")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_remove_addon = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("detail-rm-mmproj")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(is_loaded)
+                                                    .label("Remove")
+                                                    .tooltip(if is_loaded {
+                                                        "Unload the model first to remove"
+                                                    } else {
+                                                        "Remove downloaded vision projector from disk"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_remove_addon =
+                                                            Some(addon_key.clone());
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                         })
                         .when_some(installed_engram.as_ref(), |sec, engram| {
                             let mid_rm = mid_box.clone();
+                            let addon_key = format!("{mid_box}:engram");
+                            let confirming = self.confirm_remove_addon.as_deref()
+                                == Some(addon_key.as_str());
                             let desc = format!(
                                 "{} ({})",
                                 engram.label.as_deref().unwrap_or("PLE"),
@@ -1195,25 +1349,74 @@ impl SettingsWindow {
                                     .bg(p.surface_subtle)
                                     .child(
                                         h_flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
                                             .child(Tag::success().small().child("Engram"))
-                                            .child(div().text_xs().text_color(p.text).child(desc)),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(p.text)
+                                                    .child(desc),
+                                            ),
                                     )
-                                    .child(
-                                        Button::new("detail-rm-engram")
-                                            .ghost()
-                                            .xsmall()
-                                            .disabled(is_loaded)
-                                            .label("Remove")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_companion_addon(
-                                                    mid_rm.clone(),
-                                                    true,
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
+                                    .child(if confirming {
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("detail-rm-engram-yes")
+                                                    .danger()
+                                                    .xsmall()
+                                                    .disabled(is_loaded)
+                                                    .label("Confirm remove")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_remove_addon = None;
+                                                        this.remove_companion_addon(
+                                                            mid_rm.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("detail-rm-engram-no")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_remove_addon = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("detail-rm-engram")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(is_loaded)
+                                                    .label("Remove")
+                                                    .tooltip(if is_loaded {
+                                                        "Unload the model first to remove"
+                                                    } else {
+                                                        "Remove downloaded Engram table from disk"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_remove_addon =
+                                                            Some(addon_key.clone());
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    }),
                             )
                         })
                         .when_some(addons_result, |sec, res| match res {
@@ -1581,7 +1784,8 @@ impl SettingsWindow {
                                     // Hugging Face live search results at top when present
                                     .when(
                                         !self.search_results.is_empty()
-                                            || self.search_error.is_some(),
+                                            || self.search_error.is_some()
+                                            || (!self.searching && self.last_hf_query.is_some()),
                                         |col| {
                                             col.child(
                                                 h_flex()
@@ -1611,6 +1815,7 @@ impl SettingsWindow {
                                                                 |this, _, _, cx| {
                                                                     this.search_results.clear();
                                                                     this.search_error = None;
+                                                                    this.last_hf_query = None;
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -1628,6 +1833,29 @@ impl SettingsWindow {
                                                         .child(err),
                                                 )
                                             })
+                                            .when(
+                                                self.search_results.is_empty()
+                                                    && self.search_error.is_none()
+                                                    && !self.searching,
+                                                |c| {
+                                                    let q = self
+                                                        .last_hf_query
+                                                        .as_deref()
+                                                        .unwrap_or("");
+                                                    c.child(
+                                                        div()
+                                                            .mx_1()
+                                                            .p_2()
+                                                            .rounded(px(6.0))
+                                                            .bg(p.surface_subtle)
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .child(format!(
+                                                                "No Hugging Face models found for '{q}'."
+                                                            )),
+                                                    )
+                                                },
+                                            )
                                             .children(self.search_results.iter().enumerate().map(
                                                 |(i, hit)| {
                                                     let is_sel = !self.models_show_engine
@@ -1696,6 +1924,10 @@ impl SettingsWindow {
                                             && self.search_results.is_empty()
                                             && !query.is_empty(),
                                         |col| {
+                                            let already_searched_hf =
+                                                self.last_hf_query.as_deref() == Some(query)
+                                                    && !self.searching
+                                                    && self.search_error.is_none();
                                             col.child(
                                                 v_flex()
                                                     .px_3()
@@ -1707,22 +1939,30 @@ impl SettingsWindow {
                                                             .text_xs()
                                                             .text_color(p.muted)
                                                             .text_center()
-                                                            .child(format!(
-                                                                "No curated models match \"{query}\"."
-                                                            )),
+                                                            .child(if already_searched_hf {
+                                                                format!(
+                                                                    "No curated or Hugging Face models found for '{query}'."
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "No curated models match \"{query}\"."
+                                                                )
+                                                            }),
                                                     )
-                                                    .child(
-                                                        Button::new("disc-search-hf-fallback")
-                                                            .primary()
-                                                            .small()
-                                                            .disabled(self.searching)
-                                                            .label("Search Hugging Face")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.run_hf_search(cx);
-                                                                },
-                                                            )),
-                                                    ),
+                                                    .when(!already_searched_hf, |box_| {
+                                                        box_.child(
+                                                            Button::new("disc-search-hf-fallback")
+                                                                .primary()
+                                                                .small()
+                                                                .disabled(self.searching)
+                                                                .label("Search Hugging Face")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.run_hf_search(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                    }),
                                             )
                                         },
                                     )
@@ -2544,11 +2784,14 @@ impl SettingsWindow {
                                     .when(!is_inherit, |b| b.ghost())
                                     .label("Inherit")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.app.set_agent_role(
+                                        if let Err(e) = this.backend.app.set_agent_role(
                                             role,
                                             AgentRoleTarget::default(),
-                                        );
-                                        cx.notify();
+                                        ) {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .child(
@@ -2558,14 +2801,17 @@ impl SettingsWindow {
                                     .when(!is_local, |b| b.ghost())
                                     .label("Local (This Mac)")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.app.set_agent_role(
+                                        if let Err(e) = this.backend.app.set_agent_role(
                                             role,
                                             AgentRoleTarget {
                                                 engine: AgentRoleEngine::Local { model_id: None },
                                                 reasoning: cur_reasoning,
                                             },
-                                        );
-                                        cx.notify();
+                                        ) {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     })),
                             )
                             .children(enabled_providers.iter().enumerate().map(|(pi, &pr)| {
@@ -2576,7 +2822,7 @@ impl SettingsWindow {
                                     .when(!active, |b| b.ghost())
                                     .label(pr.label())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.app.set_agent_role(
+                                        if let Err(e) = this.backend.app.set_agent_role(
                                             role,
                                             AgentRoleTarget {
                                                 engine: AgentRoleEngine::Subscription {
@@ -2585,8 +2831,11 @@ impl SettingsWindow {
                                                 },
                                                 reasoning: cur_reasoning,
                                             },
-                                        );
-                                        cx.notify();
+                                        ) {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     }))
                             })),
                     )
@@ -2610,26 +2859,29 @@ impl SettingsWindow {
                                         .when(cur_local_id.is_some(), |b| b.ghost())
                                         .label("Active / Auto")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.backend.app.set_agent_role(
+                                            if let Err(e) = this.backend.app.set_agent_role(
                                                 role,
                                                 AgentRoleTarget {
                                                     engine: AgentRoleEngine::Local { model_id: None },
                                                     reasoning: cur_reasoning,
                                                 },
-                                            );
-                                            cx.notify();
+                                            ) {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
                                         })),
                                 )
-                                .children(installed.iter().take(6).enumerate().map(|(mi, m)| {
+                                .children(installed.iter().enumerate().map(|(mi, m)| {
                                     let active = cur_local_id.as_deref() == Some(m.id.as_str());
                                     let mid = m.id.clone();
-                                    Button::new(("role-loc-m", ri * 100 + mi))
+                                    Button::new(("role-loc-m", ri * 10_000 + mi))
                                         .xsmall()
                                         .when(active, |b| b.primary())
                                         .when(!active, |b| b.ghost())
                                         .label(m.model.name.clone())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            let _ = this.backend.app.set_agent_role(
+                                            if let Err(e) = this.backend.app.set_agent_role(
                                                 role,
                                                 AgentRoleTarget {
                                                     engine: AgentRoleEngine::Local {
@@ -2637,8 +2889,11 @@ impl SettingsWindow {
                                                     },
                                                     reasoning: cur_reasoning,
                                                 },
-                                            );
-                                            cx.notify();
+                                            ) {
+                                                this.set_notice(format!("{e:#}"), true, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
                                         }))
                                 })),
                         )
@@ -2664,7 +2919,7 @@ impl SettingsWindow {
                                             .when(cur_fam.is_some(), |b| b.ghost())
                                             .label("Provider default")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.backend.app.set_agent_role(
+                                                if let Err(e) = this.backend.app.set_agent_role(
                                                     role,
                                                     AgentRoleTarget {
                                                         engine: AgentRoleEngine::Subscription {
@@ -2673,21 +2928,24 @@ impl SettingsWindow {
                                                         },
                                                         reasoning: cur_reasoning,
                                                     },
-                                                );
-                                                cx.notify();
+                                                ) {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
                                             })),
                                     )
-                                    .children(families.into_iter().take(6).enumerate().map(
+                                    .children(families.into_iter().enumerate().map(
                                         |(fi, fam)| {
                                             let active = cur_fam.as_deref() == Some(fam.family_id.as_str());
                                             let fid = fam.family_id.clone();
-                                            Button::new(("role-sub-f", ri * 100 + fi))
+                                            Button::new(("role-sub-f", ri * 10_000 + fi))
                                                 .xsmall()
                                                 .when(active, |b| b.primary())
                                                 .when(!active, |b| b.ghost())
                                                 .label(fam.label)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let _ = this.backend.app.set_agent_role(
+                                                    if let Err(e) = this.backend.app.set_agent_role(
                                                         role,
                                                         AgentRoleTarget {
                                                             engine: AgentRoleEngine::Subscription {
@@ -2696,8 +2954,11 @@ impl SettingsWindow {
                                                             },
                                                             reasoning: cur_reasoning,
                                                         },
-                                                    );
-                                                    cx.notify();
+                                                    ) {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
                                                 }))
                                         },
                                     )),
@@ -2737,14 +2998,17 @@ impl SettingsWindow {
                                             .when(!active, |b| b.ghost())
                                             .label(lvl.compact_label())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.backend.app.set_agent_role(
+                                                if let Err(e) = this.backend.app.set_agent_role(
                                                     role,
                                                     AgentRoleTarget {
                                                         engine: eng_c.clone(),
                                                         reasoning: lvl,
                                                     },
-                                                );
-                                                cx.notify();
+                                                ) {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
                                             }))
                                     }),
                                 ),
@@ -4530,6 +4794,7 @@ impl SettingsWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let hf_token_set = self.connect_info.hf_token_set;
+        let token_blank = self.hf_token_input.read(cx).value().trim().is_empty();
 
         v_flex()
             .p_3()
@@ -4562,6 +4827,7 @@ impl SettingsWindow {
                         Button::new("save-hf-token")
                             .primary()
                             .small()
+                            .disabled(token_blank)
                             .label("Save")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save_hf_token(window, cx);
