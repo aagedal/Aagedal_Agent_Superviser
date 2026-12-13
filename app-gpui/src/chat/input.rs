@@ -479,6 +479,46 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .desk_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_transcript_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_speaker_rename_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_segment_edit_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .desk_doc_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pres_edit_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pres_edit_bullets_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pres_edit_notes_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -584,27 +624,41 @@ impl ChatWindow {
         let key = keystroke.key.as_str();
         let mods = &keystroke.modifiers;
 
-        // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing.
-        if self.active_presentation.is_some() {
+        // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing
+        // (except while Quick Edit inputs are open).
+        if let Some(pres) = self.active_presentation.as_ref() {
+            let is_editing = pres.editing;
+            let is_grid = pres.show_grid;
+            if is_editing {
+                if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                    self.toggle_presentation_edit(window, cx);
+                    return true;
+                }
+                return false;
+            }
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
                     "escape" => {
-                        self.close_presentation(window, cx);
+                        if is_grid {
+                            self.toggle_presentation_grid(cx);
+                        } else {
+                            self.close_presentation(window, cx);
+                        }
                         return true;
                     }
-                    "right" | "down" | "space" | "pagedown" => {
+                    "right" | "down" | "space" | "pagedown" if !is_grid => {
                         self.presentation_step(1, cx);
                         return true;
                     }
-                    "left" | "up" | "pageup" => {
+                    "left" | "up" | "pageup" if !is_grid => {
                         self.presentation_step(-1, cx);
                         return true;
                     }
-                    "home" => {
+                    "home" if !is_grid => {
                         self.presentation_jump(0, cx);
                         return true;
                     }
-                    "end" => {
+                    "end" if !is_grid => {
                         if let Some(last) = self
                             .active_presentation
                             .as_ref()
@@ -612,6 +666,14 @@ impl ChatWindow {
                         {
                             self.presentation_jump(last, cx);
                         }
+                        return true;
+                    }
+                    "g" => {
+                        self.toggle_presentation_grid(cx);
+                        return true;
+                    }
+                    "e" => {
+                        self.toggle_presentation_edit(window, cx);
                         return true;
                     }
                     "n" => {
@@ -964,6 +1026,16 @@ impl ChatWindow {
         if self.inspected_image.is_some() {
             self.inspected_image = None;
             self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.backend.app.speech.is_dictating() {
+            self.cancel_composer_dictation(window, cx);
+            return;
+        }
+        if self.desk_renaming_speaker.take().is_some()
+            || self.desk_editing_segment.take().is_some()
+        {
             cx.notify();
             return;
         }

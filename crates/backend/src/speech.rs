@@ -19,13 +19,13 @@ use superviser_core::paths::{Paths, write_private};
 use superviser_core::project::{Project, ensure_git_exclude_meetings};
 use superviser_core::secrets;
 use superviser_speech::{
-    AudioPlayer, CaptureMeters, CaptureSource, CapturedChunk, DiscoveredSpeechModel,
-    FileTranscription, LiveCapture, LoadedSpeechModel, PlaybackState, ResolvedSpeechModel,
-    SILERO_VAD_ID, SPEECH_MODELS, SpeakerChannel, SpeechModelLoadTarget, SpeechModelSource,
-    TranscriptSegment, TranscriptionConfig, delete_model as delete_speech_files,
-    discover_external_speech_models, download_model as download_speech_files, find_model,
-    format_timestamp, is_supported_audio_file, language_label, models_for_language,
-    write_wav_16k_mono,
+    AcousticEchoCanceller, AudioPlayer, CaptureMeters, CaptureSource, CapturedChunk,
+    DiscoveredSpeechModel, FileTranscription, LiveCapture, LoadedSpeechModel, PlaybackState,
+    ResolvedSpeechModel, SILERO_VAD_ID, SPEECH_MODELS, SpeakerChannel, SpeechModelLoadTarget,
+    SpeechModelSource, StreamingWavWriter, TranscriptSegment, TranscriptionConfig,
+    decode_wav_stereo_16k, delete_model as delete_speech_files, discover_external_speech_models,
+    download_model as download_speech_files, find_model, format_timestamp, is_supported_audio_file,
+    language_label, models_for_language, normalize_speech_chunk,
 };
 use tokio::sync::mpsc;
 
@@ -63,9 +63,16 @@ pub struct SpeechSettings {
     /// Optional preferred microphone name (`None` = OS default input device).
     #[serde(default)]
     pub mic_device: Option<String>,
-    /// When `true`, also save a 16 kHz mono `.wav` recording alongside the `.md` transcript.
+    /// When `true`, also save a 16 kHz `.wav` recording alongside the `.md` transcript
+    /// (stereo dual-channel for `Mic + System`, mono for `Mic only`).
     #[serde(default = "default_true")]
     pub keep_raw_audio: bool,
+    /// Apply pure-Rust acoustic echo cancellation (NLMS) during `Mic + System` recordings.
+    #[serde(default = "default_true")]
+    pub enable_aec: bool,
+    /// Opt-in desktop notification when a video/audio call app becomes active (never auto-records).
+    #[serde(default)]
+    pub notify_on_call_detected: bool,
 }
 
 impl Default for SpeechSettings {
@@ -77,6 +84,83 @@ impl Default for SpeechSettings {
             capture_source: CaptureSource::MicOnly,
             mic_device: None,
             keep_raw_audio: true,
+            enable_aec: true,
+            notify_on_call_detected: false,
+        }
+    }
+}
+
+/// Structured meeting summary templates selectable in Desk mode (inspired by Anarlog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingSummaryTemplate {
+    #[default]
+    Standard,
+    OneOnOne,
+    Standup,
+    CustomerCall,
+    TechnicalReview,
+    ExecutiveBrief,
+}
+
+impl MeetingSummaryTemplate {
+    pub const ALL: &'static [Self] = &[
+        Self::Standard,
+        Self::OneOnOne,
+        Self::Standup,
+        Self::CustomerCall,
+        Self::TechnicalReview,
+        Self::ExecutiveBrief,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard notes",
+            Self::OneOnOne => "1:1 check-in",
+            Self::Standup => "Daily standup",
+            Self::CustomerCall => "Customer / Discovery",
+            Self::TechnicalReview => "Technical / Architecture",
+            Self::ExecutiveBrief => "Executive brief",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::OneOnOne => "1:1",
+            Self::Standup => "Standup",
+            Self::CustomerCall => "Customer",
+            Self::TechnicalReview => "Tech review",
+            Self::ExecutiveBrief => "Exec brief",
+        }
+    }
+
+    pub fn prompt_instructions(self) -> &'static str {
+        match self {
+            Self::Standard => {
+                "Structure the summary with: ### Key Takeaways, ### Decisions Made, \
+                 ### Action Items (owner + due date when mentioned), and ### Open Questions."
+            }
+            Self::OneOnOne => {
+                "Structure this 1:1 summary with: ### Wins & Progress, ### Blockers & Support Needed, \
+                 ### Feedback & Growth Topics, and ### Commitments Before Next 1:1."
+            }
+            Self::Standup => {
+                "Structure this standup concisely by person or workstream: ### Completed, \
+                 ### In Progress / Today, ### Blockers, and ### Follow-ups."
+            }
+            Self::CustomerCall => {
+                "Structure this customer call summary with: ### Customer Context & Goals, \
+                 ### Pain Points & Requirements, ### Objections / Risks, and ### Next Steps & Owners."
+            }
+            Self::TechnicalReview => {
+                "Structure this technical review with: ### Architecture & Design Decisions, \
+                 ### Trade-offs & Risks, ### Benchmarks / Constraints Mentioned, and ### Engineering Action Items."
+            }
+            Self::ExecutiveBrief => {
+                "Produce a crisp half-page executive brief: ### Bottom Line (2-3 sentences), \
+                 ### Strategic Decisions, ### Risks & Dependencies, and ### Immediate Next Actions."
+            }
         }
     }
 }
@@ -101,6 +185,7 @@ pub struct ActiveMeetingSnapshot {
     pub mic_level: f32,
     pub system_level: f32,
     pub recording: bool,
+    pub paused: bool,
     pub finalizing: bool,
 }
 
@@ -142,6 +227,7 @@ pub struct MeetingDetail {
     pub capture_source: Option<String>,
     pub duration_label: Option<String>,
     pub notes: String,
+    pub summary: String,
     pub lines: Vec<ParsedTranscriptLine>,
 }
 
@@ -157,8 +243,9 @@ struct LiveMeetingRuntime {
     id: String,
     project_id: String,
     project_root: PathBuf,
-    title: String,
     started_at_unix: u64,
+    paused_started_at: Option<u64>,
+    accumulated_paused_secs: u64,
     language: String,
     model_name: String,
     source: CaptureSource,
@@ -169,18 +256,23 @@ struct LiveMeetingRuntime {
     meters: Arc<CaptureMeters>,
     shared: Arc<Mutex<LiveMeetingShared>>,
     worker: Option<tokio::task::JoinHandle<()>>,
+    paused: Arc<AtomicBool>,
     discard_on_stop: Arc<AtomicBool>,
     _awake: Option<Awake>,
     finalizing: bool,
 }
 
 struct LiveMeetingShared {
+    title: String,
     segments: Vec<TranscriptSegment>,
     notes: String,
-    mic_samples: Vec<f32>,
-    sys_samples: Vec<f32>,
-    keep_raw_audio: bool,
     write_lock: Arc<Mutex<()>>,
+}
+
+struct TranscribingJob {
+    label: String,
+    progress: f32,
+    cancel: Arc<AtomicBool>,
 }
 
 struct DictationRuntime {
@@ -206,7 +298,7 @@ pub struct SpeechManager {
     dictation_starting: AtomicBool,
     dictation: Mutex<Option<DictationRuntime>>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
-    transcribing_file: Mutex<Option<String>>,
+    transcribing: Arc<Mutex<Option<TranscribingJob>>>,
     player: Arc<AudioPlayer>,
 }
 
@@ -231,7 +323,7 @@ impl SpeechManager {
             dictation_starting: AtomicBool::new(false),
             dictation: Mutex::new(None),
             last_completed: Mutex::new(None),
-            transcribing_file: Mutex::new(None),
+            transcribing: Arc::new(Mutex::new(None)),
             player: Arc::new(AudioPlayer::new()),
         }
     }
@@ -325,6 +417,16 @@ impl SpeechManager {
         let st = self.player.seek_relative(delta_secs);
         self.bus.emit(AppEvent::Speech);
         st
+    }
+
+    pub fn playback_rate(&self) -> f32 {
+        self.player.playback_rate()
+    }
+
+    pub fn set_playback_rate(&self, rate: f32) -> f32 {
+        let clamped = self.player.set_playback_rate(rate);
+        self.bus.emit(AppEvent::Speech);
+        clamped
     }
 
     /// Rescans Agent Superviser's managed speech directory and external apps (like Handy) on disk
@@ -467,7 +569,36 @@ impl SpeechManager {
     }
 
     pub fn transcribing_label(&self) -> Option<String> {
-        self.transcribing_file.lock().unwrap().clone()
+        self.transcribing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|j| j.label.clone())
+    }
+
+    /// Returns `(label, progress_0_to_1)` for any active file transcription or re-transcription.
+    pub fn transcribing_progress(&self) -> Option<(String, f32)> {
+        self.transcribing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|j| (j.label.clone(), j.progress))
+    }
+
+    /// Signals cooperative cancellation for an in-flight file transcription / re-transcription.
+    pub fn cancel_transcription(&self) {
+        let cancelled = {
+            let guard = self.transcribing.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = guard.as_ref() {
+                job.cancel.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.bus.emit(AppEvent::Speech);
+        }
     }
 
     /// Starts downloading a curated speech model (Silero VAD v4 is already bundled in-app).
@@ -600,6 +731,7 @@ impl SpeechManager {
             language_override,
             save_in_project_root,
             None,
+            false,
         )
         .await
     }
@@ -610,6 +742,7 @@ impl SpeechManager {
         language_override: Option<&str>,
         save_in_project_root: Option<&Path>,
         context_hint: Option<String>,
+        prefer_stereo_speakers: bool,
     ) -> anyhow::Result<(FileTranscription, Option<PathBuf>)> {
         let settings = self.settings();
         let lang = language_override
@@ -628,8 +761,9 @@ impl SpeechManager {
             .and_then(|n| n.to_str())
             .unwrap_or("audio")
             .to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         struct TranscribingGuard<'a> {
-            slot: &'a Mutex<Option<String>>,
+            slot: &'a Arc<Mutex<Option<TranscribingJob>>>,
             bus: &'a EventBus,
         }
         impl Drop for TranscribingGuard<'_> {
@@ -638,16 +772,23 @@ impl SpeechManager {
                 self.bus.emit(AppEvent::Speech);
             }
         }
-        *self.transcribing_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(label.clone());
+        *self.transcribing.lock().unwrap_or_else(|e| e.into_inner()) = Some(TranscribingJob {
+            label: label.clone(),
+            progress: 0.0,
+            cancel: cancel_flag.clone(),
+        });
         self.bus.emit(AppEvent::Speech);
         let _transcribing_guard = TranscribingGuard {
-            slot: &self.transcribing_file,
+            slot: &self.transcribing,
             bus: &self.bus,
         };
 
         let models_dir = self.models_dir();
         let loaded_arc = self.loaded_model.clone();
         let audio_owned = audio_path.to_path_buf();
+        let transcribing_slot = self.transcribing.clone();
+        let progress_bus = self.bus.clone();
+        let worker_cancel = cancel_flag.clone();
         let cfg = TranscriptionConfig {
             language: lang.clone(),
             use_vad: settings.use_vad,
@@ -656,6 +797,22 @@ impl SpeechManager {
         };
 
         let transcribe_res = tokio::task::spawn_blocking(move || -> anyhow::Result<FileTranscription> {
+            let mut last_emitted = -1.0f32;
+            let mut report_progress = |p: f32| {
+                let clamped = p.clamp(0.0, 1.0);
+                if (clamped - last_emitted).abs() >= 0.02 || clamped >= 0.99 {
+                    last_emitted = clamped;
+                    if let Some(job) = transcribing_slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_mut()
+                    {
+                        job.progress = clamped;
+                    }
+                    progress_bus.emit(AppEvent::Speech);
+                }
+            };
+
             let mut guard = loaded_arc.blocking_lock();
             let needs_load = guard.as_ref().map(|m| m.id != target.id).unwrap_or(true);
             if needs_load {
@@ -664,7 +821,65 @@ impl SpeechManager {
                 *guard = Some(loaded);
             }
             let model = guard.as_mut().unwrap();
-            model.transcribe_file(&audio_owned, &models_dir, &cfg)
+
+            // In-app dual-channel `Mic + System` recordings are saved as 2-channel WAVs
+            // (Left = You, Right = Other). Re-transcribe each channel separately so speaker
+            // labels are preserved instead of collapsing to mono.
+            if prefer_stereo_speakers
+                && let Ok(Some(stereo)) = decode_wav_stereo_16k(&audio_owned)
+            {
+                report_progress(0.05);
+                let (left_text, left_segs, vad_used) = model.transcribe_samples_with_progress(
+                    &stereo.left_16k,
+                    &models_dir,
+                    &cfg,
+                    SpeakerChannel::You,
+                    Some(&worker_cancel),
+                    |p| report_progress(0.05 + p * 0.46),
+                )?;
+                let (right_text, right_segs, _) = model.transcribe_samples_with_progress(
+                    &stereo.right_16k,
+                    &models_dir,
+                    &cfg,
+                    SpeakerChannel::Other,
+                    Some(&worker_cancel),
+                    |p| report_progress(0.51 + p * 0.48),
+                )?;
+                let mut segments = left_segs;
+                segments.extend(right_segs);
+                segments.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                let text = if !segments.is_empty() {
+                    segments
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    [left_text.as_str(), right_text.as_str()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                report_progress(1.0);
+                return Ok(FileTranscription {
+                    model_id: model.id.clone(),
+                    model_name: model.name.clone(),
+                    language: cfg.language.clone(),
+                    duration_secs: stereo.duration_secs,
+                    vad_used,
+                    text,
+                    segments,
+                });
+            }
+
+            model.transcribe_file_with_progress(
+                &audio_owned,
+                &models_dir,
+                &cfg,
+                Some(&worker_cancel),
+                report_progress,
+            )
         })
         .await
         .context("transcription worker panicked")?;
@@ -694,8 +909,10 @@ impl SpeechManager {
     }
 
     /// Re-transcribes an existing meeting's paired audio file with the currently active local
-    /// model & language, preserving the meeting title, user notes, extra sections, and header
-    /// metadata inside `transcript_path`.
+    /// model & language, preserving the meeting title, user notes, summary, extra sections, and
+    /// header metadata inside `transcript_path`. When the paired recording is a dual-channel
+    /// stereo WAV inside `meetings/`, Left (`You`) and Right (`Other`) speaker attribution is
+    /// preserved.
     pub async fn retranscribe_meeting(
         &self,
         project_root: &Path,
@@ -718,12 +935,19 @@ impl SpeechManager {
         let context_hint = existing
             .as_ref()
             .and_then(|d| build_meeting_context_hint(&d.title, &d.notes));
+        let prefer_stereo = canon_audio.parent() == canon_transcript.parent();
         let (transcription, _) = self
-            .transcribe_audio_file_with_context(&canon_audio, language_override, None, context_hint)
+            .transcribe_audio_file_with_context(
+                &canon_audio,
+                language_override,
+                None,
+                context_hint,
+                prefer_stereo,
+            )
             .await?;
 
         // Re-verify the meeting was not deleted while transcription ran, and re-read latest
-        // title/notes/metadata/extra sections so concurrent edits are never clobbered.
+        // title/notes/summary/metadata/extra sections so concurrent edits are never clobbered.
         if !canon_transcript.is_file() {
             bail!("Meeting transcript was deleted while re-transcription was running.");
         }
@@ -758,36 +982,36 @@ impl SpeechManager {
         header_meta.push(format!("- **Language:** {}", language_label(&transcription.language)));
         header_meta.push(format!("- **VAD:** {}", transcription.vad_used));
 
-        let mut out = format!("# {}\n\n", parsed.title);
-        for meta_line in &header_meta {
-            out.push_str(meta_line);
-            out.push('\n');
-        }
-        out.push('\n');
-        let clean_notes = sanitize_notes_headings(parsed.notes.trim());
-        if !clean_notes.is_empty() {
-            out.push_str("## Notes\n\n");
-            out.push_str(&clean_notes);
-            out.push_str("\n\n");
-        }
-        out.push_str("## Transcript\n\n");
+        let mut transcript_section = vec!["## Transcript".to_string(), String::new()];
         if transcription.segments.is_empty() {
-            out.push_str(&transcription.text);
-            out.push('\n');
+            transcript_section.push(transcription.text.clone());
         } else {
             for seg in &transcription.segments {
-                out.push_str(&format!("- **[{}]** {}\n", seg.timestamp_label(), seg.text));
+                match seg.speaker {
+                    SpeakerChannel::You | SpeakerChannel::Other => {
+                        transcript_section.push(format!(
+                            "- **[{}] {}:** {}",
+                            seg.timestamp_label(),
+                            seg.speaker.label(),
+                            seg.text
+                        ));
+                    }
+                    SpeakerChannel::File => {
+                        transcript_section
+                            .push(format!("- **[{}]** {}", seg.timestamp_label(), seg.text));
+                    }
+                }
             }
         }
-        if !parsed.other_sections.is_empty() {
-            if !out.ends_with("\n\n") {
-                out.push('\n');
-            }
-            for oline in &parsed.other_sections {
-                out.push_str(oline);
-                out.push('\n');
-            }
-        }
+        let out = render_editable_meeting_parts(&EditableMeetingParts {
+            title: parsed.title,
+            header_meta,
+            summary: parsed.summary,
+            notes: parsed.notes,
+            transcript_section,
+            saw_transcript_heading: true,
+            other_sections: parsed.other_sections,
+        });
         atomic_write_text(&canon_transcript, &out)
             .with_context(|| format!("updating transcript {}", canon_transcript.display()))?;
         self.bus.emit(AppEvent::Speech);
@@ -886,11 +1110,9 @@ impl SpeechManager {
 
         let write_lock = Arc::new(Mutex::new(()));
         let shared = Arc::new(Mutex::new(LiveMeetingShared {
+            title: title_str.clone(),
             segments: Vec::new(),
             notes: String::new(),
-            mic_samples: Vec::new(),
-            sys_samples: Vec::new(),
-            keep_raw_audio: settings.keep_raw_audio,
             write_lock: write_lock.clone(),
         }));
 
@@ -929,9 +1151,12 @@ impl SpeechManager {
         let worker_transcript_path = transcript_path.clone();
         let worker_audio_path = audio_path.clone();
         let worker_audio_filename = audio_filename.clone();
-        let worker_title = title_str.clone();
         let worker_lang = lang.clone();
         let worker_model_name = model_name_display.clone();
+        let enable_aec = settings.enable_aec && source == CaptureSource::MicAndSystem;
+        let stereo_wav = source == CaptureSource::MicAndSystem;
+        let paused = Arc::new(AtomicBool::new(false));
+        let worker_paused = paused.clone();
         let discard_on_stop = Arc::new(AtomicBool::new(false));
         let worker_discard = discard_on_stop.clone();
 
@@ -946,23 +1171,56 @@ impl SpeechManager {
                 model.new_live_stream(&worker_models_dir, &cfg, SpeakerChannel::Other);
             drop(guard);
 
+            // Incremental crash-safe WAV writer (stereo Left=You/Right=Other for Mic+System,
+            // mono for Mic-only) so long calls keep bounded RAM and retain audio on crash.
+            let mut wav_writer = worker_audio_path.as_ref().and_then(|p| {
+                match StreamingWavWriter::create(p, stereo_wav) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        tracing::warn!("creating streaming meeting WAV failed: {e:#}");
+                        None
+                    }
+                }
+            });
+            let mut aec = enable_aec.then(AcousticEchoCanceller::new);
+
             while let Some(chunk) = rx.blocking_recv() {
-                if chunk.samples_16k.is_empty() {
+                if chunk.samples_16k.is_empty() || worker_paused.load(Ordering::Relaxed) {
                     continue;
                 }
-                let latest_notes = {
-                    let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.keep_raw_audio {
-                        match chunk.channel {
-                            SpeakerChannel::You => st.mic_samples.extend_from_slice(&chunk.samples_16k),
-                            SpeakerChannel::Other | SpeakerChannel::File => {
-                                st.sys_samples.extend_from_slice(&chunk.samples_16k)
-                            }
+
+                // Feed system audio as far-end echo reference; apply NLMS AEC + gentle gain
+                // normalization to microphone chunks before WAV capture and STT.
+                let processed_samples: Vec<f32> = match chunk.channel {
+                    SpeakerChannel::Other | SpeakerChannel::File => {
+                        if let Some(ref mut canceller) = aec {
+                            canceller.feed_far_end(&chunk.samples_16k);
                         }
+                        chunk.samples_16k
                     }
-                    st.notes.clone()
+                    SpeakerChannel::You => {
+                        let echo_cleaned = if let Some(ref mut canceller) = aec {
+                            canceller.process_near_end(&chunk.samples_16k)
+                        } else {
+                            chunk.samples_16k
+                        };
+                        normalize_speech_chunk(&echo_cleaned, 0.10, 3.0)
+                    }
                 };
-                let live_hint = build_meeting_context_hint(&worker_title, &latest_notes);
+
+                if let Some(ref mut writer) = wav_writer {
+                    let is_left = chunk.channel == SpeakerChannel::You;
+                    if let Err(e) = writer.push_channel(is_left, &processed_samples) {
+                        tracing::warn!("writing streaming meeting WAV failed: {e:#}");
+                        wav_writer = None;
+                    }
+                }
+
+                let (latest_title, latest_notes) = {
+                    let st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
+                    (st.title.clone(), st.notes.clone())
+                };
+                let live_hint = build_meeting_context_hint(&latest_title, &latest_notes);
                 let mut guard = worker_loaded.blocking_lock();
                 let Some(model) = guard.as_mut() else {
                     // Keep draining raw audio even if the STT model was unexpectedly cleared.
@@ -973,17 +1231,19 @@ impl SpeechManager {
                     SpeakerChannel::You => &mut mic_stream,
                     SpeakerChannel::Other | SpeakerChannel::File => &mut sys_stream,
                 };
-                match model.feed_live(stream, &chunk.samples_16k) {
+                match model.feed_live(stream, &processed_samples) {
                     Ok(new_segs) if !new_segs.is_empty() => {
                         let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let (notes, all_segs) = {
+                        let (title, notes, all_segs) = {
                             let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                             st.segments.extend(new_segs);
-                            (st.notes.clone(), st.segments.clone())
+                            st.segments
+                                .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                            (st.title.clone(), st.notes.clone(), st.segments.clone())
                         };
                         let _ = write_live_meeting_markdown(
                             &worker_transcript_path,
-                            &worker_title,
+                            &title,
                             &worker_lang,
                             &worker_model_name,
                             source,
@@ -1001,8 +1261,12 @@ impl SpeechManager {
             }
 
             // Flush any trailing buffered speech once capture closes, and ALWAYS persist markdown +
-            // raw WAV unless the project was deleted / explicitly discarded via `stop_for_project`.
+            // finalize the streaming WAV unless explicitly discarded via `stop_for_project`.
             if worker_discard.load(Ordering::Relaxed) {
+                drop(wav_writer);
+                if let Some(wav_path) = &worker_audio_path {
+                    let _ = std::fs::remove_file(wav_path);
+                }
                 return;
             }
             let mut tail = Vec::new();
@@ -1018,23 +1282,18 @@ impl SpeechManager {
                 }
             }
             let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (notes, all_segs, raw) = {
+            let (title, notes, all_segs) = {
                 let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
                 if !tail.is_empty() {
                     st.segments.extend(tail);
+                    st.segments
+                        .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
                 }
-                let mixed = if st.keep_raw_audio {
-                    let mic = std::mem::take(&mut st.mic_samples);
-                    let sys = std::mem::take(&mut st.sys_samples);
-                    Some(mix_channel_samples(&mic, &sys))
-                } else {
-                    None
-                };
-                (st.notes.clone(), st.segments.clone(), mixed)
+                (st.title.clone(), st.notes.clone(), st.segments.clone())
             };
             let _ = write_live_meeting_markdown(
                 &worker_transcript_path,
-                &worker_title,
+                &title,
                 &worker_lang,
                 &worker_model_name,
                 source,
@@ -1042,11 +1301,10 @@ impl SpeechManager {
                 &notes,
                 &all_segs,
             );
-            if let (Some(wav_path), Some(samples)) = (&worker_audio_path, raw)
-                && !samples.is_empty()
-                && let Err(e) = write_wav_16k_mono(wav_path, &samples)
+            if let Some(writer) = wav_writer
+                && let Err(e) = writer.finalize()
             {
-                tracing::warn!("saving raw meeting WAV failed: {e:#}");
+                tracing::warn!("finalizing streaming meeting WAV failed: {e:#}");
             }
             worker_bus.emit(AppEvent::Speech);
         });
@@ -1055,8 +1313,9 @@ impl SpeechManager {
             id,
             project_id: project_id.to_string(),
             project_root: project_root.to_path_buf(),
-            title: title_str,
             started_at_unix: now,
+            paused_started_at: None,
+            accumulated_paused_secs: 0,
             language: lang,
             model_name: model_name_display,
             source,
@@ -1067,6 +1326,7 @@ impl SpeechManager {
             meters,
             shared,
             worker: Some(worker),
+            paused,
             discard_on_stop,
             _awake: Some(Awake::hold()),
             finalizing: false,
@@ -1078,6 +1338,61 @@ impl SpeechManager {
         Ok(snap)
     }
 
+    /// Pauses or resumes audio ingestion during an active live meeting recording.
+    /// Returns the resulting paused state (`false` if no recording is active).
+    pub fn set_meeting_paused(&self, paused: bool) -> bool {
+        let now = now_unix_secs();
+        let (changed, state) = {
+            let mut guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rt) = guard.as_mut() else {
+                return false;
+            };
+            let prev = rt.paused.swap(paused, Ordering::Relaxed);
+            if paused && !prev {
+                rt.paused_started_at = Some(now);
+            } else if !paused
+                && prev
+                && let Some(since) = rt.paused_started_at.take()
+            {
+                rt.accumulated_paused_secs = rt
+                    .accumulated_paused_secs
+                    .saturating_add(now.saturating_sub(since));
+            }
+            (prev != paused, paused)
+        };
+        if changed {
+            self.bus.emit(AppEvent::Speech);
+        }
+        state
+    }
+
+    /// Toggles pause/resume on the active live meeting recording.
+    pub fn toggle_meeting_paused(&self) -> bool {
+        let current = {
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|rt| rt.paused.load(Ordering::Relaxed))
+                .unwrap_or(false)
+        };
+        self.set_meeting_paused(!current)
+    }
+
+    /// Updates the title of an ongoing live meeting recording in memory (safe on UI thread).
+    pub fn set_live_meeting_title(&self, title: &str) {
+        let clean = title.lines().next().map(str::trim).unwrap_or("");
+        if clean.is_empty() {
+            return;
+        }
+        let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.as_ref() {
+            rt.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .title = clean.to_string();
+        }
+    }
+
     /// Updates the user's live scratchpad notes in memory (zero disk I/O; safe on UI thread).
     pub fn set_live_notes_memory(&self, notes: &str) {
         let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
@@ -1086,7 +1401,8 @@ impl SpeechManager {
         }
     }
 
-    /// Persists the latest in-memory live scratchpad notes into the rolling Markdown transcript file.
+    /// Persists the latest in-memory live scratchpad notes and title into the rolling Markdown
+    /// transcript file.
     pub fn flush_live_notes_disk(&self) {
         let write_job = {
             let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
@@ -1103,7 +1419,6 @@ impl SpeechManager {
                 write_lock,
                 rt.shared.clone(),
                 rt.transcript_path.clone(),
-                rt.title.clone(),
                 rt.language.clone(),
                 rt.model_name.clone(),
                 rt.source,
@@ -1115,17 +1430,17 @@ impl SpeechManager {
             )
         };
         let _wl = write_job.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (latest_notes, all_segs) = {
+        let (latest_title, latest_notes, all_segs) = {
             let st = write_job.1.lock().unwrap_or_else(|e| e.into_inner());
-            (st.notes.clone(), st.segments.clone())
+            (st.title.clone(), st.notes.clone(), st.segments.clone())
         };
         let _ = write_live_meeting_markdown(
             &write_job.2,
+            &latest_title,
             &write_job.3,
             &write_job.4,
-            &write_job.5,
-            write_job.6,
-            write_job.7.as_deref(),
+            write_job.5,
+            write_job.6.as_deref(),
             &latest_notes,
             &all_segs,
         );
@@ -1208,8 +1523,9 @@ impl SpeechManager {
             id,
             project_id,
             project_root,
-            title,
             started_at_unix,
+            paused_started_at,
+            accumulated_paused_secs,
             language,
             model_name,
             source,
@@ -1223,9 +1539,16 @@ impl SpeechManager {
 
         drop(_awake);
 
-        let (segments, notes) = {
+        let now = now_unix_secs();
+        let total_paused = accumulated_paused_secs
+            .saturating_add(paused_started_at.map(|s| now.saturating_sub(s)).unwrap_or(0));
+        let elapsed_secs = now
+            .saturating_sub(started_at_unix)
+            .saturating_sub(total_paused);
+
+        let (title, segments, notes) = {
             let st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            (st.segments.clone(), st.notes.clone())
+            (st.title.clone(), st.segments.clone(), st.notes.clone())
         };
         let snap = ActiveMeetingSnapshot {
             id,
@@ -1233,7 +1556,7 @@ impl SpeechManager {
             project_root,
             title,
             started_at_unix,
-            elapsed_secs: now_unix_secs().saturating_sub(started_at_unix),
+            elapsed_secs,
             language,
             model_name,
             source,
@@ -1245,6 +1568,7 @@ impl SpeechManager {
             mic_level: 0.0,
             system_level: 0.0,
             recording: false,
+            paused: false,
             finalizing: false,
         };
         *self.last_completed.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
@@ -1301,6 +1625,70 @@ impl SpeechManager {
             }
         }
         let detail = update_meeting_metadata(project_root, transcript_path, new_title, new_notes)?;
+        self.bus.emit(AppEvent::Speech);
+        Ok(detail)
+    }
+
+    /// Saves or updates the durable `## Summary` section of a meeting transcript (`meetings/*.md`).
+    pub fn save_meeting_summary(
+        &self,
+        project_root: &Path,
+        transcript_path: &Path,
+        summary: &str,
+    ) -> anyhow::Result<MeetingDetail> {
+        {
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.as_ref()
+                && paths_match_canon(&rt.transcript_path, transcript_path)
+            {
+                bail!("Stop the active meeting recording before saving a summary into it.");
+            }
+        }
+        let detail = save_meeting_summary(project_root, transcript_path, summary)?;
+        self.bus.emit(AppEvent::Speech);
+        Ok(detail)
+    }
+
+    /// Renames all occurrences of `old_speaker` to `new_speaker` inside a saved meeting transcript.
+    pub fn rename_meeting_speaker(
+        &self,
+        project_root: &Path,
+        transcript_path: &Path,
+        old_speaker: &str,
+        new_speaker: &str,
+    ) -> anyhow::Result<MeetingDetail> {
+        {
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.as_ref()
+                && paths_match_canon(&rt.transcript_path, transcript_path)
+            {
+                bail!("Stop the active meeting recording before renaming speakers.");
+            }
+        }
+        let detail =
+            rename_meeting_speaker(project_root, transcript_path, old_speaker, new_speaker)?;
+        self.bus.emit(AppEvent::Speech);
+        Ok(detail)
+    }
+
+    /// Edits the text of one transcript line (`line_index` matching `MeetingDetail::lines`) in a
+    /// saved meeting transcript. Passing empty/whitespace text removes that line.
+    pub fn edit_meeting_segment(
+        &self,
+        project_root: &Path,
+        transcript_path: &Path,
+        line_index: usize,
+        new_text: &str,
+    ) -> anyhow::Result<MeetingDetail> {
+        {
+            let guard = self.live_meeting.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.as_ref()
+                && paths_match_canon(&rt.transcript_path, transcript_path)
+            {
+                bail!("Stop the active meeting recording before editing transcript lines.");
+            }
+        }
+        let detail = edit_meeting_segment(project_root, transcript_path, line_index, new_text)?;
         self.bus.emit(AppEvent::Speech);
         Ok(detail)
     }
@@ -1479,6 +1867,25 @@ impl SpeechManager {
         self.bus.emit(AppEvent::Speech);
         Ok(text)
     }
+
+    /// Cancels active composer voice dictation and discards all captured audio without transcribing.
+    pub fn cancel_dictation(&self) {
+        let taken = {
+            let mut guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(mut rt) = guard.take() else {
+                return;
+            };
+            if let Some(cap) = rt.capture.take() {
+                cap.stop();
+            }
+            if let Some(handle) = rt.collector.take() {
+                handle.abort();
+            }
+            rt
+        };
+        drop(taken);
+        self.bus.emit(AppEvent::Speech);
+    }
 }
 
 fn scan_managed_ids(models_dir: &Path) -> HashSet<String> {
@@ -1490,17 +1897,27 @@ fn scan_managed_ids(models_dir: &Path) -> HashSet<String> {
 }
 
 fn snapshot_from_runtime(rt: &LiveMeetingRuntime) -> ActiveMeetingSnapshot {
-    let (segments, notes) = {
-        let st = rt.shared.lock().unwrap();
-        (st.segments.clone(), st.notes.clone())
+    let (title, segments, notes) = {
+        let st = rt.shared.lock().unwrap_or_else(|e| e.into_inner());
+        (st.title.clone(), st.segments.clone(), st.notes.clone())
     };
+    let paused = rt.paused.load(Ordering::Relaxed);
+    let now = now_unix_secs();
+    let total_paused = rt.accumulated_paused_secs.saturating_add(
+        rt.paused_started_at
+            .map(|s| now.saturating_sub(s))
+            .unwrap_or(0),
+    );
+    let elapsed_secs = now
+        .saturating_sub(rt.started_at_unix)
+        .saturating_sub(total_paused);
     ActiveMeetingSnapshot {
         id: rt.id.clone(),
         project_id: rt.project_id.clone(),
         project_root: rt.project_root.clone(),
-        title: rt.title.clone(),
+        title,
         started_at_unix: rt.started_at_unix,
-        elapsed_secs: now_unix_secs().saturating_sub(rt.started_at_unix),
+        elapsed_secs,
         language: rt.language.clone(),
         model_name: rt.model_name.clone(),
         source: rt.source,
@@ -1509,9 +1926,10 @@ fn snapshot_from_runtime(rt: &LiveMeetingRuntime) -> ActiveMeetingSnapshot {
         segments,
         notes,
         warning: rt.warning.clone(),
-        mic_level: rt.meters.mic_level(),
-        system_level: rt.meters.system_level(),
+        mic_level: if paused { 0.0 } else { rt.meters.mic_level() },
+        system_level: if paused { 0.0 } else { rt.meters.system_level() },
         recording: rt.capture.is_some(),
+        paused,
         finalizing: rt.finalizing,
     }
 }
@@ -1551,23 +1969,6 @@ fn paths_match_canon(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
-}
-
-fn mix_channel_samples(mic: &[f32], sys: &[f32]) -> Vec<f32> {
-    if mic.is_empty() {
-        return sys.to_vec();
-    }
-    if sys.is_empty() {
-        return mic.to_vec();
-    }
-    let len = mic.len().max(sys.len());
-    let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let m = mic.get(i).copied().unwrap_or(0.0);
-        let s = sys.get(i).copied().unwrap_or(0.0);
-        out.push((m + s).clamp(-1.0, 1.0));
-    }
-    out
 }
 
 fn ensure_meetings_dir(project_root: &Path, create: bool) -> anyhow::Result<PathBuf> {
@@ -1664,10 +2065,52 @@ fn sanitize_notes_headings(notes: &str) -> String {
 struct EditableMeetingParts {
     title: String,
     header_meta: Vec<String>,
+    summary: String,
     notes: String,
     transcript_section: Vec<String>,
     saw_transcript_heading: bool,
     other_sections: Vec<String>,
+}
+
+fn render_editable_meeting_parts(parts: &EditableMeetingParts) -> String {
+    let mut out = format!("# {}\n\n", parts.title);
+    if !parts.header_meta.is_empty() {
+        for meta_line in &parts.header_meta {
+            out.push_str(meta_line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    let clean_summary = sanitize_notes_headings(parts.summary.trim());
+    if !clean_summary.is_empty() {
+        out.push_str("## Summary\n\n");
+        out.push_str(&clean_summary);
+        out.push_str("\n\n");
+    }
+    let clean_notes = sanitize_notes_headings(parts.notes.trim());
+    if !clean_notes.is_empty() {
+        out.push_str("## Notes\n\n");
+        out.push_str(&clean_notes);
+        out.push_str("\n\n");
+    }
+    if parts.saw_transcript_heading {
+        for tline in &parts.transcript_section {
+            out.push_str(tline);
+            out.push('\n');
+        }
+    } else {
+        out.push_str("## Transcript\n\n");
+    }
+    if !parts.other_sections.is_empty() {
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        for oline in &parts.other_sections {
+            out.push_str(oline);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingParts {
@@ -1677,6 +2120,7 @@ fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingPa
         .unwrap_or("Meeting")
         .to_string();
     let mut header_meta: Vec<String> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
     let mut notes_lines: Vec<String> = Vec::new();
     let mut transcript_section: Vec<String> = Vec::new();
     let mut other_sections: Vec<String> = Vec::new();
@@ -1684,6 +2128,7 @@ fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingPa
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Part {
         Header,
+        Summary,
         Notes,
         Transcript,
         Other,
@@ -1703,7 +2148,10 @@ fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingPa
         }
         if let Some(h2) = trimmed.strip_prefix("## ") {
             let lower = h2.trim().to_ascii_lowercase();
-            if lower.contains("note") {
+            if lower.contains("summary") {
+                part = Part::Summary;
+                continue;
+            } else if lower.contains("note") {
                 part = Part::Notes;
                 continue;
             } else if lower.contains("transcript") {
@@ -1724,6 +2172,9 @@ fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingPa
                     header_meta.push(line.to_string());
                 }
             }
+            Part::Summary => {
+                summary_lines.push(line.to_string());
+            }
             Part::Notes => {
                 notes_lines.push(line.to_string());
             }
@@ -1739,6 +2190,7 @@ fn parse_editable_meeting_parts(path: &Path, content: &str) -> EditableMeetingPa
     EditableMeetingParts {
         title: existing_title,
         header_meta,
+        summary: summary_lines.join("\n").trim().to_string(),
         notes: notes_lines.join("\n").trim().to_string(),
         transcript_section,
         saw_transcript_heading,
@@ -1856,7 +2308,7 @@ pub fn read_meeting_detail(path: &Path, project_root: &Path) -> anyhow::Result<M
 }
 
 /// Updates the `# Title` and `## Notes` section of a saved meeting transcript inside
-/// `<project_root>/meetings/`, preserving all header metadata and the `## Transcript` section.
+/// `<project_root>/meetings/`, preserving all header metadata, `## Summary`, and `## Transcript`.
 pub fn update_meeting_metadata(
     project_root: &Path,
     transcript_path: &Path,
@@ -1867,47 +2319,145 @@ pub fn update_meeting_metadata(
 
     let content = std::fs::read_to_string(&canon_transcript)
         .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
-    let parsed = parse_editable_meeting_parts(&canon_transcript, &content);
+    let mut parsed = parse_editable_meeting_parts(&canon_transcript, &content);
 
     let clean_title = new_title
         .lines()
         .next()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&parsed.title);
-    let clean_notes = sanitize_notes_headings(new_notes.trim());
+        .unwrap_or(&parsed.title)
+        .to_string();
+    parsed.title = clean_title;
+    parsed.notes = new_notes.trim().to_string();
 
-    let mut out = format!("# {clean_title}\n\n");
-    if !parsed.header_meta.is_empty() {
-        for meta_line in &parsed.header_meta {
-            out.push_str(meta_line);
-            out.push('\n');
-        }
-        out.push('\n');
+    let out = render_editable_meeting_parts(&parsed);
+    atomic_write_text(&canon_transcript, &out)
+        .with_context(|| format!("writing transcript {}", canon_transcript.display()))?;
+    read_meeting_detail(transcript_path, project_root)
+}
+
+/// Saves or replaces the durable `## Summary` section of a meeting transcript inside
+/// `<project_root>/meetings/`, preserving title, header metadata, notes, and transcript.
+pub fn save_meeting_summary(
+    project_root: &Path,
+    transcript_path: &Path,
+    summary: &str,
+) -> anyhow::Result<MeetingDetail> {
+    let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
+
+    let content = std::fs::read_to_string(&canon_transcript)
+        .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+    let mut parsed = parse_editable_meeting_parts(&canon_transcript, &content);
+    parsed.summary = summary.trim().to_string();
+
+    let out = render_editable_meeting_parts(&parsed);
+    atomic_write_text(&canon_transcript, &out)
+        .with_context(|| format!("writing transcript {}", canon_transcript.display()))?;
+    read_meeting_detail(transcript_path, project_root)
+}
+
+/// Renames all occurrences of `old_speaker` to `new_speaker` inside the `## Transcript` section
+/// of a saved meeting transcript (`meetings/*.md`).
+pub fn rename_meeting_speaker(
+    project_root: &Path,
+    transcript_path: &Path,
+    old_speaker: &str,
+    new_speaker: &str,
+) -> anyhow::Result<MeetingDetail> {
+    let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
+    let old_clean = old_speaker.trim();
+    let new_clean = new_speaker.trim();
+    if old_clean.is_empty() || new_clean.is_empty() {
+        bail!("Speaker name cannot be empty.");
     }
-    if !clean_notes.is_empty() {
-        out.push_str("## Notes\n\n");
-        out.push_str(&clean_notes);
-        out.push_str("\n\n");
+    if new_clean.contains('\n')
+        || new_clean.contains('\r')
+        || new_clean.contains(":**")
+        || new_clean.contains(']')
+    {
+        bail!("Speaker name contains unsupported characters.");
     }
-    if parsed.saw_transcript_heading {
-        for tline in &parsed.transcript_section {
-            out.push_str(tline);
-            out.push('\n');
+
+    let content = std::fs::read_to_string(&canon_transcript)
+        .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+    let mut parsed = parse_editable_meeting_parts(&canon_transcript, &content);
+    for line in &mut parsed.transcript_section {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- **[")
+            && let Some(close_bracket) = rest.find(']')
+        {
+            let ts = &rest[..close_bracket];
+            let after_bracket = &rest[close_bracket + 1..];
+            if let Some(bold_end) = after_bracket.find(":**") {
+                let speaker = after_bracket[..bold_end].trim();
+                if speaker == old_clean {
+                    let text = after_bracket[bold_end + 3..].trim();
+                    *line = format!("- **[{ts}] {new_clean}:** {text}");
+                }
+            }
         }
+    }
+
+    let out = render_editable_meeting_parts(&parsed);
+    atomic_write_text(&canon_transcript, &out)
+        .with_context(|| format!("writing transcript {}", canon_transcript.display()))?;
+    read_meeting_detail(transcript_path, project_root)
+}
+
+/// Edits the text of the `line_index`-th transcript line (matching `MeetingDetail::lines`)
+/// inside a saved meeting transcript (`meetings/*.md`). Passing empty text deletes that line.
+pub fn edit_meeting_segment(
+    project_root: &Path,
+    transcript_path: &Path,
+    line_index: usize,
+    new_text: &str,
+) -> anyhow::Result<MeetingDetail> {
+    let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
+    let clean_text = new_text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let content = std::fs::read_to_string(&canon_transcript)
+        .with_context(|| format!("reading transcript {}", canon_transcript.display()))?;
+    let mut parsed = parse_editable_meeting_parts(&canon_transcript, &content);
+
+    let mut seen_idx = 0usize;
+    let mut target_raw_idx = None;
+    for (raw_idx, line) in parsed.transcript_section.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("## ")
+            || trimmed == "_No speech transcribed yet._"
+        {
+            continue;
+        }
+        if seen_idx == line_index {
+            target_raw_idx = Some(raw_idx);
+            break;
+        }
+        seen_idx += 1;
+    }
+
+    let Some(raw_idx) = target_raw_idx else {
+        bail!("Transcript line #{line_index} was not found.");
+    };
+
+    if clean_text.is_empty() {
+        parsed.transcript_section.remove(raw_idx);
     } else {
-        out.push_str("## Transcript\n\n");
-    }
-    if !parsed.other_sections.is_empty() {
-        if !out.ends_with("\n\n") {
-            out.push('\n');
-        }
-        for oline in &parsed.other_sections {
-            out.push_str(oline);
-            out.push('\n');
-        }
+        let existing = parse_transcript_line(parsed.transcript_section[raw_idx].trim());
+        parsed.transcript_section[raw_idx] = match (&existing.timestamp_label, &existing.speaker) {
+            (Some(ts), Some(sp)) => format!("- **[{ts}] {sp}:** {clean_text}"),
+            (Some(ts), None) => format!("- **[{ts}]** {clean_text}"),
+            (None, _) => format!("- {clean_text}"),
+        };
     }
 
+    let out = render_editable_meeting_parts(&parsed);
     atomic_write_text(&canon_transcript, &out)
         .with_context(|| format!("writing transcript {}", canon_transcript.display()))?;
     read_meeting_detail(transcript_path, project_root)
@@ -1965,12 +2515,14 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
     let mut capture_source = None;
     let mut duration_label = None;
     let mut declared_audio: Option<String> = None;
+    let mut summary_lines: Vec<String> = Vec::new();
     let mut notes_lines: Vec<String> = Vec::new();
     let mut transcript_lines: Vec<ParsedTranscriptLine> = Vec::new();
 
     #[derive(Copy, Clone, PartialEq, Eq)]
     enum Section {
         Header,
+        Summary,
         Notes,
         Transcript,
         Other,
@@ -1988,7 +2540,9 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
         }
         if let Some(h2) = trimmed.strip_prefix("## ") {
             let lower = h2.trim().to_ascii_lowercase();
-            if lower.contains("note") {
+            if lower.contains("summary") {
+                section = Section::Summary;
+            } else if lower.contains("note") {
                 section = Section::Notes;
             } else if lower.contains("transcript") {
                 section = Section::Transcript;
@@ -2014,6 +2568,9 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
                     declared_audio = Some(val.trim_matches('`').to_string());
                 }
             }
+            Section::Summary => {
+                summary_lines.push(raw_line.to_string());
+            }
             Section::Notes => {
                 notes_lines.push(raw_line.to_string());
             }
@@ -2028,6 +2585,7 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
     }
 
     let audio_path = resolve_paired_audio_path(path, project_root, declared_audio.as_deref());
+    let summary = summary_lines.join("\n").trim().to_string();
     let notes = notes_lines.join("\n").trim().to_string();
 
     MeetingDetail {
@@ -2040,6 +2598,7 @@ fn parse_meeting_markdown(path: &Path, project_root: &Path, content: &str) -> Me
         capture_source,
         duration_label,
         notes,
+        summary,
         lines: transcript_lines,
     }
 }
@@ -2858,14 +3417,43 @@ mod tests {
     }
 
     #[test]
-    fn mix_channel_samples_mixes_in_parallel_instead_of_concatenating() {
-        let mic = vec![0.4, 0.5, -0.8];
-        let sys = vec![0.3, 0.7, -0.5, 0.2];
-        let mixed = mix_channel_samples(&mic, &sys);
-        assert_eq!(mixed.len(), 4);
-        assert!((mixed[0] - 0.7).abs() < 1e-6);
-        assert!((mixed[1] - 1.0).abs() < 1e-6);
-        assert!((mixed[2] - (-1.0)).abs() < 1e-6);
-        assert!((mixed[3] - 0.2).abs() < 1e-6);
+    fn saves_summary_renames_speakers_and_edits_segments_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("superviser-speech-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("meetings")).unwrap();
+
+        let md = dir.join("meetings/2026-12-12-review.md");
+        std::fs::write(
+            &md,
+            "# Design Review\n\n- **Model:** Parakeet\n\n## Notes\n\nCheck onboarding\n\n## Transcript\n\n- **[00:02] You:** Welcome to the review.\n- **[00:10] Other:** Thanks, let's check the mockup.\n- **[00:18] Other:** Ship it Friday.\n",
+        )
+        .unwrap();
+
+        // Save durable summary and verify notes + transcript remain intact.
+        let with_sum =
+            save_meeting_summary(&dir, &md, "### Decisions\n- Ship onboarding Friday.").unwrap();
+        assert_eq!(with_sum.summary, "### Decisions\n- Ship onboarding Friday.");
+        assert_eq!(with_sum.notes, "Check onboarding");
+        assert_eq!(with_sum.lines.len(), 3);
+
+        // Rename `Other` -> `Alice` across all matching lines.
+        let renamed = rename_meeting_speaker(&dir, &md, "Other", "Alice").unwrap();
+        assert_eq!(renamed.lines[0].speaker.as_deref(), Some("You"));
+        assert_eq!(renamed.lines[1].speaker.as_deref(), Some("Alice"));
+        assert_eq!(renamed.lines[2].speaker.as_deref(), Some("Alice"));
+        assert_eq!(renamed.summary, "### Decisions\n- Ship onboarding Friday.");
+
+        // Edit line 1 text while keeping timestamp & speaker.
+        let edited = edit_meeting_segment(&dir, &md, 1, "Thanks, let's review the final mockup.").unwrap();
+        assert_eq!(edited.lines[1].timestamp_label.as_deref(), Some("00:10"));
+        assert_eq!(edited.lines[1].speaker.as_deref(), Some("Alice"));
+        assert_eq!(edited.lines[1].text, "Thanks, let's review the final mockup.");
+
+        // Deleting a segment by passing blank text removes just that line.
+        let deleted = edit_meeting_segment(&dir, &md, 2, "   ").unwrap();
+        assert_eq!(deleted.lines.len(), 2);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

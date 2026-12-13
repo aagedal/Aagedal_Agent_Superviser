@@ -51,6 +51,7 @@ use superviser_core::catalog::{
     ModelGroup, Role, format_context,
 };
 use superviser_core::connect::{self, AutoSetupHarness};
+use superviser_core::entropy_runtime::{self, EntropyRuntimeStatus};
 use superviser_core::hub::{SearchFormat, SearchHit};
 use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
@@ -309,6 +310,7 @@ pub struct SettingsWindow {
     installing_mlx: bool,
     mlx_status: MlxRuntimeStatus,
     splash_status: SplashRuntimeStatus,
+    entropy_status: EntropyRuntimeStatus,
     selected_group_variants: HashMap<String, ModelFormat>,
     llama_info: Option<runtime::LlamaRuntimeInfo>,
     update_state: updates::RuntimeUpdateState,
@@ -632,6 +634,9 @@ impl SettingsWindow {
                 MlxRuntimeStatus::UnsupportedPlatform
             },
             splash_status: SplashRuntimeStatus::NotInstalled,
+            entropy_status: EntropyRuntimeStatus::Embedded {
+                version: entropy_runtime::EMBEDDED_VERSION.to_string(),
+            },
             selected_group_variants: HashMap::new(),
             llama_info: None,
             update_state: updates::RuntimeUpdateState::default(),
@@ -822,6 +827,7 @@ impl SettingsWindow {
                 (
                     app.mlx_runtime_status(),
                     app.splash_runtime_status(),
+                    app.entropy_runtime_status(),
                     app.llama_runtime_info(),
                     app.runtime_update_state(),
                     app.conversations.summary(),
@@ -839,6 +845,7 @@ impl SettingsWindow {
             if let Ok((
                 mlx_status,
                 splash_status,
+                entropy_status,
                 llama_info,
                 update_state,
                 conv_summary,
@@ -850,6 +857,7 @@ impl SettingsWindow {
                 let _ = this.update(cx, |this, cx| {
                     this.mlx_status = mlx_status;
                     this.splash_status = splash_status;
+                    this.entropy_status = entropy_status;
                     this.llama_info = llama_info;
                     this.update_state = update_state;
                     this.conv_summary = conv_summary;
@@ -1975,10 +1983,13 @@ impl SettingsWindow {
                         if let Some(ver) = out.splash_updated {
                             updated.push(format!("Splash {ver}"));
                         }
+                        if let Some(ver) = out.entropy_updated {
+                            updated.push(format!("Entropy v{ver}"));
+                        }
                         if !updated.is_empty() {
                             this.set_notice(
                                 format!(
-                                    "Updated {} (takes effect on next model load).",
+                                    "Updated {} (takes effect on next model load or chat).",
                                     updated.join(" and ")
                                 ),
                                 false,

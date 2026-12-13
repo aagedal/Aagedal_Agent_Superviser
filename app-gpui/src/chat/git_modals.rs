@@ -34,6 +34,9 @@ pub(super) fn pr_watch_harness_to_engine(harness: PrWatchHarness) -> ChatEngine 
         PrWatchHarness::Builtin => ChatEngine::Builtin,
         PrWatchHarness::Acp { backend } => match backend.subscription_provider() {
             Some(p) => ChatEngine::Subscription(p),
+            None if backend == superviser_backend::AcpBackend::Entropy => {
+                ChatEngine::EntropySidecar
+            }
             None => ChatEngine::OpenCode,
         },
     }
@@ -1261,8 +1264,9 @@ impl ChatWindow {
 
     pub(super) fn current_pr_watch_model(&self) -> Option<String> {
         match self.engine {
-            ChatEngine::Builtin => self.selected_model.clone(),
-            ChatEngine::OpenCode => self.selected_model.clone(),
+            ChatEngine::Builtin | ChatEngine::OpenCode | ChatEngine::EntropySidecar => {
+                self.selected_model.clone()
+            }
             ChatEngine::Subscription(p) => self
                 .resolved_cloud_model(p)
                 .map(|r| r.raw_model_id)

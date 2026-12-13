@@ -40,9 +40,10 @@ pub use pr_watch::{
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
 };
 pub use speech::{
-    ActiveMeetingSnapshot, MeetingDetail, MeetingFileSummary, ParsedTranscriptLine,
-    ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider, delete_project_meeting,
-    list_project_audio_files, list_project_meetings, read_meeting_detail, update_meeting_metadata,
+    ActiveMeetingSnapshot, MeetingDetail, MeetingFileSummary, MeetingSummaryTemplate,
+    ParsedTranscriptLine, ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider,
+    delete_project_meeting, edit_meeting_segment, list_project_audio_files, list_project_meetings,
+    read_meeting_detail, rename_meeting_speaker, save_meeting_summary, update_meeting_metadata,
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,

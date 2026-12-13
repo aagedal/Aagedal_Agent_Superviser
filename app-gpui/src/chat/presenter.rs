@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::input::Textarea;
 use superviser_backend::export_project_presentation_pdf;
 use superviser_docs::{
     DeckChartKind, DeckTableCell, DeckTheme, PresentationDeck, SlideLayout, SlideSpec, load_deck,
@@ -24,6 +25,8 @@ pub(super) struct ActivePresentation {
     pub deck: PresentationDeck,
     pub slide_idx: usize,
     pub show_notes: bool,
+    pub show_grid: bool,
+    pub editing: bool,
     pub entered_fullscreen: bool,
     pub status_msg: Option<String>,
 }
@@ -31,16 +34,78 @@ pub(super) struct ActivePresentation {
 /// Opens any local file (PDF, DOCX, PPTX, XLSX, etc.) in the OS default viewer without blocking
 /// the GPUI foreground thread.
 pub(super) fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(target_os = "linux")]
-    let res = std::process::Command::new("xdg-open").arg(path).spawn();
-    #[cfg(target_os = "windows")]
-    let res = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .spawn();
+    open_path_in_os_at_page(path, None)
+}
 
+/// Opens a local file in the OS default viewer; on macOS, when `path` is a `.pdf` and `page` is
+/// `Some(n)` (`n >= 1`), navigates Preview directly to page `n` on a background helper thread.
+pub(super) fn open_path_in_os_at_page(
+    path: &std::path::Path,
+    page: Option<usize>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let is_pdf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if is_pdf && let Some(page_num) = page.filter(|&n| n >= 1) {
+            let owned = path.to_path_buf();
+            let _ = std::thread::Builder::new()
+                .name("superviser-pdf-page-jump".into())
+                .spawn(move || {
+                    let opened = std::process::Command::new("open")
+                        .args(["-a", "Preview"])
+                        .arg(&owned)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !opened {
+                        let _ = std::process::Command::new("open").arg(&owned).status();
+                        return;
+                    }
+                    // Give Preview a moment to load the PDF window, then jump via Go To Page (⌥⌘G).
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    let script = format!(
+                        "tell application \"Preview\" to activate\n\
+                         tell application \"System Events\"\n\
+                             tell process \"Preview\"\n\
+                                 keystroke \"g\" using {{option down, command down}}\n\
+                                 delay 0.15\n\
+                                 keystroke \"{page_num}\"\n\
+                                 key code 36\n\
+                             end tell\n\
+                         end tell"
+                    );
+                    let _ = std::process::Command::new("osascript")
+                        .args(["-e", &script])
+                        .status();
+                });
+            return Ok(());
+        }
+        let res = std::process::Command::new("open").arg(path).spawn();
+        reap_spawned_open(res)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = page;
+        let res = std::process::Command::new("xdg-open").arg(path).spawn();
+        reap_spawned_open(res)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = page;
+        let res = std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(path)
+            .spawn();
+        reap_spawned_open(res)
+    }
+}
+
+fn reap_spawned_open(res: std::io::Result<std::process::Child>) -> Result<(), String> {
     match res {
         Ok(mut child) => {
             let _ = std::thread::Builder::new()
@@ -52,6 +117,52 @@ pub(super) fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
         }
         Err(e) => Err(format!("Could not launch OS viewer: {e}")),
     }
+}
+
+/// Extracts a 1-based page number from citation labels such as `"Page 4"`, `"p. 12"`, `"pp. 3-5"`.
+pub(super) fn parse_cited_page_number(raw: &str) -> Option<usize> {
+    let lower = raw.to_ascii_lowercase();
+    for needle in ["page ", "pp. ", "pp.", "p. ", "p."] {
+        if let Some(idx) = lower.find(needle) {
+            let rest = raw[idx + needle.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>()
+                && n >= 1
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a slide citation label (e.g. `"Q4_Report.pdf (p. 4)"` or `"docs/plan.docx, p. 2"`)
+/// to a concrete file inside `project_root` plus an optional 1-based page number.
+fn resolve_slide_citation_target(
+    project_root: &std::path::Path,
+    citation: &str,
+) -> Option<(PathBuf, Option<usize>)> {
+    let page = parse_cited_page_number(citation);
+    let candidate_raw = citation
+        .split(['(', ',', '§', ';'])
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_matches('`');
+    if candidate_raw.is_empty() {
+        return None;
+    }
+    let direct = project_root.join(candidate_raw);
+    if direct.is_file() {
+        return Some((direct, page));
+    }
+    for sub in ["documents", "docs", "meetings"] {
+        let nested = project_root.join(sub).join(candidate_raw);
+        if nested.is_file() {
+            return Some((nested, page));
+        }
+    }
+    None
 }
 
 impl ChatWindow {
@@ -93,6 +204,8 @@ impl ChatWindow {
                             deck,
                             slide_idx: 0,
                             show_notes: false,
+                            show_grid: false,
+                            editing: false,
                             entered_fullscreen: false,
                             status_msg: None,
                         });
@@ -162,9 +275,143 @@ impl ChatWindow {
         };
         if idx < pres.deck.slides.len() {
             pres.slide_idx = idx;
+            pres.show_grid = false;
+            pres.editing = false;
             pres.status_msg = None;
             cx.notify();
         }
+    }
+
+    /// Toggles the Slide Overview Grid (`G`) inside Presentation Mode.
+    pub(super) fn toggle_presentation_grid(&mut self, cx: &mut Context<Self>) {
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.show_grid = !pres.show_grid;
+            if pres.show_grid {
+                pres.editing = false;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Toggles inline Quick Edit (`E`) for the current slide, hydrating title/bullets/notes inputs.
+    pub(super) fn toggle_presentation_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slide_snapshot = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            if pres.editing {
+                pres.editing = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+            let Some(slide) = pres.deck.slides.get(idx).cloned() else {
+                return;
+            };
+            pres.editing = true;
+            pres.show_grid = false;
+            slide
+        };
+        let title = slide_snapshot.title;
+        let bullets = if !slide_snapshot.bullets.is_empty() {
+            slide_snapshot.bullets.join("\n")
+        } else {
+            slide_snapshot.left_bullets.join("\n")
+        };
+        let notes = slide_snapshot.speaker_notes.unwrap_or_default();
+        self.pres_edit_title_input.update(cx, |s, cx| {
+            s.set_value(title, window, cx);
+            s.focus(window, cx);
+        });
+        self.pres_edit_bullets_input
+            .update(cx, |s, cx| s.set_value(bullets, window, cx));
+        self.pres_edit_notes_input
+            .update(cx, |s, cx| s.set_value(notes, window, cx));
+        cx.notify();
+    }
+
+    /// Saves Quick Edit changes for the current slide back into `.deck.json` off the UI thread.
+    pub(super) fn save_presentation_slide_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_title = self
+            .pres_edit_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let new_bullets: Vec<String> = self
+            .pres_edit_bullets_input
+            .read(cx)
+            .value()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let new_notes = self
+            .pres_edit_notes_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+
+        let (path, deck) = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+            let Some(slide) = pres.deck.slides.get_mut(idx) else {
+                return;
+            };
+            if !new_title.is_empty() {
+                slide.title = new_title;
+            }
+            if slide.layout == SlideLayout::TwoColumn && !slide.left_bullets.is_empty() {
+                slide.left_bullets = new_bullets;
+            } else {
+                slide.bullets = new_bullets;
+            }
+            slide.speaker_notes = (!new_notes.is_empty()).then_some(new_notes);
+            pres.editing = false;
+            pres.status_msg = Some("Saved slide changes".to_string());
+            (pres.path.clone(), pres.deck.clone())
+        };
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+
+        let target_path = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let _ = tx.send(save_deck(&path, &deck).map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(()) => {
+                            this.refresh_desk_files(cx);
+                        }
+                        Err(e) => {
+                            if let Some(pres) = this.active_presentation.as_mut()
+                                && pres.path == target_path
+                            {
+                                pres.status_msg = Some(format!("Could not save slide: {e}"));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Switches the active presentation's visual theme live and persists it to `.deck.json`.
@@ -429,6 +676,28 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .child(theme_pills)
                     .child(
+                        Button::new("pres-toggle-grid")
+                            .xsmall()
+                            .selected(pres.show_grid)
+                            .icon(IconName::LayoutGrid)
+                            .label("Grid")
+                            .tooltip("Slide overview grid (G)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_presentation_grid(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pres-toggle-edit")
+                            .xsmall()
+                            .selected(pres.editing)
+                            .icon(IconName::Pencil)
+                            .label("Edit")
+                            .tooltip("Quick edit current slide (E)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_presentation_edit(window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("pres-toggle-notes")
                             .xsmall()
                             .selected(pres.show_notes)
@@ -490,21 +759,80 @@ impl ChatWindow {
             .gap_4()
             .border_t_1()
             .border_color(sp.line.opacity(0.6))
-            .child(
-                div()
+            .child(if !slide.citations.is_empty() {
+                let mut cite_row = h_flex()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
-                    .text_color(sp.muted)
-                    .truncate()
-                    .child(if !slide.citations.is_empty() {
-                        format!("Sources: {}", slide.citations.join("  ·  "))
-                    } else if slide.layout != SlideLayout::Title {
-                        pres.deck.title.clone()
-                    } else {
-                        String::new()
-                    }),
-            )
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(sp.muted)
+                            .child("Sources:"),
+                    );
+                for (ci, cite_str) in slide.citations.iter().enumerate() {
+                    let target = resolve_slide_citation_target(&pres.project_root, cite_str);
+                    let clickable = target.is_some();
+                    cite_row = cite_row.child(
+                        div()
+                            .id(("pres-slide-cite", idx * 32 + ci))
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(sp.surface_subtle)
+                            .border_1()
+                            .border_color(if clickable {
+                                sp.accent.opacity(0.4)
+                            } else {
+                                sp.line.opacity(0.6)
+                            })
+                            .text_size(px(11.0))
+                            .text_color(if clickable { sp.accent } else { sp.muted })
+                            .when(clickable, |el| {
+                                let (path_open, page_open) = target.unwrap();
+                                el.cursor_pointer()
+                                    .hover(move |d| d.bg(sp.accent.opacity(0.14)))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Open cited source document").build(w, cx)
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Err(err) =
+                                            open_path_in_os_at_page(&path_open, page_open)
+                                            && let Some(p) = this.active_presentation.as_mut()
+                                        {
+                                            p.status_msg = Some(err);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .child(cite_str.clone()),
+                    );
+                }
+                cite_row
+            } else {
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(sp.muted)
+                            .truncate()
+                            .child(if slide.layout != SlideLayout::Title {
+                                pres.deck.title.clone()
+                            } else {
+                                String::new()
+                            }),
+                    )
+            })
             .child(
                 div()
                     .text_xs()
@@ -590,6 +918,243 @@ impl ChatWindow {
                     })),
             );
 
+        let stage_content: Div = if pres.show_grid {
+            let mut grid_cards = h_flex()
+                .w_full()
+                .max_w(px(1200.0))
+                .gap_4()
+                .flex_wrap()
+                .items_stretch();
+            for (si, s) in pres.deck.slides.iter().enumerate() {
+                let is_cur = si == idx;
+                let preview_text = s
+                    .subtitle
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| s.bullets.first().map(String::as_str))
+                    .or_else(|| s.left_bullets.first().map(String::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let layout_tag = match s.layout {
+                    SlideLayout::Title => "Title",
+                    SlideLayout::Section => "Section",
+                    SlideLayout::TwoColumn => "2-Col",
+                    SlideLayout::Visual => "Visual",
+                    SlideLayout::Bullets => "Bullets",
+                    SlideLayout::Quote => "Quote",
+                };
+                grid_cards = grid_cards.child(
+                    v_flex()
+                        .id(("pres-grid-card", si))
+                        .w(px(268.0))
+                        .h(px(164.0))
+                        .cursor_pointer()
+                        .p_3p5()
+                        .gap_2()
+                        .justify_between()
+                        .rounded(px(10.0))
+                        .bg(sp.bg)
+                        .border_2()
+                        .border_color(if is_cur { sp.accent } else { sp.line })
+                        .hover(move |d| d.border_color(sp.accent.opacity(0.8)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.presentation_jump(si, cx);
+                        }))
+                        .child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_family("Menlo")
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(if is_cur {
+                                                    sp.accent
+                                                } else {
+                                                    sp.muted
+                                                })
+                                                .child(format!("Slide {}", si + 1)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(sp.surface_subtle)
+                                                .text_size(px(10.0))
+                                                .text_color(sp.muted)
+                                                .child(layout_tag),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(sp.text)
+                                        .truncate()
+                                        .child(s.title.clone()),
+                                )
+                                .when(!preview_text.is_empty(), |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(sp.muted)
+                                            .line_height(px(15.0))
+                                            .child(preview_text.chars().take(110).collect::<String>()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(3.0))
+                                .rounded_full()
+                                .bg(if is_cur {
+                                    sp.accent
+                                } else {
+                                    sp.line.opacity(0.5)
+                                }),
+                        ),
+                );
+            }
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(
+                    div()
+                        .id("pres-grid-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .px_8()
+                                .py_6()
+                                .items_center()
+                                .child(grid_cards),
+                        ),
+                )
+        } else if pres.editing {
+            let edit_panel = v_flex()
+                .w(px(340.0))
+                .flex_shrink_0()
+                .h_full()
+                .max_h(px(680.0))
+                .p_4()
+                .gap_3()
+                .rounded(px(14.0))
+                .bg(sp.panel)
+                .border_1()
+                .border_color(sp.line)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(sp.text)
+                                .child(format!("Quick edit · Slide {}", idx + 1)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(sp.muted)
+                                .child("Saves directly to .deck.json"),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(sp.muted).child("Title"))
+                        .child(Input::new(&self.pres_edit_title_input)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h(px(140.0))
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(sp.muted)
+                                .child("Bullet points (one per line)"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(px(120.0))
+                                .child(Textarea::new(&self.pres_edit_bullets_input)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(sp.muted).child("Speaker notes"))
+                        .child(
+                            div()
+                                .h(px(96.0))
+                                .child(Textarea::new(&self.pres_edit_notes_input)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("pres-edit-cancel")
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_presentation_edit(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pres-edit-save")
+                                .small()
+                                .primary()
+                                .icon(IconName::Check)
+                                .label("Save slide")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_presentation_slide_edit(window, cx);
+                                })),
+                        ),
+                );
+            h_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_8()
+                .py_6()
+                .gap_5()
+                .items_center()
+                .justify_center()
+                .child(slide_card)
+                .child(edit_panel)
+        } else {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px_8()
+                .py_6()
+                .items_center()
+                .justify_center()
+                .child(slide_card)
+        };
+
         let mut overlay = v_flex()
             .id("presentation-mode-overlay")
             .absolute()
@@ -600,22 +1165,14 @@ impl ChatWindow {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus_handle.focus(window, cx);
+                    if !this.active_presentation.as_ref().is_some_and(|p| p.editing) {
+                        this.focus_handle.focus(window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
             .child(top_bar)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_8()
-                    .py_6()
-                    .items_center()
-                    .justify_center()
-                    .child(slide_card),
-            );
+            .child(stage_content);
 
         if pres.show_notes {
             let notes_text = slide

@@ -2,6 +2,7 @@
 //! (ONNX), and Silero VAD silence filtering (with energy-VAD fallback).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -367,15 +368,19 @@ impl LoadedSpeechModel {
     }
 
     /// Transcribes a decoded 16 kHz mono `f32` buffer using bundled Silero VAD (when enabled)
-    /// or smoothed energy VAD chunking.
-    pub fn transcribe_samples(
+    /// or smoothed energy VAD chunking, reporting normalized progress (`0.0..=1.0`) and honoring
+    /// cooperative cancellation between chunks.
+    pub fn transcribe_samples_with_progress(
         &mut self,
         samples_16k: &[f32],
         speech_models_dir: &Path,
         config: &TranscriptionConfig,
         speaker: SpeakerChannel,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(f32),
     ) -> anyhow::Result<(String, Vec<TranscriptSegment>, String)> {
         if samples_16k.is_empty() {
+            on_progress(1.0);
             return Ok((String::new(), Vec::new(), "none".to_string()));
         }
 
@@ -392,37 +397,85 @@ impl LoadedSpeechModel {
                 merge_separator: " ".to_string(),
             };
             let mut chunker = VadChunked::new(vad, chunk_cfg, opts);
+            let total_len = samples_16k.len();
+            // Feed in ~8-second windows so long recordings update progress smoothly and cancel fast.
+            let window_samples = 16_000 * 8;
+            let mut pos = 0usize;
+            while pos < total_len {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    bail!("Transcription cancelled.");
+                }
+                let end = (pos + window_samples).min(total_len);
+                let _ = chunker
+                    .feed(self.model.as_mut(), &samples_16k[pos..end])
+                    .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+                pos = end;
+                on_progress((pos as f32 / total_len as f32).clamp(0.0, 0.96));
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("Transcription cancelled.");
+            }
             let result = chunker
-                .transcribe(self.model.as_mut(), samples_16k)
+                .finish(self.model.as_mut())
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+            on_progress(1.0);
             let segments = convert_segments(&result, speaker);
             let text = clean_transcript_text(&result.text);
             return Ok((text, segments, vad_label));
         }
 
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("Transcription cancelled.");
+        }
         let result = self
             .model
             .transcribe(samples_16k, &opts)
             .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+        on_progress(1.0);
         let segments = convert_segments(&result, speaker);
         let text = clean_transcript_text(&result.text);
         Ok((text, segments, "disabled".to_string()))
     }
 
-    /// Decodes an audio file in pure Rust and transcribes it end-to-end.
-    pub fn transcribe_file(
+    /// Transcribes a decoded 16 kHz mono `f32` buffer using bundled Silero VAD (when enabled)
+    /// or smoothed energy VAD chunking.
+    pub fn transcribe_samples(
+        &mut self,
+        samples_16k: &[f32],
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+        speaker: SpeakerChannel,
+    ) -> anyhow::Result<(String, Vec<TranscriptSegment>, String)> {
+        self.transcribe_samples_with_progress(
+            samples_16k,
+            speech_models_dir,
+            config,
+            speaker,
+            None,
+            |_| {},
+        )
+    }
+
+    /// Decodes an audio file in pure Rust and transcribes it end-to-end with progress & cancel.
+    pub fn transcribe_file_with_progress(
         &mut self,
         audio_path: &Path,
         speech_models_dir: &Path,
         config: &TranscriptionConfig,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(f32),
     ) -> anyhow::Result<FileTranscription> {
+        on_progress(0.03);
         let decoded = decode_audio_file_to_16k_mono(audio_path)
             .with_context(|| format!("decoding {}", audio_path.display()))?;
-        let (text, segments, vad_used) = self.transcribe_samples(
+        on_progress(0.08);
+        let (text, segments, vad_used) = self.transcribe_samples_with_progress(
             &decoded.samples_16k,
             speech_models_dir,
             config,
             SpeakerChannel::File,
+            cancel,
+            |p| on_progress(0.08 + p * 0.92),
         )?;
         Ok(FileTranscription {
             model_id: self.id.clone(),
@@ -433,6 +486,16 @@ impl LoadedSpeechModel {
             text,
             segments,
         })
+    }
+
+    /// Decodes an audio file in pure Rust and transcribes it end-to-end.
+    pub fn transcribe_file(
+        &mut self,
+        audio_path: &Path,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+    ) -> anyhow::Result<FileTranscription> {
+        self.transcribe_file_with_progress(audio_path, speech_models_dir, config, None, |_| {})
     }
 
     /// Creates a streaming VAD-chunked session for one live audio channel (`You` or `Other`).
@@ -466,6 +529,7 @@ impl LoadedSpeechModel {
             chunker: VadChunked::new(vad, chunk_cfg, opts),
             emitted_segments: 0,
             emitted_text_chunks: Vec::new(),
+            processed_samples: 0,
         }
     }
 
@@ -479,6 +543,9 @@ impl LoadedSpeechModel {
         if samples_16k.is_empty() {
             return Ok(Vec::new());
         }
+        let chunk_start_secs = stream.processed_samples as f32 / 16_000.0;
+        stream.processed_samples = stream.processed_samples.saturating_add(samples_16k.len() as u64);
+        let chunk_end_secs = stream.processed_samples as f32 / 16_000.0;
         let completed = stream
             .chunker
             .feed(self.model.as_mut(), samples_16k)
@@ -500,8 +567,8 @@ impl LoadedSpeechModel {
                 let text = clean_transcript_text(&res.text);
                 if !text.is_empty() {
                     out.push(TranscriptSegment {
-                        start_secs: 0.0,
-                        end_secs: 0.0,
+                        start_secs: chunk_start_secs,
+                        end_secs: chunk_end_secs,
                         speaker: stream.speaker,
                         text,
                     });
@@ -523,11 +590,13 @@ impl LoadedSpeechModel {
             .map_err(|e| anyhow::anyhow!("finalizing live transcription: {e}"))?;
         let emitted_segments = std::mem::take(&mut stream.emitted_segments);
         let emitted_text_chunks = std::mem::take(&mut stream.emitted_text_chunks);
+        let end_secs = stream.processed_samples as f32 / 16_000.0;
         Ok(extract_unemitted_live_tail(
             &final_res,
             stream.speaker,
             emitted_segments,
             &emitted_text_chunks,
+            end_secs,
         ))
     }
 }
@@ -539,6 +608,7 @@ pub struct LiveChannelStream {
     chunker: VadChunked,
     emitted_segments: usize,
     emitted_text_chunks: Vec<String>,
+    processed_samples: u64,
 }
 
 fn extract_unemitted_live_tail(
@@ -546,6 +616,7 @@ fn extract_unemitted_live_tail(
     speaker: SpeakerChannel,
     emitted_segments: usize,
     emitted_text_chunks: &[String],
+    fallback_secs: f32,
 ) -> Vec<TranscriptSegment> {
     if final_res.segments.is_some() {
         let all = convert_segments(final_res, speaker);
@@ -569,8 +640,8 @@ fn extract_unemitted_live_tail(
         Vec::new()
     } else {
         vec![TranscriptSegment {
-            start_secs: 0.0,
-            end_secs: 0.0,
+            start_secs: fallback_secs.max(0.0),
+            end_secs: fallback_secs.max(0.0),
             speaker,
             text: tail,
         }]
@@ -763,24 +834,25 @@ mod tests {
                 },
             ]),
         };
-        let tail = extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 2, &[]);
+        let tail = extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 2, &[], 3.0);
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].text, "three");
-        assert!(extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 3, &[]).is_empty());
+        assert!(extract_unemitted_live_tail(&res_with_segs, SpeakerChannel::You, 3, &[], 3.0).is_empty());
 
         let text_only = TranscriptionResult {
             text: "hello world goodbye".into(),
             segments: None,
         };
         let emitted = vec!["hello".to_string(), "world".to_string()];
-        let tail2 = extract_unemitted_live_tail(&text_only, SpeakerChannel::Other, 0, &emitted);
+        let tail2 = extract_unemitted_live_tail(&text_only, SpeakerChannel::Other, 0, &emitted, 12.5);
         assert_eq!(tail2.len(), 1);
         assert_eq!(tail2[0].text, "goodbye");
+        assert!((tail2[0].start_secs - 12.5).abs() < 0.01);
 
         let exact = TranscriptionResult {
             text: "hello world".into(),
             segments: None,
         };
-        assert!(extract_unemitted_live_tail(&exact, SpeakerChannel::Other, 0, &emitted).is_empty());
+        assert!(extract_unemitted_live_tail(&exact, SpeakerChannel::Other, 0, &emitted, 12.5).is_empty());
     }
 }

@@ -972,6 +972,7 @@ async fn exec_thread_message(
         "codex" => Some(AcpBackend::Codex),
         "opencode-go" => Some(AcpBackend::OpenCodeGo),
         "opencode" => Some(AcpBackend::OpenCode),
+        "entropy" => Some(AcpBackend::Entropy),
         _ => None,
     };
 

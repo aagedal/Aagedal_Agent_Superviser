@@ -4,6 +4,8 @@
 pub mod capture;
 pub mod catalog;
 pub mod decode;
+pub mod detect;
+pub mod dsp;
 pub mod engine;
 pub mod playback;
 
@@ -21,10 +23,15 @@ pub use catalog::{
     external_speech_model_dirs, find_language, find_model, language_label, models_for_language,
 };
 pub use decode::{
-    DecodedAudio, SUPPORTED_AUDIO_EXTENSIONS, TARGET_SAMPLE_RATE, decode_audio_file_to_16k_mono,
+    DecodedAudio, DecodedStereoAudio, SUPPORTED_AUDIO_EXTENSIONS, StreamingWavWriter,
+    TARGET_SAMPLE_RATE, decode_audio_file_to_16k_mono, decode_wav_stereo_16k,
     downmix_interleaved_to_mono, is_supported_audio_file, resample_linear, resample_mono_f32,
     write_wav_16k_mono,
 };
+pub use detect::{
+    CallStartDetector, detect_active_call_app, detect_call_app_from_process_names,
+};
+pub use dsp::{AcousticEchoCanceller, normalize_speech_chunk};
 pub use engine::{
     FileTranscription, LiveChannelStream, LoadedSpeechModel, SpeakerChannel, SpeechModelLoadTarget,
     TranscriptSegment, TranscriptionConfig, build_vad, clean_transcript_text, format_timestamp,

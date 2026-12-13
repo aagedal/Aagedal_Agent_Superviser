@@ -146,6 +146,11 @@ impl Paths {
         self.data.join("llama.cpp")
     }
 
+    /// App-managed out-of-band Entropy harness sidecar builds (`<data>/entropy/<tag>/entropy` + `current`).
+    pub fn managed_entropy_dir(&self) -> PathBuf {
+        self.data.join("entropy")
+    }
+
     /// App-managed on-demand Splash builds (`<data>/splash/<tag>/splash` + `current`).
     pub fn managed_splash_dir(&self) -> PathBuf {
         self.data.join("splash")

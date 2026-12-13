@@ -121,6 +121,15 @@ impl SettingsWindow {
                 };
                 parts.push(splash_part);
             }
+            let entropy_part = match &self.entropy_status {
+                EntropyRuntimeStatus::Embedded { version } => {
+                    format!("Entropy v{version} (embedded)")
+                }
+                EntropyRuntimeStatus::UpdatedSidecar {
+                    version, source, ..
+                } => format!("Entropy v{version} ({source})"),
+            };
+            parts.push(entropy_part);
             parts.join(" · ")
         };
 

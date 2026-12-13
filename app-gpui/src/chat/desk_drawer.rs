@@ -9,15 +9,29 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::Textarea;
 use superviser_backend::{
-    MeetingDetail, delete_project_presentation, export_project_presentation_pdf,
-    list_project_audio_files, list_project_documents, list_project_meetings,
-    list_project_presentations, read_meeting_detail,
+    MeetingDetail, MeetingSummaryTemplate, delete_project_presentation,
+    export_project_presentation_pdf, list_project_audio_files, list_project_documents,
+    list_project_meetings, list_project_presentations, read_meeting_detail,
 };
 use superviser_core::project::ProjectKind;
-use superviser_docs::DocumentKind;
-use superviser_speech::{
-    CaptureSource, format_timestamp, language_label, system_audio_supported,
+use superviser_docs::{
+    DocumentKind, DocumentSearchHit, DocumentSummary, export_markdown_to_docx, inspect_document,
+    is_supported_document_file, search_document,
 };
+use superviser_speech::{
+    CaptureSource, LANGUAGES, format_timestamp, is_supported_audio_file, language_label,
+    system_audio_supported,
+};
+
+/// Inline document outline + keyword search state inside the Desk Docs tab (zero LLM tokens).
+#[derive(Clone)]
+pub(super) struct DeskInspectedDocument {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub summary: DocumentSummary,
+    pub hits: Vec<DocumentSearchHit>,
+    pub searching: bool,
+}
 
 use super::*;
 use crate::settings::SettingsTab;
@@ -85,6 +99,83 @@ impl IntoElement for DeskSourceDropdownTrigger {
     }
 }
 
+/// Reusable compact dropdown trigger inside the Desk drawer (language, summary template, etc.).
+struct DeskCompactDropdownTrigger {
+    id: SharedString,
+    icon: IconName,
+    label: SharedString,
+    bg: Hsla,
+    hover_bg: Hsla,
+    border: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    selected: bool,
+}
+
+impl Selectable for DeskCompactDropdownTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl IntoElement for DeskCompactDropdownTrigger {
+    type Element = Stateful<Div>;
+
+    fn into_element(self) -> Self::Element {
+        let hover_bg = self.hover_bg;
+        h_flex()
+            .id(self.id)
+            .h(px(26.0))
+            .cursor_pointer()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .rounded(crate::design::radius::SM)
+            .bg(if self.selected { hover_bg } else { self.bg })
+            .border_1()
+            .border_color(self.border)
+            .hover(move |d| d.bg(hover_bg))
+            .child(
+                Icon::new(self.icon)
+                    .size(px(11.5))
+                    .flex_shrink_0()
+                    .text_color(self.muted),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(self.text)
+                    .child(self.label),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(self.muted),
+            )
+    }
+}
+
+fn parse_duration_label_secs(label: &str) -> Option<f32> {
+    let parts: Vec<u32> = label
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<u32>().ok())
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [m, s] => Some((*m as f32) * 60.0 + (*s as f32)),
+        [h, m, s] => Some((*h as f32) * 3600.0 + (*m as f32) * 60.0 + (*s as f32)),
+        _ => None,
+    }
+}
+
 impl ChatWindow {
     /// Pauses inline meeting audio (if currently playing) and invalidates any in-flight audio
     /// decode tasks so they cannot start playback after the drawer/meeting was closed.
@@ -108,6 +199,7 @@ impl ChatWindow {
             self.desk_presentations.clear();
             self.pause_desk_audio();
             self.desk_selected_meeting = None;
+            self.desk_inspected_doc = None;
             cx.notify();
             return;
         };
@@ -168,6 +260,431 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Routes dropped files from Finder/Explorer: images attach to composer, documents import into
+    /// the project (if external) and insert `@rel_path`, and audio files transcribe locally.
+    pub(super) fn handle_dropped_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut images = Vec::new();
+        let mut docs = Vec::new();
+        let mut audio = Vec::new();
+        for p in paths {
+            if attachments::is_supported_image_path(p) {
+                images.push(p.clone());
+            } else if is_supported_document_file(p) {
+                docs.push(p.clone());
+            } else if is_supported_audio_file(p) {
+                audio.push(p.clone());
+            }
+        }
+        if !images.is_empty() {
+            self.attach_image_paths(&images, window, cx);
+        }
+        if !docs.is_empty() {
+            self.import_and_reference_documents(docs, window, cx);
+        }
+        if let Some(first_audio) = audio.into_iter().next() {
+            self.chat_mode = ChatMode::Desk;
+            self.show_desk_drawer = true;
+            self.show_diff_drawer = false;
+            self.desk_tab = DeskDrawerTab::Meetings;
+            self.transcribe_audio_path(first_audio, window, cx);
+        }
+    }
+
+    /// Opens the OS file picker to import a PDF, Word, PowerPoint, Excel/ODS, or CSV document
+    /// into `<project>/documents/` and reference it non-destructively in the composer.
+    pub(super) fn choose_and_import_document(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        choose_file(
+            "Choose a document (PDF, DOCX, PPTX, XLSX, CSV) to import",
+            move |path, cx| {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.import_and_reference_documents(vec![path], window, cx);
+                    });
+                });
+            },
+            cx,
+        );
+    }
+
+    /// Copies external documents collision-safely into `<project>/documents/` off the UI thread
+    /// (keeping project-local files in place), refreshes Desk Docs, and appends `@rel_path ` into
+    /// the composer without overwriting any existing draft.
+    pub(super) fn import_and_reference_documents(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            self.attach_notice =
+                Some("Select or create a project first to import documents.".into());
+            cx.notify();
+            return;
+        };
+        let valid: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| is_supported_document_file(p))
+            .collect();
+        if valid.is_empty() {
+            self.attach_notice = Some(
+                "Unsupported document format (supported: PDF, DOCX, PPTX, XLSX/ODS, CSV).".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let win_handle = window.window_handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let mut imported_rels = Vec::new();
+            let mut copied_count = 0usize;
+            for src in valid {
+                if !src.is_file() {
+                    continue;
+                }
+                let canon_src = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                if let Ok(rel) = canon_src.strip_prefix(&canon_root) {
+                    imported_rels.push(rel.to_string_lossy().to_string());
+                    continue;
+                }
+                let docs_dir = root.join("documents");
+                if let Err(e) = std::fs::create_dir_all(&docs_dir) {
+                    let _ = tx.send(Err(format!("Could not create documents/: {e}")));
+                    return;
+                }
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("document");
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let mut dest = if ext.is_empty() {
+                    docs_dir.join(stem)
+                } else {
+                    docs_dir.join(format!("{stem}.{ext}"))
+                };
+                let mut suffix = 2u32;
+                while dest.exists() {
+                    dest = if ext.is_empty() {
+                        docs_dir.join(format!("{stem}-{suffix}"))
+                    } else {
+                        docs_dir.join(format!("{stem}-{suffix}.{ext}"))
+                    };
+                    suffix += 1;
+                }
+                if let Err(e) = std::fs::copy(&src, &dest) {
+                    let _ = tx.send(Err(format!("Could not import {}: {e}", src.display())));
+                    return;
+                }
+                copied_count += 1;
+                let rel = dest
+                    .strip_prefix(&root)
+                    .unwrap_or(&dest)
+                    .to_string_lossy()
+                    .to_string();
+                imported_rels.push(rel);
+            }
+            let _ = tx.send(Ok((imported_rels, copied_count)));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.selected_project != origin_project {
+                        return;
+                    }
+                    match result {
+                        Ok((rels, copied_count)) if !rels.is_empty() => {
+                            let refs = rels
+                                .iter()
+                                .map(|r| format!("@{r}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            this.insert_composer_text_non_destructive(format!("{refs} "), window, cx);
+                            let msg = if copied_count > 0 {
+                                format!("Imported {} into documents/ and referenced in composer.", rels.join(", "))
+                            } else {
+                                format!("Referenced {} in composer.", rels.join(", "))
+                            };
+                            this.desk_notice = Some(msg.clone());
+                            this.attach_notice = Some(msg);
+                            this.refresh_desk_files(cx);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            this.desk_error = Some(err.clone());
+                            this.attach_notice = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Inserts `snippet` into the composer without wiping any existing user draft.
+    pub(super) fn insert_composer_text_non_destructive(
+        &mut self,
+        snippet: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |s, cx| {
+            let existing = s.value().to_string();
+            let next = if existing.trim().is_empty() {
+                snippet
+            } else if existing.ends_with(char::is_whitespace) {
+                format!("{existing}{snippet}")
+            } else {
+                format!("{existing} {snippet}")
+            };
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /// Sends `prompt` immediately when the composer is empty and idle, or appends it cleanly to
+    /// any existing draft without clobbering the user's work.
+    pub(super) fn dispatch_or_append_desk_prompt(
+        &mut self,
+        prompt: String,
+        appended_notice: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.composer.read(cx).value().trim().to_string();
+        if existing.is_empty() && !self.busy {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+            self.send_current(window, cx);
+        } else if existing.is_empty() {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+        } else {
+            let combined = format!("{existing}\n\n{prompt}");
+            self.composer.update(cx, |s, cx| {
+                s.set_value(combined, window, cx);
+                s.focus(window, cx);
+            });
+            self.desk_notice = Some(appended_notice.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Opens the inline zero-token Document Outline & Search Inspector inside the Desk Docs tab.
+    pub(super) fn inspect_desk_document(
+        &mut self,
+        path: PathBuf,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
+        let req_gen = self.desk_doc_inspect_gen;
+        self.desk_busy = Some(format!("Inspecting {rel_path}…"));
+        self.desk_error = None;
+        cx.notify();
+
+        let path_bg = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = inspect_document(&path_bg).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.desk_doc_inspect_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                this.desk_busy = None;
+                match result {
+                    Ok(summary) => {
+                        this.desk_doc_search_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.desk_inspected_doc = Some(DeskInspectedDocument {
+                            path,
+                            rel_path,
+                            summary,
+                            hits: Vec::new(),
+                            searching: false,
+                        });
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not inspect document: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a pure-Rust full-text search across the currently inspected document off the UI thread.
+    pub(super) fn search_inspected_desk_document(&mut self, cx: &mut Context<Self>) {
+        let query = self.desk_doc_search_input.read(cx).value().trim().to_string();
+        let Some(doc) = self.desk_inspected_doc.as_mut() else {
+            return;
+        };
+        if query.is_empty() {
+            doc.hits.clear();
+            doc.searching = false;
+            cx.notify();
+            return;
+        }
+        let path = doc.path.clone();
+        doc.searching = true;
+        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
+        let req_gen = self.desk_doc_inspect_gen;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = search_document(&path, &query, 24)
+                .map(|(_, hits)| hits)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.desk_doc_inspect_gen != req_gen {
+                    return;
+                }
+                if let Some(doc) = this.desk_inspected_doc.as_mut() {
+                    doc.searching = false;
+                    match res {
+                        Ok(hits) => doc.hits = hits,
+                        Err(_) => doc.hits.clear(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Exports an assistant Markdown reply directly to a Word `.docx` file inside
+    /// `<project>/documents/` off the UI thread and opens it in the OS viewer.
+    pub(super) fn export_markdown_reply_to_docx(
+        &mut self,
+        markdown: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            self.attach_notice = Some("Select a project first to export a Word document.".into());
+            cx.notify();
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let first_heading = markdown
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# ").map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let base_slug: String = first_heading
+            .as_deref()
+            .unwrap_or("superviser-note")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug = if base_slug.is_empty() {
+            "superviser-note".to_string()
+        } else {
+            base_slug.chars().take(42).collect()
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let docs_dir = root.join("documents");
+            if let Err(e) = std::fs::create_dir_all(&docs_dir) {
+                let _ = tx.send(Err(format!("Could not create documents/: {e}")));
+                return;
+            }
+            let mut dest = docs_dir.join(format!("{slug}.docx"));
+            let mut suffix = 2u32;
+            while dest.exists() {
+                dest = docs_dir.join(format!("{slug}-{suffix}.docx"));
+                suffix += 1;
+            }
+            let res = export_markdown_to_docx(&dest, first_heading.as_deref(), &markdown)
+                .map(|()| dest)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                match res {
+                    Ok(path) => {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("document.docx")
+                            .to_string();
+                        let open_err = presenter::open_path_in_os(&path).err();
+                        let msg = format!("Exported documents/{fname}");
+                        this.desk_notice = Some(msg.clone());
+                        this.attach_notice = Some(msg);
+                        this.desk_error = open_err;
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(err) => {
+                        let msg = format!("DOCX export failed: {err}");
+                        this.desk_error = Some(msg.clone());
+                        this.attach_notice = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Prompts the agent to inspect, read, and summarize a workspace document with exact page or
     /// slide source citations so the user can double-check every claim.
     pub(super) fn trigger_document_summary(
@@ -179,14 +696,12 @@ impl ChatWindow {
         let prompt = format!(
             "Inspect and summarize `{rel_path}`. Structure the summary into key takeaways, important numbers or decisions, and open questions—and include exact page/slide/sheet source citations for every key point so I can double-check them."
         );
-        self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
-            s.focus(window, cx);
-        });
-        if !self.busy {
-            self.send_current(window, cx);
-        }
-        cx.notify();
+        self.dispatch_or_append_desk_prompt(
+            prompt,
+            "Added document summary request to your composer draft.",
+            window,
+            cx,
+        );
     }
 
     /// Prompts the agent to turn a workspace document into an interactive GPUI slide deck.
@@ -199,32 +714,47 @@ impl ChatWindow {
         let prompt = format!(
             "Read `{rel_path}` and build a crisp executive slide presentation from it using `create_presentation`. Mix clear title, bullets, two-column, and visual slides (KPIs/charts/tables where numbers exist), and include exact page/slide source citations on each slide."
         );
-        self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
-            s.focus(window, cx);
-        });
-        if !self.busy {
-            self.send_current(window, cx);
-        }
-        cx.notify();
+        self.dispatch_or_append_desk_prompt(
+            prompt,
+            "Added slide deck request to your composer draft.",
+            window,
+            cx,
+        );
     }
 
-    /// Exports (or refreshes) the 16:9 vector PDF for a presentation deck off the UI thread and
-    /// opens it in the OS viewer.
-    pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+    /// Opens an up-to-date sibling PDF directly (without needlessly re-rendering), or exports a
+    /// fresh 16:9 vector PDF off the UI thread when missing or older than `.deck.json`.
+    pub(super) fn open_or_export_desk_deck_pdf(
+        &mut self,
+        deck_path: PathBuf,
+        existing_pdf: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
         let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         self.desk_error = None;
-        self.desk_notice = Some("Exporting presentation PDF…".to_string());
+        self.desk_notice = Some("Opening presentation PDF…".to_string());
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res =
-                export_project_presentation_pdf(&root, &deck_path).map_err(|e| format!("{e:#}"));
+            if let Some(pdf_path) = existing_pdf
+                && pdf_path.is_file()
+                && let (Ok(deck_m), Ok(pdf_m)) = (
+                    std::fs::metadata(&deck_path).and_then(|m| m.modified()),
+                    std::fs::metadata(&pdf_path).and_then(|m| m.modified()),
+                )
+                && pdf_m >= deck_m
+            {
+                let _ = tx.send(Ok((pdf_path, false)));
+                return;
+            }
+            let res = export_project_presentation_pdf(&root, &deck_path)
+                .map(|p| (p, true))
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -233,7 +763,7 @@ impl ChatWindow {
                 .unwrap_or_else(|_| Err("PDF export cancelled.".to_string()));
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(pdf_path) => {
+                    Ok((pdf_path, exported)) => {
                         let fname = pdf_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -242,8 +772,14 @@ impl ChatWindow {
                         let open_err = presenter::open_path_in_os(&pdf_path).err();
                         if this.selected_project == origin_project {
                             this.desk_error = open_err;
-                            this.desk_notice = Some(format!("Exported presentations/{fname}"));
-                            this.refresh_desk_files(cx);
+                            this.desk_notice = Some(if exported {
+                                format!("Exported presentations/{fname}")
+                            } else {
+                                format!("Opened presentations/{fname}")
+                            });
+                            if exported {
+                                this.refresh_desk_files(cx);
+                            }
                         }
                     }
                     Err(e) => {
@@ -260,6 +796,17 @@ impl ChatWindow {
             });
         })
         .detach();
+    }
+
+    /// Opens an existing up-to-date sibling PDF for `deck_path` or exports a fresh 16:9 vector PDF
+    /// off the UI thread and opens it in the OS viewer.
+    pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+        let sibling_pdf = deck_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".deck.json"))
+            .and_then(|stem| deck_path.parent().map(|p| p.join(format!("{stem}.pdf"))));
+        self.open_or_export_desk_deck_pdf(deck_path, sibling_pdf, cx);
     }
 
     /// Safely deletes a saved presentation deck (`.deck.json` + sibling `.pdf`) off the UI thread.
@@ -360,6 +907,11 @@ impl ChatWindow {
                         this.desk_selected_meeting = Some(detail);
                         this.desk_confirm_delete_meeting = None;
                         this.desk_editing_title = false;
+                        this.desk_renaming_speaker = None;
+                        this.desk_editing_segment = None;
+                        this.desk_copied_transcript = false;
+                        this.desk_transcript_search_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
                         this.show_desk_drawer = true;
                         this.show_diff_drawer = false;
                         this.desk_error = None;
@@ -380,6 +932,290 @@ impl ChatWindow {
         self.desk_selected_meeting = None;
         self.desk_confirm_delete_meeting = None;
         self.desk_editing_title = false;
+        self.desk_renaming_speaker = None;
+        self.desk_editing_segment = None;
+        self.desk_copied_transcript = false;
+        cx.notify();
+    }
+
+    /// Renames all transcript occurrences of `self.desk_renaming_speaker` to the value typed in
+    /// `self.desk_speaker_rename_input` off the UI thread.
+    pub(super) fn commit_desk_speaker_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(old_speaker) = self.desk_renaming_speaker.clone() else {
+            return;
+        };
+        let Some(current) = self.desk_selected_meeting.as_ref() else {
+            return;
+        };
+        let new_speaker = self
+            .desk_speaker_rename_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_speaker.is_empty() || new_speaker == old_speaker {
+            self.desk_renaming_speaker = None;
+            cx.notify();
+            return;
+        }
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let path = current.path.clone();
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let app = self.backend.app.clone();
+        let new_speaker_label = new_speaker.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .rename_meeting_speaker(&root, &path, &old_speaker, &new_speaker)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        this.desk_selected_meeting = Some(updated);
+                        this.desk_renaming_speaker = None;
+                        this.desk_error = None;
+                        this.desk_notice =
+                            Some(format!("Renamed speaker to {new_speaker_label}."));
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not rename speaker: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Commits an inline edit to a single transcript segment off the UI thread.
+    pub(super) fn commit_desk_segment_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(line_idx) = self.desk_editing_segment else {
+            return;
+        };
+        let Some(current) = self.desk_selected_meeting.as_ref() else {
+            return;
+        };
+        let new_text = self
+            .desk_segment_edit_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let path = current.path.clone();
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .edit_meeting_segment(&root, &path, line_idx, &new_text)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        this.desk_selected_meeting = Some(updated);
+                        this.desk_editing_segment = None;
+                        this.desk_error = None;
+                        this.desk_notice = Some("Updated transcript line.".to_string());
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not edit transcript line: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Clears the saved `## Summary` section of the open meeting transcript off the UI thread.
+    pub(super) fn clear_desk_meeting_summary(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(current) = self.desk_selected_meeting.as_ref() else {
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let path = current.path.clone();
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .save_meeting_summary(&root, &path, "")
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        this.desk_selected_meeting = Some(updated);
+                        this.desk_notice = Some("Cleared saved summary.".to_string());
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not clear summary: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Saves arbitrary Markdown summary text into the currently open meeting's `## Summary`
+    /// section off the UI thread (used by the one-click "Save to meeting" action on chat replies).
+    pub(super) fn save_text_as_desk_meeting_summary(
+        &mut self,
+        summary: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let target_path = self
+            .desk_selected_meeting
+            .as_ref()
+            .map(|m| m.path.clone())
+            .or_else(|| self.desk_meetings.first().map(|m| m.path.clone()));
+        let Some(path) = target_path else {
+            self.desk_error = Some("No meeting transcript found to save summary into.".into());
+            cx.notify();
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
+        let req_gen = self.desk_detail_gen;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = app
+                .speech
+                .save_meeting_summary(&root, &path, &summary)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.desk_detail_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                match result {
+                    Ok(updated) => {
+                        this.desk_selected_meeting = Some(updated);
+                        this.desk_error = None;
+                        this.desk_notice =
+                            Some("Saved summary into the meeting transcript.".to_string());
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not save summary: {e}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_desk_meeting_text(
+        &mut self,
+        text: String,
+        notice: &str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.desk_copied_transcript = true;
+        self.desk_notice = Some(notice.to_string());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.desk_copied_transcript = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_meeting_pause(&mut self, cx: &mut Context<Self>) {
+        if self.backend.app.speech.is_recording() {
+            self.backend.app.speech.toggle_meeting_paused();
+            cx.notify();
+        }
+    }
+
+    /// Cancels active composer voice dictation and discards buffered audio without transcribing.
+    pub(super) fn cancel_composer_dictation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.backend.app.speech.cancel_dictation();
+        self.dictating_busy = false;
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -820,6 +1656,8 @@ impl ChatWindow {
                         Ok(Some(snap)) => {
                             let same_project =
                                 this.selected_project.as_deref() == Some(snap.project_id.as_str());
+                            this.desk_meeting_title_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             if same_project {
                                 this.desk_error = None;
                                 this.desk_notice = Some(format!(
@@ -1002,18 +1840,37 @@ impl ChatWindow {
                 self.save_desk_meeting_metadata(window, cx);
             }
         }
+        let template = self.desk_summary_template;
+        let template_guidance = template.prompt_instructions();
         let prompt = match filename {
             Some(name) => format!(
-                "/meeting-notes Summarize the meeting transcript `meetings/{name}` into key decisions, action items, and open questions."
+                "/meeting-notes Summarize the meeting transcript `meetings/{name}` using the **{}** template. {template_guidance} Also update the `## Summary` section of `meetings/{name}` so it stays saved with the transcript.",
+                template.label()
             ),
-            None => "/meeting-notes Summarize the current meeting transcript and my notes into key decisions, action items, and open questions.".to_string(),
+            None => format!(
+                "/meeting-notes Summarize the current meeting transcript and my notes using the **{}** template. {template_guidance}",
+                template.label()
+            ),
         };
-        self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
-            s.focus(window, cx);
-        });
-        if !self.busy {
+        let existing = self.composer.read(cx).value().trim().to_string();
+        if existing.is_empty() && !self.busy {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
             self.send_current(window, cx);
+        } else if existing.is_empty() {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+        } else {
+            let combined = format!("{existing}\n\n{prompt}");
+            self.composer.update(cx, |s, cx| {
+                s.set_value(combined, window, cx);
+                s.focus(window, cx);
+            });
+            self.desk_notice = Some("Added meeting summary request to your composer draft.".into());
         }
         cx.notify();
     }
@@ -1180,6 +2037,7 @@ impl ChatWindow {
     ) -> Stateful<Div> {
         let active = self.backend.app.speech.active_meeting();
         let is_recording = active.as_ref().is_some_and(|m| m.recording);
+        let is_paused = active.as_ref().is_some_and(|m| m.paused);
         let elapsed_label = active
             .as_ref()
             .map(|m| format_timestamp(m.elapsed_secs as f32))
@@ -1193,6 +2051,54 @@ impl ChatWindow {
             .id("desk-header-controls")
             .gap_1p5()
             .items_center()
+            .when(is_recording, |row| {
+                row.child(
+                    h_flex()
+                        .id("desk-header-pause-btn")
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(4.0))
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(if is_paused {
+                            p.warn.opacity(0.6)
+                        } else {
+                            p.line
+                        })
+                        .bg(if is_paused {
+                            p.warn.opacity(0.14)
+                        } else {
+                            p.surface_subtle
+                        })
+                        .hover(move |d| d.bg(p.hover))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if is_paused { p.warn } else { p.text })
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if is_paused {
+                                "Resume meeting recording"
+                            } else {
+                                "Pause meeting recording"
+                            })
+                            .build(w, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_meeting_pause(cx);
+                        }))
+                        .child(
+                            Icon::new(if is_paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            })
+                            .size(px(12.0))
+                            .text_color(if is_paused { p.warn } else { p.text }),
+                        )
+                        .child(if is_paused { "Resume" } else { "Pause" }),
+                )
+            })
             .child(
                 h_flex()
                     .id("desk-header-record-btn")
@@ -1241,7 +2147,11 @@ impl ChatWindow {
                         .text_color(if is_recording { p.bad } else { p.text }),
                     )
                     .child(if is_recording {
-                        format!("Stop  {elapsed_label}")
+                        if is_paused {
+                            format!("Stop  {elapsed_label} (paused)")
+                        } else {
+                            format!("Stop  {elapsed_label}")
+                        }
                     } else {
                         "Record".to_string()
                     }),
@@ -1281,11 +2191,94 @@ impl ChatWindow {
             )
     }
 
+    /// Wraps Desk drawer contents with the shared draggable left-edge resize handle.
+    fn wrap_desk_drawer_shell(
+        &self,
+        drawer_w: f32,
+        header: Div,
+        sub_bars: Vec<Div>,
+        body: Div,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_resizing = self.diff_resizing.is_some();
+        let mut inner = v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .bg(p.panel)
+            .child(header);
+        for bar in sub_bars {
+            inner = inner.child(bar);
+        }
+        inner = inner.child(
+            div()
+                .id("desk-drawer-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(body),
+        );
+
+        h_flex()
+            .w(px(drawer_w))
+            .flex_shrink_0()
+            .min_h_0()
+            .h_full()
+            .bg(p.panel)
+            .child(
+                div()
+                    .id("desk-drawer-resize-handle")
+                    .w(px(5.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if is_resizing {
+                        p.accent.opacity(0.22)
+                    } else {
+                        hsla(0.0, 0.0, 0.0, 0.0)
+                    })
+                    .hover(move |d| d.bg(p.accent.opacity(0.14)))
+                    .tooltip(|w, cx| {
+                        Tooltip::new("Drag to resize Desk drawer (double-click to reset)")
+                            .build(w, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if ev.click_count >= 2 {
+                                this.diff_drawer_width = 380.0;
+                                this.diff_resizing = None;
+                            } else {
+                                this.diff_resizing = Some((ev.position.x.as_f32(), drawer_w));
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h_full()
+                            .bg(if is_resizing {
+                                p.accent
+                            } else {
+                                p.line.opacity(0.85)
+                            }),
+                    ),
+            )
+            .child(inner)
+    }
+
     /// Right-side Desk drawer (occupies the same slot as the Git diff drawer in Build mode).
     pub(super) fn render_desk_drawer(
         &self,
         p: crate::theme::Palette,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let proj = self.active_project();
@@ -1299,13 +2292,23 @@ impl ChatWindow {
         let active_model = speech.resolve_active_target(Some(&settings.language));
         let active_meeting = speech.active_meeting();
         let is_recording = active_meeting.as_ref().is_some_and(|m| m.recording);
-        let transcribing_now = speech.transcribing_label();
-        let busy_msg = self
-            .desk_busy
-            .clone()
-            .or_else(|| transcribing_now.map(|f| format!("Transcribing {f}…")));
+        let is_paused = active_meeting.as_ref().is_some_and(|m| m.paused);
+        let transcribing_progress = speech.transcribing_progress();
+        let busy_msg = self.desk_busy.clone().or_else(|| {
+            transcribing_progress
+                .as_ref()
+                .map(|(f, _)| format!("Transcribing {f}…"))
+        });
 
-        let drawer_w = self.diff_drawer_width.clamp(320.0, 440.0);
+        let (min_w, max_w) =
+            Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+        let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
+        let filter_query = self
+            .desk_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
 
         let mut body = v_flex().w_full().p_3p5().gap_3();
 
@@ -1392,7 +2395,59 @@ impl ChatWindow {
                     .child(notice.clone()),
             );
         }
-        if let Some(busy) = &busy_msg {
+        if let Some((tr_label, tr_progress)) = &transcribing_progress {
+            let pct = ((*tr_progress * 100.0).round() as u32).min(100);
+            let fill = tr_progress.clamp(0.03, 1.0);
+            body = body.child(
+                v_flex()
+                    .p_2p5()
+                    .gap_1p5()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.accent.opacity(0.10))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.35))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .truncate()
+                                    .child(format!("Transcribing {tr_label}… {pct}%")),
+                            )
+                            .child(
+                                Button::new("desk-cancel-transcription")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backend.app.speech.cancel_transcription();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(p.line)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(fill))
+                                    .rounded_full()
+                                    .bg(p.accent),
+                            ),
+                    ),
+            );
+        } else if let Some(busy) = &busy_msg {
             body = body.child(
                 h_flex()
                     .p_2p5()
@@ -1424,90 +2479,70 @@ impl ChatWindow {
             ));
 
             let open_md_path = detail.path.clone();
-            return v_flex()
-                .w(px(drawer_w))
-                .flex_shrink_0()
-                .h_full()
-                .bg(p.panel)
-                .border_l_1()
+            let detail_header = h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .border_b_1()
                 .border_color(p.line)
                 .child(
                     h_flex()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .justify_between()
+                        .id("desk-back-to-meetings")
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py(px(3.0))
+                        .gap_1()
                         .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(p.line)
+                        .rounded(crate::design::radius::SM)
+                        .hover(move |d| d.bg(p.hover))
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_desk_meeting(cx);
+                        }))
                         .child(
-                            h_flex()
-                                .id("desk-back-to-meetings")
-                                .cursor_pointer()
-                                .px_1p5()
-                                .py(px(3.0))
-                                .gap_1()
-                                .items_center()
-                                .rounded(crate::design::radius::SM)
-                                .hover(move |d| d.bg(p.hover))
-                                .text_xs()
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(p.text)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_desk_meeting(cx);
-                                }))
-                                .child(
-                                    Icon::new(IconName::ArrowLeft)
-                                        .size(px(12.5))
-                                        .text_color(p.muted),
-                                )
-                                .child("All meetings"),
+                            Icon::new(IconName::ArrowLeft)
+                                .size(px(12.5))
+                                .text_color(p.muted),
                         )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new("desk-detail-open-external")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Open .md")
-                                        .on_click(move |_, _, _| {
-                                            let _ = superviser_backend::files::open_local_markdown_file(
-                                                &open_md_path,
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    Button::new("desk-drawer-close-detail")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pause_desk_audio();
-                                            this.show_desk_drawer = false;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
+                        .child("All meetings"),
                 )
                 .child(
-                    div()
-                        .id("desk-drawer-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(body),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            Button::new("desk-detail-open-external")
+                                .ghost()
+                                .xsmall()
+                                .label("Open .md")
+                                .on_click(move |_, _, _| {
+                                    let _ = superviser_backend::files::open_local_markdown_file(
+                                        &open_md_path,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("desk-drawer-close-detail")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pause_desk_audio();
+                                    this.show_desk_drawer = false;
+                                    cx.notify();
+                                })),
+                        ),
                 );
+            return self.wrap_desk_drawer_shell(drawer_w, detail_header, Vec::new(), body, p, cx);
         }
 
-        // Desk tab bar (Meetings | Docs | Slides)
-        let active_tab = if is_recording {
-            DeskDrawerTab::Meetings
-        } else {
-            self.desk_tab
-        };
+        // Desk tab bar (Meetings | Docs | Slides) — users can switch to Docs & Slides mid-call!
+        let active_tab = self.desk_tab;
         let render_desk_tab_btn = |tab: DeskDrawerTab, label: String, id: &'static str, cx: &mut Context<Self>| {
             let selected = active_tab == tab;
             div()
@@ -1581,49 +2616,227 @@ impl ChatWindow {
                 cx,
             ));
 
-        if active_tab == DeskDrawerTab::Documents {
-            body = body.child(self.render_desk_documents_tab(p, cx));
-            return v_flex()
-                .w(px(drawer_w))
-                .flex_shrink_0()
-                .h_full()
+        // Compact persistent live-recording strip shown when browsing Docs or Slides mid-call.
+        let mut sub_bars: Vec<Div> = vec![tab_bar];
+        if is_recording
+            && active_tab != DeskDrawerTab::Meetings
+            && let Some(live) = active_meeting.as_ref()
+        {
+            let elapsed_str = format_timestamp(live.elapsed_secs as f32);
+            sub_bars.push(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(if is_paused {
+                        p.warn.opacity(0.12)
+                    } else {
+                        p.bad.opacity(0.12)
+                    })
+                    .border_b_1()
+                    .border_color(if is_paused {
+                        p.warn.opacity(0.35)
+                    } else {
+                        p.bad.opacity(0.35)
+                    })
+                    .child(
+                        h_flex()
+                            .id("desk-live-banner-return")
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .gap_1p5()
+                            .items_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.desk_tab = DeskDrawerTab::Meetings;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(if is_paused { p.warn } else { p.bad }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if is_paused { p.warn } else { p.bad })
+                                    .truncate()
+                                    .child(if is_paused {
+                                        format!("Paused {elapsed_str}")
+                                    } else {
+                                        format!("Recording {elapsed_str}")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("desk-live-banner-pause")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if is_paused { "Resume" } else { "Pause" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_meeting_pause(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-live-banner-stop")
+                                    .xsmall()
+                                    .danger()
+                                    .label("Stop")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.stop_meeting_recording(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        // Compact Desk filter bar (filters Meetings, Audio, Docs, and Slides).
+        sub_bars.push(
+            h_flex()
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_1p5()
+                .items_center()
+                .border_b_1()
+                .border_color(p.line.opacity(0.75))
                 .bg(p.panel)
-                .border_l_1()
-                .border_color(p.line)
-                .child(self.render_desk_drawer_header(p, cx))
-                .child(tab_bar)
+                .child(
+                    Icon::new(IconName::Search)
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(p.muted),
+                )
                 .child(
                     div()
-                        .id("desk-drawer-scroll")
                         .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(body),
-                );
+                        .min_w_0()
+                        .child(Input::new(&self.desk_filter_input).small()),
+                )
+                .when(!filter_query.is_empty(), |row| {
+                    row.child(
+                        Button::new("desk-filter-clear")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Clear filter")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.desk_filter_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                }),
+        );
+
+        if active_tab == DeskDrawerTab::Documents {
+            body = body.child(self.render_desk_documents_tab(&filter_query, p, cx));
+            return self.wrap_desk_drawer_shell(
+                drawer_w,
+                self.render_desk_drawer_header(p, cx),
+                sub_bars,
+                body,
+                p,
+                cx,
+            );
         }
 
         if active_tab == DeskDrawerTab::Slides {
-            body = body.child(self.render_desk_slides_tab(p, cx));
-            return v_flex()
-                .w(px(drawer_w))
-                .flex_shrink_0()
-                .h_full()
-                .bg(p.panel)
-                .border_l_1()
-                .border_color(p.line)
-                .child(self.render_desk_drawer_header(p, cx))
-                .child(tab_bar)
-                .child(
-                    div()
-                        .id("desk-drawer-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .child(body),
-                );
+            body = body.child(self.render_desk_slides_tab(&filter_query, p, cx));
+            return self.wrap_desk_drawer_shell(
+                drawer_w,
+                self.render_desk_drawer_header(p, cx),
+                sub_bars,
+                body,
+                p,
+                cx,
+            );
         }
 
-        // 2. Active speech model + language strip
+        // 2. Active speech model + in-drawer language switcher strip
+        let current_lang = settings.language.clone();
+        let ent_lang = cx.entity();
+        let lang_dropdown = Popover::new("desk-lang-dropdown")
+            .anchor(Anchor::BottomRight)
+            .arrow(false)
+            .trigger(DeskCompactDropdownTrigger {
+                id: "desk-lang-dropdown-trigger".into(),
+                icon: IconName::Globe,
+                label: language_label(&current_lang).into(),
+                bg: p.bg,
+                hover_bg: p.hover,
+                border: p.line,
+                text: p.text,
+                muted: p.muted,
+                selected: false,
+            })
+            .content(move |_, _, cx| {
+                let pop_state = cx.entity().downgrade();
+                let ent = ent_lang.clone();
+                let cur = current_lang.clone();
+                v_flex()
+                    .w(px(195.0))
+                    .max_h(px(260.0))
+                    .overflow_y_scrollbar()
+                    .gap_0p5()
+                    .children(LANGUAGES.iter().enumerate().map(|(i, opt)| {
+                        let is_sel = cur.eq_ignore_ascii_case(opt.code);
+                        let code = opt.code.to_string();
+                        let ent_pick = ent.clone();
+                        let pop_pick = pop_state.clone();
+                        h_flex()
+                            .id(("desk-lang-opt", i))
+                            .w_full()
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(crate::design::radius::SM)
+                            .when(is_sel, |d| d.bg(p.selected))
+                            .hover(move |h| h.bg(p.hover))
+                            .on_click(move |_, window, cx| {
+                                if let Some(pop) = pop_pick.upgrade() {
+                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                }
+                                ent_pick.update(cx, |this, cx| {
+                                    let _ = this.backend.app.speech.update_settings(|s| {
+                                        s.language = code.clone();
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(opt.label),
+                            )
+                            .when(is_sel, |r| {
+                                r.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(11.5))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent),
+                                )
+                            })
+                    }))
+            });
+
         let model_status_card = v_flex()
             .p_3()
             .gap_2()
@@ -1654,23 +2867,31 @@ impl ChatWindow {
                             )
                             .child(
                                 div().text_xs().text_color(p.muted).child(format!(
-                                    "Language: {}  ·  VAD: {}",
-                                    language_label(&settings.language),
-                                    if settings.use_vad { "Silero" } else { "Off" }
+                                    "VAD: {}  ·  AEC: {}",
+                                    if settings.use_vad { "Silero" } else { "Off" },
+                                    if settings.enable_aec { "On" } else { "Off" },
                                 )),
                             ),
                     )
                     .child(
-                        Button::new("desk-open-speech-settings")
-                            .xsmall()
-                            .label(if active_model.is_some() {
-                                "Speech settings"
-                            } else {
-                                "Download model"
-                            })
-                            .on_click(|_, _, cx| {
-                                open_settings(Some(SettingsTab::Speech), cx);
-                            }),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(lang_dropdown)
+                            .child(
+                                Button::new("desk-open-speech-settings")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if active_model.is_some() {
+                                        "Models"
+                                    } else {
+                                        "Download"
+                                    })
+                                    .on_click(|_, _, cx| {
+                                        open_settings(Some(SettingsTab::Speech), cx);
+                                    }),
+                            ),
                     ),
             );
         body = body.child(model_status_card);
@@ -1793,7 +3014,11 @@ impl ChatWindow {
                                 div()
                                     .size(px(8.0))
                                     .rounded_full()
-                                    .bg(if is_recording { p.bad } else { p.muted.opacity(0.45) }),
+                                    .bg(if is_recording {
+                                        if is_paused { p.warn } else { p.bad }
+                                    } else {
+                                        p.muted.opacity(0.45)
+                                    }),
                             )
                             .child(
                                 div()
@@ -1801,7 +3026,11 @@ impl ChatWindow {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
                                     .child(if is_recording {
-                                        "Live meeting recording"
+                                        if is_paused {
+                                            "Recording paused"
+                                        } else {
+                                            "Live meeting recording"
+                                        }
                                     } else {
                                         "Record meeting"
                                     }),
@@ -1813,15 +3042,14 @@ impl ChatWindow {
                                 .text_xs()
                                 .font_family("Menlo")
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(p.bad)
+                                .text_color(if is_paused { p.warn } else { p.bad })
                                 .child(format_timestamp(m.elapsed_secs as f32)),
                         )
                     }),
             );
 
-        if !is_recording {
-            recorder_card = recorder_card.child(Input::new(&self.desk_meeting_title_input));
-        }
+        // Keep meeting title editable before AND during recording (live edits sync to markdown).
+        recorder_card = recorder_card.child(Input::new(&self.desk_meeting_title_input));
 
         recorder_card = recorder_card.child(
             h_flex()
@@ -1845,8 +3073,22 @@ impl ChatWindow {
                 .when(!is_recording, |row| row.child(source_dropdown))
                 .when(is_recording, |row| {
                     row.child(
+                        Button::new("desk-pause-live")
+                            .small()
+                            .icon(if is_paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            })
+                            .label(if is_paused { "Resume" } else { "Pause" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_meeting_pause(cx);
+                            })),
+                    )
+                    .child(
                         Button::new("desk-summarize-live")
                             .small()
+                            .ghost()
                             .label("Summarize so far")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_meeting_summary(None, window, cx);
@@ -1974,7 +3216,7 @@ impl ChatWindow {
             let mut seg_list = v_flex()
                 .p_2p5()
                 .gap_1p5()
-                .max_h(px(210.0))
+                .max_h(px(240.0))
                 .overflow_y_scrollbar()
                 .rounded(crate::design::radius::SM)
                 .bg(p.bg)
@@ -1985,20 +3227,63 @@ impl ChatWindow {
                     div()
                         .text_xs()
                         .text_color(p.muted)
-                        .child("Listening… speech segments appear here as you speak."),
+                        .child(if is_paused {
+                            "Recording is paused — click Resume to continue transcribing."
+                        } else {
+                            "Listening… speech segments appear here as you speak."
+                        }),
                 );
             } else {
-                for seg in live.segments.iter().rev().take(30).rev() {
+                const LIVE_FEED_LIMIT: usize = 100;
+                if live.segments.len() > LIVE_FEED_LIMIT {
                     seg_list = seg_list.child(
                         div()
-                            .text_xs()
-                            .text_color(p.text)
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
                             .child(format!(
-                                "[{}] {}: {}",
-                                seg.timestamp_label(),
-                                seg.speaker.label(),
-                                seg.text
+                                "Showing latest {LIVE_FEED_LIMIT} of {} segments (full transcript is saved live to disk).",
+                                live.segments.len()
                             )),
+                    );
+                }
+                for seg in live.segments.iter().rev().take(LIVE_FEED_LIMIT).rev() {
+                    let is_you = matches!(seg.speaker, superviser_speech::SpeakerChannel::You);
+                    let badge_color = if is_you { p.good } else { p.accent };
+                    seg_list = seg_list.child(
+                        v_flex()
+                            .gap_0p5()
+                            .pb_1()
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.45))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(badge_color.opacity(0.14))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(badge_color)
+                                            .child(seg.speaker.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_family("Menlo")
+                                            .text_color(p.muted)
+                                            .child(seg.timestamp_label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(seg.text.clone()),
+                            ),
                     );
                 }
             }
@@ -2061,15 +3346,32 @@ impl ChatWindow {
                     ),
             );
 
-        if self.desk_meetings.is_empty() {
+        let filtered_meetings: Vec<&superviser_backend::MeetingFileSummary> = self
+            .desk_meetings
+            .iter()
+            .filter(|m| {
+                filter_query.is_empty()
+                    || m.title.to_ascii_lowercase().contains(&filter_query)
+                    || m.filename.to_ascii_lowercase().contains(&filter_query)
+                    || m.preview.to_ascii_lowercase().contains(&filter_query)
+            })
+            .collect();
+        if filtered_meetings.is_empty() {
             meetings_card = meetings_card.child(
-                div().text_xs().text_color(p.muted).child(
-                    "No recordings or transcripts yet. Record a meeting above or transcribe an audio file below.",
-                ),
+                div().text_xs().text_color(p.muted).child(if self.desk_meetings.is_empty() {
+                    "No recordings or transcripts yet. Record a meeting above or transcribe an audio file below."
+                } else {
+                    "No meetings match the current filter."
+                }),
             );
         } else {
             let mut list = v_flex().gap_1p5();
-            for (idx, m) in self.desk_meetings.iter().take(20).enumerate() {
+            let meeting_limit = if self.desk_show_all_meetings || !filter_query.is_empty() {
+                filtered_meetings.len()
+            } else {
+                20
+            };
+            for (idx, m) in filtered_meetings.iter().take(meeting_limit).enumerate() {
                 let fname = m.filename.clone();
                 let open_inline_path = m.path.clone();
                 let delete_path_arm = m.path.clone();
@@ -2309,6 +3611,19 @@ impl ChatWindow {
                 );
             }
             meetings_card = meetings_card.child(list);
+            if filtered_meetings.len() > meeting_limit {
+                let remaining = filtered_meetings.len() - meeting_limit;
+                meetings_card = meetings_card.child(
+                    Button::new("desk-meetings-show-all")
+                        .xsmall()
+                        .ghost()
+                        .label(format!("Show {remaining} more meetings"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.desk_show_all_meetings = true;
+                            cx.notify();
+                        })),
+                );
+            }
         }
         body = body.child(meetings_card);
 
@@ -2342,15 +3657,29 @@ impl ChatWindow {
                     ),
             );
 
-        if self.desk_audio_files.is_empty() {
+        let filtered_audio: Vec<&superviser_backend::ProjectAudioFile> = self
+            .desk_audio_files
+            .iter()
+            .filter(|af| {
+                filter_query.is_empty() || af.rel_path.to_ascii_lowercase().contains(&filter_query)
+            })
+            .collect();
+        if filtered_audio.is_empty() {
             audio_card = audio_card.child(
-                div().text_xs().text_color(p.muted).child(
-                    "Import any .mp3, .m4a, .wav, .flac, .ogg, .mp4, or .mov file to transcribe locally without FFmpeg.",
-                ),
+                div().text_xs().text_color(p.muted).child(if self.desk_audio_files.is_empty() {
+                    "Import any .mp3, .m4a, .wav, .flac, .ogg, .mp4, or .mov file to transcribe locally without FFmpeg."
+                } else {
+                    "No project audio files match the current filter."
+                }),
             );
         } else {
             let mut list = v_flex().gap_1();
-            for (idx, af) in self.desk_audio_files.iter().take(8).enumerate() {
+            let audio_limit = if self.desk_show_all_audio || !filter_query.is_empty() {
+                filtered_audio.len()
+            } else {
+                8
+            };
+            for (idx, af) in filtered_audio.iter().take(audio_limit).enumerate() {
                 let path = af.path.clone();
                 let rel = af.rel_path.clone();
                 list = list.child(
@@ -2385,26 +3714,30 @@ impl ChatWindow {
                 );
             }
             audio_card = audio_card.child(list);
+            if filtered_audio.len() > audio_limit {
+                let remaining = filtered_audio.len() - audio_limit;
+                audio_card = audio_card.child(
+                    Button::new("desk-audio-show-all")
+                        .xsmall()
+                        .ghost()
+                        .label(format!("Show {remaining} more audio files"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.desk_show_all_audio = true;
+                            cx.notify();
+                        })),
+                );
+            }
         }
         body = body.child(audio_card);
 
-        v_flex()
-            .w(px(drawer_w))
-            .flex_shrink_0()
-            .h_full()
-            .bg(p.panel)
-            .border_l_1()
-            .border_color(p.line)
-            .child(self.render_desk_drawer_header(p, cx))
-            .child(tab_bar)
-            .child(
-                div()
-                    .id("desk-drawer-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(body),
-            )
+        self.wrap_desk_drawer_shell(
+            drawer_w,
+            self.render_desk_drawer_header(p, cx),
+            sub_bars,
+            body,
+            p,
+            cx,
+        )
     }
 
     fn render_desk_drawer_header(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
@@ -2437,8 +3770,347 @@ impl ChatWindow {
     }
 
     /// Documents tab inside the Desk drawer: lists readable PDF, DOCX, PPTX, Excel/ODS, and CSV
-    /// files in the workspace with one-click page-cited Summarize, Make Slides, and Open actions.
-    fn render_desk_documents_tab(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
+    /// files in the workspace with inline outline/search inspector, one-click Import, page-cited
+    /// Summarize, Make Slides, and Open actions.
+    fn render_desk_documents_tab(
+        &self,
+        filter_query: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // Inline zero-token Document Outline & Search Inspector when a document is selected.
+        if let Some(inspected) = self.desk_inspected_doc.as_ref() {
+            let rel_sum = inspected.rel_path.clone();
+            let rel_slides = inspected.rel_path.clone();
+            let open_path = inspected.path.clone();
+            let doc_query = self
+                .desk_doc_search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+
+            let mut panel = v_flex()
+                .p_3()
+                .gap_2p5()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .id("desk-doc-back")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py(px(2.0))
+                                .gap_1()
+                                .items_center()
+                                .rounded(crate::design::radius::SM)
+                                .hover(move |d| d.bg(p.hover))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.desk_inspected_doc = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(px(12.0))
+                                        .text_color(p.muted),
+                                )
+                                .child("All documents"),
+                        )
+                        .child(
+                            Button::new("desk-doc-insp-open")
+                                .xsmall()
+                                .ghost()
+                                .label("Open ↗")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = presenter::open_path_in_os(&open_path) {
+                                        this.desk_error = Some(err);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(inspected.summary.title.clone().unwrap_or_else(|| {
+                                    inspected.summary.filename.clone()
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(format!(
+                            "{}  ·  {} {}  ·  {}",
+                            inspected.summary.kind.label(),
+                            inspected.summary.unit_count,
+                            inspected.summary.unit_kind.plural(),
+                            inspected.rel_path,
+                        ))),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Button::new("desk-doc-insp-sum")
+                                .xsmall()
+                                .primary()
+                                .icon(IconName::Sparkles)
+                                .label("Summarize")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.trigger_document_summary(rel_sum.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("desk-doc-insp-slides")
+                                .xsmall()
+                                .icon(IconName::Presentation)
+                                .label("Make slides")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.trigger_make_presentation_from_doc(
+                                        rel_slides.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.desk_doc_search_input).small()),
+                        )
+                        .when(!doc_query.is_empty(), |row| {
+                            row.child(
+                                Button::new("desk-doc-search-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.desk_doc_search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.search_inspected_desk_document(cx);
+                                    })),
+                            )
+                        }),
+                );
+
+            if !doc_query.is_empty() {
+                if inspected.searching {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Searching document…"),
+                    );
+                } else if inspected.hits.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("No matches for \"{doc_query}\".")),
+                    );
+                } else {
+                    let mut hit_list = v_flex().gap_1p5();
+                    for (hi, hit) in inspected.hits.iter().enumerate() {
+                        let rel_ask = inspected.rel_path.clone();
+                        let cite_lbl = hit.short_cite.clone();
+                        let open_doc = inspected.path.clone();
+                        let open_page = (inspected.summary.kind == DocumentKind::Pdf)
+                            .then_some(hit.index);
+                        hit_list = hit_list.child(
+                            v_flex()
+                                .p_2()
+                                .gap_1()
+                                .rounded(crate::design::radius::SM)
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child(format!(
+                                                    "{} ({} match{})",
+                                                    hit.label,
+                                                    hit.match_count,
+                                                    if hit.match_count == 1 { "" } else { "es" }
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-doc-hit-ask-{hi}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Ask")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.insert_composer_text_non_destructive(
+                                                                format!(
+                                                                    "Regarding `{rel_ask}` ({cite_lbl}): "
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-doc-hit-open-{hi}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Open")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(err) =
+                                                                presenter::open_path_in_os_at_page(
+                                                                    &open_doc, open_page,
+                                                                )
+                                                            {
+                                                                this.desk_error = Some(err);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(hit.snippet.clone()),
+                                ),
+                        );
+                    }
+                    panel = panel.child(hit_list);
+                }
+            } else {
+                let mut outline_list = v_flex().gap_1p5();
+                for (oi, item) in inspected.summary.outline.iter().take(80).enumerate() {
+                    let rel_ask = inspected.rel_path.clone();
+                    let cite_lbl = item.short_cite.clone();
+                    let open_doc = inspected.path.clone();
+                    let open_page =
+                        (inspected.summary.kind == DocumentKind::Pdf).then_some(item.index);
+                    outline_list = outline_list.child(
+                        v_flex()
+                            .p_2()
+                            .gap_1()
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(if item.title.is_empty() {
+                                                item.label.clone()
+                                            } else {
+                                                format!("{} · {}", item.label, item.title)
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-doc-out-ask-{oi}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(format!("Ask {}", item.short_cite))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.insert_composer_text_non_destructive(
+                                                            format!(
+                                                                "Regarding `{rel_ask}` ({cite_lbl}): "
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-doc-out-open-{oi}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("↗")
+                                                .tooltip("Open at this page")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Err(err) =
+                                                        presenter::open_path_in_os_at_page(
+                                                            &open_doc, open_page,
+                                                        )
+                                                    {
+                                                        this.desk_error = Some(err);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .when(!item.preview.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(item.preview.clone()),
+                                )
+                            }),
+                    );
+                }
+                panel = panel.child(outline_list);
+            }
+            return panel;
+        }
+
         let mut card = v_flex()
             .p_3()
             .gap_2p5()
@@ -2450,6 +4122,7 @@ impl ChatWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_1p5()
                     .child(
                         div()
                             .text_xs()
@@ -2458,22 +4131,45 @@ impl ChatWindow {
                             .child(format!("Workspace documents ({})", self.desk_documents.len())),
                     )
                     .child(
-                        Button::new("desk-refresh-docs")
-                            .xsmall()
-                            .ghost()
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_desk_files(cx);
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("desk-import-doc")
+                                    .xsmall()
+                                    .icon(IconName::Upload)
+                                    .label("Import…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_and_import_document(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-refresh-docs")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_desk_files(cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div().text_xs().text_color(p.muted).child(
-                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Summaries include clickable page & slide citations.",
+                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Click a document to browse its outline & search locally.",
                 ),
             );
 
-        if self.desk_documents.is_empty() {
+        let filtered_docs: Vec<&superviser_backend::ProjectDocumentSummary> = self
+            .desk_documents
+            .iter()
+            .filter(|doc| {
+                filter_query.is_empty()
+                    || doc.rel_path.to_ascii_lowercase().contains(filter_query)
+                    || doc.kind.label().to_ascii_lowercase().contains(filter_query)
+            })
+            .collect();
+        if filtered_docs.is_empty() {
             let folder_root = self.active_project().map(|pr| pr.main().to_path_buf());
             card = card.child(
                 v_flex()
@@ -2484,26 +4180,37 @@ impl ChatWindow {
                     .border_1()
                     .border_color(p.line)
                     .child(
-                        div().text_xs().text_color(p.muted).child(
-                            "Drop any .pdf, .docx, .pptx, .xlsx, or .csv file into this project folder and click Refresh.",
-                        ),
+                        div().text_xs().text_color(p.muted).child(if self.desk_documents.is_empty() {
+                            "Drop any .pdf, .docx, .pptx, .xlsx, or .csv file into the window or project folder."
+                        } else {
+                            "No workspace documents match the current filter."
+                        }),
                     )
-                    .when_some(folder_root, |col, root| {
-                        col.child(
-                            Button::new("desk-docs-open-folder")
-                                .xsmall()
-                                .label("Open project folder")
-                                .on_click(move |_, _, _| {
-                                    open_folder_in_file_manager(&root);
-                                }),
-                        )
+                    .when(self.desk_documents.is_empty(), |col| {
+                        col.when_some(folder_root, |col, root| {
+                            col.child(
+                                Button::new("desk-docs-open-folder")
+                                    .xsmall()
+                                    .label("Open project folder")
+                                    .on_click(move |_, _, _| {
+                                        open_folder_in_file_manager(&root);
+                                    }),
+                            )
+                        })
                     }),
             );
         } else {
             let mut list = v_flex().gap_1p5();
-            for (idx, doc) in self.desk_documents.iter().take(40).enumerate() {
+            let doc_limit = if self.desk_show_all_docs || !filter_query.is_empty() {
+                filtered_docs.len()
+            } else {
+                40
+            };
+            for (idx, doc) in filtered_docs.iter().take(doc_limit).enumerate() {
                 let rel_sum = doc.rel_path.clone();
                 let rel_slides = doc.rel_path.clone();
+                let rel_inspect = doc.rel_path.clone();
+                let inspect_path = doc.path.clone();
                 let open_path = doc.path.clone();
                 let icon = match doc.kind {
                     DocumentKind::Pptx => IconName::Presentation,
@@ -2513,12 +4220,23 @@ impl ChatWindow {
                 let size_str = attachments::format_bytes(doc.size_bytes as usize);
                 list = list.child(
                     v_flex()
+                        .id(("desk-doc-row", idx))
+                        .cursor_pointer()
                         .p_2p5()
                         .gap_1p5()
                         .rounded(crate::design::radius::SM)
                         .bg(p.bg)
                         .border_1()
                         .border_color(p.line)
+                        .hover(move |d| d.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.inspect_desk_document(
+                                inspect_path.clone(),
+                                rel_inspect.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
                         .child(
                             h_flex()
                                 .justify_between()
@@ -2566,12 +4284,16 @@ impl ChatWindow {
                                 .gap_1p5()
                                 .items_center()
                                 .flex_wrap()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!("desk-doc-sum-{idx}")))
                                         .xsmall()
                                         .icon(IconName::Sparkles)
                                         .label("Summarize")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.trigger_document_summary(
                                                 rel_sum.clone(),
                                                 window,
@@ -2588,6 +4310,7 @@ impl ChatWindow {
                                     .icon(IconName::Presentation)
                                     .label("Make slides")
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.trigger_make_presentation_from_doc(
                                             rel_slides.clone(),
                                             window,
@@ -2603,6 +4326,7 @@ impl ChatWindow {
                                     .ghost()
                                     .label("Open")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Err(err) = presenter::open_path_in_os(&open_path) {
                                             this.desk_error = Some(err);
                                             cx.notify();
@@ -2613,13 +4337,31 @@ impl ChatWindow {
                 );
             }
             card = card.child(list);
+            if filtered_docs.len() > doc_limit {
+                let remaining = filtered_docs.len() - doc_limit;
+                card = card.child(
+                    Button::new("desk-docs-show-all")
+                        .xsmall()
+                        .ghost()
+                        .label(format!("Show {remaining} more documents"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.desk_show_all_docs = true;
+                            cx.notify();
+                        })),
+                );
+            }
         }
         card
     }
 
     /// Slides tab inside the Desk drawer: lists saved `presentations/*.deck.json` decks with
     /// one-click full-screen GPUI Presentation Mode, 16:9 vector PDF export, and safe deletion.
-    fn render_desk_slides_tab(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> Div {
+    fn render_desk_slides_tab(
+        &self,
+        filter_query: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut card = v_flex()
             .p_3()
             .gap_2p5()
@@ -2654,7 +4396,19 @@ impl ChatWindow {
                 ),
             );
 
-        if self.desk_presentations.is_empty() {
+        let filtered_decks: Vec<&superviser_backend::ProjectPresentationSummary> = self
+            .desk_presentations
+            .iter()
+            .filter(|deck| {
+                filter_query.is_empty()
+                    || deck.title.to_ascii_lowercase().contains(filter_query)
+                    || deck
+                        .subtitle
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(filter_query))
+            })
+            .collect();
+        if filtered_decks.is_empty() {
             card = card.child(
                 div()
                     .p_3()
@@ -2664,13 +4418,20 @@ impl ChatWindow {
                     .border_color(p.line)
                     .text_xs()
                     .text_color(p.muted)
-                    .child(
-                        "No slide decks yet. Ask the assistant in chat to create a presentation from your notes, meetings, or documents.",
-                    ),
+                    .child(if self.desk_presentations.is_empty() {
+                        "No slide decks yet. Ask the assistant in chat to create a presentation from your notes, meetings, or documents."
+                    } else {
+                        "No slide decks match the current filter."
+                    }),
             );
         } else {
             let mut list = v_flex().gap_2();
-            for (idx, deck) in self.desk_presentations.iter().take(25).enumerate() {
+            let slides_limit = if self.desk_show_all_slides || !filter_query.is_empty() {
+                filtered_decks.len()
+            } else {
+                25
+            };
+            for (idx, deck) in filtered_decks.iter().take(slides_limit).enumerate() {
                 let present_path = deck.path.clone();
                 let present_row_path = deck.path.clone();
                 let pdf_deck_path = deck.path.clone();
@@ -2779,10 +4540,17 @@ impl ChatWindow {
                                     )))
                                     .xsmall()
                                     .icon(IconName::Download)
-                                    .label(if has_pdf { "PDF" } else { "Export PDF" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_desk_deck_pdf(pdf_deck_path.clone(), cx);
+                                    .label(if has_pdf { "Open PDF" } else { "Export PDF" })
+                                    .on_click(cx.listener({
+                                        let existing_pdf = deck.pdf_path.clone();
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_or_export_desk_deck_pdf(
+                                                pdf_deck_path.clone(),
+                                                existing_pdf.clone(),
+                                                cx,
+                                            );
+                                        }
                                     })),
                                 )
                                 .child(
@@ -2873,6 +4641,19 @@ impl ChatWindow {
                 );
             }
             card = card.child(list);
+            if filtered_decks.len() > slides_limit {
+                let remaining = filtered_decks.len() - slides_limit;
+                card = card.child(
+                    Button::new("desk-slides-show-all")
+                        .xsmall()
+                        .ghost()
+                        .label(format!("Show {remaining} more decks"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.desk_show_all_slides = true;
+                            cx.notify();
+                        })),
+                );
+            }
         }
         card
     }
@@ -3040,16 +4821,93 @@ impl ChatWindow {
             );
         }
 
-        let mut actions = h_flex().gap_2().items_center().flex_wrap().child(
-            Button::new("desk-detail-summarize")
-                .small()
-                .primary()
-                .icon(IconName::Sparkles)
-                .label("Summarize")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.trigger_meeting_summary(Some(fname_for_sum.clone()), window, cx);
-                })),
-        );
+        let selected_template = self.desk_summary_template;
+        let ent_tpl = cx.entity();
+        let template_dropdown = Popover::new("desk-summary-template-dropdown")
+            .anchor(Anchor::BottomLeft)
+            .arrow(false)
+            .trigger(DeskCompactDropdownTrigger {
+                id: "desk-summary-template-trigger".into(),
+                icon: IconName::FileText,
+                label: selected_template.short_label().into(),
+                bg: p.bg,
+                hover_bg: p.hover,
+                border: p.line,
+                text: p.text,
+                muted: p.muted,
+                selected: false,
+            })
+            .content(move |_, _, cx| {
+                let pop_state = cx.entity().downgrade();
+                let ent = ent_tpl.clone();
+                v_flex()
+                    .w(px(210.0))
+                    .gap_0p5()
+                    .children(
+                        MeetingSummaryTemplate::ALL
+                            .iter()
+                            .copied()
+                            .enumerate()
+                            .map(|(i, tpl)| {
+                                let is_sel = selected_template == tpl;
+                                let ent_pick = ent.clone();
+                                let pop_pick = pop_state.clone();
+                                h_flex()
+                                    .id(("desk-tpl-opt", i))
+                                    .w_full()
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::SM)
+                                    .when(is_sel, |d| d.bg(p.selected))
+                                    .hover(move |h| h.bg(p.hover))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(pop) = pop_pick.upgrade() {
+                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                        }
+                                        ent_pick.update(cx, |this, cx| {
+                                            this.desk_summary_template = tpl;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(p.text)
+                                            .child(tpl.label()),
+                                    )
+                                    .when(is_sel, |r| {
+                                        r.child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(11.5))
+                                                .flex_shrink_0()
+                                                .text_color(p.accent),
+                                        )
+                                    })
+                            }),
+                    )
+            });
+
+        let mut actions = h_flex()
+            .gap_1p5()
+            .items_center()
+            .flex_wrap()
+            .child(
+                Button::new("desk-detail-summarize")
+                    .small()
+                    .primary()
+                    .icon(IconName::Sparkles)
+                    .label("Summarize")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.trigger_meeting_summary(Some(fname_for_sum.clone()), window, cx);
+                    })),
+            )
+            .child(template_dropdown);
 
         let is_confirming_detail_del =
             self.desk_confirm_delete_meeting.as_ref() == Some(&detail.path);
@@ -3175,31 +5033,53 @@ impl ChatWindow {
                 "Ready to play".to_string()
             };
 
-            const SEEK_SEGMENTS: usize = 24;
+            let est_duration_secs = if total_secs > 0.0 {
+                total_secs
+            } else {
+                detail
+                    .duration_label
+                    .as_deref()
+                    .and_then(parse_duration_label_secs)
+                    .or_else(|| detail.lines.last().and_then(|l| l.start_secs).map(|s| s + 5.0))
+                    .unwrap_or(0.0)
+            };
+            let current_rate = active_playback
+                .as_ref()
+                .map(|st| st.rate)
+                .unwrap_or_else(|| self.backend.app.speech.playback_rate());
+            let rate_label = if (current_rate - 1.0).abs() < 0.05 {
+                "1×".to_string()
+            } else if (current_rate - 1.25).abs() < 0.05 {
+                "1.25×".to_string()
+            } else if (current_rate - 1.5).abs() < 0.05 {
+                "1.5×".to_string()
+            } else if (current_rate - 2.0).abs() < 0.05 {
+                "2×".to_string()
+            } else {
+                format!("{current_rate:.2}×")
+            };
+
+            const SEEK_SEGMENTS: usize = 48;
             let filled_segments = ((progress * SEEK_SEGMENTS as f32).round() as usize)
                 .min(SEEK_SEGMENTS);
 
             let seek_bar = h_flex()
                 .w_full()
                 .h(px(14.0))
-                .gap(px(2.0))
+                .gap(px(1.0))
                 .items_center()
                 .children((0..SEEK_SEGMENTS).map(|i| {
                     let is_filled = i < filled_segments;
                     let frac = (i as f32) / (SEEK_SEGMENTS as f32);
                     let seek_audio = audio_path.clone();
-                    let dur_known = total_secs;
+                    let dur_known = est_duration_secs;
                     div()
                         .id(("desk-audio-seg", i))
                         .flex_1()
                         .h(px(6.0))
-                        .rounded_full()
+                        .rounded(px(2.0))
                         .cursor_pointer()
-                        .bg(if is_filled {
-                            p.accent
-                        } else {
-                            p.line
-                        })
+                        .bg(if is_filled { p.accent } else { p.line })
                         .hover(move |d| d.bg(p.accent.opacity(0.75)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if dur_known > 0.0 {
@@ -3279,6 +5159,46 @@ impl ChatWindow {
                                                 this.backend.app.speech.seek_audio_relative(10.0);
                                             cx.notify();
                                         })),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id("desk-player-speed-cycle")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .hover(move |d| d.bg(p.hover))
+                                        .text_size(px(10.5))
+                                        .font_family("Menlo")
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(if (current_rate - 1.0).abs() > 0.05 {
+                                            p.accent
+                                        } else {
+                                            p.muted
+                                        })
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Cycle playback speed (1×, 1.25×, 1.5×, 2×, 0.75×)")
+                                                .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let next = if current_rate < 0.9 {
+                                                1.0
+                                            } else if current_rate < 1.15 {
+                                                1.25
+                                            } else if current_rate < 1.4 {
+                                                1.5
+                                            } else if current_rate < 1.8 {
+                                                2.0
+                                            } else {
+                                                0.75
+                                            };
+                                            this.backend.app.speech.set_playback_rate(next);
+                                            cx.notify();
+                                        }))
+                                        .child(rate_label),
                                 ),
                         )
                         .child(
@@ -3295,9 +5215,82 @@ impl ChatWindow {
                         .text_size(px(10.5))
                         .text_color(p.muted)
                         .truncate()
-                        .child(format!("Audio: {audio_name} · Click any timestamp below to jump")),
+                        .child(format!("Audio: {audio_name} · Click scrubber or any timestamp to jump")),
                 );
             col = col.child(player_card);
+        }
+
+        // 2b. Durable Meeting Summary card (whenever `## Summary` is saved in the meeting file)
+        if !detail.summary.trim().is_empty() {
+            let summary_copy = detail.summary.clone();
+            col = col.child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.accent.opacity(0.06))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.32))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(IconName::Sparkles)
+                                            .size(px(12.5))
+                                            .text_color(p.accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Saved summary"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("desk-detail-copy-summary")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Copy)
+                                            .label("Copy")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_desk_meeting_text(
+                                                    summary_copy.clone(),
+                                                    "Copied summary to clipboard.",
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("desk-detail-clear-summary")
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Trash)
+                                            .tooltip("Remove saved summary")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.clear_desk_meeting_summary(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(17.0))
+                            .text_color(p.text)
+                            .child(detail.summary.clone()),
+                    ),
+            );
         }
 
         // 3. Spacious, dedicated Meeting Notes & Terms card (visually separate from Transcript;
@@ -3361,7 +5354,38 @@ impl ChatWindow {
                 ),
         );
 
-        // 4. Inline Timestamped Transcript Viewer
+        // 4. Inline Timestamped Transcript Viewer (with search, copy, speaker rename & line edit)
+        let tx_query = self
+            .desk_transcript_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        let matching_indices: Vec<usize> = detail
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                tx_query.is_empty()
+                    || l.text.to_ascii_lowercase().contains(&tx_query)
+                    || l.speaker
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&tx_query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let full_transcript_copy = detail
+            .lines
+            .iter()
+            .map(|l| match (&l.timestamp_label, &l.speaker) {
+                (Some(ts), Some(sp)) => format!("[{ts}] {sp}: {}", l.text),
+                (Some(ts), None) => format!("[{ts}] {}", l.text),
+                (None, Some(sp)) => format!("{sp}: {}", l.text),
+                (None, None) => l.text.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
         let mut transcript_card = v_flex()
             .p_3()
             .gap_2()
@@ -3373,20 +5397,135 @@ impl ChatWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Transcript"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(if tx_query.is_empty() {
+                                        format!("{} segments", detail.lines.len())
+                                    } else {
+                                        format!(
+                                            "{} of {} matching",
+                                            matching_indices.len(),
+                                            detail.lines.len()
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!detail.lines.is_empty(), |row| {
+                        row.child(
+                            Button::new("desk-detail-copy-transcript")
+                                .xsmall()
+                                .ghost()
+                                .icon(if self.desk_copied_transcript {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                                .label(if self.desk_copied_transcript {
+                                    "Copied"
+                                } else {
+                                    "Copy"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_desk_meeting_text(
+                                        full_transcript_copy.clone(),
+                                        "Copied transcript to clipboard.",
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
+            );
+
+        if !detail.lines.is_empty() {
+            transcript_card = transcript_card.child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.desk_transcript_search_input).small()),
+                    )
+                    .when(!tx_query.is_empty(), |row| {
+                        row.child(
+                            Button::new("desk-tx-search-clear")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.desk_transcript_search_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+
+        // Inline speaker rename bar when the user clicked any speaker badge.
+        if let Some(old_spk) = self.desk_renaming_speaker.clone() {
+            transcript_card = transcript_card.child(
+                v_flex()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.accent.opacity(0.08))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.4))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                             .text_color(p.text)
-                            .child("Transcript"),
+                            .child(format!("Rename all \"{old_spk}\" segments to:")),
                     )
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.muted)
-                            .child(format!("{} segments", detail.lines.len())),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.desk_speaker_rename_input).small()),
+                            )
+                            .child(
+                                Button::new("desk-spk-rename-apply")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Apply")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.commit_desk_speaker_rename(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-spk-rename-cancel")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.desk_renaming_speaker = None;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
+        }
 
         if detail.lines.is_empty() {
             transcript_card = transcript_card.child(
@@ -3394,6 +5533,13 @@ impl ChatWindow {
                     .text_xs()
                     .text_color(p.muted)
                     .child("No speech segments were recorded in this transcript."),
+            );
+        } else if matching_indices.is_empty() {
+            transcript_card = transcript_card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("No transcript lines match your search."),
             );
         } else {
             // Find the segment currently matching playback position (if playing/loaded).
@@ -3410,16 +5556,19 @@ impl ChatWindow {
             });
 
             let mut seg_col = v_flex().gap_1p5();
-            for (i, line) in detail.lines.iter().enumerate() {
+            for i in matching_indices {
+                let line = &detail.lines[i];
                 let is_active = active_seg_idx == Some(i) && active_playback.is_some();
+                let is_editing_this = self.desk_editing_segment == Some(i);
                 let audio_for_seek = detail.audio_path.clone();
                 let start_secs = line.start_secs;
                 let can_seek = audio_for_seek.is_some() && start_secs.is_some();
+                let text_for_edit = line.text.clone();
 
                 let speaker_color = match line.speaker.as_deref() {
                     Some("You") => p.good,
-                    Some("Other") => p.accent,
-                    _ => p.muted,
+                    Some(_) => p.accent,
+                    None => p.muted,
                 };
 
                 let mut seg_row = v_flex()
@@ -3432,64 +5581,139 @@ impl ChatWindow {
                         p.bg
                     })
                     .border_1()
-                    .border_color(if is_active {
+                    .border_color(if is_active || is_editing_this {
                         p.accent.opacity(0.45)
                     } else {
                         p.line
                     });
 
-                if line.timestamp_label.is_some() || line.speaker.is_some() {
-                    let mut meta_row = h_flex().gap_1p5().items_center();
-                    if let Some(ts) = &line.timestamp_label {
-                        let ts_chip = h_flex()
-                            .id(("desk-ts-jump", i))
-                            .px_1p5()
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(if is_active {
-                                p.accent.opacity(0.22)
-                            } else {
-                                p.surface_subtle
-                            })
-                            .border_1()
-                            .border_color(if is_active {
-                                p.accent.opacity(0.5)
-                            } else {
-                                p.line
-                            })
-                            .text_size(px(10.5))
-                            .font_family("Menlo")
-                            .text_color(if can_seek { p.accent } else { p.muted })
-                            .when(can_seek, |d| {
-                                let ap = audio_for_seek.clone().unwrap();
-                                let secs = start_secs.unwrap();
-                                d.cursor_pointer()
-                                    .hover(move |h| h.bg(p.accent.opacity(0.24)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.play_meeting_at(ap.clone(), secs, cx);
-                                    }))
-                            })
-                            .child(ts.clone());
-                        meta_row = meta_row.child(ts_chip);
-                    }
-                    if let Some(spk) = &line.speaker {
-                        meta_row = meta_row.child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(speaker_color)
-                                .child(spk.clone()),
-                        );
-                    }
-                    seg_row = seg_row.child(meta_row);
+                let mut meta_row = h_flex().justify_between().items_center().gap_1p5();
+                let mut left_meta = h_flex().gap_1p5().items_center();
+                if let Some(ts) = &line.timestamp_label {
+                    let ts_chip = h_flex()
+                        .id(("desk-ts-jump", i))
+                        .px_1p5()
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(if is_active {
+                            p.accent.opacity(0.22)
+                        } else {
+                            p.surface_subtle
+                        })
+                        .border_1()
+                        .border_color(if is_active {
+                            p.accent.opacity(0.5)
+                        } else {
+                            p.line
+                        })
+                        .text_size(px(10.5))
+                        .font_family("Menlo")
+                        .text_color(if can_seek { p.accent } else { p.muted })
+                        .when(can_seek, |d| {
+                            let ap = audio_for_seek.clone().unwrap();
+                            let secs = start_secs.unwrap();
+                            d.cursor_pointer()
+                                .hover(move |h| h.bg(p.accent.opacity(0.24)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.play_meeting_at(ap.clone(), secs, cx);
+                                }))
+                        })
+                        .child(ts.clone());
+                    left_meta = left_meta.child(ts_chip);
                 }
-
-                seg_row = seg_row.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.text)
-                        .child(line.text.clone()),
+                if let Some(spk) = &line.speaker {
+                    let spk_for_rename = spk.clone();
+                    left_meta = left_meta.child(
+                        div()
+                            .id(("desk-spk-badge", i))
+                            .cursor_pointer()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .hover(move |d| d.bg(speaker_color.opacity(0.14)))
+                            .text_size(px(11.0))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(speaker_color)
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Click to rename this speaker everywhere")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.desk_renaming_speaker = Some(spk_for_rename.clone());
+                                this.desk_speaker_rename_input.update(cx, |s, cx| {
+                                    s.set_value(spk_for_rename.clone(), window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child(spk.clone()),
+                    );
+                }
+                meta_row = meta_row.child(left_meta).child(
+                    Button::new(SharedString::from(format!("desk-seg-edit-btn-{i}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Pencil)
+                        .tooltip("Edit transcript line")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.desk_editing_segment = Some(i);
+                            this.desk_segment_edit_input.update(cx, |s, cx| {
+                                s.set_value(text_for_edit.clone(), window, cx);
+                                s.focus(window, cx);
+                            });
+                            cx.notify();
+                        })),
                 );
+                seg_row = seg_row.child(meta_row);
+
+                if is_editing_this {
+                    seg_row = seg_row.child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(Input::new(&self.desk_segment_edit_input).small())
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "desk-seg-save-{i}"
+                                        )))
+                                        .xsmall()
+                                        .primary()
+                                        .label("Save")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.commit_desk_segment_edit(window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "desk-seg-cancel-{i}"
+                                        )))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.desk_editing_segment = None;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(p.muted)
+                                            .child("Clear text & Save to delete line"),
+                                    ),
+                            ),
+                    );
+                } else {
+                    seg_row = seg_row.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(line.text.clone()),
+                    );
+                }
                 seg_col = seg_col.child(seg_row);
             }
             transcript_card = transcript_card.child(seg_col);

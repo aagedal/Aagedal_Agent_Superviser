@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::entropy_runtime;
 use crate::mlx;
 use crate::paths::{self, Paths};
 use crate::runtime;
@@ -40,6 +41,8 @@ pub struct RuntimeUpdateState {
     pub mlx_last_checked_secs: u64,
     /// Last successful Splash check timestamp (Unix seconds).
     pub splash_last_checked_secs: u64,
+    /// Last successful Entropy sidecar check timestamp (Unix seconds).
+    pub entropy_last_checked_secs: u64,
     /// Most recent timestamp (Unix seconds) when a runtime was actually upgraded.
     pub last_updated_secs: Option<u64>,
     /// Last `llama.cpp` release tag installed by the auto-updater (e.g. `"b12870"`).
@@ -48,6 +51,8 @@ pub struct RuntimeUpdateState {
     pub last_mlx_version: Option<String>,
     /// Last Splash version installed by the auto-updater (e.g. `"1.8.0"`).
     pub last_splash_version: Option<String>,
+    /// Last out-of-band Entropy sidecar version installed by the auto-updater (e.g. `"0.11.0"`).
+    pub last_entropy_version: Option<String>,
     /// Last non-fatal check error, cleared on a clean check.
     pub last_error: Option<String>,
 }
@@ -85,12 +90,21 @@ impl RuntimeUpdateState {
                 || now_secs.saturating_sub(self.splash_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
     }
 
+    pub fn entropy_due(&self, now_secs: u64) -> bool {
+        entropy_runtime::is_supported_platform()
+            && (self.entropy_last_checked_secs == 0
+                || now_secs.saturating_sub(self.entropy_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
+    }
+
     pub fn any_due(&self, now_secs: u64) -> bool {
-        self.llama_due(now_secs) || self.mlx_due(now_secs)
+        self.llama_due(now_secs) || self.mlx_due(now_secs) || self.entropy_due(now_secs)
     }
 
     pub fn any_due_in(&self, paths: &Paths, now_secs: u64) -> bool {
-        self.llama_due(now_secs) || self.mlx_due(now_secs) || self.splash_due(paths, now_secs)
+        self.llama_due(now_secs)
+            || self.mlx_due(now_secs)
+            || self.splash_due(paths, now_secs)
+            || self.entropy_due(now_secs)
     }
 }
 
@@ -105,6 +119,8 @@ pub struct RuntimeUpdateOutcome {
     pub mlx_updated: Option<String>,
     /// Newly installed Splash version if upgraded (e.g. `"1.8.0"`). Only updated when already installed.
     pub splash_updated: Option<String>,
+    /// Newly installed out-of-band Entropy sidecar version if upgraded (e.g. `"0.11.0"`).
+    pub entropy_updated: Option<String>,
     /// True if a newer `mlx-lm` was found on PyPI, but upgrade was deferred because an MLX model is loaded.
     pub deferred_mlx_in_use: bool,
     /// Any non-fatal errors encountered while checking or upgrading.
@@ -113,7 +129,10 @@ pub struct RuntimeUpdateOutcome {
 
 impl RuntimeUpdateOutcome {
     pub fn updated_any(&self) -> bool {
-        self.llama_updated.is_some() || self.mlx_updated.is_some() || self.splash_updated.is_some()
+        self.llama_updated.is_some()
+            || self.mlx_updated.is_some()
+            || self.splash_updated.is_some()
+            || self.entropy_updated.is_some()
     }
 }
 
@@ -672,9 +691,10 @@ pub async fn check_and_update_runtimes_with(
     let check_splash = splash::is_supported_platform()
         && splash::managed_splash(paths).is_some()
         && (force || state.splash_due(paths, now));
+    let check_entropy = entropy_runtime::is_supported_platform() && (force || state.entropy_due(now));
 
     let mut outcome = RuntimeUpdateOutcome::default();
-    if !check_llama && !check_mlx && !check_splash {
+    if !check_llama && !check_mlx && !check_splash && !check_entropy {
         return outcome;
     }
     outcome.checked = true;
@@ -740,6 +760,26 @@ pub async fn check_and_update_runtimes_with(
             }
             Err(err) => {
                 let msg = format!("Splash update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    if check_entropy {
+        match entropy_runtime::update_entropy_sidecar(paths).await {
+            Ok(updated) => {
+                state.entropy_last_checked_secs = now;
+                state.last_checked_secs = now;
+                if let Some(ver) = updated {
+                    state.last_entropy_version = Some(ver.clone());
+                    state.last_updated_secs = Some(now);
+                    outcome.entropy_updated = Some(ver);
+                }
+            }
+            Err(err) => {
+                let msg = format!("Entropy update check failed: {err:#}");
                 tracing::warn!("{msg}");
                 any_error = Some(msg.clone());
                 outcome.errors.push(msg);

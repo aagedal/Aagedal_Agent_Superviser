@@ -14,6 +14,7 @@ use superviser_core::catalog::{
 };
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
+use superviser_core::entropy_runtime::{self, EntropyRuntimeStatus};
 use superviser_core::hardware::Hardware;
 use superviser_core::hub::{self, Hub};
 use superviser_core::installed::{self, InstalledModel, Source};
@@ -1334,6 +1335,22 @@ impl App {
         splash::runtime_status(&self.paths)
     }
 
+    /// Status of the Entropy coding harness (embedded baseline vs newer out-of-band sidecar).
+    pub fn entropy_runtime_status(&self) -> EntropyRuntimeStatus {
+        entropy_runtime::runtime_status(&self.paths)
+    }
+
+    /// Removes any app-managed out-of-band Entropy sidecar builds and reverts to the embedded
+    /// Entropy harness compiled into the app.
+    pub fn remove_entropy_sidecar(&self) -> anyhow::Result<bool> {
+        self.engines.stop_backend(crate::acp::AcpBackend::Entropy);
+        let removed = entropy_runtime::remove_managed_sidecar(&self.paths)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
+    }
+
     /// Active `llama-server` binary, build tag, and source (env override, auto-updated, bundled, or PATH).
     pub fn llama_runtime_info(&self) -> Option<LlamaRuntimeInfo> {
         runtime::resolve_llama_server(Some(&self.paths))
@@ -1381,13 +1398,17 @@ impl App {
             .any(|m| m.format.is_mlx() && !matches!(m.state, LoadState::Failed { .. }))
     }
 
-    /// Checks for and installs newer `llama.cpp` and Apple Silicon MLX (`mlx-lm`) runtimes.
-    /// When `force` is `false`, skips runtimes already checked within the last 7 days.
+    /// Checks for and installs newer `llama.cpp`, Apple Silicon MLX (`mlx-lm`), Splash, and
+    /// out-of-band Entropy harness sidecar updates. When `force` is `false`, skips runtimes
+    /// already checked within the last 7 days.
     pub async fn check_runtime_updates(&self, force: bool) -> RuntimeUpdateOutcome {
         let outcome = updates::check_and_update_runtimes_with(&self.paths, force, || {
             self.has_running_mlx_server()
         })
         .await;
+        if outcome.entropy_updated.is_some() {
+            self.engines.stop_backend(crate::acp::AcpBackend::Entropy);
+        }
         if outcome.updated_any() {
             self.bus.emit(AppEvent::Discovery);
         }
@@ -3909,12 +3930,35 @@ impl App {
             // Delay the first runtime update check slightly so startup stays snappy.
             let next_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(20)));
             let update_running = Arc::new(AtomicBool::new(false));
+            let call_detector = Arc::new(Mutex::new(superviser_speech::CallStartDetector::new()));
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else {
                     break;
                 };
                 app.check_health_and_idle().await;
+
+                // Opt-in, passive call-start notification (off by default; never auto-records).
+                if app.speech.settings().notify_on_call_detected {
+                    let already_recording =
+                        app.speech.is_recording() || app.speech.is_dictating();
+                    let det = Arc::clone(&call_detector);
+                    if let Ok(Some(call_app)) = tokio::task::spawn_blocking(move || {
+                        let detected = superviser_speech::detect_active_call_app();
+                        det.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe(detected, already_recording, Instant::now())
+                    })
+                    .await
+                    {
+                        crate::notify::send_system_notification(
+                            "Meeting detected",
+                            Some(call_app),
+                            "Open Desk mode and click Record whenever you'd like to transcribe this call.",
+                            false,
+                        );
+                    }
+                }
 
                 let due_now = {
                     let next = *next_update_at.lock().unwrap();

@@ -2911,13 +2911,58 @@ impl SettingsWindow {
                                             };
                                             row.child(Tag::success().small().child(text))
                                         },
-                                    ),
+                                    )
+                                    .child(match &self.entropy_status {
+                                        EntropyRuntimeStatus::Embedded { version } => {
+                                            Tag::secondary()
+                                                .small()
+                                                .child(format!("Entropy v{version} (embedded)"))
+                                        }
+                                        EntropyRuntimeStatus::UpdatedSidecar {
+                                            version,
+                                            embedded_version,
+                                            source,
+                                            ..
+                                        } => Tag::success().small().child(format!(
+                                            "Entropy v{version} ({source} · embedded v{embedded_version})"
+                                        )),
+                                    }),
                             )
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
                                     .gap_1p5()
                                     .items_center()
+                                    .when(self.entropy_status.is_managed_sidecar(), |row| {
+                                        row.child(
+                                            Button::new("remove-entropy-sidecar")
+                                                .ghost()
+                                                .small()
+                                                .label("Use embedded Entropy")
+                                                .tooltip("Remove the updated Entropy sidecar and revert to the embedded harness")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    match this.backend.app.remove_entropy_sidecar() {
+                                                        Ok(true) => {
+                                                            this.refresh_local_storage_info(cx);
+                                                            this.set_notice(
+                                                                format!(
+                                                                    "Reverted to embedded Entropy v{}.",
+                                                                    entropy_runtime::EMBEDDED_VERSION
+                                                                ),
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }
+                                                        Ok(false) => {
+                                                            this.refresh_local_storage_info(cx);
+                                                        }
+                                                        Err(e) => {
+                                                            this.set_notice(format!("{e:#}"), true, cx);
+                                                        }
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .when(
                                         matches!(
                                             &self.splash_status,
@@ -2993,9 +3038,9 @@ impl SettingsWindow {
                         Checkbox::new("auto-update-runtimes")
                             .checked(auto_update)
                             .label(if mlx::is_supported_platform() {
-                                "Auto-update installed local runtimes in the background once a week"
+                                "Auto-update local runtimes & Entropy harness in the background once a week"
                             } else {
-                                "Auto-update llama.cpp in the background once a week"
+                                "Auto-update llama.cpp & Entropy harness in the background once a week"
                             })
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 if let Err(e) =

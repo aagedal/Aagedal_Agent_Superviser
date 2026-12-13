@@ -2284,6 +2284,18 @@ impl ChatWindow {
                         } else {
                             "Copy reply markdown".into()
                         };
+                        let docx_text = copy_text.clone();
+                        let save_meeting_text = copy_text.clone();
+                        let has_project = self.selected_project.is_some();
+                        let can_save_meeting = self.desk_selected_meeting.is_some()
+                            || (self.chat_mode.is_desk() && !self.desk_meetings.is_empty());
+                        let meeting_tip: SharedString = self
+                            .desk_selected_meeting
+                            .as_ref()
+                            .map(|m| format!("Save as ## Summary in \"{}\"", m.title).into())
+                            .unwrap_or_else(|| {
+                                "Save reply into latest meeting's ## Summary section".into()
+                            });
                         col.child(
                             h_flex()
                                 .mt_0p5()
@@ -2347,6 +2359,58 @@ impl ChatWindow {
                                             .size(px(13.0)),
                                         ),
                                 )
+                                .when(has_project, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("docx-msg", block_id))
+                                            .size(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(crate::design::radius::SM)
+                                            .cursor_pointer()
+                                            .text_color(p.muted.opacity(0.78))
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                            .active(move |s| s.bg(p.selected))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Export reply to Word (.docx)")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.export_markdown_reply_to_docx(
+                                                    docx_text.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(IconName::FileText).size(px(13.0))),
+                                    )
+                                })
+                                .when(can_save_meeting, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("save-meeting-sum-msg", block_id))
+                                            .size(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(crate::design::radius::SM)
+                                            .cursor_pointer()
+                                            .text_color(p.muted.opacity(0.78))
+                                            .hover(move |s| s.bg(p.hover).text_color(p.accent))
+                                            .active(move |s| s.bg(p.selected))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(meeting_tip.clone()).build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.save_text_as_desk_meeting_summary(
+                                                    save_meeting_text.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(Icon::new(IconName::Sparkles).size(px(13.0))),
+                                    )
+                                })
                                 .when_some(fork_keep, |row, keep| {
                                     row.child(
                                         div()
@@ -2788,6 +2852,7 @@ impl ChatWindow {
         let show_row_actions = active || is_focused || confirming_del;
         let harness_key_for_drag = match s.engine {
             ChatEngine::Builtin => "builtin".to_string(),
+            ChatEngine::EntropySidecar => "entropy".to_string(),
             ChatEngine::OpenCode => "opencode".to_string(),
             ChatEngine::Subscription(pr) => pr.id().to_string(),
         };
@@ -3298,7 +3363,8 @@ impl ChatWindow {
     }
 
     /// Opens a citation source: local workspace documents open directly in the OS default viewer
-    /// (Preview / Word / Excel), while offline Kiwix ZIM articles lazily start `kiwix-serve`.
+    /// (jumping to the cited PDF page on macOS when available), while offline Kiwix ZIM articles
+    /// lazily start `kiwix-serve`.
     pub(super) fn open_knowledge_citation(
         &mut self,
         book: String,
@@ -3308,7 +3374,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(local) = local_file {
-            if let Err(err) = presenter::open_path_in_os(&local) {
+            let page = section
+                .as_deref()
+                .and_then(presenter::parse_cited_page_number)
+                .or_else(|| presenter::parse_cited_page_number(&path));
+            if let Err(err) = presenter::open_path_in_os_at_page(&local, page) {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!("Couldn't open document {}: {err}", local.display()),
                     is_error: true,
@@ -3333,6 +3403,87 @@ impl ChatWindow {
                     }
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Loads the full extracted text of a cited local document page/slide/sheet off the UI thread
+    /// so the user can double-check claims inline without opening an external viewer.
+    pub(super) fn toggle_full_citation_page(
+        &mut self,
+        msg_idx: usize,
+        ref_id: u32,
+        local_path: PathBuf,
+        section: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .expanded_citation_full
+            .as_ref()
+            .is_some_and(|(m, r, _)| *m == msg_idx && *r == ref_id)
+        {
+            self.expanded_citation_full = None;
+            cx.notify();
+            return;
+        }
+        self.citation_full_gen = self.citation_full_gen.wrapping_add(1);
+        let req_gen = self.citation_full_gen;
+        let selector = section
+            .as_deref()
+            .and_then(presenter::parse_cited_page_number)
+            .map(|p| p.to_string())
+            .or_else(|| {
+                section
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_docs::read_document(&local_path, selector.as_deref(), 20_000)
+                .map(|r| {
+                    r.units
+                        .into_iter()
+                        .map(|u| {
+                            if let Some(notes) = u.notes.filter(|n| !n.trim().is_empty()) {
+                                format!("{}\n\n[Notes]\n{}", u.text, notes)
+                            } else {
+                                u.text
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n---\n\n")
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.citation_full_gen != req_gen {
+                    return;
+                }
+                match res {
+                    Ok(full_text) if !full_text.trim().is_empty() => {
+                        this.expanded_citation_full = Some((msg_idx, ref_id, full_text));
+                    }
+                    Ok(_) => {
+                        this.expanded_citation_full = Some((
+                            msg_idx,
+                            ref_id,
+                            "(No extractable text found on this page.)".to_string(),
+                        ));
+                    }
+                    Err(e) => {
+                        this.expanded_citation_full =
+                            Some((msg_idx, ref_id, format!("Could not load page: {e}")));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3540,8 +3691,17 @@ impl ChatWindow {
                 let book_btn = cite.book.clone();
                 let path_btn = cite.path.clone();
                 let sec_btn = cite.section.clone();
+                let sec_full = cite.section.clone();
                 let local_btn = cite.local_file.clone();
+                let local_full = cite.local_file.clone();
+                let cite_ref_id = cite.ref_id;
                 let is_doc = local_btn.is_some();
+                let full_page_text = self
+                    .expanded_citation_full
+                    .as_ref()
+                    .filter(|(m, r, _)| *m == msg_idx && *r == cite_ref_id)
+                    .map(|(_, _, t)| t.clone());
+                let showing_full = full_page_text.is_some();
                 let mut meta = cite.library_title.clone();
                 if let Some(d) = &cite.release_date {
                     meta.push_str(&format!(" · {d}"));
@@ -3577,26 +3737,68 @@ impl ChatWindow {
                                         .child(div().text_xs().text_color(p.muted).child(meta)),
                                 )
                                 .child(
-                                    Button::new(("kcite-card-open", block_id))
-                                        .primary()
-                                        .xsmall()
-                                        .label(if is_doc {
-                                            "Open document ↗"
-                                        } else {
-                                            "Open full article ↗"
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .when_some(local_full, |row, lp| {
+                                            row.child(
+                                                Button::new(("kcite-card-full", block_id))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label(if showing_full {
+                                                        "Show excerpt"
+                                                    } else {
+                                                        "Full page"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_full_citation_page(
+                                                            msg_idx,
+                                                            cite_ref_id,
+                                                            lp.clone(),
+                                                            sec_full.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
                                         })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_knowledge_citation(
-                                                book_btn.clone(),
-                                                path_btn.clone(),
-                                                sec_btn.clone(),
-                                                local_btn.clone(),
-                                                cx,
-                                            );
-                                        })),
+                                        .child(
+                                            Button::new(("kcite-card-open", block_id))
+                                                .primary()
+                                                .xsmall()
+                                                .label(if is_doc {
+                                                    "Open document ↗"
+                                                } else {
+                                                    "Open full article ↗"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_knowledge_citation(
+                                                        book_btn.clone(),
+                                                        path_btn.clone(),
+                                                        sec_btn.clone(),
+                                                        local_btn.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
                                 ),
                         )
-                        .when(!cite.excerpt.is_empty(), |card| {
+                        .when_some(full_page_text, |card, full| {
+                            card.child(
+                                div()
+                                    .id(("kcite-full-scroll", block_id))
+                                    .max_h(px(260.0))
+                                    .overflow_y_scrollbar()
+                                    .p_2()
+                                    .rounded(px(4.0))
+                                    .bg(p.surface_subtle)
+                                    .text_xs()
+                                    .line_height(px(17.0))
+                                    .text_color(p.text)
+                                    .child(full),
+                            )
+                        })
+                        .when(!showing_full && !cite.excerpt.is_empty(), |card| {
                             card.child(
                                 div()
                                     .text_xs()

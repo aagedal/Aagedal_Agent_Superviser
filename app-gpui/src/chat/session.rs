@@ -95,6 +95,7 @@ impl ChatWindow {
         self.desk_editing_title = false;
         self.desk_selected_meeting = None;
         self.active_presentation = None;
+        self.desk_inspected_doc = None;
         self.pause_desk_audio();
         let prefers_desk = self
             .active_project()
@@ -286,13 +287,14 @@ impl ChatWindow {
             let mut active_engine_error: Option<String> = None;
             let mut provider_auth_errors: HashMap<SubscriptionProvider, bool> = HashMap::new();
 
-            // 2. If legacy OpenCode local ACP is active, also include its sessions.
-            if active_engine == ChatEngine::OpenCode {
+            // 2. If legacy OpenCode or updated Entropy sidecar ACP is active, also include its sessions.
+            if matches!(active_engine, ChatEngine::OpenCode | ChatEngine::EntropySidecar) {
+                let acp_be = active_engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 let per_proj = app
                     .engines
                     .sessions_for_projects_with(
                         &app,
-                        AcpBackend::OpenCode,
+                        acp_be,
                         &projects,
                         active_project.as_deref(),
                     )
@@ -324,7 +326,7 @@ impl ChatWindow {
                                     .map(|wt| wt.branch);
                                 sessions.push(SessionMeta {
                                     id,
-                                    engine: ChatEngine::OpenCode,
+                                    engine: active_engine,
                                     project_id: pid.clone(),
                                     project_name: proj.name.clone(),
                                     isolation: proj.isolation,
@@ -709,6 +711,7 @@ impl ChatWindow {
             .detach();
         }
         self.expanded_citation = None;
+        self.expanded_citation_full = None;
         self.expanded_consulted_msgs.clear();
         self.model_explanations
             .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
@@ -769,7 +772,7 @@ impl ChatWindow {
                 bool,
             );
             let res: Result<LoadResult, String> = match engine {
-                ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
+                ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => async {
                     let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
@@ -1142,7 +1145,7 @@ impl ChatWindow {
         self.backend.tokio.spawn(async move {
             let worktrees_dir = app.paths.worktrees_dir();
             let res: Result<(), String> = match engine {
-                ChatEngine::OpenCode | ChatEngine::Subscription(_) => async {
+                ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => async {
                     let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                     let proj = app
                         .project(&pid)
@@ -1893,7 +1896,8 @@ impl ChatWindow {
                         }
                         sid
                     }
-                    ChatEngine::OpenCode => {
+                    ChatEngine::OpenCode | ChatEngine::EntropySidecar => {
+                        let acp_be = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                         let (installed_model, _) = app
                             .loaded(&model_id)
                             .ok_or_else(|| "Load the chat's model first.".to_string())?;
@@ -1937,7 +1941,7 @@ impl ChatWindow {
                             .filter(|p| p.is_dir());
                         let eng = match app
                             .engines
-                            .get_for_root(&app, &proj, AcpBackend::OpenCode, wt_root.as_deref())
+                            .get_for_root(&app, &proj, acp_be, wt_root.as_deref())
                             .await
                         {
                             Ok(e) => e,
@@ -2637,7 +2641,7 @@ impl ChatWindow {
     fn is_backend_session_busy(&self, engine: ChatEngine, sid: &str) -> bool {
         match engine {
             ChatEngine::Builtin => self.backend.app.chats.busy(sid),
-            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
+            ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => {
                 self.backend.app.engines.all_busy().contains_key(sid)
             }
         }
@@ -2797,6 +2801,7 @@ impl ChatWindow {
         self.rewind_menu_msg = None;
         self.citations_by_msg.clear();
         self.expanded_citation = None;
+        self.expanded_citation_full = None;
         self.expanded_consulted_msgs.clear();
         self.queued_followups.clear();
         self.queue_paused = false;
@@ -2871,7 +2876,7 @@ impl ChatWindow {
         let pid = project_id.to_string();
         let sid = session_id.to_string();
         match engine {
-            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
+            ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => {
                 let backend = engine.acp_backend().unwrap_or(AcpBackend::OpenCode);
                 self.backend.tokio.spawn(async move {
                     if let Some(eng) = app.engines.running_for_session(&app, backend, &pid, Some(&sid)).await {
@@ -2981,7 +2986,7 @@ impl ChatWindow {
 
         let app = self.backend.app.clone();
         match self.engine {
-            ChatEngine::OpenCode | ChatEngine::Subscription(_) => {
+            ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => {
                 let Some(pid) = self.selected_project.clone() else {
                     return;
                 };
@@ -3652,7 +3657,21 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
                 goal_hint: goal_hint.to_string(),
             })
         }
-        "skills" => Some(LocalSlashCommand::Skills { open_always: true }),
+        "skills" => {
+            if let Some(rest_after_import) = rest
+                .strip_prefix("import")
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+            {
+                let arg = if rest_after_import.trim().is_empty() {
+                    "skills".to_string()
+                } else {
+                    format!("skills {}", rest_after_import.trim())
+                };
+                Some(LocalSlashCommand::Import { arg })
+            } else {
+                Some(LocalSlashCommand::Skills { open_always: true })
+            }
+        }
         "" => Some(LocalSlashCommand::Skills { open_always: false }),
         _ => None,
     }

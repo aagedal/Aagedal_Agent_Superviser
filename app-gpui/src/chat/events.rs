@@ -178,6 +178,7 @@ impl ChatWindow {
                 "codex" => ChatEngine::Subscription(SubscriptionProvider::Codex),
                 "opencode-go" => ChatEngine::Subscription(SubscriptionProvider::OpenCodeGo),
                 "opencode" => ChatEngine::OpenCode,
+                "entropy" => ChatEngine::EntropySidecar,
                 _ => ChatEngine::Builtin,
             }
         };
@@ -999,6 +1000,9 @@ impl ChatWindow {
         self.refresh_git(false, cx);
         if self.show_diff_drawer {
             self.refresh_diff_drawer(cx);
+        }
+        if self.show_desk_drawer || self.chat_mode.is_desk() {
+            self.refresh_desk_files(cx);
         }
         self.scroll_if_following();
 
