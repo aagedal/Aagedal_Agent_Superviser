@@ -8,8 +8,15 @@ license.workspace = true
 anyhow.workspace = true
 calamine = "0.40"
 flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+jxl-oxide = { version = "0.12", features = ["moxcms"] }
+lopdf = { version = "0.42", default-features = false }
 pdf-extract = "0.12"
 quick-xml = "0.41"
 serde.workspace = true
 serde_json.workspace = true
+zenavif = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["avif"] }

@@ -10,14 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, bail};
-use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use entropy::{ApprovalPolicy, OutputCallback, ToolProvider, encode_tool_image_result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::project::Project;
 use superviser_docs::{
-    DeckTheme, DocumentKind, PresentationDeck, detect_document_kind, export_deck_to_pdf,
-    export_markdown_to_docx, inspect_document, is_supported_document_file, load_deck,
-    read_document, save_deck, search_document,
+    DeckTheme, DocumentKind, PresentationDeck, detect_document_kind, export_deck_to_pdf_with_base,
+    export_markdown_to_docx, extract_document_image, format_image_metadata, inspect_document,
+    inspect_image_bytes, inspect_image_file, is_supported_document_file, is_supported_image_file,
+    load_deck, read_document, save_deck, search_document, transcode_image_to_png,
 };
 
 use crate::events::{AppEvent, EventBus};
@@ -25,7 +28,9 @@ use crate::knowledge::KnowledgeCitation;
 
 pub const TOOL_INSPECT_DOCUMENT: &str = "inspect_document";
 pub const TOOL_READ_DOCUMENT: &str = "read_document";
+pub const TOOL_READ_DOCUMENT_IMAGE: &str = "read_document_image";
 pub const TOOL_SEARCH_DOCUMENT: &str = "search_document";
+pub const TOOL_INSPECT_IMAGE: &str = "inspect_image";
 pub const TOOL_CREATE_PRESENTATION: &str = "create_presentation";
 pub const TOOL_EXPORT_DOCX: &str = "export_docx";
 
@@ -327,7 +332,9 @@ pub fn export_project_presentation_pdf(
     let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
     let deck = load_deck(&canon_deck)?;
     let pdf_path = canon_dir.join(format!("{stem}.pdf"));
-    atomic_write_file_with(&pdf_path, |tmp| export_deck_to_pdf(tmp, &deck))?;
+    atomic_write_file_with(&pdf_path, |tmp| {
+        export_deck_to_pdf_with_base(tmp, &deck, Some(project_root))
+    })?;
     Ok(pdf_path)
 }
 
@@ -395,13 +402,16 @@ impl DocsToolProvider {
         let write_guidance = if self.read_only {
             ""
         } else {
-            "\n- Use `create_presentation` when asked to make a slide deck or presentation. Mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF.\n\
+            "\n- You may also pass `save_as` to `read_document_image` to extract an embedded document figure into `presentations/assets/<slug>.<ext>` for reuse in a slide deck.\n\
+             - Use `create_presentation` when asked to make a slide deck or presentation. Mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), `image` (or attach `image: { path, alt, caption, fit }` to `title`, `bullets`, `two_column`, or `visual` slides using relative project image paths), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF with embedded images.\n\
              - Use `export_docx` when the user specifically wants a Word `.docx` document generated from Markdown."
         };
         format!(
-            "\n\n## Documents, Page Citations & Presentations\n\
+            "\n\n## Documents, Images, Metadata & Presentations\n\
              - Use `{TOOL_INSPECT_DOCUMENT}`, `{TOOL_SEARCH_DOCUMENT}`, and `{TOOL_READ_DOCUMENT}` to read PDF (`.pdf`), Word (`.docx`), PowerPoint (`.pptx`), Excel/ODS (`.xlsx`, `.xls`, `.ods`), and CSV files inside this workspace.\n\
              - Always call `{TOOL_INSPECT_DOCUMENT}` or `{TOOL_SEARCH_DOCUMENT}` before reading large multi-page PDFs or multi-sheet spreadsheets so you only read the relevant pages/sheets.\n\
+             - When `{TOOL_INSPECT_DOCUMENT}` or `{TOOL_READ_DOCUMENT}` reports embedded images on a page, slide, or sheet (including scanned PDF pages), call `{TOOL_READ_DOCUMENT_IMAGE}` to inspect the image visually along with its technical/EXIF/IPTC metadata.\n\
+             - Use `{TOOL_INSPECT_IMAGE}` on any local image file (PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, JPEG XL) to read technical metadata (resolution, DPI, color space, ICC profile, bit depth, alpha, chroma subsampling, encoding) plus embedded EXIF, IPTC, and XMP metadata.\n\
              - Every page, slide, or sheet returned by `{TOOL_READ_DOCUMENT}` carries a citation tag `[N]` and exact page/slide/sheet number (for example `[1]` for `report.pdf, p. 12`). When summarizing or answering questions from documents, ALWAYS include inline citations with both the tag and page/slide number (e.g. `...as shown in the Q4 revenue breakdown (report.pdf, p. 12) [1]`) so the user can double-check every claim.{write_guidance}"
         )
     }
@@ -505,7 +515,7 @@ impl ToolProvider for DocsToolProvider {
                 "type": "function",
                 "function": {
                     "name": TOOL_READ_DOCUMENT,
-                    "description": "Read specific pages, slides, or worksheets from a local document (PDF, DOCX, PPTX, XLSX/ODS, CSV). Returns text explicitly tagged with exact 1-based page/slide/sheet numbers and [N] citation tags.",
+                    "description": "Read specific pages, slides, or worksheets from a local document (PDF, DOCX, PPTX, XLSX/ODS, CSV). Returns text explicitly tagged with exact 1-based page/slide/sheet numbers, [N] citation tags, and any embedded image inventory.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -526,7 +536,79 @@ impl ToolProvider for DocsToolProvider {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": TOOL_INSPECT_IMAGE,
+                    "description": "Inspect a local image file (PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, JPEG XL) inside this project and return its technical metadata (resolution, aspect ratio, DPI, color space, ICC profile, bit depth, alpha, chroma subsampling, encoding) plus embedded EXIF, IPTC, XMP, and text metadata.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Relative or absolute path to an image file inside this project's allowed folders."
+                            }
+                        },
+                        "required": ["path"]
+                    }
+                }
+            }),
         ];
+
+        {
+            let mut props = serde_json::Map::new();
+            props.insert(
+                "path".to_string(),
+                json!({
+                    "type": "string",
+                    "description": "Relative or absolute path to a PDF, DOCX, PPTX, or XLSX document inside this project."
+                }),
+            );
+            props.insert(
+                "page".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based page, slide, or worksheet unit number containing the image."
+                }),
+            );
+            props.insert(
+                "image_index".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based image index on that page/slide/sheet (default 1)."
+                }),
+            );
+            props.insert(
+                "include_metadata".to_string(),
+                json!({
+                    "type": "boolean",
+                    "description": "When true (default), also include technical, EXIF, IPTC, and XMP metadata for the extracted image."
+                }),
+            );
+            if !self.read_only {
+                props.insert(
+                    "save_as".to_string(),
+                    json!({
+                        "type": "string",
+                        "description": "Optional filename slug to save the extracted image to presentations/assets/<slug>.<ext> so it can be embedded in a presentation."
+                    }),
+                );
+            }
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": TOOL_READ_DOCUMENT_IMAGE,
+                    "description": "Extract and visually inspect an embedded image from a specific page, slide, or worksheet of a PDF, DOCX, PPTX, or XLSX document. Returns the image directly to vision-capable models along with its technical/EXIF/IPTC metadata.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": props,
+                        "required": ["path", "page"]
+                    }
+                }
+            }));
+        }
 
         if !self.read_only {
             let kpi_schema = json!({
@@ -565,7 +647,7 @@ impl ToolProvider for DocsToolProvider {
                 "properties": {
                     "layout": {
                         "type": "string",
-                        "enum": ["title", "section", "bullets", "two_column", "visual", "quote"]
+                        "enum": ["title", "section", "bullets", "two_column", "visual", "quote", "image"]
                     },
                     "kicker": { "type": "string" },
                     "title": { "type": "string" },
@@ -587,6 +669,20 @@ impl ToolProvider for DocsToolProvider {
                             "rows": { "type": "array", "items": { "type": "array" } }
                         }
                     },
+                    "image": {
+                        "type": "object",
+                        "description": "Optional image embedded on the slide (displayed in image, two_column, visual, bullets, or title layouts).",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Relative path to an image inside the project workspace (e.g. 'assets/diagram.png' or 'presentations/assets/fig1.png')."
+                            },
+                            "alt": { "type": "string" },
+                            "caption": { "type": "string" },
+                            "fit": { "type": "string", "enum": ["contain", "cover"] }
+                        },
+                        "required": ["path"]
+                    },
                     "callout": { "type": "string" },
                     "speaker_notes": { "type": "string" },
                     "citations": {
@@ -601,7 +697,7 @@ impl ToolProvider for DocsToolProvider {
                 "type": "function",
                 "function": {
                     "name": TOOL_CREATE_PRESENTATION,
-                    "description": "Create or update an interactive native GPUI slide deck saved in presentations/<slug>.deck.json (with optional automatic 16:9 vector PDF export). Supports title, section, bullets, two_column, visual (KPI cards, charts, tables), and quote slides, plus per-slide speaker_notes and source citations.",
+                    "description": "Create or update an interactive native GPUI slide deck saved in presentations/<slug>.deck.json (with optional automatic 16:9 vector PDF export). Supports title, section, bullets, two_column, visual (KPI cards, charts, tables), image (embedded project images with optional captions), and quote slides, plus per-slide speaker_notes and source citations.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -665,7 +761,11 @@ impl ToolProvider for DocsToolProvider {
 
     fn handles(&self, name: &str) -> bool {
         match name {
-            TOOL_INSPECT_DOCUMENT | TOOL_READ_DOCUMENT | TOOL_SEARCH_DOCUMENT => true,
+            TOOL_INSPECT_DOCUMENT
+            | TOOL_READ_DOCUMENT
+            | TOOL_READ_DOCUMENT_IMAGE
+            | TOOL_SEARCH_DOCUMENT
+            | TOOL_INSPECT_IMAGE => true,
             TOOL_CREATE_PRESENTATION | TOOL_EXPORT_DOCX => !self.read_only,
             _ => false,
         }
@@ -674,6 +774,22 @@ impl ToolProvider for DocsToolProvider {
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
         matches!(name, TOOL_CREATE_PRESENTATION | TOOL_EXPORT_DOCX)
             && policy == ApprovalPolicy::Everything
+    }
+
+    fn needs_approval_for_args(
+        &self,
+        name: &str,
+        arguments: &str,
+        policy: ApprovalPolicy,
+    ) -> bool {
+        if name == TOOL_READ_DOCUMENT_IMAGE && policy == ApprovalPolicy::Everything {
+            let wants_save = serde_json::from_str::<Value>(arguments)
+                .ok()
+                .and_then(|v| v.get("save_as").and_then(|s| s.as_str()).map(str::to_string))
+                .is_some_and(|s| !s.trim().is_empty());
+            return wants_save && !self.read_only;
+        }
+        self.needs_approval(name, policy)
     }
 
     fn run(
@@ -711,6 +827,8 @@ impl ToolProvider for DocsToolProvider {
                 TOOL_INSPECT_DOCUMENT => exec_inspect(&helper, &args),
                 TOOL_SEARCH_DOCUMENT => exec_search(&helper, &args),
                 TOOL_READ_DOCUMENT => exec_read(&helper, &args),
+                TOOL_READ_DOCUMENT_IMAGE => exec_read_document_image(&helper, &args),
+                TOOL_INSPECT_IMAGE => exec_inspect_image(&helper, &args),
                 TOOL_CREATE_PRESENTATION if !helper.read_only => {
                     exec_create_presentation(&helper, &args)
                 }
@@ -750,6 +868,75 @@ fn resolve_project_doc(project: &Project, args: &Value) -> anyhow::Result<PathBu
     Ok(resolved)
 }
 
+fn resolve_project_image(project: &Project, args: &Value) -> anyhow::Result<PathBuf> {
+    let raw = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing required `path` argument."))?;
+    let resolved = project.find(raw).ok_or_else(|| {
+        anyhow::anyhow!("Image '{raw}' was not found inside this project's allowed folders.")
+    })?;
+    reject_if_symlink(&resolved)?;
+    if !resolved.is_file() {
+        bail!("'{}' is not a file.", resolved.display());
+    }
+    if !is_supported_image_file(&resolved) {
+        bail!(
+            "'{}' is not a supported image format (supported: png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
+            resolved.display()
+        );
+    }
+    Ok(resolved)
+}
+
+fn validate_deck_slide_images(project_root: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    for (idx, slide) in deck.slides.iter().enumerate() {
+        let Some(img) = &slide.image else {
+            continue;
+        };
+        let rel = Path::new(img.path.trim());
+        let joined = canon_root.join(rel);
+        let meta = std::fs::symlink_metadata(&joined).with_context(|| {
+            format!(
+                "Slide {} image '{}' was not found inside the project workspace.",
+                idx + 1,
+                img.path
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "Slide {} image '{}' refuses symlinked path.",
+                idx + 1,
+                img.path
+            );
+        }
+        if !meta.is_file() {
+            bail!("Slide {} image '{}' is not a regular file.", idx + 1, img.path);
+        }
+        let canon = std::fs::canonicalize(&joined)
+            .with_context(|| format!("resolving slide {} image '{}'", idx + 1, img.path))?;
+        if !canon.starts_with(&canon_root) {
+            bail!(
+                "Slide {} image '{}' escapes the project workspace.",
+                idx + 1,
+                img.path
+            );
+        }
+        if !is_supported_image_file(&canon) {
+            bail!(
+                "Slide {} image '{}' is not a supported image format (png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
+                idx + 1,
+                img.path
+            );
+        }
+    }
+    Ok(())
+}
+
 fn exec_inspect(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
     let path = resolve_project_doc(&provider.project, args)?;
     let summary = inspect_document(&path)?;
@@ -765,13 +952,25 @@ fn exec_inspect(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<Str
         summary.unit_kind.plural(),
         summary.total_chars,
     );
+    if summary.total_images > 0 {
+        out.push_str(&format!("Embedded images: {}\n", summary.total_images));
+    }
     if let Some(t) = &summary.title {
         out.push_str(&format!("Title: {t}\n"));
     }
     out.push_str("\nOutline:\n");
     for item in summary.outline.iter().take(60) {
+        let img_suffix = if item.image_count > 0 {
+            format!(
+                ", {} image{}",
+                item.image_count,
+                if item.image_count == 1 { "" } else { "s" }
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "- **{}** ({}, {} chars): {} — {}\n",
+            "- **{}** ({}, {} chars{img_suffix}): {} — {}\n",
             item.label, item.short_cite, item.char_count, item.title, item.preview
         ));
     }
@@ -874,6 +1073,29 @@ fn exec_read(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String
             out.push_str(notes.trim());
             out.push('\n');
         }
+        if !unit.images.is_empty() {
+            out.push_str("\n[Embedded Images]\n");
+            for img in &unit.images {
+                let dims = match (img.width, img.height) {
+                    (Some(w), Some(h)) => format!(", {w}x{h}"),
+                    _ => String::new(),
+                };
+                let alt = img
+                    .alt
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|a| format!(" — alt: \"{a}\""))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- image_index={}: `{}` ({}{dims}){alt}\n",
+                    img.index, img.name, img.mime_type
+                ));
+            }
+            out.push_str(&format!(
+                "Call `{TOOL_READ_DOCUMENT_IMAGE}` with `path: \"{rel}\"`, `page: {}`, and `image_index` to inspect an image visually.\n",
+                unit.index
+            ));
+        }
         out.push('\n');
     }
 
@@ -885,9 +1107,127 @@ fn exec_read(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String
     Ok(out)
 }
 
+fn exec_inspect_image(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
+    let path = resolve_project_image(&provider.project, args)?;
+    let meta = inspect_image_file(&path)?;
+    let rel = rel_to_project_main(&provider.project, &path);
+    Ok(format_image_metadata(&rel, &meta))
+}
+
+fn exec_read_document_image(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
+    let path = resolve_project_doc(&provider.project, args)?;
+    let page = args
+        .get("page")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| anyhow::anyhow!("read_document_image requires a 1-based integer `page`."))?;
+    let image_index = args
+        .get("image_index")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let include_metadata = args
+        .get("include_metadata")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let save_as = args
+        .get("save_as")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let extracted = extract_document_image(&path, page, image_index)?;
+    let rel = rel_to_project_main(&provider.project, &path);
+
+    let mut saved_rel = None;
+    if let Some(raw_slug) = save_as {
+        if provider.read_only {
+            bail!("Cannot save extracted image in read-only mode.");
+        }
+        let stem = strip_image_extension(raw_slug);
+        let slug = slugify_name(stem);
+        let ext = match extracted.info.mime_type.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/bmp" => "bmp",
+            "image/tiff" => "tiff",
+            "image/avif" => "avif",
+            "image/jxl" => "jxl",
+            _ => "png",
+        };
+        let pres_dir = ensure_project_subdir(provider.project.main(), "presentations", true)?;
+        let assets_dir = ensure_project_subdir(&pres_dir, "assets", true)?;
+        let dest = assets_dir.join(format!("{slug}.{ext}"));
+        atomic_write_file_with(&dest, |tmp| {
+            std::fs::write(tmp, &extracted.bytes)
+                .with_context(|| format!("writing extracted image {}", dest.display()))
+        })?;
+        saved_rel = Some(format!("presentations/assets/{slug}.{ext}"));
+        provider.bus.emit(AppEvent::Docs);
+    }
+
+    let mut note = format!(
+        "\nSource: `{rel}` ({}, image #{})",
+        extracted.unit_short_cite, extracted.info.index
+    );
+    if let Some(alt) = extracted.info.alt.as_deref().filter(|s| !s.trim().is_empty()) {
+        note.push_str(&format!("\nDocument alt text: {alt}"));
+    }
+    if let Some(saved) = &saved_rel {
+        note.push_str(&format!("\nSaved to: `{saved}` (ready to embed via `create_presentation` slide `image.path`)."));
+    }
+    if include_metadata
+        && let Ok(meta) = inspect_image_bytes(&extracted.bytes)
+    {
+        note.push_str("\n\n");
+        note.push_str(&format_image_metadata(&extracted.info.name, &meta));
+    }
+
+    let wire_supported = matches!(
+        extracted.info.mime_type.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    );
+    let wire_payload: Option<(String, Vec<u8>)> =
+        if wire_supported && extracted.bytes.len() <= entropy::attachments::MAX_IMAGE_BYTES {
+            Some((extracted.info.mime_type.clone(), extracted.bytes.clone()))
+        } else if !wire_supported {
+            transcode_image_to_png(&extracted.bytes)
+                .ok()
+                .filter(|b| b.len() <= entropy::attachments::MAX_IMAGE_BYTES)
+                .map(|b| ("image/png".to_string(), b))
+        } else {
+            None
+        };
+
+    if let Some((wire_mime, wire_bytes)) = wire_payload {
+        let shown = format!(
+            "{} ({} · #{})",
+            extracted.info.name, extracted.unit_short_cite, extracted.info.index
+        );
+        let b64 = BASE64.encode(&wire_bytes);
+        let mut encoded =
+            encode_tool_image_result(&shown, &wire_mime, wire_bytes.len(), &b64);
+        entropy::attachments::append_tool_result_note(&mut encoded, &note);
+        Ok(encoded)
+    } else {
+        Ok(format!(
+            "[Image: {} ({}, {} bytes — format/size not inline-encoded for vision wire)]{}",
+            extracted.info.name,
+            extracted.info.mime_type,
+            extracted.bytes.len(),
+            note
+        ))
+    }
+}
+
 fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
     let deck: PresentationDeck = serde_json::from_value(args.clone())
         .context("parsing presentation deck specification")?;
+    superviser_docs::validate_deck(&deck)?;
+    validate_deck_slide_images(provider.project.main(), &deck)?;
     let export_pdf = args
         .get("export_pdf")
         .and_then(|v| v.as_bool())
@@ -907,7 +1247,9 @@ fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow
     let mut pdf_rel = None;
     if export_pdf {
         let pdf_path = pres_dir.join(format!("{slug}.pdf"));
-        atomic_write_file_with(&pdf_path, |tmp| export_deck_to_pdf(tmp, &deck))?;
+        atomic_write_file_with(&pdf_path, |tmp| {
+            export_deck_to_pdf_with_base(tmp, &deck, Some(provider.project.main()))
+        })?;
         pdf_rel = Some(format!("presentations/{slug}.pdf"));
     }
 
@@ -959,6 +1301,19 @@ fn exec_export_docx(provider: &DocsToolProvider, args: &Value) -> anyhow::Result
     Ok(format!("Exported Word document to `documents/{slug}.docx`."))
 }
 
+fn strip_image_extension(raw: &str) -> &str {
+    for ext in [
+        ".jpeg", ".tiff", ".webp", ".avif", ".png", ".jpg", ".gif", ".bmp", ".tif", ".jxl",
+    ] {
+        if raw.len() > ext.len()
+            && raw.as_bytes()[raw.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes())
+        {
+            return &raw[..raw.len() - ext.len()];
+        }
+    }
+    raw
+}
+
 fn slugify_name(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -995,10 +1350,23 @@ mod tests {
 
         assert!(provider.handles(TOOL_INSPECT_DOCUMENT));
         assert!(provider.handles(TOOL_READ_DOCUMENT));
+        assert!(provider.handles(TOOL_READ_DOCUMENT_IMAGE));
         assert!(provider.handles(TOOL_SEARCH_DOCUMENT));
+        assert!(provider.handles(TOOL_INSPECT_IMAGE));
         assert!(provider.handles(TOOL_CREATE_PRESENTATION));
         assert!(provider.handles(TOOL_EXPORT_DOCX));
         assert!(!provider.needs_approval(TOOL_READ_DOCUMENT, ApprovalPolicy::Everything));
+        assert!(!provider.needs_approval(TOOL_INSPECT_IMAGE, ApprovalPolicy::Everything));
+        assert!(!provider.needs_approval_for_args(
+            TOOL_READ_DOCUMENT_IMAGE,
+            r#"{"path":"doc.pdf","page":1}"#,
+            ApprovalPolicy::Everything
+        ));
+        assert!(provider.needs_approval_for_args(
+            TOOL_READ_DOCUMENT_IMAGE,
+            r#"{"path":"doc.pdf","page":1,"save_as":"fig1"}"#,
+            ApprovalPolicy::Everything
+        ));
         assert!(provider.needs_approval(TOOL_CREATE_PRESENTATION, ApprovalPolicy::Everything));
         assert!(provider.needs_approval(TOOL_EXPORT_DOCX, ApprovalPolicy::Everything));
         assert!(!provider.needs_approval(TOOL_CREATE_PRESENTATION, ApprovalPolicy::Commands));

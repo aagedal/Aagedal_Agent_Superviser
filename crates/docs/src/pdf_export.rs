@@ -4,17 +4,19 @@
 //! Renders every [`SlideLayout`] including KPI cards, vector Bar/HBar/Line/Area/Pie/Donut charts,
 //! data tables, callout boxes, footer source citations, and slide numbers.
 
-use std::io::Write;
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
 use crate::deck::{
-    DeckChart, DeckChartKind, DeckKpi, DeckTable, DeckTheme, PresentationDeck, SlideLayout,
-    SlideSpec, validate_deck,
+    DeckChart, DeckChartKind, DeckImage, DeckImageFit, DeckKpi, DeckTable, DeckTheme,
+    PresentationDeck, SlideLayout, SlideSpec, validate_deck,
 };
+use crate::image_meta::{decode_image_to_dynamic, detect_image_mime, inspect_image_bytes};
 
 const PAGE_W: f32 = 960.0;
 const PAGE_H: f32 = 540.0;
@@ -130,8 +132,225 @@ fn pdf_theme(theme: DeckTheme) -> PdfTheme {
     }
 }
 
+const MAX_DECK_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_PDF_EMBED_EDGE: u32 = 2400;
+
+struct PdfEmbeddedImage {
+    resource_name: String,
+    width: u32,
+    height: u32,
+    color_space: &'static str, // "/DeviceRGB" or "/DeviceGray"
+    filter: &'static str,      // "/DCTDecode" or "/FlateDecode"
+    data: Vec<u8>,
+    smask_flate: Option<Vec<u8>>,
+}
+
+struct PdfImageStore {
+    asset_root: Option<PathBuf>,
+    by_rel_path: HashMap<String, Option<usize>>,
+    images: Vec<PdfEmbeddedImage>,
+}
+
+impl PdfImageStore {
+    fn new(asset_root: Option<&Path>) -> Self {
+        let canon_root = asset_root.and_then(|p| std::fs::canonicalize(p).ok());
+        Self {
+            asset_root: canon_root,
+            by_rel_path: HashMap::new(),
+            images: Vec::new(),
+        }
+    }
+
+    fn resolve_and_embed(&mut self, rel_path: &str) -> Option<(String, u32, u32)> {
+        if let Some(cached) = self.by_rel_path.get(rel_path) {
+            return cached.map(|idx| {
+                let im = &self.images[idx];
+                (im.resource_name.clone(), im.width, im.height)
+            });
+        }
+        let embedded = self.load_image_for_pdf(rel_path);
+        match embedded {
+            Some(img) => {
+                let idx = self.images.len();
+                let res = (img.resource_name.clone(), img.width, img.height);
+                self.images.push(img);
+                self.by_rel_path.insert(rel_path.to_string(), Some(idx));
+                Some(res)
+            }
+            None => {
+                self.by_rel_path.insert(rel_path.to_string(), None);
+                None
+            }
+        }
+    }
+
+    fn load_image_for_pdf(&self, rel_path: &str) -> Option<PdfEmbeddedImage> {
+        let root = self.asset_root.as_deref()?;
+        let rel = Path::new(rel_path.trim());
+        if rel.as_os_str().is_empty()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return None;
+        }
+        let joined = root.join(rel);
+        let sym_meta = std::fs::symlink_metadata(&joined).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(&joined).ok()?;
+        if !canon.starts_with(root) {
+            return None;
+        }
+        let meta = std::fs::metadata(&canon).ok()?;
+        if meta.len() == 0 || meta.len() > MAX_DECK_IMAGE_BYTES {
+            return None;
+        }
+        let mut raw = Vec::with_capacity(meta.len() as usize);
+        std::fs::File::open(&canon)
+            .ok()?
+            .take(MAX_DECK_IMAGE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > MAX_DECK_IMAGE_BYTES {
+            return None;
+        }
+        let resource_name = format!("Im{}", self.images.len() + 1);
+        build_pdf_embedded_image(resource_name, &raw)
+    }
+}
+
+fn build_pdf_embedded_image(resource_name: String, raw: &[u8]) -> Option<PdfEmbeddedImage> {
+    let mime = detect_image_mime(raw)?;
+    let meta = inspect_image_bytes(raw).ok();
+    let orientation = meta
+        .as_ref()
+        .and_then(|m| m.technical.orientation.as_deref())
+        .and_then(|s| s.chars().next())
+        .and_then(|c| c.to_digit(10))
+        .unwrap_or(1);
+
+    // Direct JPEG pass-through when unrotated, non-CMYK, and within reasonable pixel bounds.
+    if mime == "image/jpeg"
+        && orientation == 1
+        && let Some(ref m) = meta
+        && m.technical.width > 0
+        && m.technical.height > 0
+        && m.technical.width <= MAX_PDF_EMBED_EDGE
+        && m.technical.height <= MAX_PDF_EMBED_EDGE
+        && matches!(
+            m.technical.color_model.as_str(),
+            "YCbCr" | "RGB" | "Grayscale"
+        )
+    {
+        let cs = if m.technical.color_model == "Grayscale" {
+            "/DeviceGray"
+        } else {
+            "/DeviceRGB"
+        };
+        return Some(PdfEmbeddedImage {
+            resource_name,
+            width: m.technical.width,
+            height: m.technical.height,
+            color_space: cs,
+            filter: "/DCTDecode",
+            data: raw.to_vec(),
+            smask_flate: None,
+        });
+    }
+
+    let mut dyn_img = decode_image_to_dynamic(raw).ok()?;
+    // AVIF (`irot`/`imir`) and JPEG XL already apply orientation during decode.
+    if mime != "image/avif" && mime != "image/jxl" {
+        dyn_img = apply_exif_orientation(dyn_img, orientation);
+    }
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w > MAX_PDF_EMBED_EDGE || h > MAX_PDF_EMBED_EDGE {
+        dyn_img = dyn_img.resize(
+            MAX_PDF_EMBED_EDGE,
+            MAX_PDF_EMBED_EDGE,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let rgba = dyn_img.to_rgba8();
+    let (fw, fh) = (rgba.width(), rgba.height());
+    let pixel_count = (fw as usize).saturating_mul(fh as usize);
+    let mut rgb_bytes = Vec::with_capacity(pixel_count * 3);
+    let mut alpha_bytes = Vec::with_capacity(pixel_count);
+    let mut any_transparent = false;
+    for px in rgba.pixels() {
+        rgb_bytes.extend_from_slice(&px.0[0..3]);
+        alpha_bytes.push(px.0[3]);
+        if px.0[3] < 255 {
+            any_transparent = true;
+        }
+    }
+    let flate_rgb = compress_stream(&rgb_bytes).ok()?;
+    let smask_flate = if any_transparent {
+        compress_stream(&alpha_bytes).ok()
+    } else {
+        None
+    };
+
+    Some(PdfEmbeddedImage {
+        resource_name,
+        width: fw,
+        height: fh,
+        color_space: "/DeviceRGB",
+        filter: "/FlateDecode",
+        data: flate_rgb,
+        smask_flate,
+    })
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
 /// Exports a [`PresentationDeck`] to a crisp 16:9 vector PDF file at `output_path`.
+///
+/// Relative slide image paths are resolved against the parent project directory (if `output_path`
+/// lives inside a `presentations/` directory, its parent is used; otherwise `output_path`'s parent).
 pub fn export_deck_to_pdf(output_path: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
+    let inferred_root = output_path.parent().map(|parent| {
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("presentations"))
+        {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        }
+    });
+    export_deck_to_pdf_with_base(output_path, deck, inferred_root)
+}
+
+/// Exports a [`PresentationDeck`] to a 16:9 vector PDF file, resolving relative slide image paths
+/// strictly inside `asset_root`.
+pub fn export_deck_to_pdf_with_base(
+    output_path: &Path,
+    deck: &PresentationDeck,
+    asset_root: Option<&Path>,
+) -> anyhow::Result<()> {
     validate_deck(deck)?;
     if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -139,13 +358,15 @@ pub fn export_deck_to_pdf(output_path: &Path, deck: &PresentationDeck) -> anyhow
 
     let palette = pdf_theme(deck.theme);
     let total = deck.slides.len();
-    let mut page_streams: Vec<Vec<u8>> = Vec::with_capacity(total);
+    let mut image_store = PdfImageStore::new(asset_root);
+    let mut pages: Vec<(Vec<u8>, Vec<String>)> = Vec::with_capacity(total);
     for (idx, slide) in deck.slides.iter().enumerate() {
-        let content = render_slide_stream(deck, slide, idx + 1, total, palette);
-        page_streams.push(compress_stream(content.as_bytes())?);
+        let (content, used_images) =
+            render_slide_stream(deck, slide, idx + 1, total, palette, &mut image_store);
+        pages.push((compress_stream(content.as_bytes())?, used_images));
     }
 
-    let pdf_bytes = assemble_pdf(&deck.title, &page_streams);
+    let pdf_bytes = assemble_pdf(&deck.title, &pages, &image_store.images);
     std::fs::write(output_path, pdf_bytes)
         .with_context(|| format!("writing presentation PDF {}", output_path.display()))?;
     Ok(())
@@ -248,6 +469,44 @@ impl Canvas {
         }
         y
     }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_xobject(
+        &mut self,
+        resource_name: &str,
+        box_x: f32,
+        box_top_y: f32,
+        box_w: f32,
+        box_h: f32,
+        img_w: u32,
+        img_h: u32,
+        fit: DeckImageFit,
+    ) {
+        if box_w <= 1.0 || box_h <= 1.0 || img_w == 0 || img_h == 0 {
+            return;
+        }
+        let iw = img_w as f32;
+        let ih = img_h as f32;
+        let scale = match fit {
+            DeckImageFit::Contain => (box_w / iw).min(box_h / ih),
+            DeckImageFit::Cover => (box_w / iw).max(box_h / ih),
+        };
+        let dw = iw * scale;
+        let dh = ih * scale;
+        let dx = box_x + (box_w - dw) / 2.0;
+        let top_dy = box_top_y + (box_h - dh) / 2.0;
+        let pdf_bottom_y = PAGE_H - top_dy - dh;
+        let box_pdf_bottom = PAGE_H - box_top_y - box_h;
+
+        self.ops.push_str("q\n");
+        if fit == DeckImageFit::Cover {
+            self.ops.push_str(&format!(
+                "{box_x:.2} {box_pdf_bottom:.2} {box_w:.2} {box_h:.2} re W n\n"
+            ));
+        }
+        self.ops.push_str(&format!(
+            "{dw:.2} 0 0 {dh:.2} {dx:.2} {pdf_bottom_y:.2} cm /{resource_name} Do\nQ\n"
+        ));
+    }
 }
 
 fn render_slide_stream(
@@ -256,8 +515,10 @@ fn render_slide_stream(
     slide_num: usize,
     total_slides: usize,
     p: PdfTheme,
-) -> String {
+    image_store: &mut PdfImageStore,
+) -> (String, Vec<String>) {
     let mut c = Canvas::new();
+    let mut used_images: Vec<String> = Vec::new();
 
     // Background
     c.fill_rect(0.0, 0.0, PAGE_W, PAGE_H, p.bg);
@@ -268,6 +529,12 @@ fn render_slide_stream(
 
     match slide.layout {
         SlideLayout::Title => {
+            let has_img = slide.image.is_some();
+            let text_w = if has_img {
+                content_w * 0.54
+            } else {
+                content_w
+            };
             if let Some(kicker) = &slide.kicker {
                 c.draw_text(MARGIN_X, 148.0, 12.0, true, p.accent, &kicker.to_uppercase());
             }
@@ -276,10 +543,10 @@ fn render_slide_stream(
             } else {
                 slide.title.as_str()
             };
-            let mut y = c.draw_wrapped(MARGIN_X, 165.0, content_w, 42.0, 50.0, true, p.text, title_text, 3);
+            let mut y = c.draw_wrapped(MARGIN_X, 165.0, text_w, 42.0, 50.0, true, p.text, title_text, 3);
             let sub = slide.subtitle.as_deref().or(deck.subtitle.as_deref());
             if let Some(sub) = sub {
-                y = c.draw_wrapped(MARGIN_X, y + 12.0, content_w * 0.85, 19.0, 26.0, false, p.muted, sub, 3);
+                y = c.draw_wrapped(MARGIN_X, y + 12.0, text_w * 0.92, 19.0, 26.0, false, p.muted, sub, 3);
             }
             c.fill_rect(MARGIN_X, y + 22.0, 72.0, 3.0, p.accent);
             let mut meta_parts = Vec::new();
@@ -291,6 +558,11 @@ fn render_slide_stream(
             }
             if !meta_parts.is_empty() {
                 c.draw_text(MARGIN_X, y + 54.0, 13.0, false, p.muted, &meta_parts.join("  ·  "));
+            }
+            if let Some(img) = &slide.image {
+                let ix = MARGIN_X + text_w + 26.0;
+                let iw = content_w - text_w - 26.0;
+                draw_image_card(&mut c, ix, 86.0, iw, 370.0, img, p, image_store, &mut used_images);
             }
         }
         SlideLayout::Section => {
@@ -337,6 +609,31 @@ fn render_slide_stream(
                 );
             }
         }
+        SlideLayout::Image => {
+            let mut y = draw_slide_header(&mut c, slide, content_w, p);
+            y += 12.0;
+            let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
+            let avail_h = (bottom_limit - y).max(140.0);
+
+            if !slide.bullets.is_empty() {
+                let img_w = content_w * 0.60;
+                let gap = 22.0;
+                let text_x = MARGIN_X + img_w + gap;
+                let text_w = content_w - img_w - gap;
+                if let Some(img) = &slide.image {
+                    draw_image_card(&mut c, MARGIN_X, y, img_w, avail_h, img, p, image_store, &mut used_images);
+                }
+                c.fill_rect(text_x, y, text_w, avail_h, p.card);
+                c.stroke_rect(text_x, y, text_w, avail_h, p.border, 0.8);
+                draw_bullet_list(&mut c, text_x + 18.0, y + 20.0, text_w - 36.0, y + avail_h - 16.0, &slide.bullets, 14.0, p);
+            } else if let Some(img) = &slide.image {
+                draw_image_card(&mut c, MARGIN_X, y, content_w, avail_h, img, p, image_store, &mut used_images);
+            }
+
+            if let Some(callout) = &slide.callout {
+                draw_callout(&mut c, MARGIN_X, PAGE_H - 86.0, content_w, callout, p);
+            }
+        }
         SlideLayout::TwoColumn => {
             let mut y = draw_slide_header(&mut c, slide, content_w, p);
             y += 12.0;
@@ -360,21 +657,25 @@ fn render_slide_stream(
             };
             draw_bullet_list(&mut c, MARGIN_X + 18.0, ly, col_w - 36.0, y + body_h - 16.0, left_items, 14.0, p);
 
-            // Right column card (bullets, chart, or table)
+            // Right column card (image, chart, table, or right bullets)
             let rx = MARGIN_X + col_w + gap;
-            c.fill_rect(rx, y, col_w, body_h, p.card);
-            c.stroke_rect(rx, y, col_w, body_h, p.border, 0.8);
-            if let Some(chart) = slide.charts.first() {
-                draw_chart_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, chart, p);
-            } else if let Some(table) = &slide.table {
-                draw_table_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, table, p);
+            if let Some(img) = &slide.image {
+                draw_image_card(&mut c, rx, y, col_w, body_h, img, p, image_store, &mut used_images);
             } else {
-                let mut ry = y + 20.0;
-                if let Some(rt) = &slide.right_title {
-                    c.draw_text(rx + 18.0, ry + 15.0, 15.0, true, p.accent, rt);
-                    ry += 28.0;
+                c.fill_rect(rx, y, col_w, body_h, p.card);
+                c.stroke_rect(rx, y, col_w, body_h, p.border, 0.8);
+                if let Some(chart) = slide.charts.first() {
+                    draw_chart_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, chart, p);
+                } else if let Some(table) = &slide.table {
+                    draw_table_box(&mut c, rx + 14.0, y + 14.0, col_w - 28.0, body_h - 28.0, table, p);
+                } else {
+                    let mut ry = y + 20.0;
+                    if let Some(rt) = &slide.right_title {
+                        c.draw_text(rx + 18.0, ry + 15.0, 15.0, true, p.accent, rt);
+                        ry += 28.0;
+                    }
+                    draw_bullet_list(&mut c, rx + 18.0, ry, col_w - 36.0, y + body_h - 16.0, &slide.right_bullets, 14.0, p);
                 }
-                draw_bullet_list(&mut c, rx + 18.0, ry, col_w - 36.0, y + body_h - 16.0, &slide.right_bullets, 14.0, p);
             }
 
             if let Some(callout) = &slide.callout {
@@ -393,23 +694,41 @@ fn render_slide_stream(
             let bottom_limit = if slide.callout.is_some() { PAGE_H - 96.0 } else { PAGE_H - 52.0 };
             let avail_h = (bottom_limit - y).max(120.0);
 
-            match (slide.charts.first(), slide.charts.get(1), slide.table.as_ref()) {
-                (Some(c1), Some(c2), _) => {
+            match (
+                slide.charts.first(),
+                slide.charts.get(1),
+                slide.table.as_ref(),
+                slide.image.as_ref(),
+            ) {
+                (Some(c1), Some(c2), _, _) => {
                     let half = (content_w - 18.0) / 2.0;
                     draw_chart_card(&mut c, MARGIN_X, y, half, avail_h, c1, p);
                     draw_chart_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, c2, p);
                 }
-                (Some(c1), None, Some(tbl)) => {
+                (Some(c1), None, Some(tbl), _) => {
                     let left_w = content_w * 0.56;
                     let right_w = content_w - left_w - 18.0;
                     draw_chart_card(&mut c, MARGIN_X, y, left_w, avail_h, c1, p);
                     draw_table_card(&mut c, MARGIN_X + left_w + 18.0, y, right_w, avail_h, tbl, p);
                 }
-                (Some(c1), None, None) => {
+                (Some(c1), None, None, Some(img)) => {
+                    let half = (content_w - 18.0) / 2.0;
+                    draw_chart_card(&mut c, MARGIN_X, y, half, avail_h, c1, p);
+                    draw_image_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, img, p, image_store, &mut used_images);
+                }
+                (None, None, Some(tbl), Some(img)) => {
+                    let half = (content_w - 18.0) / 2.0;
+                    draw_table_card(&mut c, MARGIN_X, y, half, avail_h, tbl, p);
+                    draw_image_card(&mut c, MARGIN_X + half + 18.0, y, half, avail_h, img, p, image_store, &mut used_images);
+                }
+                (Some(c1), None, None, None) => {
                     draw_chart_card(&mut c, MARGIN_X, y, content_w, avail_h, c1, p);
                 }
-                (None, None, Some(tbl)) => {
+                (None, None, Some(tbl), None) => {
                     draw_table_card(&mut c, MARGIN_X, y, content_w, avail_h, tbl, p);
+                }
+                (None, None, None, Some(img)) => {
+                    draw_image_card(&mut c, MARGIN_X, y, content_w, avail_h, img, p, image_store, &mut used_images);
                 }
                 _ => {
                     draw_bullet_list(&mut c, MARGIN_X, y + 6.0, content_w, bottom_limit, &slide.bullets, 15.0, p);
@@ -428,7 +747,16 @@ fn render_slide_stream(
                 y += 86.0;
             }
             let bottom_limit = if slide.callout.is_some() { PAGE_H - 100.0 } else { PAGE_H - 54.0 };
-            draw_bullet_list(&mut c, MARGIN_X, y, content_w, bottom_limit, &slide.bullets, 16.0, p);
+            if let Some(img) = &slide.image {
+                let gap = 22.0;
+                let left_w = content_w * 0.52;
+                let right_w = content_w - left_w - gap;
+                let avail_h = (bottom_limit - y).max(120.0);
+                draw_bullet_list(&mut c, MARGIN_X, y, left_w, bottom_limit, &slide.bullets, 15.0, p);
+                draw_image_card(&mut c, MARGIN_X + left_w + gap, y, right_w, avail_h, img, p, image_store, &mut used_images);
+            } else {
+                draw_bullet_list(&mut c, MARGIN_X, y, content_w, bottom_limit, &slide.bullets, 16.0, p);
+            }
             if let Some(callout) = &slide.callout {
                 draw_callout(&mut c, MARGIN_X, PAGE_H - 88.0, content_w, callout, p);
             }
@@ -455,7 +783,68 @@ fn render_slide_stream(
     let counter_w = estimate_text_width(&counter, 10.0, false);
     c.draw_text(PAGE_W - MARGIN_X - counter_w, footer_baseline, 10.0, false, p.muted, &counter);
 
-    c.ops
+    (c.ops, used_images)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_image_card(
+    c: &mut Canvas,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    img: &DeckImage,
+    p: PdfTheme,
+    image_store: &mut PdfImageStore,
+    used_images: &mut Vec<String>,
+) {
+    c.fill_rect(x, y, w, h, p.card);
+    c.stroke_rect(x, y, w, h, p.border, 0.8);
+
+    let pad = 12.0;
+    let caption = img
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let caption_h = if caption.is_some() { 22.0 } else { 0.0 };
+    let img_x = x + pad;
+    let img_y = y + pad;
+    let img_w = (w - pad * 2.0).max(16.0);
+    let img_h = (h - pad * 2.0 - caption_h).max(16.0);
+
+    if let Some((res_name, pw, ph)) = image_store.resolve_and_embed(&img.path) {
+        if !used_images.contains(&res_name) {
+            used_images.push(res_name.clone());
+        }
+        c.draw_image_xobject(&res_name, img_x, img_y, img_w, img_h, pw, ph, img.fit);
+    } else {
+        let label = img
+            .alt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!("[Image: {a}]"))
+            .unwrap_or_else(|| format!("[Image unavailable: {}]", img.path));
+        c.draw_wrapped(
+            img_x + 12.0,
+            img_y + img_h / 2.0 - 8.0,
+            (img_w - 24.0).max(20.0),
+            11.5,
+            16.0,
+            false,
+            p.muted,
+            &label,
+            2,
+        );
+    }
+
+    if let Some(cap) = caption {
+        let clipped = wrap_text(cap, w - pad * 2.0, 10.5, false, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        c.draw_text(x + pad, y + h - 8.0, 10.5, false, p.muted, &clipped);
+    }
 }
 
 fn draw_slide_header(c: &mut Canvas, slide: &SlideSpec, content_w: f32, p: PdfTheme) -> f32 {
@@ -946,20 +1335,40 @@ fn compress_stream(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(encoder.finish()?)
 }
 
-/// Assembles a valid PDF 1.4 binary with Catalog, Pages, Helvetica + Helvetica-Bold fonts, and
-/// Flate-compressed 16:9 slide pages.
-fn assemble_pdf(title: &str, compressed_pages: &[Vec<u8>]) -> Vec<u8> {
+/// Assembles a valid PDF 1.4 binary with Catalog, Pages, Helvetica + Helvetica-Bold fonts,
+/// embedded Image XObjects (JPEG / Flate RGB + optional SMask alpha), and Flate-compressed
+/// 16:9 slide pages.
+fn assemble_pdf(
+    title: &str,
+    pages: &[(Vec<u8>, Vec<String>)],
+    images: &[PdfEmbeddedImage],
+) -> Vec<u8> {
     // Object layout:
     // 1: Catalog
     // 2: Pages
     // 3: Font F1 (Helvetica, WinAnsiEncoding)
     // 4: Font F2 (Helvetica-Bold, WinAnsiEncoding)
     // 5: Info dict
-    // For each slide i (0..n):
-    //   page_obj_id    = 6 + i * 2
-    //   content_obj_id = 7 + i * 2
-    let n = compressed_pages.len();
-    let total_objs = 5 + n * 2;
+    // Next: embedded image XObjects (plus optional SMask objects)
+    // Next: per-slide Page + Content stream pairs
+    let mut next_id = 6usize;
+    let mut img_obj_ids: HashMap<String, (usize, Option<usize>)> = HashMap::new();
+    for im in images {
+        let img_id = next_id;
+        next_id += 1;
+        let smask_id = if im.smask_flate.is_some() {
+            let id = next_id;
+            next_id += 1;
+            Some(id)
+        } else {
+            None
+        };
+        img_obj_ids.insert(im.resource_name.clone(), (img_id, smask_id));
+    }
+
+    let first_page_obj = next_id;
+    let n = pages.len();
+    let total_objs = first_page_obj - 1 + n * 2;
     let mut out: Vec<u8> = Vec::with_capacity(4096 + n * 2048);
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
@@ -979,7 +1388,9 @@ fn assemble_pdf(title: &str, compressed_pages: &[Vec<u8>]) -> Vec<u8> {
         b"<< /Type /Catalog /Pages 2 0 R >>",
     );
 
-    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 6 + i * 2)).collect();
+    let kids: Vec<String> = (0..n)
+        .map(|i| format!("{} 0 R", first_page_obj + i * 2))
+        .collect();
     let pages_dict = format!(
         "<< /Type /Pages /Kids [{}] /Count {} /MediaBox [0 0 {:.0} {:.0}] >>",
         kids.join(" "),
@@ -1007,11 +1418,62 @@ fn assemble_pdf(title: &str, compressed_pages: &[Vec<u8>]) -> Vec<u8> {
     );
     write_obj(&mut out, &mut offsets, 5, info_dict.as_bytes());
 
-    for (i, stream_bytes) in compressed_pages.iter().enumerate() {
-        let page_id = 6 + i * 2;
-        let content_id = 7 + i * 2;
+    // Emit image XObjects
+    for im in images {
+        let (img_id, smask_id) = img_obj_ids[&im.resource_name];
+        let smask_entry = smask_id
+            .map(|sid| format!(" /SMask {sid} 0 R"))
+            .unwrap_or_default();
+        offsets[img_id] = out.len();
+        out.extend_from_slice(
+            format!(
+                "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {} /BitsPerComponent 8 /Filter {}{smask_entry} /Length {} >>\nstream\n",
+                im.width,
+                im.height,
+                im.color_space,
+                im.filter,
+                im.data.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&im.data);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+
+        if let (Some(sid), Some(smask_data)) = (smask_id, im.smask_flate.as_ref()) {
+            offsets[sid] = out.len();
+            out.extend_from_slice(
+                format!(
+                    "{sid} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                    im.width,
+                    im.height,
+                    smask_data.len()
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(smask_data);
+            out.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+    }
+
+    // Emit slide pages + content streams
+    for (i, (stream_bytes, used_imgs)) in pages.iter().enumerate() {
+        let page_id = first_page_obj + i * 2;
+        let content_id = first_page_obj + i * 2 + 1;
+        let xobj_res = if used_imgs.is_empty() {
+            String::new()
+        } else {
+            let entries: Vec<String> = used_imgs
+                .iter()
+                .filter_map(|name| img_obj_ids.get(name).map(|(id, _)| format!("/{name} {id} 0 R")))
+                .collect();
+            if entries.is_empty() {
+                String::new()
+            } else {
+                format!(" /XObject << {} >>", entries.join(" "))
+            }
+        };
         let page_dict = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.0} {:.0}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>{xobj_res} >> /Contents {content_id} 0 R >>",
             PAGE_W, PAGE_H
         );
         write_obj(&mut out, &mut offsets, page_id, page_dict.as_bytes());
@@ -1090,7 +1552,8 @@ mod tests {
                 ..SlideSpec::default()
             }],
         };
-        let ops = render_slide_stream(&deck, &deck.slides[0], 1, 1, pdf_theme(deck.theme));
+        let mut img_store = PdfImageStore::new(None);
+        let (ops, _) = render_slide_stream(&deck, &deck.slides[0], 1, 1, pdf_theme(deck.theme), &mut img_store);
         // Long title must be clipped rather than emitted verbatim across the slide counter.
         assert!(!ops.contains(long_title), "long footer title should be clipped");
         // Negative bar (-40) must NOT collapse to the same height as a 0-value bar (3.0pt).
