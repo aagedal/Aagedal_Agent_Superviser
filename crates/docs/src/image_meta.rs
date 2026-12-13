@@ -142,8 +142,10 @@ fn decode_avif_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     let samples_u8: Vec<u8> = if desc.channel_type().is_u8() {
         raw
     } else if desc.channel_type().is_u16() {
-        raw.chunks_exact(2)
-            .map(|c| (u16::from_ne_bytes([c[0], c[1]]) >> 8) as u8)
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (u16::from_ne_bytes(*c) >> 8) as u8)
             .collect()
     } else {
         bail!(
@@ -639,37 +641,37 @@ fn parse_jpeg(
                 adobe_transform = Some(payload[11]);
             }
             // SOF0..SOF15 (excluding DHT=0xC4, JPG=0xC8, DAC=0xCC)
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                if payload.len() >= 6 && width == 0 {
-                    precision = Some(payload[0]);
-                    height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
-                    width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
-                    let ncomp = payload[5] as usize;
-                    components.clear();
-                    for c in 0..ncomp {
-                        let off = 6 + c * 3;
-                        if off + 2 < payload.len() {
-                            let id = payload[off];
-                            let sf = payload[off + 1];
-                            let h_samp = sf >> 4;
-                            let v_samp = sf & 0x0F;
-                            components.push((id, h_samp, v_samp));
-                        }
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+                if payload.len() >= 6 && width == 0 =>
+            {
+                precision = Some(payload[0]);
+                height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
+                width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
+                let ncomp = payload[5] as usize;
+                components.clear();
+                for c in 0..ncomp {
+                    let off = 6 + c * 3;
+                    if off + 2 < payload.len() {
+                        let id = payload[off];
+                        let sf = payload[off + 1];
+                        let h_samp = sf >> 4;
+                        let v_samp = sf & 0x0F;
+                        components.push((id, h_samp, v_samp));
                     }
-                    encoding = Some(
-                        match marker {
-                            0xC0 => "Baseline DCT (Huffman)",
-                            0xC1 => "Extended Sequential DCT (Huffman)",
-                            0xC2 => "Progressive DCT (Huffman)",
-                            0xC3 => "Lossless (Huffman)",
-                            0xC9 => "Extended Sequential DCT (Arithmetic)",
-                            0xCA => "Progressive DCT (Arithmetic)",
-                            0xCB => "Lossless (Arithmetic)",
-                            _ => "DCT",
-                        }
-                        .to_string(),
-                    );
                 }
+                encoding = Some(
+                    match marker {
+                        0xC0 => "Baseline DCT (Huffman)",
+                        0xC1 => "Extended Sequential DCT (Huffman)",
+                        0xC2 => "Progressive DCT (Huffman)",
+                        0xC3 => "Lossless (Huffman)",
+                        0xC9 => "Extended Sequential DCT (Arithmetic)",
+                        0xCA => "Progressive DCT (Arithmetic)",
+                        0xCB => "Lossless (Arithmetic)",
+                        _ => "DCT",
+                    }
+                    .to_string(),
+                );
             }
             _ => {}
         }
@@ -2125,8 +2127,10 @@ fn parse_icc_profile_description(icc: &[u8]) -> Option<String> {
                 let s_off = u32::from_be_bytes(payload[24..28].try_into().ok()?) as usize;
                 if s_off.checked_add(s_len).is_some_and(|e| e <= payload.len()) && s_len >= 2 {
                     let utf16: Vec<u16> = payload[s_off..s_off + s_len]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes(*c))
                         .collect();
                     let s = String::from_utf16_lossy(&utf16)
                         .trim_matches('\0')

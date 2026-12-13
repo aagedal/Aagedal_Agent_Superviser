@@ -645,7 +645,7 @@ fn decode_pdf_image_xobject(
             .context("decoding DCTDecode PDF image stream")?;
         let mut rgba = dyn_img.to_rgba8();
         if let Some(alpha) = extract_pdf_smask_bytes(doc, stream, width, height) {
-            for (px, a) in rgba.pixels_mut().zip(alpha.into_iter()) {
+            for (px, a) in rgba.pixels_mut().zip(alpha) {
                 px.0[3] = a;
             }
         }
@@ -682,8 +682,8 @@ fn decode_pdf_image_xobject(
         if raw.len() < pixel_count {
             bail!("Truncated indexed PDF image stream.");
         }
-        for i in 0..pixel_count {
-            let idx = raw[i] as usize;
+        for (i, &byte) in raw.iter().enumerate().take(pixel_count) {
+            let idx = byte as usize;
             let (r, g, b) = if idx * 3 + 2 < pal.len() {
                 (pal[idx * 3], pal[idx * 3 + 1], pal[idx * 3 + 2])
             } else {
@@ -702,8 +702,7 @@ fn decode_pdf_image_xobject(
         }
         match channels {
             1 => {
-                for i in 0..pixel_count {
-                    let v = raw[i];
+                for (i, &v) in raw.iter().enumerate().take(pixel_count) {
                     let a = smask.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(255);
                     rgba_buf.extend_from_slice(&[v, v, v, a]);
                 }
@@ -742,7 +741,7 @@ fn decode_pdf_image_xobject(
         encode_rgba_png(&img)?
     } else {
         let mut rgb = Vec::with_capacity(pixel_count * 3);
-        for chunk in rgba_buf.chunks_exact(4) {
+        for chunk in rgba_buf.as_chunks::<4>().0 {
             rgb.extend_from_slice(&chunk[0..3]);
         }
         let img = image::RgbImage::from_raw(width, height, rgb)
@@ -956,9 +955,12 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
     Ok(parse_docx_document_xml_with_images(xml)?.0)
 }
 
+type OoxmlImageRef = (String, Option<String>);
+type PptxSlidePlanEntry = (String, Option<String>, HashMap<String, String>);
+
 fn parse_docx_document_xml_with_images(
     xml: &str,
-) -> anyhow::Result<(Vec<String>, Vec<Vec<(String, Option<String>)>>)> {
+) -> anyhow::Result<(Vec<String>, Vec<Vec<OoxmlImageRef>>)> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut pages: Vec<String> = vec![String::new()];
@@ -1409,7 +1411,7 @@ fn extract_pptx_image(
 fn resolve_pptx_slide_plan(
     archive: &mut zip::ZipArchive<File>,
     total_bytes: &mut usize,
-) -> anyhow::Result<Vec<(String, Option<String>, HashMap<String, String>)>> {
+) -> anyhow::Result<Vec<PptxSlidePlanEntry>> {
     let mut ordered_slides: Vec<String> = Vec::new();
     let pres_xml = read_zip_entry_string(archive, "ppt/presentation.xml")?;
     if let Some(ref xml) = pres_xml {
@@ -1619,7 +1621,7 @@ fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
 
 fn extract_drawingml_content(
     xml: &str,
-) -> anyhow::Result<(Vec<String>, Vec<(String, Option<String>)>)> {
+) -> anyhow::Result<(Vec<String>, Vec<OoxmlImageRef>)> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();

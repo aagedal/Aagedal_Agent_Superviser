@@ -469,6 +469,7 @@ impl Canvas {
         }
         y
     }
+    #[allow(clippy::too_many_arguments)]
     fn draw_image_xobject(
         &mut self,
         resource_name: &str,
