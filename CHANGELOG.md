@@ -2,6 +2,27 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [0.5.0] - 2026-12-14
+
+### Built-in Entropy (`v0.11.1`) Harness Upgrade & Sidecar Updater
+- **Upgraded Entropy harness (`v0.8.1` → `v0.11.1`)**: Brings provider secret stripping & streaming redaction (`SecretMasker` / `StreamingSecretMasker` wired with config-defined secret env vars for main turns and sub-agents), 256k–1M long-context output-cap/pruning/compaction scaling, single-slot `llama-server` KV-cache slot awareness (`record_local_total_slots` / `from_signals_with_slots`), LSP `rename` and `code_action` refactoring, directory & module-doc `read(outline: true)`, hierarchical & lazy `AGENTS.md`/`CLAUDE.md` discovery, 45s idle `bash` auto-backgrounding, epoch-scoped Stage 1 pruning and cache-reusing Stage 2 compaction with pinned user intent, `MAX_STEPS = 100`, front-loaded `first_step_effort` and sampling/`extra_body` `RequestOverrides`, cross-harness `/import skills`, and security hardening across double-encoded tool arguments, shell heredocs, `bash(cwd)` approvals, worktree symlink-entry rejection, and isolated `subagent:apply_patch` session approvals.
+- **Out-of-band Entropy sidecar updater**: Adds SHA-256-verified out-of-band `aagedal/entropy` sidecar downloads (`crates/core/src/entropy_runtime.rs`) with automatic rollback to the embedded harness once an app release catches up, idle-only engine restarts during background updates, and project tool-group/isolation enforcement for sidecar sessions.
+
+### Desk Mode, Local Speech (`superviser-speech`), Documents & Presentations (`superviser-docs`)
+- **Desk Mode & local speech transcription**: Adds local Whisper and Parakeet V3 transcription with Silero VAD, stereo WAV recording, NLMS acoustic echo cancellation, live mic & system-audio meeting capture, opt-in zero-permission call-start detection, composer dictation controls, and transcript editing.
+- **Documents, images & native GPUI Presentation Mode**: Adds pure-Rust PDF, DOCX, PPTX, XLSX (with chunked large-sheet support), and CSV reading with exact page/slide citations, image inspection & Copy-to-project, DOCX export, and interactive 16:9 Presentation Mode featuring curated visual styles, direct canvas drag/resize/snap and inline text editing, image drag-and-drop, slide overview grid, fullscreen HUD, external presenter console with live speaker notes, and 16:9 vector PDF export.
+
+### Scheduled Automations, PR Watch & Inter-Thread Orchestration
+- **Scheduled Automations**: Adds persistent one-shot, interval, daily, weekly, and 5-field cron automations with a background scheduler, dedicated Automations view, optional per-run Git worktrees, and host-gated MCP/agent automation tools.
+- **PR Watch & inter-thread coordination**: Adds GitHub PR monitoring, CI log inspection, gated `pr_push_fix`/`pr_merge` tools, opt-in OS notifications, and cross-thread reading, messaging, and creation tools.
+
+### GPUI UX Overhaul, Git Workflows & Runtime Management
+- **Quiet-inspired GPUI refresh & keyboard-first navigation**: Adds the Command Palette, segmented mode selector with context menu, T3-style collapsible diff accordion, native in-chat charts & dashboards, 1-click Ship PR and per-thread Git worktrees, native About window with runtime diagnostics, and Server Mode Status tab with live speedometer and auto-launch.
+- **Runtime & engine updates**: Updates bundled `llama.cpp`, adds Splash and MLX runtime management, and expands the weekly background runtime auto-updater across `llama.cpp`, `mlx-lm`, Splash, and Entropy sidecars.
+
+### Security, Performance & Reliability Hardening
+- **Multi-pass workspace hardening**: Hardened guard SSE rewriting, host policy, self-protection, scanner parity, macOS Seatbelt & Linux VM `git_guard` seccomp/TOCTOU/PID-1 & APFS `.git` defenses, ACP containment and MCP capability/approval gates (including `superviser-automations`, `superviser-threads`, and `superviser-pr`), worktree patch validation (`entropy::is_worktree_patch_file`), scheduler drop guards, PDF JPEG `/DCTDecode` safety, and GPUI UI-thread I/O offloading.
+
 ## [0.2.0-alpha2] - 2026-12-07
 
 ### Built-in Entropy (`v0.8.1`) Harness Upgrade

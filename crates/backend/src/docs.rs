@@ -338,6 +338,21 @@ pub fn export_project_presentation_pdf(
     Ok(pdf_path)
 }
 
+/// Exports the 16:9 vector PDF directly from an in-memory [`PresentationDeck`] snapshot for a
+/// validated deck path inside `<project_root>/presentations/` (avoiding races with async deck saves).
+pub fn export_project_presentation_pdf_from_deck(
+    project_root: &Path,
+    deck_path: &Path,
+    deck: &PresentationDeck,
+) -> anyhow::Result<PathBuf> {
+    let (canon_dir, _canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
+    let pdf_path = canon_dir.join(format!("{stem}.pdf"));
+    atomic_write_file_with(&pdf_path, |tmp| {
+        export_deck_to_pdf_with_base(tmp, deck, Some(project_root))
+    })?;
+    Ok(pdf_path)
+}
+
 /// Safely deletes a saved presentation deck inside `<project_root>/presentations/` and its
 /// sibling `.pdf` export (if present).
 pub fn delete_project_presentation(project_root: &Path, deck_path: &Path) -> anyhow::Result<bool> {

@@ -737,7 +737,8 @@ impl Engines {
             };
         }
 
-        // OpenCode: pick one macOS-sandbox engine to share `session/list` queries against OpenCode's DB.
+        // Local ACP backends (`OpenCode`, `Entropy`): pick one macOS-sandbox engine for `backend`
+        // to share `session/list` queries against that backend's session store.
         let mut shared_macos: Option<Arc<Engine>> = {
             let state = self.state.lock().unwrap();
             let running = &state.running;
@@ -746,14 +747,14 @@ impl Engines {
                 .filter(|p| p.isolation == Isolation::MacosSandbox)
                 .find_map(|p| {
                     running
-                        .get(&(AcpBackend::OpenCode, p.id.clone(), None))
+                        .get(&(backend, p.id.clone(), None))
                         .filter(|e| e.alive.load(Ordering::SeqCst))
                         .cloned()
                         .or_else(|| {
                             running
                                 .iter()
                                 .find(|((b, pid, _), e)| {
-                                    *b == AcpBackend::OpenCode
+                                    *b == backend
                                         && pid == &p.id
                                         && e.alive.load(Ordering::SeqCst)
                                 })
@@ -774,7 +775,7 @@ impl Engines {
                         .find(|p| p.isolation == Isolation::MacosSandbox)
                 });
             if let Some(proj) = host_proj {
-                shared_macos = self.get_for(app, proj, AcpBackend::OpenCode).await.ok();
+                shared_macos = self.get_for(app, proj, backend).await.ok();
             }
         }
 
@@ -786,13 +787,13 @@ impl Engines {
                     let res = if let Some(eng) = &shared_macos {
                         match query_sessions_across_cwds(eng, &cwds, || {}).await {
                             Ok(val) => Ok(val),
-                            Err(_) => match self.get_for(app, proj, AcpBackend::OpenCode).await {
+                            Err(_) => match self.get_for(app, proj, backend).await {
                                 Ok(own) => query_sessions_across_cwds(&own, &cwds, || {}).await,
                                 Err(e) => Err(format!("{e:#}")),
                             },
                         }
                     } else {
-                        match self.get_for(app, proj, AcpBackend::OpenCode).await {
+                        match self.get_for(app, proj, backend).await {
                             Ok(own) => {
                                 shared_macos = Some(own.clone());
                                 query_sessions_across_cwds(&own, &cwds, || {}).await
@@ -803,12 +804,15 @@ impl Engines {
                     results.push((proj.id.clone(), res));
                 }
                 Isolation::LinuxVm => {
+                    if backend == AcpBackend::Entropy {
+                        continue;
+                    }
                     let is_active = active_project == Some(proj.id.as_str());
-                    if let Some(eng) = self.running_for(AcpBackend::OpenCode, &proj.id).await {
+                    if let Some(eng) = self.running_for(backend, &proj.id).await {
                         let res = eng.sessions().await.map_err(|e| format!("{e:#}"));
                         results.push((proj.id.clone(), res));
                     } else if is_active {
-                        let res = match self.get_for(app, proj, AcpBackend::OpenCode).await {
+                        let res = match self.get_for(app, proj, backend).await {
                             Ok(eng) => eng.sessions().await.map_err(|e| format!("{e:#}")),
                             Err(e) => Err(format!("{e:#}")),
                         };
@@ -880,6 +884,26 @@ impl Engines {
         }
     }
 
+    /// Stops only idle engines for `backend` (leaving any engine with an active turn running so
+    /// background updates never abort in-flight chats).
+    pub fn stop_idle_backend(&self, backend: AcpBackend) {
+        let to_stop: Vec<Arc<Engine>> = {
+            let mut state = self.state.lock().unwrap();
+            let keys: Vec<EngineKey> = state
+                .running
+                .iter()
+                .filter(|((b, _, _), e)| *b == backend && !e.any_busy())
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| state.running.remove(&key))
+                .collect()
+        };
+        for engine in to_stop {
+            let _ = engine.stop();
+        }
+    }
+
     /// Stops every engine (when the app quits), waiting for their VMs to stop.
     pub fn stop_all(&self) {
         let engines: Vec<Arc<Engine>> = {
@@ -926,6 +950,48 @@ fn acp_seatbelt_profile_stem(project_id: &str, worktree_root: Option<&Path>) -> 
             format!("acp-{project_id}-wt-{hash}")
         }
     }
+}
+
+/// Builds the CLI arguments passed to the out-of-band `entropy --acp` sidecar, mapping project
+/// approval, network, and tool-group settings (`edits`, `commands`, `subagents`, `web`).
+fn build_entropy_sidecar_args(
+    project: &Project,
+    chats_dir: &Path,
+    main_dir: &Path,
+) -> Vec<std::ffi::OsString> {
+    let approvals_arg = match project.approvals {
+        Approvals::Never => "never",
+        Approvals::Commands => "commands",
+        Approvals::Everything => "everything",
+    };
+    let sandbox_arg = match project.network {
+        Network::LocalOnly => "workspace",
+        Network::Internet => "workspace-net",
+    };
+    let mut args = vec![
+        "--acp".into(),
+        "--chats-dir".into(),
+        chats_dir.as_os_str().to_os_string(),
+        "--approvals".into(),
+        approvals_arg.into(),
+        "--sandbox".into(),
+        sandbox_arg.into(),
+    ];
+    if !project.allows("edits") {
+        args.push("--no-edits".into());
+    }
+    if !project.allows("commands") {
+        args.push("--no-bash".into());
+    }
+    if !project.allows("subagents") {
+        args.push("--no-subagents".into());
+    }
+    if project.network == Network::Internet && project.allows("web") {
+        args.push("--web-fetch".into());
+    }
+    args.push("--".into());
+    args.push(main_dir.as_os_str().to_os_string());
+    args
 }
 
 /// Collects all unique `cwd` strings to query for `proj`'s saved ACP sessions: its canonical main
@@ -1165,6 +1231,14 @@ impl Launch {
                         "superviser-threads_thread_create",
                         "thread_message",
                         "thread_create",
+                        "superviser-automations_automation_create",
+                        "superviser-automations_automation_update",
+                        "superviser-automations_automation_delete",
+                        "superviser-automations_automation_run_now",
+                        "automation_create",
+                        "automation_update",
+                        "automation_delete",
+                        "automation_run_now",
                     ] {
                         perm.insert(key.into(), json!("ask"));
                     }
@@ -1253,42 +1327,38 @@ impl Launch {
                 (cmd, None)
             }
             AcpBackend::Entropy => {
+                if project.isolation == Isolation::LinuxVm {
+                    bail!(
+                        "Updated Entropy sidecar is not supported with Linux VM isolation; use the built-in embedded Entropy harness or switch this project to macOS Sandbox isolation."
+                    );
+                }
                 let sidecar = entropy_runtime::resolve_entropy_sidecar(Some(&app.paths)).context(
                     "No updated Entropy sidecar is installed; check for updates in Settings → Models.",
                 )?;
                 let guard = app.guard_url().context("the guard is not running")?;
                 let api_key = secrets::local_api_key(&app.paths)?;
                 let base_url = format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path());
-                let approvals_arg = match project.approvals {
-                    Approvals::Never => "never",
-                    Approvals::Commands => "commands",
-                    Approvals::Everything => "everything",
-                };
-                let sandbox_arg = match project.network {
-                    Network::LocalOnly => "workspace",
-                    Network::Internet => "workspace-net",
-                };
                 let mut cmd = std::process::Command::new(&sidecar.path);
-                cmd.arg("--acp")
-                    .arg("--chats-dir")
-                    .arg(app.paths.data.join("chats"))
-                    .arg("--approvals")
-                    .arg(approvals_arg)
-                    .arg("--sandbox")
-                    .arg(sandbox_arg);
-                if !project.allows("edits") {
-                    cmd.arg("--no-edits");
+                cmd.args(build_entropy_sidecar_args(
+                    project,
+                    &app.paths.data.join("chats"),
+                    &self.main,
+                ))
+                .current_dir(&self.main);
+                // Clear ambient `ENTROPY_*` overrides so host shell vars cannot hijack model,
+                // endpoint, or profile selection in the sidecar process.
+                for var in [
+                    "ENTROPY_BASE_URL",
+                    "ENTROPY_API_KEY",
+                    "ENTROPY_MODEL",
+                    "ENTROPY_CONTEXT_WINDOW",
+                    "ENTROPY_THINK",
+                    "ENTROPY_PROFILE",
+                    "ENTROPY_PROVIDER",
+                ] {
+                    cmd.env_remove(var);
                 }
-                if !project.allows("bash") {
-                    cmd.arg("--no-bash");
-                }
-                if project.network == Network::Internet && project.allows("web") {
-                    cmd.arg("--web-fetch");
-                }
-                cmd.arg("--")
-                    .arg(&self.main)
-                    .current_dir(&self.main)
-                    .env("ENTROPY_BASE_URL", base_url)
+                cmd.env("ENTROPY_BASE_URL", base_url)
                     .env("ENTROPY_API_KEY", api_key);
                 (cmd, None)
             }
@@ -1876,7 +1946,9 @@ impl Engine {
         let request = format!("{}-{}-{}", self.project, self.engine_id, id);
         let raw_session = params["sessionId"].as_str().unwrap_or("");
         let session = self.root_session_id(raw_session);
-        let mcp_approval = extract_mcp_approval_target(&params["toolCall"], &self.project);
+        let app_for_target = self.app.as_ref().and_then(Weak::upgrade);
+        let mcp_approval =
+            extract_mcp_approval_target(&params["toolCall"], &self.project, app_for_target.as_deref());
         let allow_option_ids = extract_allow_option_ids(&params["options"]);
         let pending_ask = PendingAsk {
             id,
@@ -2057,6 +2129,21 @@ impl Engine {
             } else {
                 ApprovalDecision::Allow
             }
+        } else if explicit_tool_name.is_some()
+            && let Some(auto_tool) = strip_superviser_automations_prefix(&normalized.canonical_name)
+        {
+            let parsed_args: Value = serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
+            if crate::automations::automation_tool_needs_approval(
+                app,
+                &self.project,
+                auto_tool,
+                &parsed_args,
+                policy,
+            ) {
+                ApprovalDecision::Ask
+            } else {
+                ApprovalDecision::Allow
+            }
         } else {
             evaluate_external_permission(
                 &project,
@@ -2104,7 +2191,7 @@ impl Engine {
                     // non-user host approval grant so `/threads/mcp` stays fail-closed for
                     // unapproved callers.
                     if let Some((mcp_tool, target_proj)) =
-                        extract_mcp_approval_target(tool_call, &self.project)
+                        extract_mcp_approval_target(tool_call, &self.project, Some(app))
                     {
                         app.mcp_caps.record_approval(
                             &self.project,
@@ -2422,7 +2509,30 @@ impl Engine {
     }
 
     pub async fn delete_session(&self, session: &str) -> anyhow::Result<()> {
-        self.request("session/delete", json!({ "sessionId": session }), Some(REQUEST_TIMEOUT)).await?;
+        let rpc_res = self
+            .request("session/delete", json!({ "sessionId": session }), Some(REQUEST_TIMEOUT))
+            .await;
+        if let Err(err) = rpc_res {
+            let msg = format!("{err:#}");
+            let is_unimplemented = self.backend == AcpBackend::Entropy
+                && (msg.contains("-32601") || msg.contains("not implemented"));
+            if !is_unimplemented {
+                return Err(err);
+            }
+            // `entropy --acp` does not implement `session/delete`; remove its local JSON transcript
+            // directly from `<data>/chats` so deleting sidecar chats succeeds cleanly.
+            if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                let cwd = self
+                    .session_cwds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(session)
+                    .cloned()
+                    .unwrap_or_else(|| self.cwd.clone());
+                let store = entropy::ChatStore::in_data_dir(&app.paths.data);
+                let _ = store.delete(&entropy::project_id_for_path(Path::new(&cwd)), session);
+            }
+        }
         self.open.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_gens.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
         self.session_models.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
@@ -2437,6 +2547,10 @@ impl Engine {
 
     pub fn is_busy(&self, session: &str) -> bool {
         self.busy.lock().unwrap().contains_key(session)
+    }
+
+    pub fn any_busy(&self) -> bool {
+        !self.busy.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub fn busy_since(&self, session: &str) -> Option<Instant> {
@@ -2760,6 +2874,7 @@ fn extract_allow_option_ids(options: &Value) -> Vec<String> {
 fn extract_mcp_approval_target(
     tool_call: &Value,
     caller_project_id: &str,
+    app: Option<&App>,
 ) -> Option<(String, Option<String>)> {
     let explicit_name = tool_call["name"]
         .as_str()
@@ -2777,6 +2892,36 @@ fn extract_mcp_approval_target(
             .unwrap_or(caller_project_id)
             .to_string();
         return Some((thread_tool.to_string(), Some(target_proj)));
+    }
+    if let Some(auto_tool) = strip_superviser_automations_prefix(explicit_name)
+        && matches!(
+            auto_tool,
+            "automation_create" | "automation_update" | "automation_delete" | "automation_run_now"
+        )
+    {
+        let parsed: Value =
+            serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
+        let target_proj = if auto_tool == "automation_create" {
+            parsed
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(caller_project_id)
+                .to_string()
+        } else if let Some(id) = parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            app.and_then(|a| a.automations.get(id))
+                .map(|r| r.project_id)
+                .unwrap_or_else(|| caller_project_id.to_string())
+        } else {
+            caller_project_id.to_string()
+        };
+        return Some((auto_tool.to_string(), Some(target_proj)));
     }
     let lower = explicit_name.to_ascii_lowercase();
     if let Some(pr_tool) = strip_superviser_pr_prefix(&lower)
@@ -2818,6 +2963,7 @@ pub(crate) fn normalize_acp_tool_call(tool_call: &Value) -> NormalizedToolCall {
     let canonical_name = if explicit_name.is_some_and(is_superviser_knowledge_tool)
         || explicit_name.is_some_and(is_superviser_pr_tool)
         || explicit_name.is_some_and(|n| strip_superviser_threads_prefix(n).is_some())
+        || explicit_name.is_some_and(|n| strip_superviser_automations_prefix(n).is_some())
     {
         // Keep Agent Superviser's own local MCP tool names intact (only when declared in
         // `toolCall.name`, never from `title`) even when a harness tags them with `kind: "edit"`
@@ -3809,6 +3955,31 @@ fn strip_superviser_threads_prefix(tool_name: &str) -> Option<&str> {
         "superviser_threads/",
         "superviser-threads.",
         "superviser_threads.",
+    ];
+    for prefix in PREFIXES {
+        if lower.starts_with(prefix) {
+            return Some(&trimmed[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn strip_superviser_automations_prefix(tool_name: &str) -> Option<&str> {
+    let trimmed = tool_name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "mcp__superviser-automations__",
+        "mcp__superviser_automations__",
+        "superviser-automations__",
+        "superviser_automations__",
+        "superviser-automations_",
+        "superviser_automations_",
+        "superviser-automations:",
+        "superviser_automations:",
+        "superviser-automations/",
+        "superviser_automations/",
+        "superviser-automations.",
+        "superviser_automations.",
     ];
     for prefix in PREFIXES {
         if lower.starts_with(prefix) {
@@ -5431,5 +5602,41 @@ mod tests {
         assert!(err.contains("disabled in Settings"), "got: {err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn entropy_sidecar_args_respect_project_tool_groups_and_network() {
+        let mut proj = Project::new(PathBuf::from("/tmp/example-repo"));
+        proj.network = Network::LocalOnly;
+        proj.tools_off = vec!["commands".into(), "edits".into(), "subagents".into()];
+        let args: Vec<String> = build_entropy_sidecar_args(
+            &proj,
+            Path::new("/tmp/chats"),
+            Path::new("/tmp/example-repo"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(args.contains(&"--no-bash".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-edits".to_string()), "{args:?}");
+        assert!(args.contains(&"--no-subagents".to_string()), "{args:?}");
+        assert!(!args.contains(&"--web-fetch".to_string()), "{args:?}");
+        assert!(args.contains(&"workspace".to_string()), "{args:?}");
+
+        proj.network = Network::Internet;
+        proj.tools_off.clear();
+        let open_args: Vec<String> = build_entropy_sidecar_args(
+            &proj,
+            Path::new("/tmp/chats"),
+            Path::new("/tmp/example-repo"),
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(!open_args.contains(&"--no-bash".to_string()), "{open_args:?}");
+        assert!(!open_args.contains(&"--no-edits".to_string()), "{open_args:?}");
+        assert!(!open_args.contains(&"--no-subagents".to_string()), "{open_args:?}");
+        assert!(open_args.contains(&"--web-fetch".to_string()), "{open_args:?}");
+        assert!(open_args.contains(&"workspace-net".to_string()), "{open_args:?}");
     }
 }

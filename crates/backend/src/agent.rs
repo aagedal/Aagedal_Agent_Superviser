@@ -26,10 +26,10 @@ use entropy::{
     SubagentObserver, SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig,
     WebFetchProvider, WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace,
     WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
-    authorize_mcp_oauth, compact_chat, config_sha256_hex, detect_post_edit_check, discover_imports,
-    distill_project_memory, execute_skill_import, is_lsp_post_edit_mode, parse_skill_import_args,
-    probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
-    run_subagent_loop_with_capabilities, run_turn,
+    authorize_mcp_oauth, collect_config_secret_env_vars, compact_chat, config_sha256_hex,
+    detect_post_edit_check, discover_imports, distill_project_memory, execute_skill_import,
+    is_lsp_post_edit_mode, parse_skill_import_args, probe_host_memory, resolve_post_edit_check,
+    run_process, run_process_streaming, run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
@@ -186,11 +186,14 @@ pub fn effective_web_search_config(
 
 /// Probes live host RAM and computes Entropy's adaptive local [`RuntimeProfile`] for a given
 /// context window (used in turn setup and the Chat context popover).
+///
+/// Agent Superviser launches `llama-server` with `--parallel 1` (single KV-cache slot), so we
+/// pass `Some(1)` to reflect single-slot sequential sub-agent concurrency accurately.
 pub fn detect_local_runtime_profile(context_window: u64) -> RuntimeProfile {
-    RuntimeProfile::from_signals(true, context_window, probe_host_memory())
+    RuntimeProfile::from_signals_with_slots(true, context_window, probe_host_memory(), Some(1))
 }
 
-/// Applies trusted Entropy v0.10 endpoint options (`first_step_effort`, `reasoning_summary`,
+/// Applies trusted Entropy endpoint options (`first_step_effort`, `reasoning_summary`,
 /// `stream_idle_timeout_secs`, and sampling/`extra_body` `request_overrides`) to a
 /// [`ModelEndpoint`].
 fn apply_entropy_endpoint_config(
@@ -276,35 +279,21 @@ pub fn search_chats(
 
 const MAX_WORKTREE_PATCH_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Validates that `patch_path` is a regular (non-symlink) `entropy-out-wt-*.txt` file directly
-/// inside the canonicalized OS temp directory, preventing prompt-injected sub-agent output from
-/// causing arbitrary host file reads, deletes, or `git apply` calls.
+/// Validates that `patch_path` is a regular (non-symlink) `entropy-out-wt-*.txt` file inside
+/// Entropy's private per-user temp patch directory (`<temp_dir>/entropy-patches-<uid>`) or legacy
+/// `<temp_dir>`, preventing prompt-injected sub-agent output from causing arbitrary host file
+/// reads, deletes, or `git apply` calls.
 fn validate_worktree_patch_path(patch_path: &Path) -> anyhow::Result<PathBuf> {
     let meta = std::fs::symlink_metadata(patch_path)
         .with_context(|| format!("Patch file is no longer on disk ({}).", patch_path.display()))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         bail!("Refusing non-regular or symlink worktree patch path.");
     }
-    let name = patch_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("Invalid worktree patch filename.")?;
-    if !name.starts_with("entropy-out-wt-")
-        || !name.ends_with(".txt")
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
-        bail!("Refusing unexpected worktree patch filename.");
+    if !entropy::is_worktree_patch_file(patch_path) {
+        bail!("Refusing worktree patch outside Entropy temp patch directory.");
     }
-    let canon_tmp = std::fs::canonicalize(std::env::temp_dir())
-        .context("resolving temp directory for worktree patch validation")?;
-    let canon_patch = std::fs::canonicalize(patch_path)
-        .with_context(|| format!("resolving worktree patch {}", patch_path.display()))?;
-    if canon_patch.parent() != Some(canon_tmp.as_path()) {
-        bail!("Refusing worktree patch outside temp directory.");
-    }
-    Ok(canon_patch)
+    std::fs::canonicalize(patch_path)
+        .with_context(|| format!("resolving worktree patch {}", patch_path.display()))
 }
 
 /// Reads and parses a saved worktree sub-agent unified diff patch into a [`crate::git::DiffReport`].
@@ -2032,16 +2021,23 @@ async fn run_project_turn(
     );
     endpoint.reasoning_effort = reasoning_effort;
 
+    // Agent Superviser runs local `llama-server` instances with `--parallel 1` so one slot owns
+    // the full sized context window; inform Entropy's KV-cache slot tracker so `RuntimeProfile`
+    // and sub-agent requests avoid probing/retrying `id_slot: 1`.
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
+
     let runtime_profile = RuntimeProfile::detect(&endpoint);
     let read_tracker = session.file_tracker();
     read_tracker.set_dedup_window(runtime_profile.read_dedup_window);
 
+    let extra_secret_vars = collect_config_secret_env_vars(&entropy_cfg);
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
+        .with_secret_env_vars(extra_secret_vars.clone())
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
@@ -2096,6 +2092,7 @@ async fn run_project_turn(
         sandbox_writable_paths: Vec::new(),
         allow_worktree: edits && !options.plan_mode && project.isolation == Isolation::MacosSandbox,
         rules: approval_rules.clone(),
+        secret_env_vars: extra_secret_vars,
     };
 
     let subagents: Option<Arc<dyn SubagentHandler>> = allow_subagents.then(|| {
@@ -2863,8 +2860,8 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         rec.cancellable = false;
                         rec.live_text = None;
                         rec.result = Some(result);
-                        if let Some(p) = patch_path {
-                            rec.patch_path = Some(p);
+                        if is_worktree {
+                            rec.patch_path = patch_path;
                             rec.patch_status = None;
                         }
                         if let Some(cid) = child_chat {
@@ -3254,6 +3251,7 @@ async fn run_subagent(
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
     let sub_profile = RuntimeProfile::detect(&endpoint);
     let max_steps = subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS));
     let mut budget = SubagentBudget::for_profile(&sub_profile, req.mode).with_overrides(
@@ -3568,7 +3566,31 @@ mod tests {
         // Valid regular `entropy-out-wt-*.txt` directly in temp dir succeeds.
         let good = std::env::temp_dir().join(format!("entropy-out-wt-test-{}.txt", std::process::id()));
         std::fs::write(&good, "diff --git a/a b/a\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert!(validate_worktree_patch_path(&good).is_ok());
+
+        // Valid regular `entropy-out-wt-*.txt` in Entropy v0.11+ private `entropy-patches-<uid>` dir succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let uid = std::fs::metadata(&good).unwrap().uid();
+            let priv_dir = std::env::temp_dir().join(format!("entropy-patches-{uid}"));
+            let created_priv_dir = !priv_dir.exists();
+            std::fs::create_dir_all(&priv_dir).unwrap();
+            std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let priv_patch = priv_dir.join(format!("entropy-out-wt-priv-{}.txt", std::process::id()));
+            std::fs::write(&priv_patch, "diff --git a/a b/a\n").unwrap();
+            std::fs::set_permissions(&priv_patch, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(validate_worktree_patch_path(&priv_patch).is_ok());
+            let _ = std::fs::remove_file(&priv_patch);
+            if created_priv_dir {
+                let _ = std::fs::remove_dir(&priv_dir);
+            }
+        }
 
         // Symlink with a matching name pointing elsewhere is rejected.
         #[cfg(unix)]
@@ -3726,6 +3748,11 @@ mod tests {
             "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1,2 @@\n line1\n+line2\n",
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&patch_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         let preview = preview_worktree_patch(&patch_path).unwrap();
         assert_eq!(preview.files.len(), 1);
@@ -4132,11 +4159,16 @@ background = false
     }
 
     #[test]
-    fn detect_local_runtime_profile_returns_local_tier() {
+    fn detect_local_runtime_profile_returns_single_slot_local_tier() {
         let profile = detect_local_runtime_profile(32_768);
         assert!(profile.tier.is_local());
         assert_eq!(profile.context_window, 32_768);
         assert!(profile.subagent_steps_readonly >= 8);
+        assert_eq!(profile.subagent_max_concurrency, 1);
+
+        let large = detect_local_runtime_profile(262_144);
+        assert!(large.tier.is_local());
+        assert_eq!(large.subagent_max_concurrency, 1);
     }
 
     #[test]
@@ -4193,6 +4225,11 @@ background = false
             std::process::id()
         ));
         std::fs::write(&real_patch, "--- a/f\n+++ b/f\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&real_patch, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         let observer = BackendSubagentObserver {
             app: &app,
@@ -4263,6 +4300,22 @@ background = false
         });
         let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
         assert!(rec.patch_path.is_some());
+
+        // Resuming a worktree sub-agent that finishes with a clean diff (`patch_path: None`)
+        // must clear any stale `patch_path` / `patch_status` from an earlier run.
+        observer.on_event(SubagentEvent::Completed {
+            id: "sub-1".into(),
+            result: "Reverted changes; diff is now clean.".into(),
+            usage: None,
+            child_chat: Some("child-1".into()),
+            patch_path: None,
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert!(
+            rec.patch_path.is_none(),
+            "clean resumed worktree diff must clear stale patch_path"
+        );
+        assert!(rec.patch_status.is_none());
 
         let _ = std::fs::remove_file(&real_patch);
         let _ = std::fs::remove_dir_all(&dir);
