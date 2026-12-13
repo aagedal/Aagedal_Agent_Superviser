@@ -37,6 +37,7 @@ fn is_chat_model_download(id: &str) -> bool {
     id != JUDGE_DOWNLOAD
         && !id.starts_with("knowledge:")
         && !id.starts_with("pack:")
+        && !id.starts_with("speech:")
         && !id.contains('#')
 }
 

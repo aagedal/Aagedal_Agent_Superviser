@@ -1793,10 +1793,14 @@ impl SettingsWindow {
     }
 
     fn scroll_by_pages(&self, delta_pages: f32) {
-        let handle = self
-            .editing_project
-            .as_ref()
-            .map_or(&self.scroll_handle, |ed| &ed.scroll_handle);
+        let handle = match self.active_tab {
+            SettingsTab::Models => &self.models_detail_scroll,
+            SettingsTab::Projects => self
+                .editing_project
+                .as_ref()
+                .map_or(&self.projects_detail_scroll, |ed| &ed.scroll_handle),
+            _ => &self.scroll_handle,
+        };
         let bounds = handle.bounds();
         let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
         let cur = handle.offset();
@@ -1841,6 +1845,8 @@ impl SettingsWindow {
             || std::mem::take(&mut self.confirm_clear_convs)
             || std::mem::take(&mut self.confirm_regen_key)
             || std::mem::take(&mut self.confirm_stop_server)
+            || std::mem::take(&mut self.show_memory_reserve_popover)
+            || self.pending_core_folder_warning.take().is_some()
         {
             self.focus_handle.focus(window, cx);
             cx.notify();

@@ -1527,7 +1527,11 @@ impl ChatWindow {
                     .anchor(Anchor::BottomRight)
                     .arrow(true)
                     .trigger(trigger)
-                    .content(move |_, _, _| {
+                    .content(move |_, _, cx| {
+                        let pop_state = cx.entity().downgrade();
+                        let pop_force = pop_state.clone();
+                        let pop_ed = pop_state.clone();
+                        let pop_finder = pop_state;
                         let ent_force = entity.clone();
                         let ent_ed = entity.clone();
                         let ent_finder = entity.clone();
@@ -1571,7 +1575,10 @@ impl ChatWindow {
                                             .primary()
                                             .xsmall()
                                             .label("Open in default app")
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_force.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
                                                 ent_force.update(cx, |this, cx| {
                                                     this.open_project_file(
                                                         p_force.clone(),
@@ -1586,7 +1593,12 @@ impl ChatWindow {
                                             Button::new(id_ed)
                                                 .xsmall()
                                                 .label(format!("Open in {ed}"))
-                                                .on_click(move |_, _, cx| {
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(pop) = pop_ed.upgrade() {
+                                                        pop.update(cx, |s, cx| {
+                                                            s.dismiss(window, cx)
+                                                        });
+                                                    }
                                                     ent_ed.update(cx, |this, cx| {
                                                         this.open_project_file(
                                                             p_ed.clone(),
@@ -1602,7 +1614,10 @@ impl ChatWindow {
                                             .ghost()
                                             .xsmall()
                                             .label("Finder")
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_finder.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
                                                 ent_finder.update(cx, |this, cx| {
                                                     this.open_project_file(
                                                         p_finder.clone(),
