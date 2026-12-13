@@ -507,13 +507,6 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub fn open_settings_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_view(Some(SettingsTab::Models), window, cx);
-        self.settings.update(cx, |view, cx| {
-            view.focus_models_search(window, cx);
-        });
-    }
-
     pub fn open_project_settings(
         &mut self,
         project_id: &str,
