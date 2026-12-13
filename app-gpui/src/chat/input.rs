@@ -566,6 +566,16 @@ impl ChatWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .pres_edit_element_text_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .pres_edit_image_caption_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -863,16 +873,70 @@ impl ChatWindow {
         if let Some(pres) = self.active_presentation.as_ref() {
             let is_editing = pres.editing;
             let is_grid = pres.show_grid;
+            let has_selected = pres.selected.is_some();
             if is_editing {
+                let input_focused = self.pres_edit_title_input.read(cx).focus_handle(cx).is_focused(window)
+                    || self.pres_edit_bullets_input.read(cx).focus_handle(cx).is_focused(window)
+                    || self.pres_edit_notes_input.read(cx).focus_handle(cx).is_focused(window)
+                    || self.pres_edit_element_text_input.read(cx).focus_handle(cx).is_focused(window)
+                    || self.pres_edit_image_caption_input.read(cx).focus_handle(cx).is_focused(window);
                 if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                    self.toggle_presentation_edit(window, cx);
+                    if has_selected && !input_focused {
+                        self.clear_presentation_selection(window, cx);
+                    } else {
+                        self.toggle_presentation_edit(window, cx);
+                    }
                     return true;
                 }
                 if (mods.platform || mods.control) && !mods.alt && (key == "enter" || key == "s") {
                     self.save_presentation_slide_edit(window, cx);
                     return true;
                 }
+                if !input_focused {
+                    if (mods.platform || mods.control) && !mods.alt && key == "z" {
+                        if mods.shift {
+                            self.redo_presentation_edit(window, cx);
+                        } else {
+                            self.undo_presentation_edit(window, cx);
+                        }
+                        return true;
+                    }
+                    if !mods.platform && !mods.control && !mods.alt {
+                        let step = if mods.shift { 0.0025 } else { 0.01 };
+                        match key {
+                            "left" if has_selected => {
+                                self.nudge_selected_canvas_item(-step, 0.0, cx);
+                                return true;
+                            }
+                            "right" if has_selected => {
+                                self.nudge_selected_canvas_item(step, 0.0, cx);
+                                return true;
+                            }
+                            "up" if has_selected => {
+                                self.nudge_selected_canvas_item(0.0, -step, cx);
+                                return true;
+                            }
+                            "down" if has_selected => {
+                                self.nudge_selected_canvas_item(0.0, step, cx);
+                                return true;
+                            }
+                            "backspace" | "delete" if has_selected => {
+                                self.delete_selected_canvas_item(window, cx);
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 return false;
+            }
+            if (mods.platform || mods.control) && !mods.alt && key == "z" {
+                if mods.shift {
+                    self.redo_presentation_edit(window, cx);
+                } else {
+                    self.undo_presentation_edit(window, cx);
+                }
+                return true;
             }
             if !mods.platform && !mods.control && !mods.alt {
                 match key {

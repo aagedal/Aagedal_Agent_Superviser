@@ -1022,7 +1022,7 @@ pub const TOOL_DOCUMENTS_GUIDE: ConceptGuide = ConceptGuide {
     summary: "Lets the agent inspect, search, and read PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV files inside the project with exact page/slide/sheet citations, create native GPUI slide decks (`create_presentation`) with 16:9 vector PDF export, and export Markdown to `.docx`.",
     details: &[
         "Page-accurate provenance: every page, slide, or worksheet read via `read_document` is recorded deterministically with its exact page/slide number and quoted excerpt so you can double-check every claim directly from chat.",
-        "Native Presentation Mode: decks created in `presentations/*.deck.json` reuse Agent Superviser's Metal GPUI KPI cards, charts, and tables for crisp full-screen presenting and instant 16:9 vector PDF export—without Python, Chromium, or LibreOffice.",
+        "Native Presentation Mode: decks created in `presentations/*.deck.json` support 8 curated visual & typographic styles, direct drag-and-drop image placement, interactive canvas layout editing (drag/resize images and text blocks), Metal GPUI charts/KPIs/tables, and instant 1:1 16:9 vector PDF export—without Python, Chromium, or LibreOffice.",
         "Strictly sandboxed: document reads and exports are confined to this project's allowed folders.",
     ],
     tip: Some("Tip: Open the Desk drawer's Docs or Slides tabs to summarize PDFs with page numbers or launch presentations full-screen."),

@@ -3055,6 +3055,7 @@ Line B</w:t></w:r></w:p></w:tc>
                         alt: Some("System chart".to_string()),
                         caption: Some("Figure 1: Architecture".to_string()),
                         fit: DeckImageFit::Contain,
+                        rect: None,
                     }),
                     ..Default::default()
                 },
@@ -3067,6 +3068,7 @@ Line B</w:t></w:r></w:p></w:tc>
                         alt: Some("Site photo".to_string()),
                         caption: Some("Oslo site".to_string()),
                         fit: DeckImageFit::Cover,
+                        rect: None,
                     }),
                     ..Default::default()
                 },
@@ -3300,6 +3302,7 @@ Line B</w:t></w:r></w:p></w:tc>
                         alt: Some("AVIF render".to_string()),
                         caption: Some("Pure-Rust AVIF decode".to_string()),
                         fit: DeckImageFit::Contain,
+                        rect: None,
                     }),
                     ..Default::default()
                 },
@@ -3311,6 +3314,7 @@ Line B</w:t></w:r></w:p></w:tc>
                         alt: Some("JXL sample".to_string()),
                         caption: Some("Pure-Rust JPEG XL decode".to_string()),
                         fit: DeckImageFit::Contain,
+                        rect: None,
                     }),
                     ..Default::default()
                 },

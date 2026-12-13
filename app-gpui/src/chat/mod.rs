@@ -190,6 +190,8 @@ pub struct ChatWindow {
     pres_edit_title_input: Entity<InputState>,
     pres_edit_bullets_input: Entity<TextareaState>,
     pres_edit_notes_input: Entity<TextareaState>,
+    pres_edit_element_text_input: Entity<TextareaState>,
+    pres_edit_image_caption_input: Entity<InputState>,
     presentation_load_gen: u64,
     desk_detail_gen: u64,
     memory_load_gen: u64,
@@ -696,6 +698,10 @@ impl ChatWindow {
             cx.new(|cx| TextareaState::new(window, cx).placeholder("One bullet per line…"));
         let pres_edit_notes_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Speaker notes…"));
+        let pres_edit_element_text_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Text block content…"));
+        let pres_edit_image_caption_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Optional image caption…"));
         let initial_desk_mode = selected_project
             .as_deref()
             .and_then(|pid| backend.app.project(pid))
@@ -1060,6 +1066,8 @@ impl ChatWindow {
             pres_edit_title_input,
             pres_edit_bullets_input,
             pres_edit_notes_input,
+            pres_edit_element_text_input,
+            pres_edit_image_caption_input,
             presentation_load_gen: 0,
             desk_detail_gen: 0,
             memory_load_gen: 0,

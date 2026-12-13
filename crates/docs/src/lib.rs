@@ -10,9 +10,12 @@ pub mod reader;
 pub mod types;
 
 pub use deck::{
-    DeckChart, DeckChartKind, DeckDatum, DeckImage, DeckImageFit, DeckKpi, DeckTable,
-    DeckTableCell, DeckTheme, PresentationDeck, SlideLayout, SlideSpec, load_deck, save_deck,
-    validate_deck,
+    CANONICAL_STAGE_H, CANONICAL_STAGE_W, CanvasTextAlign, CanvasTextRole, DeckAccentMotif,
+    DeckBulletMotif, DeckChart, DeckChartKind, DeckDatum, DeckFontRole, DeckHeaderDivider,
+    DeckImage, DeckImageFit, DeckKpi, DeckStyleSpec, DeckTable, DeckTableCell, DeckTheme,
+    MAX_SLIDE_CANVAS_ELEMENTS, PresentationDeck, STAGE_SAFE_BOTTOM, SlideCanvasElement,
+    SlideLayout, SlideLayoutOverrides, SlideRect, SlideSlot, SlideSpec, default_slot_rects,
+    load_deck, save_deck, validate_deck,
 };
 pub use docx_export::export_markdown_to_docx;
 pub use image_meta::{
