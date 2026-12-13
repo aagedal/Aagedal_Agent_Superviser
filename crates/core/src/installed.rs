@@ -268,6 +268,7 @@ pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u6
             let Some(name_str) = name.to_str() else { continue };
             if !(name_str.starts_with("llama-update-")
                 || name_str.starts_with("splash-update-")
+                || name_str.starts_with("entropy-update-")
                 || name_str.starts_with("uv-bootstrap-"))
             {
                 continue;
@@ -794,6 +795,20 @@ mod tests {
         assert!(!dir.join("engram").exists());
         assert!(primary.exists());
 
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn cleanup_stale_partials_prunes_entropy_update_dirs() {
+        let tmp = std::env::temp_dir().join(format!("superviser-partials-entropy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = Paths::at(&tmp);
+        let stale_entropy = paths.cache.join("entropy-update-deadbeef");
+        std::fs::create_dir_all(&stale_entropy).unwrap();
+        std::fs::write(stale_entropy.join("archive.tar.gz"), b"partial").unwrap();
+
+        cleanup_stale_partials(&paths, std::time::Duration::ZERO);
+        assert!(!stale_entropy.exists(), "stale entropy-update-* dir should be pruned");
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

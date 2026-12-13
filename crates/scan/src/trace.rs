@@ -15,12 +15,28 @@ const RECENT_AGENT_STEPS: usize = 20;
 pub fn content_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text" | "output_text")))
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
+        Some(Value::Array(parts)) => {
+            let mut out = Vec::new();
+            for p in parts {
+                if matches!(
+                    p.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                ) {
+                    if let Some(text) = p.get("text").and_then(Value::as_str) {
+                        out.push(text);
+                    }
+                } else if p.get("type").is_none() {
+                    // OpenAI Responses API `shell_call_output.output` items carry `stdout`/`stderr`.
+                    if let Some(stdout) = p.get("stdout").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        out.push(stdout);
+                    }
+                    if let Some(stderr) = p.get("stderr").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        out.push(stderr);
+                    }
+                }
+            }
+            out.join("\n")
+        }
         _ => String::new(),
     }
 }

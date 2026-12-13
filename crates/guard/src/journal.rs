@@ -21,8 +21,37 @@ type PathNextId = Arc<Mutex<Option<u64>>>;
 static PATH_LOCKS: LazyLock<Mutex<HashMap<PathBuf, PathNextId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn canonicalize_lock_key(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut key = canon_parent;
+            for part in tail.into_iter().rev() {
+                key.push(part);
+            }
+            return key;
+        }
+        cur = parent;
+    }
+    abs
+}
+
 fn shared_path_lock(path: &Path) -> PathNextId {
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let key = canonicalize_lock_key(path);
     let mut map = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
     map.entry(key)
         .or_insert_with(|| Arc::new(Mutex::new(None)))
@@ -220,6 +249,27 @@ mod tests {
         assert_eq!(j1.append(entry.clone()).unwrap(), 1);
         assert_eq!(j2.append(entry.clone()).unwrap(), 2);
         assert_eq!(j1.append(entry).unwrap(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_path_lock_matches_before_and_after_creation_through_symlink() {
+        let dir = std::env::temp_dir().join(format!("guard-journal-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let before = Journal::new(link.join("calls.jsonl"));
+        let mut entry = Map::new();
+        entry.insert("verdict".into(), "blocked".into());
+        assert_eq!(before.append(entry.clone()).unwrap(), 1);
+        // After creation, constructing via the canonical path must share the exact same mutex/next_id.
+        let after = Journal::new(real.join("calls.jsonl"));
+        assert_eq!(after.append(entry.clone()).unwrap(), 2);
+        assert_eq!(before.append(entry).unwrap(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

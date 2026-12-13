@@ -34,8 +34,8 @@ const CONTAINERFILE: &str = include_str!("Containerfile");
 const SANDBOX_CONTAINERFILE: &str = include_str!("SandboxContainerfile");
 const GIT_GUARD_C: &str = include_str!("git_guard.c");
 /// Bumped whenever `Containerfile` or `git_guard.c` changes, so images are rebuilt.
-const RECIPE: u32 = 5;
-const SANDBOX_RECIPE: u32 = 2;
+const RECIPE: u32 = 6;
+const SANDBOX_RECIPE: u32 = 3;
 const IMAGE: &str = "agent-superviser/opencode";
 const SANDBOX_IMAGE: &str = "agent-superviser/sandbox";
 /// The OpenCode version used when the host's can't be read.
@@ -1174,6 +1174,24 @@ mod tests {
             "expected container-local scratch .git to remain writable: {}",
             String::from_utf8_lossy(&ok_scratch.stderr)
         );
+
+        // 11. Tracee umask is not double-applied by supervisor (umask 0000 creates 0666 file).
+        let ok_umask = run_guarded(&format!(
+            "umask 0000 && touch {0}/umask_test",
+            ws.display()
+        ));
+        assert!(ok_umask.status.success());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(ws.join("umask_test")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o666, "expected tracee umask 0000 to yield 0666, got {mode:o}");
+        }
+
+        // 12. Namespace/mount creation (`unshare`) is denied in-kernel so tracee cannot
+        // bind-mount `/workspace` outside protected roots.
+        let blocked_unshare = run_guarded("unshare -Ur true 2>/dev/null");
+        assert!(!blocked_unshare.status.success(), "unshare must be blocked by seccomp");
 
         std::fs::remove_dir_all(root).ok();
     }

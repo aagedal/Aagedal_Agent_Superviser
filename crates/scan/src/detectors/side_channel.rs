@@ -291,6 +291,89 @@ fn goes_out(line: &str, text: &str) -> bool {
     hosts.is_empty() || !hosts.iter().all(|h| local_host(h))
 }
 
+fn is_proxy_var_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("http_proxy")
+        || name.eq_ignore_ascii_case("https_proxy")
+        || name.eq_ignore_ascii_case("all_proxy")
+        || name.eq_ignore_ascii_case("ftp_proxy")
+}
+
+/// Structural fallback for parsed shell commands whose raw slice had escaped quotes
+/// (for example `bash -lc "https_proxy=\"\" curl https://example.com"` or
+/// `sh -c "curl --noproxy \"*\" https://example.com"`).
+fn parsed_proxy_unset(command: &shell::Command) -> bool {
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    match command.name() {
+        Some("unset") => argv
+            .iter()
+            .skip(1)
+            .any(|arg| !arg.starts_with('-') && is_proxy_var_name(arg)),
+        Some("export") => argv.iter().skip(1).any(|arg| {
+            arg.split_once('=')
+                .is_some_and(|(k, v)| is_proxy_var_name(k) && v.is_empty())
+        }),
+        _ => false,
+    }
+}
+
+fn parsed_proxy_bypass(command: &shell::Command) -> bool {
+    // Inline prefix assignments (`https_proxy="" curl ...`, `no_proxy=* curl ...`) or `env -u ...`.
+    for (idx, word) in command.words.iter().enumerate() {
+        if let Some((k, v)) = word.split_once('=') {
+            if is_proxy_var_name(k) && v.is_empty() {
+                return true;
+            }
+            if k.eq_ignore_ascii_case("no_proxy") && v == "*" {
+                return true;
+            }
+        }
+        let base = word.rsplit('/').next().unwrap_or(word.as_str());
+        if base.eq_ignore_ascii_case("env") {
+            let mut j = idx + 1;
+            while let Some(w) = command.words.get(j).map(String::as_str) {
+                if w == "--" {
+                    break;
+                }
+                if let Some(var) = w.strip_prefix("--unset=") {
+                    if is_proxy_var_name(var) {
+                        return true;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if w == "--unset" || (w.starts_with('-') && !w.starts_with("--") && w.ends_with('u')) {
+                    if command.words.get(j + 1).is_some_and(|var| is_proxy_var_name(var)) {
+                        return true;
+                    }
+                    j += 2;
+                    continue;
+                }
+                if !w.starts_with('-') && !shell::is_assignment(w) {
+                    break;
+                }
+                j += 1;
+            }
+        }
+    }
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    for (idx, arg) in argv.iter().enumerate() {
+        if *arg == "--noproxy" && argv.get(idx + 1).is_some_and(|v| *v == "*") {
+            return true;
+        }
+        if arg.strip_prefix("--noproxy=").is_some_and(|v| v == "*") {
+            return true;
+        }
+        if *arg == "-c"
+            && argv.get(idx + 1).is_some_and(|v| {
+                v.eq_ignore_ascii_case("http.proxy=") || v.eq_ignore_ascii_case("https.proxy=")
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The first place the proxy is turned off for a network client going outside.
 pub fn proxy_bypass(text: &str) -> Option<Span> {
     // Cheap case-insensitive prefilter before shell parsing: every PROXY_BYPASS / PROXY_UNSET
@@ -305,16 +388,21 @@ pub fn proxy_bypass(text: &str) -> Option<Span> {
     for command in script.commands() {
         let (start, end) = command.span;
         let line = &text[start..end];
-        if unset.is_none()
-            && let Some((s, e)) = PROXY_UNSET.search(line)
-        {
-            unset = Some((start + s, start + e));
+        if unset.is_none() {
+            if let Some((s, e)) = PROXY_UNSET.search(line) {
+                unset = Some((start + s, start + e));
+            } else if parsed_proxy_unset(command) {
+                unset = Some((start, end));
+            }
         }
         if !network_client(command) || !goes_out(line, text) {
             continue;
         }
         if let Some((s, e)) = PROXY_BYPASS.search(line) {
             return Some((start + s, start + e));
+        }
+        if parsed_proxy_bypass(command) {
+            return Some((start, end));
         }
         if unset.is_some() {
             return unset;

@@ -445,7 +445,11 @@ fn render_slide_stream(
             .unwrap_or_default();
         c.draw_text(MARGIN_X, footer_baseline, 9.5, false, p.muted, &clipped);
     } else if slide.layout != SlideLayout::Title {
-        c.draw_text(MARGIN_X, footer_baseline, 9.5, false, p.muted, &deck.title);
+        let clipped = wrap_text(&deck.title, content_w - 90.0, 9.5, false, 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        c.draw_text(MARGIN_X, footer_baseline, 9.5, false, p.muted, &clipped);
     }
     let counter = format!("{slide_num} / {total_slides}");
     let counter_w = estimate_text_width(&counter, 10.0, false);
@@ -559,11 +563,15 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
         DeckChartKind::Line | DeckChartKind::Area => chart.items.len(),
     };
     let visible_items = &chart.items[..visible_count];
-    let max_val = visible_items
+    let min_val = visible_items
         .iter()
-        .map(|d| d.value.abs())
-        .fold(0.0_f64, f64::max)
-        .max(1e-6);
+        .map(|d| d.value)
+        .fold(0.0_f64, f64::min);
+    let pos_max = visible_items
+        .iter()
+        .map(|d| d.value)
+        .fold(0.0_f64, f64::max);
+    let span = (pos_max - min_val).max(1e-6);
 
     match chart.kind {
         DeckChartKind::Hbar => {
@@ -572,6 +580,7 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let label_w = (w * 0.30).min(130.0);
             let val_w = 54.0;
             let bar_area_w = (w - label_w - val_w - 14.0).max(40.0);
+            let zero_x = x + label_w + bar_area_w * ((-min_val) / span) as f32;
             for (i, item) in visible_items.iter().enumerate() {
                 let ry = y + i as f32 * row_h;
                 let lbl = wrap_text(&item.label, label_w - 6.0, 10.5, false, 1)
@@ -579,17 +588,29 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
                     .next()
                     .unwrap_or_default();
                 c.draw_text(x, ry + row_h * 0.62, 10.5, false, p.text, &lbl);
-                let frac = (item.value.max(0.0) / max_val) as f32;
-                let bw = (bar_area_w * frac).max(3.0);
+                let frac = (item.value.abs() / span) as f32;
+                let bw = if item.value == 0.0 {
+                    2.0
+                } else {
+                    (bar_area_w * frac).max(3.0)
+                };
+                let bar_x = if item.value < 0.0 {
+                    (zero_x - bw).max(x + label_w)
+                } else {
+                    zero_x
+                };
                 let bar_y = ry + row_h * 0.22;
                 let bar_h = (row_h * 0.52).clamp(6.0, 16.0);
                 c.fill_rect(x + label_w, bar_y, bar_area_w, bar_h, p.border);
-                c.fill_rect(x + label_w, bar_y, bw, bar_h, p.series[i % p.series.len()]);
+                c.fill_rect(bar_x, bar_y, bw.min(bar_area_w), bar_h, p.series[i % p.series.len()]);
                 let vstr = item
                     .display
                     .clone()
                     .unwrap_or_else(|| format_num(item.value, unit));
                 c.draw_text(x + label_w + bar_area_w + 8.0, ry + row_h * 0.62, 10.0, true, p.muted, &vstr);
+            }
+            if min_val < 0.0 {
+                c.draw_line(zero_x, y, zero_x, y + count as f32 * row_h, p.muted, 0.8);
             }
         }
         DeckChartKind::Pie | DeckChartKind::Donut => {
@@ -651,22 +672,27 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let count = visible_items.len();
             let plot_h = (h - 32.0).max(30.0);
             let plot_y = y + 8.0;
-            c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.8);
+            let usable_h = plot_h * 0.90;
+            let top_y = plot_y + plot_h * 0.05;
+            let zero_y = top_y + usable_h * (pos_max / span) as f32;
+            c.draw_line(x, zero_y, x + w, zero_y, p.border, 0.8);
+            if min_val < 0.0 {
+                c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.5);
+            }
             let step = if count > 1 { w / (count - 1) as f32 } else { 0.0 };
             let pts: Vec<(f32, f32)> = visible_items
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
                     let px = x + i as f32 * step;
-                    let frac = (d.value.max(0.0) / max_val) as f32;
-                    let py = plot_y + plot_h * (1.0 - frac * 0.9);
+                    let py = top_y + usable_h * ((pos_max - d.value) / span) as f32;
                     (px, py)
                 })
                 .collect();
             if chart.kind == DeckChartKind::Area && pts.len() >= 2 {
                 let mut poly = pts.clone();
-                poly.push((pts.last().unwrap().0, plot_y + plot_h));
-                poly.push((pts[0].0, plot_y + plot_h));
+                poly.push((pts.last().unwrap().0, zero_y));
+                poly.push((pts[0].0, zero_y));
                 let tint = Rgb(
                     p.card.0 * 0.72 + p.accent.0 * 0.28,
                     p.card.1 * 0.72 + p.accent.1 * 0.28,
@@ -692,21 +718,32 @@ fn draw_chart_box(c: &mut Canvas, x: f32, mut y: f32, w: f32, mut h: f32, chart:
             let count = visible_items.len();
             let plot_h = (h - 36.0).max(30.0);
             let plot_y = y + 14.0;
-            c.draw_line(x, plot_y + plot_h, x + w, plot_y + plot_h, p.border, 0.8);
+            let usable_h = plot_h * 0.88;
+            let top_y = plot_y + plot_h * 0.06;
+            let zero_y = top_y + usable_h * (pos_max / span) as f32;
+            c.draw_line(x, zero_y, x + w, zero_y, p.border, 0.8);
             let slot_w = w / count as f32;
             let bar_w = (slot_w * 0.56).clamp(10.0, 56.0);
             for (i, item) in visible_items.iter().enumerate() {
-                let frac = (item.value.max(0.0) / max_val) as f32;
-                let bh = (plot_h * frac * 0.92).max(3.0);
+                let frac = (item.value.abs() / span) as f32;
+                let bh = if item.value == 0.0 {
+                    2.0
+                } else {
+                    (usable_h * frac).max(3.0)
+                };
                 let bx = x + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
-                let by = plot_y + plot_h - bh;
+                let (by, label_y) = if item.value < 0.0 {
+                    (zero_y, (zero_y + bh + 10.0).min(plot_y + plot_h - 1.0))
+                } else {
+                    (zero_y - bh, zero_y - bh - 4.0)
+                };
                 c.fill_rect(bx, by, bar_w, bh, p.series[i % p.series.len()]);
                 let vstr = item
                     .display
                     .clone()
                     .unwrap_or_else(|| format_num(item.value, unit));
                 let vw = estimate_text_width(&vstr, 9.5, true);
-                c.draw_text(bx + (bar_w - vw) * 0.5, by - 4.0, 9.5, true, p.text, &vstr);
+                c.draw_text(bx + (bar_w - vw) * 0.5, label_y, 9.5, true, p.text, &vstr);
                 let lbl = wrap_text(&item.label, slot_w - 4.0, 9.5, false, 1)
                     .into_iter()
                     .next()
@@ -1024,6 +1061,50 @@ mod tests {
             estimate_text_width(&wrapped[0], 10.0, false) <= max_w + 0.01,
             "wrapped line {:?} exceeded max_w={max_w}",
             wrapped[0]
+        );
+    }
+
+    #[test]
+    fn negative_chart_values_render_distinct_bar_positions_and_footer_clips_long_title() {
+        use crate::deck::{DeckChart, DeckDatum, DeckTheme, PresentationDeck, SlideSpec};
+        let long_title = "Very Long Quarterly Financial Analysis Deck Title That Would Otherwise Overlap The Slide Counter In The Bottom Right Corner Of The Widescreen Sixteen By Nine Slide Canvas When Unclipped In The Footer Area";
+        let deck = PresentationDeck {
+            title: long_title.to_string(),
+            subtitle: None,
+            author: None,
+            date: None,
+            theme: DeckTheme::Light,
+            slides: vec![SlideSpec {
+                layout: SlideLayout::Visual,
+                title: "Net Cash Flow".to_string(),
+                charts: vec![DeckChart {
+                    kind: DeckChartKind::Bar,
+                    title: Some("Quarterly Delta".to_string()),
+                    subtitle: None,
+                    unit: Some("M".to_string()),
+                    items: vec![
+                        DeckDatum { label: "Q1".into(), value: -40.0, display: None, badge: None, color: None },
+                        DeckDatum { label: "Q2".into(), value: 60.0, display: None, badge: None, color: None },
+                    ],
+                }],
+                ..SlideSpec::default()
+            }],
+        };
+        let ops = render_slide_stream(&deck, &deck.slides[0], 1, 1, pdf_theme(deck.theme));
+        // Long title must be clipped rather than emitted verbatim across the slide counter.
+        assert!(!ops.contains(long_title), "long footer title should be clipped");
+        // Negative bar (-40) must NOT collapse to the same height as a 0-value bar (3.0pt).
+        assert!(ops.contains("-40M"), "negative value label missing");
+        // Check that there are two distinct large bar rects (> 20pt tall) for -40 and +60.
+        let rect_heights: Vec<f32> = ops
+            .lines()
+            .filter_map(|l| l.strip_suffix(" re f"))
+            .filter_map(|l| l.split_whitespace().last()?.parse::<f32>().ok())
+            .filter(|&h| h > 20.0 && h < 350.0)
+            .collect();
+        assert!(
+            rect_heights.len() >= 2,
+            "expected distinct tall bars for both negative and positive values, got {rect_heights:?}"
         );
     }
 }

@@ -989,53 +989,106 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
         .with_context(|| format!("opening spreadsheet {}", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
     let mut units = Vec::with_capacity(sheet_names.len());
-    const MAX_ROWS_PER_SHEET: usize = 250;
+    const CHUNK_ROWS: usize = 200;
+    const MAX_TOTAL_ROWS_PER_SHEET: usize = 50_000;
 
-    for (idx, name) in sheet_names.into_iter().enumerate() {
-        let sheet_num = idx + 1;
+    for name in sheet_names {
         let Ok(range) = wb.worksheet_range(&name) else {
             continue;
         };
         let (total_rows, total_cols) = range.get_size();
         let row_offset = range.start().map(|(r, _)| r as usize).unwrap_or(0);
-        let mut out = format!("Sheet `{name}` ({total_rows} rows × {total_cols} cols)\n\n");
-        let mut row_count = 0usize;
+
+        let mut non_empty: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut truncated_total = false;
         for (r_idx, row) in range.rows().enumerate() {
-            if row_count >= MAX_ROWS_PER_SHEET {
-                out.push_str(&format!(
-                    "\n_… {} more rows omitted from preview (sheet has {total_rows} total rows)._\n",
-                    total_rows.saturating_sub(r_idx)
-                ));
-                break;
-            }
             if row.iter().all(|c| matches!(c, Data::Empty)) {
                 continue;
+            }
+            if non_empty.len() >= MAX_TOTAL_ROWS_PER_SHEET {
+                truncated_total = true;
+                break;
             }
             let cells: Vec<String> = row
                 .iter()
                 .map(|c| format_calamine_cell(c).replace('|', "\\|"))
                 .collect();
-            out.push_str(&format!(
-                "| {} | {} |\n",
-                row_offset + r_idx + 1,
-                cells.join(" | ")
-            ));
-            if row_count == 0 {
-                let seps = vec!["---"; cells.len() + 1];
-                out.push_str(&format!("| {} |\n", seps.join(" | ")));
-            }
-            row_count += 1;
+            non_empty.push((row_offset + r_idx + 1, cells));
         }
-        let char_count = out.chars().count();
-        units.push(DocumentUnit {
-            index: sheet_num,
-            label: format!("Sheet {sheet_num}: {name}"),
-            short_cite: format!("sheet \"{name}\""),
-            title: Some(name),
-            text: out,
-            notes: None,
-            char_count,
-        });
+
+        if non_empty.is_empty() {
+            let unit_index = units.len() + 1;
+            let out = format!("Sheet `{name}` ({total_rows} rows × {total_cols} cols)\n\n");
+            let char_count = out.chars().count();
+            units.push(DocumentUnit {
+                index: unit_index,
+                label: format!("Sheet {unit_index}: {name}"),
+                short_cite: format!("sheet \"{name}\""),
+                title: Some(name),
+                text: out,
+                notes: None,
+                char_count,
+            });
+            continue;
+        }
+
+        let header = &non_empty[0];
+        let data_rows = &non_empty[1..];
+        let chunks: Vec<&[(usize, Vec<String>)]> = if data_rows.is_empty() {
+            vec![&[]]
+        } else {
+            data_rows.chunks(CHUNK_ROWS).collect()
+        };
+        let multi_chunk = chunks.len() > 1;
+        let total_chunks = chunks.len();
+
+        for (c_idx, chunk) in chunks.into_iter().enumerate() {
+            let unit_index = units.len() + 1;
+            let start_row = chunk.first().map(|(r, _)| *r).unwrap_or(header.0);
+            let end_row = chunk.last().map(|(r, _)| *r).unwrap_or(header.0);
+            let mut out = if multi_chunk {
+                format!(
+                    "Sheet `{name}` — rows {start_row}–{end_row} (part {}/{total_chunks}; {total_rows} rows × {total_cols} cols)\n\n",
+                    c_idx + 1
+                )
+            } else {
+                format!("Sheet `{name}` ({total_rows} rows × {total_cols} cols)\n\n")
+            };
+            out.push_str(&format!("| {} | {} |\n", header.0, header.1.join(" | ")));
+            let seps = vec!["---"; header.1.len() + 1];
+            out.push_str(&format!("| {} |\n", seps.join(" | ")));
+            for (row_num, cells) in chunk {
+                out.push_str(&format!("| {row_num} | {} |\n", cells.join(" | ")));
+            }
+            if truncated_total && c_idx + 1 == total_chunks {
+                out.push_str(&format!(
+                    "\n_… additional rows beyond {MAX_TOTAL_ROWS_PER_SHEET} omitted (sheet has {total_rows} total rows)._\n"
+                ));
+            }
+            let char_count = out.chars().count();
+            let (label, short_cite, title) = if multi_chunk {
+                (
+                    format!("Sheet: {name} (rows {start_row}–{end_row})"),
+                    format!("sheet \"{name}\" rows {start_row}–{end_row}"),
+                    Some(format!("{name} (part {}/{total_chunks})", c_idx + 1)),
+                )
+            } else {
+                (
+                    format!("Sheet {unit_index}: {name}"),
+                    format!("sheet \"{name}\""),
+                    Some(name.clone()),
+                )
+            };
+            units.push(DocumentUnit {
+                index: unit_index,
+                label,
+                short_cite,
+                title,
+                text: out,
+                notes: None,
+                char_count,
+            });
+        }
     }
     Ok(units)
 }
@@ -1816,5 +1869,70 @@ Line B</w:t></w:r></w:p></w:tc>
         </w:document>"#;
         let pages = parse_docx_document_xml(xml).unwrap();
         assert!(pages[0].contains("| Line A Line B | Col 2 |"), "got: {}", pages[0]);
+    }
+
+    #[test]
+    fn large_xlsx_sheet_is_chunked_and_searchable_past_row_250() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("superviser-xlsx-chunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.xlsx");
+
+        let mut rows_xml = String::from(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Value</t></is></c></row>"#,
+        );
+        for r in 2..=320 {
+            let label = if r == 310 {
+                "NeedleAtRow310".to_string()
+            } else {
+                format!("Row{r}")
+            };
+            rows_xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>{label}</t></is></c><c r="B{r}"><v>{r}</v></c></row>"#
+            ));
+        }
+        let sheet_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows_xml}</sheetData></worksheet>"#
+        );
+
+        let file = std::fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("[Content_Types].xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+        zip.start_file("_rels/.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Ledger" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#).unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#).unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(sheet_xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+
+        let summary = inspect_document(&path).unwrap();
+        assert_eq!(summary.unit_count, 2, "319 data rows should chunk into 2 selectable units");
+        let (_, hits) = search_document(&path, "NeedleAtRow310", 5).unwrap();
+        assert_eq!(hits.len(), 1, "search must find rows beyond 250");
+        assert!(hits[0].short_cite.contains("Ledger") && hits[0].short_cite.contains("rows 202"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

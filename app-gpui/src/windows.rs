@@ -405,6 +405,7 @@ pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
             entity.update(cx, |view, cx| {
                 view.open_chat_view(project_id.clone(), window, cx)
             });
+            window.set_window_title(main_window_title(AppMode::Chat));
             window.activate_window();
         });
         if ok.is_ok() {
@@ -427,10 +428,12 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
         cx.global::<AppGlobals>().refresh_tray();
     }
     if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        let mode_for_title = backend.app.mode();
         let ok = handle.update(cx, |_, window, cx| {
             entity.update(cx, |view, cx| {
                 view.open_settings_view(initial_tab, window, cx)
             });
+            window.set_window_title(main_window_title(mode_for_title));
             window.activate_window();
         });
         if ok.is_ok() {

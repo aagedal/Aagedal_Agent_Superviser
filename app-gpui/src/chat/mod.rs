@@ -5066,6 +5066,7 @@ impl ChatWindow {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_context_popover = !this.show_context_popover;
                                             this.show_model_popover = false;
+                                            this.show_reasoning_popover = false;
                                             cx.notify();
                                         })),
                                 )
@@ -5931,6 +5932,7 @@ impl Render for ChatWindow {
                 this.show_model_popover = !this.show_model_popover;
                 if this.show_model_popover {
                     this.show_context_popover = false;
+                    this.show_reasoning_popover = false;
                 }
                 cx.notify();
             }))
@@ -5938,9 +5940,10 @@ impl Render for ChatWindow {
                 if this.active_presentation.is_some() {
                     return;
                 }
-                this.show_model_popover = !this.show_model_popover;
-                if this.show_model_popover {
+                this.show_reasoning_popover = !this.show_reasoning_popover;
+                if this.show_reasoning_popover {
                     this.show_context_popover = false;
+                    this.show_model_popover = false;
                 }
                 cx.notify();
             }))

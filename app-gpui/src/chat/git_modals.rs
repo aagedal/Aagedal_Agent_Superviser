@@ -859,6 +859,7 @@ impl ChatWindow {
             return;
         };
         let message_input = message_input.clone();
+        let initial_msg = message_input.read(cx).value().to_string();
         let target_id = message_input.entity_id();
         self.git_drafting = true;
         self.git_notice = None;
@@ -884,9 +885,12 @@ impl ChatWindow {
                 if still_same_panel {
                     match res {
                         Ok(Ok(msg)) => {
-                            message_input.update(cx, |state, cx| {
-                                state.set_value(msg, window, cx);
-                            });
+                            let cur = message_input.read(cx).value().to_string();
+                            if cur == initial_msg || cur.trim().is_empty() {
+                                message_input.update(cx, |state, cx| {
+                                    state.set_value(msg, window, cx);
+                                });
+                            }
                         }
                         Ok(Err(err)) => {
                             this.git_notice = Some(GitNotice::new(err, None, true));
@@ -917,6 +921,8 @@ impl ChatWindow {
         };
         let title_input = title_input.clone();
         let body_input = body_input.clone();
+        let initial_title = title_input.read(cx).value().to_string();
+        let initial_body = body_input.read(cx).value().to_string();
         let target_id = title_input.entity_id();
         self.git_drafting = true;
         cx.notify();
@@ -941,12 +947,18 @@ impl ChatWindow {
                 if still_same_panel {
                     match res {
                         Ok(Ok(draft)) => {
-                            title_input.update(cx, |state, cx| {
-                                state.set_value(draft.title, window, cx);
-                            });
-                            body_input.update(cx, |state, cx| {
-                                state.set_value(draft.body, window, cx);
-                            });
+                            let cur_title = title_input.read(cx).value().to_string();
+                            if cur_title == initial_title || cur_title.trim().is_empty() {
+                                title_input.update(cx, |state, cx| {
+                                    state.set_value(draft.title, window, cx);
+                                });
+                            }
+                            let cur_body = body_input.read(cx).value().to_string();
+                            if cur_body == initial_body || cur_body.trim().is_empty() {
+                                body_input.update(cx, |state, cx| {
+                                    state.set_value(draft.body, window, cx);
+                                });
+                            }
                         }
                         Ok(Err(err)) => {
                             this.git_notice = Some(GitNotice::new(err, None, true));

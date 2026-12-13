@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -209,10 +210,21 @@ pub fn runtime_status(paths: &Paths) -> SplashRuntimeStatus {
     }
 }
 
+static SPLASH_REMOVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn splash_activation_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Removes the app-managed Splash runtime and prepared-model data directory (`<data>/splash`
 /// and `<data>/splash-data`) along with Splash's prefix cache under `<cache>/splash-prefix-cache`.
 /// Returns `true` if anything was removed.
 pub fn remove_managed_runtime(paths: &Paths) -> anyhow::Result<bool> {
+    let _guard = splash_activation_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    SPLASH_REMOVE_GEN.fetch_add(1, Ordering::AcqRel);
     let mut removed = false;
     for dir in [
         paths.managed_splash_dir(),
@@ -516,6 +528,7 @@ async fn download_and_activate_splash(
     on_progress(0.06, &format!("Downloading Splash {}…", latest.tag));
 
     let managed_root = paths.managed_splash_dir();
+    let start_remove_gen = SPLASH_REMOVE_GEN.load(Ordering::Acquire);
     let _ = tokio::fs::create_dir_all(&paths.cache).await;
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
@@ -533,7 +546,7 @@ async fn download_and_activate_splash(
     tokio::fs::create_dir_all(&tmp_root).await?;
     let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
 
-    let install_result: anyhow::Result<SplashRuntimeInfo> = async {
+    let install_result: anyhow::Result<Option<SplashRuntimeInfo>> = async {
         let archive_path = tmp_root.join(&latest.name);
         let resp = client
             .get(&latest.url)
@@ -610,10 +623,11 @@ async fn download_and_activate_splash(
             );
         }
 
-        let staging_dir = managed_root.join(format!(".staging-{nonce_hex}"));
-        let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+        // Stage & verify inside `tmp_root` (in `paths.cache`) first so a concurrent
+        // `remove_managed_runtime()` never deletes files out from under verification.
+        let verify_dir = tmp_root.join("staged");
         let extract_dir_for_copy = extract_dir.clone();
-        let staging_dir_for_copy = staging_dir.clone();
+        let staging_dir_for_copy = verify_dir.clone();
         let tag_for_copy = latest.tag.clone();
 
         let staged_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
@@ -677,20 +691,33 @@ async fn download_and_activate_splash(
         on_progress(0.96, "Activating Splash runtime…");
         let managed_root_for_swap = managed_root.clone();
         let tag_for_swap = latest.tag.clone();
-        let staging_dir_for_swap = staging_dir.clone();
-        let final_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let verify_dir_for_swap = verify_dir.clone();
+        let final_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
+            let _act_guard = splash_activation_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if SPLASH_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
+                tracing::info!("skipping Splash {} activation because runtime was removed during download", tag_for_swap);
+                return Ok(None);
+            }
+            std::fs::create_dir_all(&managed_root_for_swap)?;
+            let staging_dir = managed_root_for_swap.join(format!(".staging-{nonce_hex}"));
+            let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+            copy_dir_recursive(&verify_dir_for_swap, &staging_dir)?;
+
             let dest_dir = managed_root_for_swap.join(&tag_for_swap);
             let backup_dir = managed_root_for_swap.join(format!(".backup-{nonce_hex}"));
             let had_existing = dest_dir.exists();
             if had_existing {
                 std::fs::rename(&dest_dir, &backup_dir)?;
             }
-            if let Err(err) = std::fs::rename(&staging_dir_for_swap, &dest_dir) {
+            if let Err(err) = std::fs::rename(&staging_dir, &dest_dir) {
                 if had_existing {
                     let _ = std::fs::rename(&backup_dir, &dest_dir);
                 }
                 return Err(err.into());
             }
+            staging_guard.0 = None;
             if had_existing {
                 let _ = std::fs::remove_dir_all(&backup_dir);
             }
@@ -700,23 +727,25 @@ async fn download_and_activate_splash(
             )
             .context("activating Splash release")?;
             prune_old_splash_versions(&managed_root_for_swap, &tag_for_swap);
-            Ok(dest_dir.join("splash"))
+            Ok(Some(dest_dir.join("splash")))
         })
         .await
         .context("activating Splash task panicked")??;
-        staging_guard.0 = None;
 
+        let Some(final_bin) = final_bin else {
+            return Ok(None);
+        };
         tracing::info!("activated Splash {}", latest.tag);
-        Ok(SplashRuntimeInfo {
+        Ok(Some(SplashRuntimeInfo {
             path: final_bin,
             version: Some(latest.tag.clone()),
             source: "managed".into(),
-        })
+        }))
     }
     .await;
 
     let _ = std::fs::remove_dir_all(&tmp_root);
-    install_result.map(Some)
+    install_result
 }
 
 /// Ensures Splash is installed on demand (downloading from GitHub Releases if not present).

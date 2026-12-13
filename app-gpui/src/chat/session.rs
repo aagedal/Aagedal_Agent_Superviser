@@ -1744,6 +1744,7 @@ impl ChatWindow {
             && !turn_options.plan_mode;
         let wt_prompt_hint = display_text.clone();
         let send_cancelled_task = send_cancelled.clone();
+        let referenced_threads_task = referenced_threads.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let is_cancelled = || send_cancelled_task.load(std::sync::atomic::Ordering::Acquire);
@@ -2109,7 +2110,7 @@ impl ChatWindow {
                 if !model_id.is_empty() {
                     let _ = app.set_chat_model(&pid_task, &target_session, Some(model_id));
                 }
-                for r in &referenced_threads {
+                for r in &referenced_threads_task {
                     app.threads.grant_read(
                         &pid_task,
                         &target_session,
@@ -2304,6 +2305,11 @@ impl ChatWindow {
                                 if this.pending_images.is_empty() && !images.is_empty() {
                                     this.pending_images = images;
                                 }
+                                if this.pending_referenced_threads.is_empty()
+                                    && !referenced_threads.is_empty()
+                                {
+                                    this.pending_referenced_threads = referenced_threads;
+                                }
                                 if let Some(sid) = &this.active_session {
                                     this.working_since_by_session.remove(sid);
                                     this.working_phase_by_session.remove(sid);
@@ -2348,6 +2354,11 @@ impl ChatWindow {
                         }
                         if this.pending_images.is_empty() && !images.is_empty() {
                             this.pending_images = images;
+                        }
+                        if this.pending_referenced_threads.is_empty()
+                            && !referenced_threads.is_empty()
+                        {
+                            this.pending_referenced_threads = referenced_threads;
                         }
                         if let Some(sid) = &this.active_session {
                             this.working_since_by_session.remove(sid);
