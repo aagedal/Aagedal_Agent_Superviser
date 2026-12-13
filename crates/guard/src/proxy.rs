@@ -265,7 +265,10 @@ impl GuardServer {
     /// listens on the network, so the firewall never asks.
     #[cfg(unix)]
     pub fn listen_unix(&self, path: &std::path::Path) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
         let mut unix_guard = self.unix.lock().unwrap_or_else(|e| e.into_inner());
         if unix_guard.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
@@ -278,8 +281,18 @@ impl GuardServer {
                         "guard socket parent is not a real directory",
                     ));
                 }
+                let euid = unsafe { geteuid() };
+                if meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "guard socket parent must be owned by the current user and not group/world writable",
+                    ));
+                }
             } else {
-                std::fs::create_dir_all(parent)?;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
             }
         }
@@ -1429,7 +1442,9 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let upstream = fake_upstream(r#"{"ok":true}"#, "application/json").await;
         let mut server = guard_server(Some(upstream)).await;
-        let path = std::env::temp_dir().join(format!("guard-{}.sock", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("guard-sock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("guard.sock");
         server.listen_unix(&path).unwrap();
         server.listen_unix(&path).unwrap(); // already serving: no error
         let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions());
@@ -1447,6 +1462,7 @@ mod tests {
         }
         server.stop();
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

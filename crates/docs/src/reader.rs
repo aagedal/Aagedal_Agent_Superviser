@@ -65,13 +65,20 @@ pub fn read_document(
     let selected: Vec<DocumentUnit> = match selector.map(str::trim).filter(|s| !s.is_empty()) {
         None => all_units,
         Some(sel) if sel.eq_ignore_ascii_case("all") => all_units,
-        Some(sel) => {
-            if let Some(indices) = parse_page_selector(sel, max_index) {
-                all_units
-                    .into_iter()
-                    .filter(|u| indices.contains(&u.index))
-                    .collect()
-            } else {
+        Some(sel) => match parse_page_selector(sel, max_index) {
+            PageSelector::Indices(indices) => all_units
+                .into_iter()
+                .filter(|u| indices.contains(&u.index))
+                .collect(),
+            PageSelector::OutOfRange => {
+                bail!(
+                    "Selector '{sel}' is out of range for {} (available {}: 1..={}).",
+                    summary.filename,
+                    kind.unit_kind().plural(),
+                    max_index
+                );
+            }
+            PageSelector::NotNumeric => {
                 // Match by worksheet / slide title (case-insensitive substring).
                 let needle = sel.to_lowercase();
                 let matched: Vec<DocumentUnit> = all_units
@@ -93,7 +100,7 @@ pub fn read_document(
                 }
                 matched
             }
-        }
+        },
     };
 
     let mut out_units = Vec::new();
@@ -108,7 +115,7 @@ pub fn read_document(
         let text_chars = unit.text.chars().count();
         let notes_chars = unit.notes.as_ref().map(|n| n.chars().count()).unwrap_or(0);
         if text_chars + notes_chars > remaining {
-            let notes_budget = notes_chars.min(400).min(remaining);
+            let notes_budget = notes_chars.min(400).min(remaining / 3);
             if let Some(notes) = unit.notes.take()
                 && notes_budget > 0
             {
@@ -526,7 +533,11 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                     "tc" if cell_depth > 0 => {
                         cell_depth -= 1;
                         if cell_depth == 0 {
-                            cur_row.push(cur_cell.trim().replace('|', "\\|"));
+                            let cleaned = cur_cell
+                                .trim()
+                                .replace(['\r', '\n'], " ")
+                                .replace('|', "\\|");
+                            cur_row.push(cleaned);
                             cur_cell.clear();
                         } else if !cur_cell.is_empty() && !cur_cell.ends_with(' ') {
                             cur_cell.push(' ');
@@ -653,10 +664,10 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
 
-    let slide_plan = resolve_pptx_slide_plan(&mut archive)?;
+    let mut total_bytes = 0usize;
+    let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
 
     let mut units = Vec::with_capacity(slide_plan.len());
-    let mut total_bytes = 0usize;
     for (idx, (entry_name, notes_name)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
@@ -710,12 +721,30 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
 /// relationship files are absent.
 fn resolve_pptx_slide_plan(
     archive: &mut zip::ZipArchive<File>,
+    total_bytes: &mut usize,
 ) -> anyhow::Result<Vec<(String, Option<String>)>> {
     let mut ordered_slides: Vec<String> = Vec::new();
-    if let (Some(pres_xml), Some(pres_rels_xml)) = (
-        read_zip_entry_string(archive, "ppt/presentation.xml")?,
-        read_zip_entry_string(archive, "ppt/_rels/presentation.xml.rels")?,
-    ) {
+    let pres_xml = read_zip_entry_string(archive, "ppt/presentation.xml")?;
+    if let Some(ref xml) = pres_xml {
+        *total_bytes = total_bytes.saturating_add(xml.len());
+        if *total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            bail!(
+                "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+            );
+        }
+    }
+    let pres_rels_xml = read_zip_entry_string(archive, "ppt/_rels/presentation.xml.rels")?;
+    if let Some(ref xml) = pres_rels_xml {
+        *total_bytes = total_bytes.saturating_add(xml.len());
+        if *total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+            bail!(
+                "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+            );
+        }
+    }
+    if let (Some(pres_xml), Some(pres_rels_xml)) = (pres_xml, pres_rels_xml) {
         let rels = parse_ooxml_rels(&pres_rels_xml);
         let rids = parse_pptx_slide_rids(&pres_xml);
         for rid in rids {
@@ -753,10 +782,19 @@ fn resolve_pptx_slide_plan(
     for slide_path in ordered_slides {
         let rels_path = ooxml_rels_path_for(&slide_path);
         let notes_path = match read_zip_entry_string(archive, &rels_path)? {
-            Some(rels_xml) => parse_ooxml_rels(&rels_xml)
-                .into_iter()
-                .find(|(_, rel_type, _)| rel_type.ends_with("/notesSlide"))
-                .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target)),
+            Some(rels_xml) => {
+                *total_bytes = total_bytes.saturating_add(rels_xml.len());
+                if *total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
+                    bail!(
+                        "PPTX archive decompressed XML exceeded safety limit ({} MiB)",
+                        MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+                    );
+                }
+                parse_ooxml_rels(&rels_xml)
+                    .into_iter()
+                    .find(|(_, rel_type, _)| rel_type.ends_with("/notesSlide"))
+                    .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target))
+            }
             None => slide_path
                 .strip_prefix("ppt/slides/slide")
                 .and_then(|rest| rest.strip_suffix(".xml"))
@@ -1249,18 +1287,33 @@ fn truncate_str_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn parse_page_selector(spec: &str, max_index: usize) -> Option<Vec<usize>> {
+#[derive(Debug, PartialEq, Eq)]
+enum PageSelector {
+    Indices(Vec<usize>),
+    OutOfRange,
+    NotNumeric,
+}
+
+fn parse_page_selector(spec: &str, max_index: usize) -> PageSelector {
     let mut indices = Vec::new();
+    let mut saw_token = false;
+    let mut saw_zero = false;
     for part in spec.split([',', ';']) {
         let token = part.trim();
         if token.is_empty() {
             continue;
         }
+        saw_token = true;
         if let Some((a, b)) = token.split_once('-').or_else(|| token.split_once('–')) {
-            let start: usize = a.trim().parse().ok()?;
-            let end: usize = b.trim().parse().ok()?;
+            let Ok(start) = a.trim().parse::<usize>() else {
+                return PageSelector::NotNumeric;
+            };
+            let Ok(end) = b.trim().parse::<usize>() else {
+                return PageSelector::NotNumeric;
+            };
             if start == 0 || end == 0 {
-                return None;
+                saw_zero = true;
+                continue;
             }
             let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
             for i in lo..=hi.min(max_index) {
@@ -1269,16 +1322,26 @@ fn parse_page_selector(spec: &str, max_index: usize) -> Option<Vec<usize>> {
                 }
             }
         } else {
-            let single: usize = token.parse().ok()?;
+            let Ok(single) = token.parse::<usize>() else {
+                return PageSelector::NotNumeric;
+            };
             if single == 0 {
-                return None;
+                saw_zero = true;
+                continue;
             }
             if single <= max_index && !indices.contains(&single) {
                 indices.push(single);
             }
         }
     }
-    (!indices.is_empty()).then_some(indices)
+    if !saw_token {
+        return PageSelector::NotNumeric;
+    }
+    if saw_zero || indices.is_empty() {
+        PageSelector::OutOfRange
+    } else {
+        PageSelector::Indices(indices)
+    }
 }
 
 fn extract_snippet(text: &str, lower_needle: &str, max_chars: usize) -> String {
@@ -1472,7 +1535,10 @@ mod tests {
         assert_eq!(read.units.len(), 1);
         assert!(read.units[0].text.contains("Oslo, NO"));
         assert!(read.units[0].text.contains("Bergen"));
-        assert_eq!(parse_page_selector("1-3, 5", 10), Some(vec![1, 2, 3, 5]));
+        assert_eq!(
+            parse_page_selector("1-3, 5", 10),
+            PageSelector::Indices(vec![1, 2, 3, 5])
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1724,5 +1790,31 @@ mod tests {
                 vec!["27\" Monitor".to_string(), "499".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn out_of_range_numeric_selector_does_not_fall_back_to_title_match() {
+        assert_eq!(parse_page_selector("10", 5), PageSelector::OutOfRange);
+        assert_eq!(parse_page_selector("0", 5), PageSelector::OutOfRange);
+        assert_eq!(parse_page_selector("0, 2", 5), PageSelector::OutOfRange);
+        assert_eq!(parse_page_selector("2-3", 5), PageSelector::Indices(vec![2, 3]));
+        assert_eq!(parse_page_selector("Revenue", 5), PageSelector::NotNumeric);
+    }
+
+    #[test]
+    fn docx_table_cell_newlines_are_collapsed_to_spaces() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:tbl>
+              <w:tr>
+                <w:tc><w:p><w:r><w:t>Line A
+Line B</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Col 2</w:t></w:r></w:p></w:tc>
+              </w:tr>
+            </w:tbl>
+          </w:body>
+        </w:document>"#;
+        let pages = parse_docx_document_xml(xml).unwrap();
+        assert!(pages[0].contains("| Line A Line B | Col 2 |"), "got: {}", pages[0]);
     }
 }

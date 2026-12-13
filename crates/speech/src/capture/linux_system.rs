@@ -171,8 +171,8 @@ impl LinuxSystemCapture {
                     ml_loop.iterate(std::time::Duration::from_millis(50));
                 }
                 let _ = stream.disconnect();
-                drop(stream);
                 drop(_listener);
+                drop(stream);
                 meters.set(SpeakerChannel::Other, 0.0);
             })
             .context("spawning Linux PipeWire capture thread")?;

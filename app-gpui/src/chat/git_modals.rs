@@ -4587,6 +4587,7 @@ impl ChatWindow {
             ("⌘N", "New chat (choose project)"),
             ("⌘⇧O", "Add project folder…"),
             ("⌘V / Drop / ⌘⇧I", "Paste, drag & drop, or attach screenshots/images"),
+            ("⌘⇧V", "Toggle voice dictation into composer"),
             ("⌘F", "Search chats"),
             ("⌘L / ⌘K", "Focus composer"),
             ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next chat"),

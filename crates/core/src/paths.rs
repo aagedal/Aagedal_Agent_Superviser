@@ -62,7 +62,10 @@ impl Paths {
         let tag = hex::encode(&digest[..6]);
         let name = format!("as-{tag}.sock");
         let tmp = std::env::temp_dir();
-        let is_world_tmp = tmp == Path::new("/tmp") || tmp == Path::new("/private/tmp");
+        let is_world_tmp = tmp == Path::new("/tmp")
+            || tmp == Path::new("/private/tmp")
+            || tmp == Path::new("/var/tmp")
+            || tmp == Path::new("/private/var/tmp");
         if !is_world_tmp {
             let candidate = tmp.join(&name);
             if candidate.as_os_str().len() <= 100 {
@@ -71,12 +74,11 @@ impl Paths {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
             // Short per-user subdirectory under /tmp (created 0o700 when binding).
-            let uid = directories::BaseDirs::new()
-                .and_then(|d| std::fs::metadata(d.home_dir()).ok())
-                .map(|m| m.uid().to_string())
-                .unwrap_or_else(|| tag[..8].to_string());
+            let uid = unsafe { geteuid() };
             PathBuf::from(format!("/tmp/as-{uid}")).join(name)
         }
         #[cfg(not(unix))]
@@ -246,6 +248,26 @@ pub fn bundled_dir() -> Option<PathBuf> {
 
 /// Creates `dir` (and any missing parents) readable by the owner only.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink for private dir {}", dir.display()),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", dir.display()),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        return Ok(());
+    }
     let mut to_restrict = Vec::new();
     let mut cur = Some(dir);
     while let Some(p) = cur {
@@ -255,7 +277,18 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
         to_restrict.push(p.to_path_buf());
         cur = p.parent();
     }
-    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

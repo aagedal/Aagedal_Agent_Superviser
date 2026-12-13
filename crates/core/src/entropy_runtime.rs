@@ -12,6 +12,8 @@
 //! [`resolve_entropy_sidecar`] automatically switches back to the embedded harness.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -31,6 +33,19 @@ pub const BINARY_ENV: &str = "SUPERVISER_ENTROPY_BIN";
 
 const RELEASES_API: &str = "https://api.github.com/repos/aagedal/entropy/releases?per_page=10";
 const DOWNLOAD_PREFIX: &str = "https://github.com/aagedal/entropy/releases/download/";
+const MAX_ENTROPY_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+static ENTROPY_REMOVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn entropy_update_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn entropy_activation_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
 
 /// Resolved out-of-band `entropy` sidecar executable along with its version and source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,16 +117,28 @@ pub fn is_newer_stable_version(candidate: &str, baseline: &str) -> bool {
     }
 }
 
+fn parse_exact_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let mut parts = raw.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    let pat = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((maj, min, pat))
+}
+
 fn is_safe_entropy_tag(tag: &str) -> bool {
     let Some(rest) = tag.strip_prefix('v') else {
         return false;
     };
-    parse_stable_semver(tag).is_some()
-        && !rest.is_empty()
-        && !tag.contains('/')
-        && !tag.contains('\\')
-        && !tag.contains("..")
-        && !tag.contains('\0')
+    let Some((maj, min, pat)) = parse_exact_semver(rest) else {
+        return false;
+    };
+    tag == format!("v{maj}.{min}.{pat}")
 }
 
 fn is_safe_asset_name(name: &str) -> bool {
@@ -218,6 +245,10 @@ pub fn runtime_status(paths: &Paths) -> EntropyRuntimeStatus {
 /// Removes any app-managed out-of-band Entropy sidecar builds (`<data>/entropy`), reverting
 /// immediately to the embedded [`EMBEDDED_VERSION`] harness. Returns `true` if anything was removed.
 pub fn remove_managed_sidecar(paths: &Paths) -> anyhow::Result<bool> {
+    let _guard = entropy_activation_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    ENTROPY_REMOVE_GEN.fetch_add(1, Ordering::AcqRel);
     let dir = paths.managed_entropy_dir();
     if !dir.exists() {
         return Ok(false);
@@ -267,7 +298,7 @@ fn select_latest_entropy_release(
                 is_safe_asset_name(&a.name)
                     && a.name.starts_with("entropy-")
                     && a.name.ends_with(asset_suffix)
-                    && a.browser_download_url.starts_with(DOWNLOAD_PREFIX)
+                    && a.browser_download_url == format!("{DOWNLOAD_PREFIX}{}/{}", r.tag_name, a.name)
             })?;
             let sha256 = asset
                 .digest
@@ -359,6 +390,8 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
     let Some(suffix) = target_entropy_asset_suffix() else {
         return Ok(None);
     };
+    let _update_guard = entropy_update_lock().lock().await;
+    let start_remove_gen = ENTROPY_REMOVE_GEN.load(Ordering::Acquire);
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
@@ -406,7 +439,8 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
     let staged_root = paths.managed_entropy_dir();
     let _ = tokio::fs::create_dir_all(&paths.cache).await;
     let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
+    getrandom::fill(&mut nonce)
+        .map_err(|e| anyhow::anyhow!("generating Entropy staging nonce: {e}"))?;
     let nonce_hex = hex::encode(nonce);
 
     struct StagingDirGuard(Option<PathBuf>);
@@ -432,12 +466,21 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         .with_context(|| format!("download failed for {}", latest.url))?;
 
     let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
     let mut file = tokio::fs::File::create(&archive_path)
         .await
         .context("creating Entropy archive file")?;
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("reading Entropy archive chunk")?;
+        downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+        if downloaded_bytes > MAX_ENTROPY_ARCHIVE_BYTES {
+            bail!(
+                "Entropy archive {} exceeded maximum allowed size ({} MiB)",
+                latest.name,
+                MAX_ENTROPY_ARCHIVE_BYTES / (1024 * 1024)
+            );
+        }
         hasher.update(&chunk);
         tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
             .await
@@ -457,7 +500,8 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
 
     let extract_dir = tmp_root.join("extracted");
     tokio::fs::create_dir_all(&extract_dir).await?;
-    let tar = tokio::process::Command::new("/usr/bin/tar")
+    let tar_bin = paths::find_program("tar").unwrap_or_else(|| PathBuf::from("/usr/bin/tar"));
+    let tar = tokio::process::Command::new(&tar_bin)
         .args(["-xzf"])
         .arg(&archive_path)
         .arg("-C")
@@ -528,21 +572,48 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         );
     }
 
-    let final_dir = staged_root.join(&latest.tag);
-    if final_dir.exists() {
-        let _ = std::fs::remove_dir_all(&final_dir);
+    let managed_root = staged_root.clone();
+    let tag_for_swap = latest.tag.clone();
+    let staging_dir_for_swap = staging_dir.clone();
+    let nonce_for_swap = nonce_hex.clone();
+    let activated = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let _act_guard = entropy_activation_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ENTROPY_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
+            return Ok(false);
+        }
+        let dest_dir = managed_root.join(&tag_for_swap);
+        let backup_dir = managed_root.join(format!(".backup-{nonce_for_swap}"));
+        let had_existing = dest_dir.exists();
+        if had_existing {
+            std::fs::rename(&dest_dir, &backup_dir)
+                .with_context(|| format!("backing up {}", dest_dir.display()))?;
+        }
+        if let Err(err) = std::fs::rename(&staging_dir_for_swap, &dest_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &dest_dir);
+            }
+            return Err(err)
+                .with_context(|| format!("moving Entropy build into {}", dest_dir.display()));
+        }
+        if had_existing {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+        paths::write_private(
+            &managed_root.join("current"),
+            format!("{tag_for_swap}\n").as_bytes(),
+        )
+        .context("updating managed Entropy current pointer")?;
+        prune_old_entropy_versions(&managed_root, &tag_for_swap);
+        Ok(true)
+    })
+    .await
+    .context("activating Entropy task panicked")??;
+    if !activated {
+        return Ok(None);
     }
-    std::fs::rename(&staging_dir, &final_dir)
-        .with_context(|| format!("moving Entropy build into {}", final_dir.display()))?;
     staging_guard.0 = None;
-
-    paths::write_private(
-        &staged_root.join("current"),
-        format!("{}\n", latest.tag).as_bytes(),
-    )
-    .context("updating managed Entropy current pointer")?;
-
-    prune_old_entropy_versions(&staged_root, &latest.tag);
     Ok(Some(latest.tag.trim_start_matches('v').to_string()))
 }
 
@@ -575,6 +646,14 @@ mod tests {
         assert!(is_newer_stable_version("0.11.0", "0.10.0"));
         assert!(!is_newer_stable_version("0.10.0", "0.10.0"));
         assert!(!is_newer_stable_version("0.9.9", "0.10.0"));
+        assert!(is_safe_entropy_tag("v0.10.0"));
+        assert!(is_safe_entropy_tag("v1.2.3"));
+        assert!(!is_safe_entropy_tag("v0.11.0-rc.1 0.11.0"));
+        assert!(!is_safe_entropy_tag("v0.11.0 "));
+        assert!(!is_safe_entropy_tag("vv0.11.0"));
+        assert!(!is_safe_entropy_tag("v0.11.0\nv0.12.0"));
+        assert!(!is_safe_entropy_tag("v01.0.0"));
+        assert!(!is_safe_entropy_tag("0.10.0"));
     }
 
     #[test]

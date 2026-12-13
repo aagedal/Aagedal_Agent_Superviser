@@ -555,18 +555,34 @@ impl Backend {
     }
 
     /// Re-transcribes a meeting's paired audio file with the currently active local speech model
-    /// and language, preserving the meeting title and user notes.
+    /// and language, optionally saving pending `(title, notes)` metadata edits first so they are
+    /// never raced or clobbered.
     pub fn retranscribe_meeting(
         self: &Arc<Self>,
         project_root: std::path::PathBuf,
         transcript_path: std::path::PathBuf,
         audio_path: std::path::PathBuf,
         language: Option<String>,
+        pending_metadata: Option<(String, String)>,
     ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_speech::FileTranscription, String>>
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
         self.tokio.spawn(async move {
+            if let Some((title_draft, notes_draft)) = pending_metadata {
+                let app_save = app.clone();
+                let root_save = project_root.clone();
+                let tp_save = transcript_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    app_save.speech.update_meeting_metadata(
+                        &root_save,
+                        &tp_save,
+                        &title_draft,
+                        &notes_draft,
+                    )
+                })
+                .await;
+            }
             let res = app
                 .speech
                 .retranscribe_meeting(
