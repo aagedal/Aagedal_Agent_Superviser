@@ -71,8 +71,11 @@ pub struct ProxyOptions {
     /// `/projects/<id>/pr/mcp` (authenticated by `api_key`, never forwarded upstream).
     pub on_pr_mcp_request: Option<PrMcpHook>,
     /// Optional stateless Streamable HTTP MCP handler mounted at `/threads/mcp` and
-    /// `/projects/<id>/threads/mcp` (authenticated by `api_key`, never forwarded upstream).
+    /// `/projects/<id>/threads/mcp` (authenticated by capability token, never forwarded upstream).
     pub on_threads_mcp_request: Option<PrMcpHook>,
+    /// Optional stateless Streamable HTTP MCP handler mounted at `/automations/mcp` and
+    /// `/projects/<id>/automations/mcp` (authenticated by capability token, never forwarded upstream).
+    pub on_automations_mcp_request: Option<PrMcpHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -508,23 +511,26 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         .trim_end_matches('/');
     if split_stripped.eq_ignore_ascii_case("/pr/mcp")
         || split_stripped.eq_ignore_ascii_case("/threads/mcp")
+        || split_stripped.eq_ignore_ascii_case("/automations/mcp")
     {
-        let is_threads = split_stripped.eq_ignore_ascii_case("/threads/mcp");
-        let hook_opt = if is_threads {
-            &state.options.on_threads_mcp_request
+        let (hook_opt, disabled_msg) = if split_stripped.eq_ignore_ascii_case("/threads/mcp") {
+            (
+                &state.options.on_threads_mcp_request,
+                "threads MCP endpoint is not enabled",
+            )
+        } else if split_stripped.eq_ignore_ascii_case("/automations/mcp") {
+            (
+                &state.options.on_automations_mcp_request,
+                "automations MCP endpoint is not enabled",
+            )
         } else {
-            &state.options.on_pr_mcp_request
+            (
+                &state.options.on_pr_mcp_request,
+                "PR MCP endpoint is not enabled",
+            )
         };
         let Some(pr_hook) = hook_opt else {
-            return fail(
-                tracker,
-                StatusCode::NOT_FOUND,
-                if is_threads {
-                    "threads MCP endpoint is not enabled"
-                } else {
-                    "PR MCP endpoint is not enabled"
-                },
-            );
+            return fail(tracker, StatusCode::NOT_FOUND, disabled_msg);
         };
         if parts.method == Method::OPTIONS {
             tracker.set_status(StatusCode::NO_CONTENT.as_u16());
@@ -1300,6 +1306,7 @@ mod tests {
             on_mcp_request: None,
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
+            on_automations_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -1627,6 +1634,7 @@ mod tests {
             on_mcp_request: None,
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
+            on_automations_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);

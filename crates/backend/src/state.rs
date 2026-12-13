@@ -957,6 +957,8 @@ pub struct App {
     pub speech: Arc<crate::speech::SpeechManager>,
     /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
+    /// Scheduled automations store and background task scheduler.
+    pub automations: Arc<crate::automations::AutomationManager>,
     /// Host-side inter-thread reference, read-grant, transcript mirror, and thread creation coordinator.
     pub threads: Arc<crate::threads::ThreadCoordinator>,
     /// In-memory host-only capability tokens and single-use mutation approval grants for
@@ -1014,6 +1016,7 @@ pub struct ChatWorktree {
 pub enum McpEndpointKind {
     Pr,
     Threads,
+    Automations,
 }
 
 /// Verified metadata bound to one host-generated MCP capability token.
@@ -1269,6 +1272,10 @@ impl App {
             &paths.data,
             bus.clone(),
         ));
+        let automations = Arc::new(crate::automations::AutomationManager::new(
+            &paths.data,
+            bus.clone(),
+        ));
         let speech = Arc::new(crate::speech::SpeechManager::new(
             paths.clone(),
             bus.clone(),
@@ -1319,6 +1326,7 @@ impl App {
             knowledge,
             speech,
             pr_watcher,
+            automations,
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
             mcp_caps: Arc::new(McpCapabilities::new()),
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
@@ -2373,6 +2381,7 @@ impl App {
         let mcp_app = Arc::downgrade(self);
         let pr_mcp_app = Arc::downgrade(self);
         let threads_mcp_app = Arc::downgrade(self);
+        let automations_mcp_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -2446,6 +2455,24 @@ impl App {
                         return (503, None);
                     };
                     crate::threads::handle_threads_mcp_jsonrpc(
+                        &app,
+                        project_id.as_deref(),
+                        &path_and_query,
+                        presented_token.as_deref(),
+                        &body,
+                    )
+                    .await
+                })
+            })),
+            // Stateless Streamable HTTP MCP server exposing scheduled automation management tools
+            // (capability-token authenticated).
+            on_automations_mcp_request: Some(Arc::new(move |project_id, path_and_query, presented_token, body| {
+                let automations_mcp_app = automations_mcp_app.clone();
+                Box::pin(async move {
+                    let Some(app) = automations_mcp_app.upgrade() else {
+                        return (503, None);
+                    };
+                    crate::automations::handle_automations_mcp_jsonrpc(
                         &app,
                         project_id.as_deref(),
                         &path_and_query,
@@ -2598,6 +2625,19 @@ impl App {
     ) -> Option<String> {
         let base_url = self.pr_mcp_url(project_id, backend, session_id, in_linux_vm)?;
         Some(base_url.replacen("/pr/mcp", "/threads/mcp", 1))
+    }
+
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for scheduled
+    /// automations (`/projects/<id>/automations/mcp`).
+    pub fn automations_mcp_url(
+        &self,
+        project_id: &str,
+        backend: Option<&str>,
+        session_id: Option<&str>,
+        in_linux_vm: bool,
+    ) -> Option<String> {
+        let base_url = self.pr_mcp_url(project_id, backend, session_id, in_linux_vm)?;
+        Some(base_url.replacen("/pr/mcp", "/automations/mcp", 1))
     }
 
     /// Configured default agents for workflow roles (`Code`, `Review`, `Plan`).
@@ -6322,6 +6362,7 @@ impl App {
         self.mcp_caps.revoke_project(id);
         self.knowledge.citations.delete_project(id);
         self.pr_watcher.remove_project(id);
+        self.automations.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
         let safe_id = !id.is_empty()
             && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -6558,6 +6599,7 @@ impl App {
     /// Async shutdown: saves conversations, stops speech capture/playback, model servers, judge, engines, chats, and guard.
     pub async fn shutdown_async(&self) {
         self.pr_watcher.stop();
+        self.automations.stop();
         self.speech.cancel_dictation();
         self.speech.stop_audio();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.speech.stop_meeting()).await;

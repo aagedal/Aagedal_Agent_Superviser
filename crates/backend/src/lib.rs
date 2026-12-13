@@ -6,6 +6,7 @@
 pub mod acp;
 pub mod agent;
 pub mod attachments;
+pub mod automations;
 pub mod checkpoints;
 pub mod docs;
 pub mod events;
@@ -25,6 +26,11 @@ pub mod threads;
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{ApprovalScope, TurnOptions};
 pub use attachments::ImageAttachment;
+pub use automations::{
+    AutomationCreator, AutomationEngine, AutomationManager, AutomationRecord, AutomationRunRecord,
+    AutomationSchedule, AutomationStatus, AutomationThreadMode, AutomationToolContext,
+    AutomationToolProvider, CreateAutomationRequest, UpdateAutomationRequest,
+};
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use docs::{
     DocsToolProvider, ProjectDocumentSummary, ProjectPresentationSummary,

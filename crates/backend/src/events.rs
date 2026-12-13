@@ -129,6 +129,8 @@ pub enum AppEvent {
     Subagent(Box<SubagentRecord>),
     PrWatch(PrWatchEvent),
     Thread(crate::threads::ThreadEvent),
+    /// Scheduled automations were created, updated, deleted, or ran.
+    Automations,
 }
 
 /// Bitmask of [`AppEvent`] categories for filtered [`EventBus`] subscriptions.
@@ -158,6 +160,7 @@ impl EventMask {
     pub const SUBAGENT: Self = Self(1 << 16);
     pub const PR_WATCH: Self = Self(1 << 17);
     pub const THREAD: Self = Self(1 << 18);
+    pub const AUTOMATIONS: Self = Self(1 << 19);
     pub const ALL: Self = Self(u32::MAX);
 
     #[inline]
@@ -209,6 +212,7 @@ impl AppEvent {
             Self::Subagent(_) => EventMask::SUBAGENT,
             Self::PrWatch(_) => EventMask::PR_WATCH,
             Self::Thread(_) => EventMask::THREAD,
+            Self::Automations => EventMask::AUTOMATIONS,
         }
     }
 }

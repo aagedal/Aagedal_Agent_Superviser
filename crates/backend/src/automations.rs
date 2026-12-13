@@ -1,0 +1,2511 @@
+//! Scheduled automations: persisted recurring & one-shot agent tasks, background scheduler,
+//! Entropy [`ToolProvider`], and capability-authenticated Streamable HTTP MCP endpoint for ACP
+//! harnesses (`/projects/<id>/automations/mcp`).
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, bail};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
+use entropy::{ApprovalPolicy, OutputCallback, ToolProvider};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use superviser_core::hardware::SystemMemorySnapshot;
+use superviser_core::installed::InstalledModel;
+use superviser_core::model_families::{
+    RawCloudModel, group_cloud_models, resolve_cloud_model,
+};
+use superviser_core::providers::{self, SubscriptionProvider};
+use superviser_core::sandbox::Isolation;
+use superviser_core::secrets;
+use tokio::sync::{Notify, watch};
+
+use crate::acp::AcpBackend;
+use crate::agent::{self, TurnOptions};
+use crate::events::{AppEvent, EventBus};
+use crate::git;
+use crate::state::{App, ChatWorktree, McpEndpointKind};
+
+pub const TOOL_AUTOMATION_LIST: &str = "automation_list";
+pub const TOOL_AUTOMATION_CREATE: &str = "automation_create";
+pub const TOOL_AUTOMATION_UPDATE: &str = "automation_update";
+pub const TOOL_AUTOMATION_DELETE: &str = "automation_delete";
+pub const TOOL_AUTOMATION_RUN_NOW: &str = "automation_run_now";
+
+pub const ALL_AUTOMATION_TOOL_NAMES: &[&str] = &[
+    TOOL_AUTOMATION_LIST,
+    TOOL_AUTOMATION_CREATE,
+    TOOL_AUTOMATION_UPDATE,
+    TOOL_AUTOMATION_DELETE,
+    TOOL_AUTOMATION_RUN_NOW,
+];
+
+const AUTOMATIONS_STORE_FILENAME: &str = "automations.json";
+const MAX_HISTORY_PER_AUTOMATION: usize = 20;
+const MAX_INTERVAL_MINUTES: u32 = 30 * 24 * 60; // 30 days
+const SCHEDULER_MAX_SLEEP_SECS: u64 = 30;
+const MAX_PROMPT_CHARS: usize = 16_000;
+const MAX_NAME_CHARS: usize = 120;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// When an automation runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationSchedule {
+    /// Run once at a specific Unix timestamp (auto-pauses after firing).
+    Once { at_unix: u64 },
+    /// Run every `every_minutes` minutes (`1..=43200`).
+    Interval { every_minutes: u32 },
+    /// Run every day at local `hour:minute`.
+    Daily { hour: u8, minute: u8 },
+    /// Run on specific local weekdays (`1 = Mon .. 7 = Sun`) at `hour:minute`.
+    Weekly {
+        weekdays: Vec<u8>,
+        hour: u8,
+        minute: u8,
+    },
+    /// Standard 5-field cron expression (`min hour dom month dow`) in local time.
+    Cron { expression: String },
+}
+
+impl AutomationSchedule {
+    pub fn kind_key(&self) -> &'static str {
+        match self {
+            Self::Once { .. } => "once",
+            Self::Interval { .. } => "interval",
+            Self::Daily { .. } => "daily",
+            Self::Weekly { .. } => "weekly",
+            Self::Cron { .. } => "cron",
+        }
+    }
+
+    /// Normalizes and validates the schedule.
+    pub fn normalized(self) -> anyhow::Result<Self> {
+        match self {
+            Self::Once { at_unix } => {
+                if at_unix == 0 {
+                    bail!("One-time schedule requires a valid timestamp.");
+                }
+                Ok(Self::Once { at_unix })
+            }
+            Self::Interval { every_minutes } => {
+                if every_minutes == 0 {
+                    bail!("Interval must be at least 1 minute.");
+                }
+                Ok(Self::Interval {
+                    every_minutes: every_minutes.min(MAX_INTERVAL_MINUTES),
+                })
+            }
+            Self::Daily { hour, minute } => {
+                if hour > 23 || minute > 59 {
+                    bail!("Daily time must have hour 0–23 and minute 0–59.");
+                }
+                Ok(Self::Daily { hour, minute })
+            }
+            Self::Weekly {
+                mut weekdays,
+                hour,
+                minute,
+            } => {
+                if hour > 23 || minute > 59 {
+                    bail!("Weekly time must have hour 0–23 and minute 0–59.");
+                }
+                weekdays.retain(|d| (1..=7).contains(d));
+                weekdays.sort_unstable();
+                weekdays.dedup();
+                if weekdays.is_empty() {
+                    bail!("Weekly schedule requires at least one weekday (1=Mon .. 7=Sun).");
+                }
+                Ok(Self::Weekly {
+                    weekdays,
+                    hour,
+                    minute,
+                })
+            }
+            Self::Cron { expression } => {
+                let expr = expression.trim().to_string();
+                ParsedCron::parse(&expr)?;
+                Ok(Self::Cron { expression: expr })
+            }
+        }
+    }
+
+    /// Computes the next Unix timestamp strictly greater than `after_unix` when this schedule fires.
+    pub fn next_run_after(&self, after_unix: u64) -> Option<u64> {
+        match self {
+            Self::Once { at_unix } => (*at_unix > after_unix).then_some(*at_unix),
+            Self::Interval { every_minutes } => {
+                let step = u64::from((*every_minutes).max(1)) * 60;
+                Some(after_unix.saturating_add(step))
+            }
+            Self::Daily { hour, minute } => {
+                let base = Local.timestamp_opt(after_unix as i64, 0).single()?;
+                let mut date = base.date_naive();
+                for _ in 0..4 {
+                    if let Some(naive) = date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
+                        && let Some(local_dt) = Local.from_local_datetime(&naive).earliest()
+                    {
+                        let ts = local_dt.timestamp();
+                        if ts > after_unix as i64 {
+                            return Some(ts as u64);
+                        }
+                    }
+                    date = date.succ_opt()?;
+                }
+                None
+            }
+            Self::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => {
+                if weekdays.is_empty() {
+                    return None;
+                }
+                let base = Local.timestamp_opt(after_unix as i64, 0).single()?;
+                let mut date = base.date_naive();
+                for _ in 0..15 {
+                    let dow = date.weekday().number_from_monday() as u8;
+                    if weekdays.contains(&dow)
+                        && let Some(naive) =
+                            date.and_hms_opt(u32::from(*hour), u32::from(*minute), 0)
+                        && let Some(local_dt) = Local.from_local_datetime(&naive).earliest()
+                    {
+                        let ts = local_dt.timestamp();
+                        if ts > after_unix as i64 {
+                            return Some(ts as u64);
+                        }
+                    }
+                    date = date.succ_opt()?;
+                }
+                None
+            }
+            Self::Cron { expression } => {
+                let cron = ParsedCron::parse(expression).ok()?;
+                cron.next_after(after_unix)
+            }
+        }
+    }
+
+    /// Concise human-readable schedule summary for UI lists and badges.
+    pub fn human_summary(&self) -> String {
+        match self {
+            Self::Once { at_unix } => {
+                if let Some(dt) = Local.timestamp_opt(*at_unix as i64, 0).single() {
+                    format!("Once · {}", dt.format("%b %-d at %H:%M"))
+                } else {
+                    format!("Once · {at_unix}")
+                }
+            }
+            Self::Interval { every_minutes } => {
+                let m = *every_minutes;
+                if m == 1 {
+                    "Every minute".into()
+                } else if m % 1440 == 0 {
+                    let d = m / 1440;
+                    if d == 1 {
+                        "Every 24 hours".into()
+                    } else {
+                        format!("Every {d} days")
+                    }
+                } else if m % 60 == 0 {
+                    let h = m / 60;
+                    if h == 1 {
+                        "Every hour".into()
+                    } else {
+                        format!("Every {h} hours")
+                    }
+                } else {
+                    format!("Every {m} min")
+                }
+            }
+            Self::Daily { hour, minute } => format!("Daily at {:02}:{:02}", hour, minute),
+            Self::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => {
+                let days_str = if weekdays.as_slice() == [1, 2, 3, 4, 5] {
+                    "Weekdays".to_string()
+                } else if weekdays.as_slice() == [6, 7] {
+                    "Weekends".to_string()
+                } else if weekdays.len() == 7 {
+                    "Every day".to_string()
+                } else {
+                    weekdays
+                        .iter()
+                        .map(|d| weekday_short(*d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!("{days_str} at {:02}:{:02}", hour, minute)
+            }
+            Self::Cron { expression } => format!("Cron · {expression}"),
+        }
+    }
+}
+
+pub fn weekday_short(day: u8) -> &'static str {
+    match day {
+        1 => "Mon",
+        2 => "Tue",
+        3 => "Wed",
+        4 => "Thu",
+        5 => "Fri",
+        6 => "Sat",
+        7 => "Sun",
+        _ => "?",
+    }
+}
+
+fn parse_weekday_token(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "mon" | "monday" => Some(1),
+        "2" | "tue" | "tues" | "tuesday" => Some(2),
+        "3" | "wed" | "wednesday" => Some(3),
+        "4" | "thu" | "thur" | "thurs" | "thursday" => Some(4),
+        "5" | "fri" | "friday" => Some(5),
+        "6" | "sat" | "saturday" => Some(6),
+        "7" | "0" | "sun" | "sunday" => Some(7),
+        _ => None,
+    }
+}
+
+/// Parsed 5-field Vixie cron expression (`min hour dom month dow`).
+#[derive(Debug, Clone)]
+struct ParsedCron {
+    minutes: u64,
+    hours: u32,
+    dom: u32,
+    months: u16,
+    /// Bit `0` = Sunday, `1` = Monday .. `6` = Saturday.
+    dow: u8,
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+}
+
+impl ParsedCron {
+    fn parse(expr: &str) -> anyhow::Result<Self> {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        if fields.len() != 5 {
+            bail!(
+                "Cron expression must have 5 space-separated fields (min hour dom month dow), got {}.",
+                fields.len()
+            );
+        }
+        let (minutes, _) = parse_cron_field(fields[0], 0, 59, false)?;
+        let (hours, _) = parse_cron_field(fields[1], 0, 23, false)?;
+        let (dom, dom_wildcard) = parse_cron_field(fields[2], 1, 31, false)?;
+        let (months, _) = parse_cron_field(fields[3], 1, 12, false)?;
+        let (dow_raw, dow_wildcard) = parse_cron_field(fields[4], 0, 7, true)?;
+        // Normalize Sunday (7 -> 0).
+        let mut dow = (dow_raw & 0x7F) as u8;
+        if (dow_raw & (1 << 7)) != 0 {
+            dow |= 1 << 0;
+        }
+        Ok(Self {
+            minutes,
+            hours: hours as u32,
+            dom: dom as u32,
+            months: months as u16,
+            dow,
+            dom_wildcard,
+            dow_wildcard,
+        })
+    }
+
+    fn matches_day(&self, dom: u32, dow_sun0: u32) -> bool {
+        let dom_ok = (self.dom & (1u32 << dom)) != 0;
+        let dow_ok = (self.dow & (1u8 << dow_sun0)) != 0;
+        if self.dom_wildcard && self.dow_wildcard {
+            true
+        } else if self.dom_wildcard {
+            dow_ok
+        } else if self.dow_wildcard {
+            dom_ok
+        } else {
+            dom_ok || dow_ok
+        }
+    }
+
+    fn next_after(&self, after_unix: u64) -> Option<u64> {
+        // Start from the next whole minute strictly after `after_unix`.
+        let start_unix = ((after_unix / 60) + 1) * 60;
+        let start_dt = Local.timestamp_opt(start_unix as i64, 0).single()?;
+        let mut cur = start_dt.naive_local();
+        let max_year = cur.year() + 4;
+
+        while cur.year() <= max_year {
+            let month = cur.month();
+            if (self.months & (1u16 << month)) == 0 {
+                let (ny, nm) = if month == 12 {
+                    (cur.year() + 1, 1)
+                } else {
+                    (cur.year(), month + 1)
+                };
+                cur = chrono::NaiveDate::from_ymd_opt(ny, nm, 1)?.and_hms_opt(0, 0, 0)?;
+                continue;
+            }
+            let dom = cur.day();
+            let dow_sun0 = cur.weekday().num_days_from_sunday();
+            if !self.matches_day(dom, dow_sun0) {
+                cur = cur.date().succ_opt()?.and_hms_opt(0, 0, 0)?;
+                continue;
+            }
+            let hour = cur.hour();
+            if (self.hours & (1u32 << hour)) == 0 {
+                cur += chrono::Duration::hours(1);
+                cur = cur.date().and_hms_opt(cur.hour(), 0, 0)?;
+                continue;
+            }
+            let min = cur.minute();
+            if (self.minutes & (1u64 << min)) == 0 {
+                cur += chrono::Duration::minutes(1);
+                continue;
+            }
+            if let Some(local_dt) = Local.from_local_datetime(&cur).earliest() {
+                let ts = local_dt.timestamp();
+                if ts > after_unix as i64 {
+                    return Some(ts as u64);
+                }
+            }
+            cur += chrono::Duration::minutes(1);
+        }
+        None
+    }
+}
+
+fn parse_cron_field(
+    field: &str,
+    min_val: u32,
+    max_val: u32,
+    allow_dow_names: bool,
+) -> anyhow::Result<(u64, bool)> {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+        bail!("Empty cron field.");
+    }
+    let is_wildcard = trimmed == "*";
+    let mut mask = 0u64;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            bail!("Empty segment in cron field `{field}`.");
+        }
+        let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
+            let s: u32 = rhs
+                .parse()
+                .with_context(|| format!("Invalid cron step `{rhs}` in `{field}`"))?;
+            if s == 0 {
+                bail!("Cron step cannot be 0 in `{field}`.");
+            }
+            (lhs, s)
+        } else {
+            (part, 1u32)
+        };
+
+        let (start, end) = if range_part == "*" {
+            (min_val, max_val)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let lo = parse_cron_atom(a, min_val, max_val, allow_dow_names)?;
+            let hi = parse_cron_atom(b, min_val, max_val, allow_dow_names)?;
+            if lo > hi {
+                bail!("Invalid cron range `{range_part}` in `{field}`.");
+            }
+            (lo, hi)
+        } else {
+            let v = parse_cron_atom(range_part, min_val, max_val, allow_dow_names)?;
+            if part.contains('/') {
+                (v, max_val)
+            } else {
+                (v, v)
+            }
+        };
+
+        let mut v = start;
+        while v <= end {
+            mask |= 1u64 << v;
+            v = match v.checked_add(step) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    if mask == 0 {
+        bail!("Cron field `{field}` matches no values.");
+    }
+    Ok((mask, is_wildcard))
+}
+
+fn parse_cron_atom(
+    raw: &str,
+    min_val: u32,
+    max_val: u32,
+    allow_dow_names: bool,
+) -> anyhow::Result<u32> {
+    let s = raw.trim();
+    if allow_dow_names {
+        let mapped = match s.to_ascii_lowercase().as_str() {
+            "sun" => Some(0),
+            "mon" => Some(1),
+            "tue" => Some(2),
+            "wed" => Some(3),
+            "thu" => Some(4),
+            "fri" => Some(5),
+            "sat" => Some(6),
+            _ => None,
+        };
+        if let Some(v) = mapped {
+            return Ok(v);
+        }
+    }
+    let v: u32 = s
+        .parse()
+        .with_context(|| format!("Invalid cron value `{s}`"))?;
+    if v < min_val || v > max_val {
+        bail!("Cron value {v} out of range ({min_val}..={max_val}).");
+    }
+    Ok(v)
+}
+
+/// Which harness/model runs the automation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationEngine {
+    /// Automatically use the active loaded local model (or safely auto-load an installed one).
+    #[default]
+    Auto,
+    /// Built-in local harness (Entropy) with an optional specific installed model ID.
+    Local {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
+    /// External subscription ACP harness (Antigravity, Claude, Codex, OpenCode Go).
+    Subscription {
+        provider: SubscriptionProvider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
+}
+
+impl AutomationEngine {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Auto => "Local (auto)".into(),
+            Self::Local { model_id: None } => "Local (default)".into(),
+            Self::Local { model_id: Some(id) } => format!("Local · {id}"),
+            Self::Subscription {
+                provider,
+                model_id: None,
+            } => provider.label().into(),
+            Self::Subscription {
+                provider,
+                model_id: Some(id),
+            } => format!("{} · {id}", provider.label()),
+        }
+    }
+
+    pub fn from_harness_key(harness: &str, model_id: Option<String>) -> Self {
+        let model_id = model_id.filter(|s| !s.trim().is_empty());
+        match harness.trim().to_ascii_lowercase().as_str() {
+            "antigravity" => Self::Subscription {
+                provider: SubscriptionProvider::Antigravity,
+                model_id,
+            },
+            "claude" => Self::Subscription {
+                provider: SubscriptionProvider::Claude,
+                model_id,
+            },
+            "codex" => Self::Subscription {
+                provider: SubscriptionProvider::Codex,
+                model_id,
+            },
+            "opencode-go" | "opencode_go" => Self::Subscription {
+                provider: SubscriptionProvider::OpenCodeGo,
+                model_id,
+            },
+            "local" | "builtin" => match model_id {
+                Some(id) => Self::Local { model_id: Some(id) },
+                None => Self::Auto,
+            },
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Whether each run starts a fresh chat thread or appends to a persistent thread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationThreadMode {
+    #[default]
+    NewThread,
+    ReuseThread,
+}
+
+impl AutomationThreadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewThread => "New thread per run",
+            Self::ReuseThread => "Reuse same thread",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "new" | "new_thread" | "fresh" => Some(Self::NewThread),
+            "reuse" | "reuse_thread" | "same" | "same_thread" | "current" => {
+                Some(Self::ReuseThread)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Current lifecycle status of an automation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationStatus {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    Error,
+}
+
+impl AutomationStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Scheduled",
+            Self::Running => "Launching…",
+            Self::Paused => "Paused",
+            Self::Error => "Error",
+        }
+    }
+}
+
+/// Who created an automation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutomationCreator {
+    #[default]
+    User,
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+    },
+}
+
+/// One historical execution of an automation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRunRecord {
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Persisted scheduled automation record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRecord {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub project_id: String,
+    pub schedule: AutomationSchedule,
+    #[serde(default)]
+    pub engine: AutomationEngine,
+    #[serde(default)]
+    pub thread_mode: AutomationThreadMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_session_id: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_run: bool,
+    #[serde(default)]
+    pub created_by: AutomationCreator,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<u64>,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
+    pub status: AutomationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_harness: Option<String>,
+    #[serde(default)]
+    pub history: Vec<AutomationRunRecord>,
+}
+
+/// Request payload for creating a new automation.
+#[derive(Debug, Clone)]
+pub struct CreateAutomationRequest {
+    pub name: String,
+    pub prompt: String,
+    pub project_id: String,
+    pub schedule: AutomationSchedule,
+    pub engine: AutomationEngine,
+    pub thread_mode: AutomationThreadMode,
+    pub reuse_session_id: Option<String>,
+    pub use_worktree: bool,
+    pub enabled: bool,
+    pub notify_on_run: bool,
+    pub created_by: AutomationCreator,
+}
+
+/// Patch payload for updating an existing automation.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateAutomationRequest {
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    pub project_id: Option<String>,
+    pub schedule: Option<AutomationSchedule>,
+    pub engine: Option<AutomationEngine>,
+    pub thread_mode: Option<AutomationThreadMode>,
+    pub use_worktree: Option<bool>,
+    pub enabled: Option<bool>,
+    pub notify_on_run: Option<bool>,
+}
+
+/// Persisted automation store + background scheduler coordinator.
+pub struct AutomationManager {
+    store_path: PathBuf,
+    bus: EventBus,
+    records: Mutex<Vec<AutomationRecord>>,
+    wake: Arc<Notify>,
+    stopped: AtomicBool,
+}
+
+impl AutomationManager {
+    pub fn new(data_dir: &Path, bus: EventBus) -> Self {
+        let store_path = data_dir.join(AUTOMATIONS_STORE_FILENAME);
+        let mut records: Vec<AutomationRecord> = match std::fs::read_to_string(&store_path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+                tracing::warn!("ignoring corrupt {}: {e}", store_path.display());
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        let now = now_unix_secs();
+        let mut repaired = false;
+        for rec in &mut records {
+            // Clear stale transient `Running` status from a previous app session.
+            if rec.status == AutomationStatus::Running {
+                rec.status = if rec.enabled {
+                    AutomationStatus::Idle
+                } else {
+                    AutomationStatus::Paused
+                };
+                repaired = true;
+            }
+            if rec.enabled {
+                if rec.next_run_at.is_none() {
+                    rec.next_run_at = rec.schedule.next_run_after(now);
+                    if rec.next_run_at.is_none() {
+                        rec.enabled = false;
+                        rec.status = AutomationStatus::Paused;
+                    }
+                    repaired = true;
+                }
+            } else if rec.status == AutomationStatus::Idle {
+                rec.status = AutomationStatus::Paused;
+                repaired = true;
+            }
+        }
+        let mgr = Self {
+            store_path,
+            bus,
+            records: Mutex::new(records),
+            wake: Arc::new(Notify::new()),
+            stopped: AtomicBool::new(false),
+        };
+        if repaired {
+            mgr.persist_locked(&mgr.records.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        mgr
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn list(&self) -> Vec<AutomationRecord> {
+        let mut out = self
+            .records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        out.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| {
+                    a.next_run_at
+                        .unwrap_or(u64::MAX)
+                        .cmp(&b.next_run_at.unwrap_or(u64::MAX))
+                })
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        out
+    }
+
+    pub fn list_for_project(&self, project_id: &str) -> Vec<AutomationRecord> {
+        self.list()
+            .into_iter()
+            .filter(|r| r.project_id == project_id)
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<AutomationRecord> {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+    }
+
+    pub fn enabled_count(&self) -> usize {
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|r| r.enabled)
+            .count()
+    }
+
+    pub fn create(&self, req: CreateAutomationRequest) -> anyhow::Result<AutomationRecord> {
+        let name = sanitize_name(&req.name)?;
+        let prompt = sanitize_prompt(&req.prompt)?;
+        if req.project_id.trim().is_empty() {
+            bail!("Automation requires a target project.");
+        }
+        let schedule = req.schedule.normalized()?;
+        let now = now_unix_secs();
+        if let AutomationSchedule::Once { at_unix } = schedule
+            && at_unix <= now
+        {
+            bail!("One-time schedule timestamp must be in the future.");
+        }
+        let next_run_at = if req.enabled {
+            schedule.next_run_after(now)
+        } else {
+            None
+        };
+        let status = if req.enabled && next_run_at.is_some() {
+            AutomationStatus::Idle
+        } else {
+            AutomationStatus::Paused
+        };
+        let enabled = req.enabled && next_run_at.is_some();
+
+        let id = generate_automation_id();
+        let rec = AutomationRecord {
+            id,
+            name,
+            prompt,
+            project_id: req.project_id,
+            schedule,
+            engine: req.engine,
+            thread_mode: req.thread_mode,
+            reuse_session_id: req.reuse_session_id.filter(|s| !s.trim().is_empty()),
+            use_worktree: req.use_worktree,
+            enabled,
+            notify_on_run: req.notify_on_run,
+            created_by: req.created_by,
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            next_run_at,
+            run_count: 0,
+            status,
+            last_error: None,
+            last_thread_id: None,
+            last_harness: None,
+            history: Vec::new(),
+        };
+
+        {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(rec.clone());
+            self.persist_locked(&guard);
+        }
+        self.wake.notify_one();
+        self.bus.emit(AppEvent::Automations);
+        Ok(rec)
+    }
+
+    pub fn update(
+        &self,
+        id: &str,
+        patch: UpdateAutomationRequest,
+    ) -> anyhow::Result<AutomationRecord> {
+        let now = now_unix_secs();
+        let updated = {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = guard.iter_mut().find(|r| r.id == id) else {
+                bail!("Automation `{id}` not found.");
+            };
+            if let Some(name) = patch.name {
+                rec.name = sanitize_name(&name)?;
+            }
+            if let Some(prompt) = patch.prompt {
+                rec.prompt = sanitize_prompt(&prompt)?;
+            }
+            if let Some(pid) = patch.project_id {
+                if pid.trim().is_empty() {
+                    bail!("Automation project_id cannot be empty.");
+                }
+                if rec.project_id != pid {
+                    rec.project_id = pid;
+                    rec.reuse_session_id = None;
+                }
+            }
+            let mut schedule_changed = false;
+            if let Some(schedule) = patch.schedule {
+                let normalized = schedule.normalized()?;
+                if let AutomationSchedule::Once { at_unix } = normalized
+                    && at_unix <= now
+                    && patch.enabled.unwrap_or(rec.enabled)
+                {
+                    bail!("One-time schedule timestamp must be in the future.");
+                }
+                rec.schedule = normalized;
+                schedule_changed = true;
+            }
+            if let Some(engine) = patch.engine {
+                rec.engine = engine;
+            }
+            if let Some(mode) = patch.thread_mode {
+                rec.thread_mode = mode;
+            }
+            if let Some(wt) = patch.use_worktree {
+                rec.use_worktree = wt;
+            }
+            if let Some(notify) = patch.notify_on_run {
+                rec.notify_on_run = notify;
+            }
+            if let Some(enabled) = patch.enabled {
+                rec.enabled = enabled;
+                if enabled {
+                    rec.next_run_at = rec.schedule.next_run_after(now);
+                    if rec.next_run_at.is_none() {
+                        bail!("Cannot enable a one-time automation whose scheduled time has passed.");
+                    }
+                    if rec.status != AutomationStatus::Running {
+                        rec.status = AutomationStatus::Idle;
+                    }
+                    rec.last_error = None;
+                } else {
+                    rec.next_run_at = None;
+                    if rec.status != AutomationStatus::Running {
+                        rec.status = AutomationStatus::Paused;
+                    }
+                }
+            } else if schedule_changed && rec.enabled {
+                rec.next_run_at = rec.schedule.next_run_after(now);
+                if rec.next_run_at.is_none() {
+                    rec.enabled = false;
+                    rec.status = AutomationStatus::Paused;
+                }
+            }
+            rec.updated_at = now;
+            let cloned = rec.clone();
+            self.persist_locked(&guard);
+            cloned
+        };
+        self.wake.notify_one();
+        self.bus.emit(AppEvent::Automations);
+        Ok(updated)
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<AutomationRecord> {
+        self.update(
+            id,
+            UpdateAutomationRequest {
+                enabled: Some(enabled),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn delete(&self, id: &str) -> Option<AutomationRecord> {
+        let removed = {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let pos = guard.iter().position(|r| r.id == id)?;
+            let rec = guard.remove(pos);
+            self.persist_locked(&guard);
+            rec
+        };
+        self.wake.notify_one();
+        self.bus.emit(AppEvent::Automations);
+        Some(removed)
+    }
+
+    pub fn remove_project(&self, project_id: &str) {
+        let changed = {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.len();
+            guard.retain(|r| r.project_id != project_id);
+            let changed = guard.len() != before;
+            if changed {
+                self.persist_locked(&guard);
+            }
+            changed
+        };
+        if changed {
+            self.wake.notify_one();
+            self.bus.emit(AppEvent::Automations);
+        }
+    }
+
+    fn mutate(&self, id: &str, f: impl FnOnce(&mut AutomationRecord)) {
+        let changed = {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.iter_mut().find(|r| r.id == id) {
+                f(rec);
+                rec.updated_at = now_unix_secs();
+                self.persist_locked(&guard);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.bus.emit(AppEvent::Automations);
+        }
+    }
+
+    fn persist_locked(&self, records: &[AutomationRecord]) {
+        match serde_json::to_string_pretty(records) {
+            Ok(text) => {
+                if let Err(e) =
+                    superviser_core::paths::write_private(&self.store_path, text.as_bytes())
+                {
+                    tracing::warn!("saving {}: {e:#}", self.store_path.display());
+                }
+            }
+            Err(e) => tracing::warn!("serializing automations: {e:#}"),
+        }
+    }
+
+    /// Collects all due automations, advances their `next_run_at`, marks them `Running`, and
+    /// returns snapshots ready to execute.
+    fn claim_due(&self, now: u64) -> Vec<AutomationRecord> {
+        let claimed = {
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            for rec in guard.iter_mut() {
+                if !rec.enabled || rec.status == AutomationStatus::Running {
+                    continue;
+                }
+                let Some(next_at) = rec.next_run_at else {
+                    continue;
+                };
+                if next_at <= now {
+                    rec.status = AutomationStatus::Running;
+                    rec.last_run_at = Some(now);
+                    rec.last_error = None;
+                    match rec.schedule {
+                        AutomationSchedule::Once { .. } => {
+                            rec.enabled = false;
+                            rec.next_run_at = None;
+                        }
+                        _ => {
+                            rec.next_run_at = rec.schedule.next_run_after(now);
+                            if rec.next_run_at.is_none() {
+                                rec.enabled = false;
+                            }
+                        }
+                    }
+                    rec.updated_at = now;
+                    due.push(rec.clone());
+                }
+            }
+            if !due.is_empty() {
+                self.persist_locked(&guard);
+            }
+            due
+        };
+        if !claimed.is_empty() {
+            self.bus.emit(AppEvent::Automations);
+        }
+        claimed
+    }
+
+    /// Computes how long the background scheduler should sleep until the next due automation.
+    fn next_sleep_duration(&self, now: u64) -> Duration {
+        let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let earliest = guard
+            .iter()
+            .filter(|r| r.enabled && r.status != AutomationStatus::Running)
+            .filter_map(|r| r.next_run_at)
+            .min();
+        match earliest {
+            Some(ts) if ts <= now => Duration::from_secs(1),
+            Some(ts) => Duration::from_secs((ts - now).clamp(1, SCHEDULER_MAX_SLEEP_SECS)),
+            None => Duration::from_secs(SCHEDULER_MAX_SLEEP_SECS),
+        }
+    }
+
+    /// Spawns the background Tokio scheduler loop for all persisted automations.
+    pub fn start_scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let wake = app.automations.wake.clone();
+            loop {
+                if app.automations.is_stopped() {
+                    break;
+                }
+                let now = now_unix_secs();
+                let due = app.automations.claim_due(now);
+                for rec in due {
+                    let run_app = app.clone();
+                    tokio::spawn(async move {
+                        execute_automation_run(run_app, rec, false).await;
+                    });
+                }
+                if app.automations.is_stopped() {
+                    break;
+                }
+                let sleep_for = app.automations.next_sleep_duration(now_unix_secs());
+                tokio::select! {
+                    _ = tokio::time::sleep(sleep_for) => {}
+                    _ = wake.notified() => {}
+                }
+            }
+        })
+    }
+
+    /// Triggers an immediate manual run of automation `id` without disturbing its regular schedule.
+    pub async fn run_now(app: &Arc<App>, id: &str) -> anyhow::Result<AutomationRunRecord> {
+        let rec = {
+            let mut guard = app
+                .automations
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(rec) = guard.iter_mut().find(|r| r.id == id) else {
+                bail!("Automation `{id}` not found.");
+            };
+            if rec.status == AutomationStatus::Running {
+                bail!("Automation `{}` is already launching.", rec.name);
+            }
+            let now = now_unix_secs();
+            rec.status = AutomationStatus::Running;
+            rec.last_run_at = Some(now);
+            rec.last_error = None;
+            rec.updated_at = now;
+            let snapshot = rec.clone();
+            app.automations.persist_locked(&guard);
+            snapshot
+        };
+        app.bus.emit(AppEvent::Automations);
+        Ok(execute_automation_run(app.clone(), rec, true).await)
+    }
+}
+
+fn sanitize_name(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Automation name cannot be empty.");
+    }
+    let clean: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let clean = clean.trim().to_string();
+    if clean.is_empty() {
+        bail!("Automation name cannot be empty.");
+    }
+    Ok(clean)
+}
+
+fn sanitize_prompt(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Automation prompt cannot be empty.");
+    }
+    let truncated: String = trimmed.chars().take(MAX_PROMPT_CHARS).collect();
+    Ok(truncated)
+}
+
+fn generate_automation_id() -> String {
+    let raw = secrets::generate_key("");
+    let suffix: String = raw.chars().take(12).collect();
+    format!("auto-{suffix}")
+}
+
+/// Dispatches one automation run and updates its persisted status & run history.
+async fn execute_automation_run(
+    app: Arc<App>,
+    rec: AutomationRecord,
+    manual: bool,
+) -> AutomationRunRecord {
+    let started_at = now_unix_secs();
+    let res = dispatch_automation_turn(&app, &rec).await;
+    let finished_at = now_unix_secs();
+
+    match res {
+        Ok((thread_id, harness)) => {
+            let run = AutomationRunRecord {
+                started_at,
+                finished_at: Some(finished_at),
+                thread_id: Some(thread_id.clone()),
+                harness: harness.clone(),
+                manual,
+                ok: true,
+                error: None,
+            };
+            app.automations.mutate(&rec.id, |r| {
+                r.run_count = r.run_count.saturating_add(1);
+                r.last_thread_id = Some(thread_id.clone());
+                r.last_harness = Some(harness.clone());
+                if r.thread_mode == AutomationThreadMode::ReuseThread {
+                    r.reuse_session_id = Some(thread_id.clone());
+                }
+                r.last_error = None;
+                r.status = if r.enabled {
+                    AutomationStatus::Idle
+                } else {
+                    AutomationStatus::Paused
+                };
+                r.history.insert(0, run.clone());
+                r.history.truncate(MAX_HISTORY_PER_AUTOMATION);
+            });
+            if rec.notify_on_run {
+                crate::notify::send_system_notification(
+                    &format!("Automation started: {}", rec.name),
+                    app.project(&rec.project_id).map(|p| p.name).as_deref(),
+                    if manual {
+                        "Triggered manually and running in Chat."
+                    } else {
+                        "Scheduled automation launched in Chat."
+                    },
+                    false,
+                );
+            }
+            run
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            tracing::warn!("automation `{}` ({}) failed: {msg}", rec.name, rec.id);
+            let run = AutomationRunRecord {
+                started_at,
+                finished_at: Some(finished_at),
+                thread_id: None,
+                harness: String::new(),
+                manual,
+                ok: false,
+                error: Some(msg.clone()),
+            };
+            app.automations.mutate(&rec.id, |r| {
+                r.last_error = Some(msg.clone());
+                r.status = AutomationStatus::Error;
+                r.history.insert(0, run.clone());
+                r.history.truncate(MAX_HISTORY_PER_AUTOMATION);
+            });
+            if rec.notify_on_run {
+                crate::notify::send_system_notification(
+                    &format!("Automation failed: {}", rec.name),
+                    app.project(&rec.project_id).map(|p| p.name).as_deref(),
+                    &msg,
+                    true,
+                );
+            }
+            run
+        }
+    }
+}
+
+async fn resolve_or_autoload_local_model(
+    app: &Arc<App>,
+    preferred_model_id: Option<&str>,
+    automation_name: &str,
+) -> anyhow::Result<InstalledModel> {
+    if let Some((loaded, _)) = preferred_model_id
+        .and_then(|id| app.loaded(id))
+        .or_else(|| app.loaded_models().into_iter().next())
+    {
+        return Ok(loaded);
+    }
+
+    let candidate = preferred_model_id
+        .and_then(|id| app.find_installed(id))
+        .or_else(|| {
+            let last = app
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_model
+                .clone();
+            last.as_deref().and_then(|id| app.find_installed(id))
+        })
+        .or_else(|| {
+            app.installed()
+                .into_iter()
+                .find(|m| app.fit(&m.model).is_some())
+        });
+
+    let Some(candidate) = candidate else {
+        bail!(
+            "No compatible local model is installed to run automation `{automation_name}`."
+        );
+    };
+
+    let room = app.room_for(&candidate.id)?;
+    if !room.fits || !room.unload.is_empty() {
+        if !room.unload.is_empty() {
+            bail!(
+                "Skipped auto-loading {} for `{automation_name}`: another model is using GPU memory.",
+                candidate.model.name
+            );
+        }
+        bail!(
+            "Skipped auto-loading {} for `{automation_name}`: model doesn't fit in memory budget.",
+            candidate.model.name
+        );
+    }
+    let Some(fit) = app.fit(&candidate.model) else {
+        bail!(
+            "Skipped auto-loading {} for `{automation_name}`: model doesn't fit in memory.",
+            candidate.model.name
+        );
+    };
+
+    let snapshot = tokio::task::spawn_blocking(SystemMemorySnapshot::detect)
+        .await
+        .ok()
+        .flatten()
+        .context("Could not inspect system memory before auto-loading local model.")?;
+    let host_ram_needed = app.hardware.host_ram_for(fit.required, fit.kv_ram_bytes);
+    if let Err(block) = snapshot.can_background_load(host_ram_needed) {
+        bail!(
+            "Skipped auto-loading {} for `{automation_name}`: {}.",
+            candidate.model.name,
+            block.reason()
+        );
+    }
+
+    app.load_model(&candidate.id).await?;
+    Ok(app
+        .loaded(&candidate.id)
+        .map(|(m, _)| m)
+        .unwrap_or(candidate))
+}
+
+fn resolve_subscription_model(
+    app: &App,
+    provider: SubscriptionProvider,
+    explicit_model: Option<&str>,
+) -> String {
+    if let Some(m) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    let backend = AcpBackend::from_subscription_provider(provider);
+    let (cached_models, _) = app.engines.cached_models(backend, None);
+    let raw_list: Vec<RawCloudModel> = if !cached_models.is_empty() {
+        cached_models
+            .into_iter()
+            .map(|m| RawCloudModel {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+            })
+            .collect()
+    } else {
+        providers::probe_cli_models(provider)
+            .into_iter()
+            .map(|m| RawCloudModel {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+            })
+            .collect()
+    };
+    let acp_rcfg = app.engines.cached_reasoning_config(backend, None);
+    let families = group_cloud_models(provider, &raw_list, acp_rcfg.as_ref());
+    let sel = app.subscription_model_selection(provider);
+    let legacy = app.subscription_model(provider);
+    if let Some(res) = resolve_cloud_model(
+        provider,
+        &families,
+        sel.as_ref(),
+        legacy.as_deref(),
+        None,
+        acp_rcfg.as_ref(),
+    ) {
+        res.raw_model_id
+    } else {
+        legacy.unwrap_or_default()
+    }
+}
+
+async fn dispatch_automation_turn(
+    app: &Arc<App>,
+    rec: &AutomationRecord,
+) -> anyhow::Result<(String, String)> {
+    let project = app
+        .project(&rec.project_id)
+        .context("Project for this automation no longer exists.")?;
+
+    let formatted_prompt = format!(
+        "[Scheduled Automation: \"{}\"]\n\n{}",
+        rec.name, rec.prompt
+    );
+    let reuse_sid = (rec.thread_mode == AutomationThreadMode::ReuseThread)
+        .then(|| {
+            rec.reuse_session_id
+                .as_deref()
+                .or(rec.last_thread_id.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
+
+    let can_worktree = match &rec.engine {
+        AutomationEngine::Subscription { .. } => true,
+        AutomationEngine::Auto | AutomationEngine::Local { .. } => {
+            project.isolation == Isolation::MacosSandbox
+        }
+    };
+    let should_worktree = reuse_sid.is_none() && rec.use_worktree && can_worktree;
+    let mut created_wt: Option<ChatWorktree> = None;
+    if should_worktree {
+        let st = git::status(project.main()).await;
+        if st.is_repo {
+            let wt = git::create_worktree(
+                project.main(),
+                &app.paths.worktrees_dir(),
+                &project.name,
+                &rec.name,
+                None,
+            )
+            .await?;
+            created_wt = Some(ChatWorktree {
+                path: wt.path,
+                branch: wt.branch,
+                base_branch: wt.base_branch,
+            });
+        }
+    }
+
+    let wt_path_for_cleanup = created_wt.as_ref().map(|w| w.path.clone());
+    let worktrees_dir = app.paths.worktrees_dir();
+
+    let launch_res: anyhow::Result<(String, String)> = match &rec.engine {
+        AutomationEngine::Auto | AutomationEngine::Local { .. } => {
+            let preferred = match &rec.engine {
+                AutomationEngine::Local { model_id } => model_id.as_deref(),
+                _ => None,
+            };
+            let loaded = resolve_or_autoload_local_model(app, preferred, &rec.name).await?;
+            let model_id = loaded.id;
+            let opts = TurnOptions {
+                worktree: created_wt.clone(),
+                ..TurnOptions::default()
+            };
+            agent::send_with_options(
+                app.clone(),
+                &rec.project_id,
+                reuse_sid.as_deref(),
+                &formatted_prompt,
+                &[],
+                &model_id,
+                opts,
+            )
+            .map(|sid| {
+                let _ = app.set_chat_model(&rec.project_id, &sid, Some(model_id));
+                (sid, "builtin".to_string())
+            })
+        }
+        AutomationEngine::Subscription { provider, model_id } => {
+            if !app.is_subscription_provider_enabled(*provider) {
+                bail!(
+                    "{} subscription provider is disabled in Settings.",
+                    provider.label()
+                );
+            }
+            let backend = AcpBackend::from_subscription_provider(*provider);
+            let resolved_model =
+                resolve_subscription_model(app, *provider, model_id.as_deref());
+            let wt_root = created_wt
+                .as_ref()
+                .map(|w| w.path.clone())
+                .or_else(|| {
+                    reuse_sid
+                        .as_deref()
+                        .and_then(|sid| app.chat_worktree(&rec.project_id, sid))
+                        .map(|w| w.path)
+                })
+                .filter(|p| p.is_dir());
+
+            async {
+                let eng = app
+                    .engines
+                    .get_for_root(app, &project, backend, wt_root.as_deref())
+                    .await?;
+                let sid = if let Some(existing) = reuse_sid.as_deref() {
+                    existing.to_string()
+                } else {
+                    let s = eng.new_session_in(wt_root.as_deref()).await?;
+                    if let Some(wt) = created_wt {
+                        let _ = app.set_chat_worktree(&rec.project_id, &s, Some(wt));
+                    }
+                    s
+                };
+                if !resolved_model.is_empty() {
+                    let _ = app.set_chat_model(&rec.project_id, &sid, Some(resolved_model.clone()));
+                }
+                eng.prompt_with_reasoning(
+                    app.bus.clone(),
+                    &sid,
+                    &formatted_prompt,
+                    &[],
+                    None,
+                    &resolved_model,
+                    None,
+                )?;
+                Ok((sid, backend.key().to_string()))
+            }
+            .await
+        }
+    };
+
+    let (session_id, harness) = match launch_res {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(wt_path) = wt_path_for_cleanup {
+                let _ = git::remove_worktree(project.main(), &worktrees_dir, &wt_path, true).await;
+            }
+            return Err(e);
+        }
+    };
+
+    if reuse_sid.is_none() {
+        let stamp = Local::now().format("%b %-d %H:%M");
+        let title = format!("{} ({stamp})", rec.name);
+        let _ = app.set_chat_title(&rec.project_id, &session_id, Some(title));
+    }
+    Ok((session_id, harness))
+}
+
+/// Calling context for host-side automation tools (both Entropy and ACP MCP).
+#[derive(Debug, Clone)]
+pub struct AutomationToolContext {
+    pub project_id: String,
+    pub session_id: String,
+    pub harness: String,
+    pub model_id: Option<String>,
+    pub from_mcp: bool,
+    pub trusted_host_client: bool,
+    pub read_only: bool,
+}
+
+/// Shared JSON schema definitions for both Entropy [`AutomationToolProvider`] and the ACP MCP server.
+pub fn automation_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": TOOL_AUTOMATION_LIST,
+            "description": "List scheduled automations in Agent Superviser (schedules, enabled state, next run time, and recent run results).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "all_projects": {
+                        "type": "boolean",
+                        "description": "When true (trusted host clients), list automations across all projects instead of only the current project."
+                    },
+                    "enabled_only": {
+                        "type": "boolean",
+                        "description": "When true, return only enabled automations."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": TOOL_AUTOMATION_CREATE,
+            "description": "Create a new scheduled automation (recurring or one-shot agent task) that runs automatically in Agent Superviser and appears in the Automations UI.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short human-readable name for the automation (e.g. 'Daily PR triage')."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "The full prompt/instructions the agent will execute whenever this automation runs."
+                    },
+                    "schedule_type": {
+                        "type": "string",
+                        "enum": ["once", "interval", "daily", "weekly", "cron"],
+                        "description": "Schedule cadence type."
+                    },
+                    "every_minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 43200,
+                        "description": "For schedule_type='interval': minutes between runs (e.g. 60 for hourly)."
+                    },
+                    "hour": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 23,
+                        "description": "For schedule_type='daily' or 'weekly': local hour (0-23)."
+                    },
+                    "minute": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 59,
+                        "description": "For schedule_type='daily' or 'weekly': local minute (0-59)."
+                    },
+                    "time": {
+                        "type": "string",
+                        "description": "Alternative to hour/minute for daily/weekly schedules in HH:MM 24-hour local time (e.g. '09:30')."
+                    },
+                    "weekdays": {
+                        "type": "array",
+                        "items": { "type": ["string", "integer"] },
+                        "description": "For schedule_type='weekly': weekdays such as ['mon','wed','fri'] or [1,3,5] (1=Mon .. 7=Sun)."
+                    },
+                    "run_at": {
+                        "type": ["string", "integer"],
+                        "description": "For schedule_type='once': ISO-8601 local/RFC3339 datetime (e.g. '2026-12-14T09:00:00') or Unix epoch seconds."
+                    },
+                    "delay_minutes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "For schedule_type='once': run once after this many minutes from now."
+                    },
+                    "cron": {
+                        "type": "string",
+                        "description": "For schedule_type='cron': standard 5-field cron expression in local time (min hour dom month dow), e.g. '0 9 * * 1-5'."
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "description": "Optional target project ID (defaults to the current project)."
+                    },
+                    "thread_mode": {
+                        "type": "string",
+                        "enum": ["new_thread", "reuse_thread"],
+                        "description": "Whether each run starts a fresh chat thread (default) or reuses the same thread."
+                    },
+                    "use_worktree": {
+                        "type": "boolean",
+                        "description": "When true on a Git repository, run each new thread in an isolated linked worktree."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Whether the automation starts enabled (default true)."
+                    },
+                    "notify_on_run": {
+                        "type": "boolean",
+                        "description": "Send a macOS/system notification when the automation launches or fails (default true)."
+                    }
+                },
+                "required": ["name", "prompt", "schedule_type"]
+            }
+        }),
+        json!({
+            "name": TOOL_AUTOMATION_UPDATE,
+            "description": "Update an existing scheduled automation (enable/disable, rename, change prompt, or change schedule).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Automation ID to update." },
+                    "name": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "schedule_type": {
+                        "type": "string",
+                        "enum": ["once", "interval", "daily", "weekly", "cron"]
+                    },
+                    "every_minutes": { "type": "integer" },
+                    "hour": { "type": "integer" },
+                    "minute": { "type": "integer" },
+                    "time": { "type": "string" },
+                    "weekdays": { "type": "array", "items": { "type": ["string", "integer"] } },
+                    "run_at": { "type": ["string", "integer"] },
+                    "delay_minutes": { "type": "integer" },
+                    "cron": { "type": "string" },
+                    "thread_mode": { "type": "string", "enum": ["new_thread", "reuse_thread"] },
+                    "use_worktree": { "type": "boolean" },
+                    "notify_on_run": { "type": "boolean" }
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": TOOL_AUTOMATION_DELETE,
+            "description": "Delete a scheduled automation permanently by ID.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Automation ID to delete." }
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": TOOL_AUTOMATION_RUN_NOW,
+            "description": "Trigger a scheduled automation immediately without changing its regular schedule.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Automation ID to run right now." }
+                },
+                "required": ["id"]
+            }
+        }),
+    ]
+}
+
+fn parse_hour_minute_from_args(args: &Value) -> anyhow::Result<(u8, u8)> {
+    if let Some(time_str) = args.get("time").and_then(Value::as_str)
+        && !time_str.trim().is_empty()
+    {
+        return parse_hh_mm(time_str);
+    }
+    let hour = args
+        .get("hour")
+        .and_then(Value::as_u64)
+        .context("Missing `hour` (0-23) or `time` ('HH:MM').")?;
+    let minute = args.get("minute").and_then(Value::as_u64).unwrap_or(0);
+    if hour > 23 || minute > 59 {
+        bail!("Time must have hour 0–23 and minute 0–59.");
+    }
+    Ok((hour as u8, minute as u8))
+}
+
+pub fn parse_hh_mm(raw: &str) -> anyhow::Result<(u8, u8)> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed
+        .split_once(':')
+        .context("Time must be formatted as HH:MM (24-hour local time).")?;
+    let hour: u8 = h_str
+        .trim()
+        .parse()
+        .context("Invalid hour in HH:MM time.")?;
+    let minute: u8 = m_str
+        .trim()
+        .parse()
+        .context("Invalid minute in HH:MM time.")?;
+    if hour > 23 || minute > 59 {
+        bail!("Time must be between 00:00 and 23:59.");
+    }
+    Ok((hour, minute))
+}
+
+fn parse_run_at_value(val: &Value) -> anyhow::Result<u64> {
+    if let Some(ts) = val.as_u64() {
+        return Ok(ts);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(ts) = trimmed.parse::<u64>() {
+            return Ok(ts);
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+            return Ok(dt.timestamp().max(0) as u64);
+        }
+        for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+            if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt)
+                && let Some(local_dt) = Local.from_local_datetime(&naive).earliest()
+            {
+                return Ok(local_dt.timestamp().max(0) as u64);
+            }
+        }
+    }
+    bail!("Could not parse `run_at`. Use RFC3339/ISO-8601 (e.g. '2026-12-14T09:00:00') or Unix seconds.")
+}
+
+fn parse_schedule_from_args(args: &Value) -> anyhow::Result<AutomationSchedule> {
+    let kind = args
+        .get("schedule_type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .context("Missing required `schedule_type` ('once', 'interval', 'daily', 'weekly', or 'cron').")?;
+    match kind.as_str() {
+        "once" | "one_shot" | "oneshot" => {
+            if let Some(delay) = args.get("delay_minutes").and_then(Value::as_u64) {
+                if delay == 0 {
+                    bail!("`delay_minutes` must be at least 1.");
+                }
+                let at_unix = now_unix_secs().saturating_add(delay.saturating_mul(60));
+                Ok(AutomationSchedule::Once { at_unix })
+            } else if let Some(val) = args.get("run_at") {
+                let at_unix = parse_run_at_value(val)?;
+                Ok(AutomationSchedule::Once { at_unix })
+            } else {
+                bail!("`once` schedule requires either `delay_minutes` or `run_at`.");
+            }
+        }
+        "interval" | "every" => {
+            let mins = args
+                .get("every_minutes")
+                .or_else(|| args.get("interval_minutes"))
+                .and_then(Value::as_u64)
+                .context("`interval` schedule requires `every_minutes`.")?;
+            if mins == 0 || mins > u64::from(MAX_INTERVAL_MINUTES) {
+                bail!("`every_minutes` must be between 1 and {MAX_INTERVAL_MINUTES}.");
+            }
+            Ok(AutomationSchedule::Interval {
+                every_minutes: mins as u32,
+            })
+        }
+        "daily" => {
+            let (hour, minute) = parse_hour_minute_from_args(args)?;
+            Ok(AutomationSchedule::Daily { hour, minute })
+        }
+        "weekly" => {
+            let (hour, minute) = parse_hour_minute_from_args(args)?;
+            let arr = args
+                .get("weekdays")
+                .and_then(Value::as_array)
+                .context("`weekly` schedule requires `weekdays` array (e.g. ['mon','wed','fri']).")?;
+            let mut weekdays = Vec::new();
+            for item in arr {
+                if let Some(n) = item.as_u64() {
+                    let mapped = if n == 0 { 7 } else { n };
+                    if (1..=7).contains(&mapped) {
+                        weekdays.push(mapped as u8);
+                    }
+                } else if let Some(s) = item.as_str()
+                    && let Some(d) = parse_weekday_token(s)
+                {
+                    weekdays.push(d);
+                }
+            }
+            Ok(AutomationSchedule::Weekly {
+                weekdays,
+                hour,
+                minute,
+            })
+        }
+        "cron" => {
+            let expr = args
+                .get("cron")
+                .or_else(|| args.get("expression"))
+                .and_then(Value::as_str)
+                .context("`cron` schedule requires `cron` 5-field expression.")?;
+            Ok(AutomationSchedule::Cron {
+                expression: expr.trim().to_string(),
+            })
+        }
+        other => bail!("Unsupported schedule_type `{other}`."),
+    }
+}
+
+fn automation_summary_json(app: &App, rec: &AutomationRecord) -> Value {
+    let project_name = app
+        .project(&rec.project_id)
+        .map(|p| p.name)
+        .unwrap_or_else(|| rec.project_id.clone());
+    let next_run_local = rec.next_run_at.and_then(|ts| {
+        Local
+            .timestamp_opt(ts as i64, 0)
+            .single()
+            .map(|dt| dt.to_rfc3339())
+    });
+    let last_run_local = rec.last_run_at.and_then(|ts| {
+        Local
+            .timestamp_opt(ts as i64, 0)
+            .single()
+            .map(|dt| dt.to_rfc3339())
+    });
+    json!({
+        "id": rec.id,
+        "name": rec.name,
+        "project_id": rec.project_id,
+        "project_name": project_name,
+        "schedule_summary": rec.schedule.human_summary(),
+        "schedule": rec.schedule,
+        "engine": rec.engine.label(),
+        "thread_mode": rec.thread_mode,
+        "use_worktree": rec.use_worktree,
+        "enabled": rec.enabled,
+        "status": rec.status,
+        "run_count": rec.run_count,
+        "next_run_at": rec.next_run_at,
+        "next_run_local": next_run_local,
+        "last_run_at": rec.last_run_at,
+        "last_run_local": last_run_local,
+        "last_thread_id": rec.last_thread_id,
+        "last_error": rec.last_error,
+        "prompt": rec.prompt,
+    })
+}
+
+pub async fn execute_automation_tool(
+    app: &Arc<App>,
+    ctx: &AutomationToolContext,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<String> {
+    if ctx.read_only && name != TOOL_AUTOMATION_LIST {
+        bail!("Automations are read-only in Plan mode.");
+    }
+
+    match name {
+        TOOL_AUTOMATION_LIST => {
+            let all_projects = args
+                .get("all_projects")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && ctx.trusted_host_client;
+            let enabled_only = args
+                .get("enabled_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut list = if all_projects {
+                app.automations.list()
+            } else {
+                app.automations.list_for_project(&ctx.project_id)
+            };
+            if enabled_only {
+                list.retain(|r| r.enabled);
+            }
+            let items: Vec<Value> = list
+                .iter()
+                .map(|r| automation_summary_json(app, r))
+                .collect();
+            Ok(serde_json::to_string_pretty(&json!({
+                "count": items.len(),
+                "automations": items,
+            }))?)
+        }
+        TOOL_AUTOMATION_CREATE => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .context("Missing required `name`.")?;
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .context("Missing required `prompt`.")?;
+            let schedule = parse_schedule_from_args(args)?;
+            let target_project = args
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.project_id);
+            if target_project != ctx.project_id && !ctx.trusted_host_client {
+                bail!("Sandboxed agents can only create automations in the current project.");
+            }
+            if app.project(target_project).is_none() {
+                bail!("Project `{target_project}` does not exist.");
+            }
+            let thread_mode = args
+                .get("thread_mode")
+                .and_then(Value::as_str)
+                .and_then(AutomationThreadMode::parse_str)
+                .unwrap_or(AutomationThreadMode::NewThread);
+            let use_worktree = args
+                .get("use_worktree")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let notify_on_run = args
+                .get("notify_on_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let engine = AutomationEngine::from_harness_key(&ctx.harness, ctx.model_id.clone());
+            let reuse_session_id = (thread_mode == AutomationThreadMode::ReuseThread
+                && target_project == ctx.project_id
+                && !ctx.session_id.is_empty())
+            .then(|| ctx.session_id.clone());
+
+            let rec = app.automations.create(CreateAutomationRequest {
+                name: name.to_string(),
+                prompt: prompt.to_string(),
+                project_id: target_project.to_string(),
+                schedule,
+                engine,
+                thread_mode,
+                reuse_session_id,
+                use_worktree,
+                enabled,
+                notify_on_run,
+                created_by: AutomationCreator::Agent {
+                    session_id: (!ctx.session_id.is_empty()).then(|| ctx.session_id.clone()),
+                    harness: Some(ctx.harness.clone()),
+                },
+            })?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "created": true,
+                "automation": automation_summary_json(app, &rec),
+            }))?)
+        }
+        TOOL_AUTOMATION_UPDATE => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing required `id`.")?;
+            let existing = app
+                .automations
+                .get(id)
+                .with_context(|| format!("Automation `{id}` not found."))?;
+            if existing.project_id != ctx.project_id && !ctx.trusted_host_client {
+                bail!("Cannot modify an automation belonging to another project.");
+            }
+            let schedule = if args.get("schedule_type").is_some() {
+                Some(parse_schedule_from_args(args)?)
+            } else {
+                None
+            };
+            let patch = UpdateAutomationRequest {
+                name: args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                prompt: args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                project_id: None,
+                schedule,
+                engine: None,
+                thread_mode: args
+                    .get("thread_mode")
+                    .and_then(Value::as_str)
+                    .and_then(AutomationThreadMode::parse_str),
+                use_worktree: args.get("use_worktree").and_then(Value::as_bool),
+                enabled: args.get("enabled").and_then(Value::as_bool),
+                notify_on_run: args.get("notify_on_run").and_then(Value::as_bool),
+            };
+            let updated = app.automations.update(id, patch)?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "updated": true,
+                "automation": automation_summary_json(app, &updated),
+            }))?)
+        }
+        TOOL_AUTOMATION_DELETE => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing required `id`.")?;
+            let existing = app
+                .automations
+                .get(id)
+                .with_context(|| format!("Automation `{id}` not found."))?;
+            if existing.project_id != ctx.project_id && !ctx.trusted_host_client {
+                bail!("Cannot delete an automation belonging to another project.");
+            }
+            app.automations.delete(id);
+            Ok(serde_json::to_string_pretty(&json!({
+                "deleted": true,
+                "id": id,
+                "name": existing.name,
+            }))?)
+        }
+        TOOL_AUTOMATION_RUN_NOW => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing required `id`.")?;
+            let existing = app
+                .automations
+                .get(id)
+                .with_context(|| format!("Automation `{id}` not found."))?;
+            if existing.project_id != ctx.project_id && !ctx.trusted_host_client {
+                bail!("Cannot trigger an automation belonging to another project.");
+            }
+            let run = AutomationManager::run_now(app, id).await?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "triggered": run.ok,
+                "id": id,
+                "thread_id": run.thread_id,
+                "harness": run.harness,
+                "error": run.error,
+            }))?)
+        }
+        other => bail!("Unknown automation tool `{other}`."),
+    }
+}
+
+/// Entropy [`ToolProvider`] exposing scheduled automation tools to the built-in local agent.
+pub struct AutomationToolProvider {
+    app: Weak<App>,
+    ctx: AutomationToolContext,
+}
+
+impl AutomationToolProvider {
+    pub fn new(app: &Arc<App>, ctx: AutomationToolContext) -> Self {
+        Self {
+            app: Arc::downgrade(app),
+            ctx,
+        }
+    }
+
+    pub fn prompt_guidance(&self) -> String {
+        "\n\n## Scheduled Automations\n\
+         You have host-side tools (`automation_list`, `automation_create`, `automation_update`, `automation_delete`, `automation_run_now`) \
+         to create and manage recurring or one-shot scheduled tasks for the user (intervals, daily, weekly, cron, or one-time runs). \
+         Automations you create appear immediately in the user's Automations view. \
+         Only create, modify, delete, or trigger automations when the user asks you to schedule or manage automated tasks."
+            .into()
+    }
+}
+
+impl ToolProvider for AutomationToolProvider {
+    fn definitions(&self) -> Vec<Value> {
+        automation_tool_schemas()
+            .into_iter()
+            .filter(|t| !self.ctx.read_only || t["name"].as_str() == Some(TOOL_AUTOMATION_LIST))
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t["input_schema"],
+                    }
+                })
+            })
+            .collect()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        if self.ctx.read_only {
+            name == TOOL_AUTOMATION_LIST
+        } else {
+            ALL_AUTOMATION_TOOL_NAMES.contains(&name)
+        }
+    }
+
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        match name {
+            TOOL_AUTOMATION_LIST => false,
+            TOOL_AUTOMATION_CREATE
+            | TOOL_AUTOMATION_UPDATE
+            | TOOL_AUTOMATION_DELETE
+            | TOOL_AUTOMATION_RUN_NOW => policy != ApprovalPolicy::Never,
+            _ => true,
+        }
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        arguments: &str,
+        mut cancel: watch::Receiver<bool>,
+        _on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        let name = name.to_string();
+        let arguments = arguments.to_string();
+        Box::pin(async move {
+            if *cancel.borrow() {
+                return "Cancelled.".into();
+            }
+            let Some(app) = self.app.upgrade() else {
+                return "Agent Superviser backend is shutting down.".into();
+            };
+            let args: Value = match serde_json::from_str(&arguments) {
+                Ok(v) => v,
+                Err(e) => return format!("Invalid JSON arguments for {name}: {e}"),
+            };
+            let work = execute_automation_tool(&app, &self.ctx, &name, &args);
+            let cancelled = async move {
+                let _ = cancel.wait_for(|&c| c).await;
+                if *cancel.borrow() {
+                    return;
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                res = work => match res {
+                    Ok(text) => text,
+                    Err(e) => format!("Error: {e:#}"),
+                },
+                _ = cancelled => "Cancelled.".into(),
+            }
+        })
+    }
+}
+
+/// Handles stateless Streamable HTTP MCP JSON-RPC requests for `/projects/<id>/automations/mcp`.
+///
+/// Requires a valid host-generated per-engine/per-project capability token (`McpEndpointKind::Automations`).
+pub async fn handle_automations_mcp_jsonrpc(
+    app: &Arc<App>,
+    project_id: Option<&str>,
+    _path_and_query: &str,
+    presented_token: Option<&str>,
+    body: &[u8],
+) -> (u16, Option<Value>) {
+    use crate::mcp_rpc::{
+        McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, negotiate_protocol_version,
+        parse_mcp_request, resolve_capability_session_id, verify_project_capability,
+    };
+
+    let (pid, cap) = match verify_project_capability(
+        app,
+        McpEndpointKind::Automations,
+        "/automations/mcp",
+        project_id,
+        presented_token,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let req = match parse_mcp_request(body, false) {
+        McpParseOutcome::Request(r) => r,
+        McpParseOutcome::Response(resp) => return resp,
+    };
+    let id = &req.id;
+
+    match req.method.as_str() {
+        "initialize" => {
+            let protocol_version =
+                negotiate_protocol_version(&req.params, entropy::MCP_STATELESS_PROTOCOL_VERSION);
+            mcp_ok(
+                id,
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "superviser-automations",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+        }
+        "ping" => mcp_ok(id, json!({})),
+        "tools/list" => {
+            let tools: Vec<Value> = automation_tool_schemas()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t["name"],
+                        "description": t["description"],
+                        "inputSchema": t["input_schema"],
+                    })
+                })
+                .collect();
+            mcp_ok(id, json!({ "tools": tools }))
+        }
+        "tools/call" => {
+            let tool_name = req.params["name"].as_str().unwrap_or("");
+            let args = req
+                .params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let session_id = resolve_capability_session_id(app, &cap, &pid);
+            let ctx = AutomationToolContext {
+                project_id: cap.project_id.clone(),
+                session_id: session_id.clone(),
+                harness: cap.backend.key().to_string(),
+                model_id: (!session_id.is_empty())
+                    .then(|| app.chat_model(&cap.project_id, &session_id))
+                    .flatten(),
+                from_mcp: true,
+                trusted_host_client: cap.trusted_host_client,
+                read_only: false,
+            };
+            match execute_automation_tool(app, &ctx, tool_name, &args).await {
+                Ok(text) => mcp_tool_text(id, text, false),
+                Err(e) => mcp_tool_text(id, format!("{e:#}"), true),
+            }
+        }
+        other => mcp_err(id, -32601, format!("Method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "as-automations-{label}-{}-{}",
+            std::process::id(),
+            secrets::generate_key("")
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn interval_daily_weekly_and_cron_schedules_compute_future_runs() {
+        let now = now_unix_secs();
+        let iv = AutomationSchedule::Interval { every_minutes: 15 }
+            .normalized()
+            .unwrap();
+        assert_eq!(iv.next_run_after(now), Some(now + 900));
+        assert_eq!(iv.human_summary(), "Every 15 min");
+
+        let daily = AutomationSchedule::Daily { hour: 9, minute: 30 }
+            .normalized()
+            .unwrap();
+        let next_daily = daily.next_run_after(now).unwrap();
+        assert!(next_daily > now);
+        assert!(next_daily <= now + 48 * 3600);
+        assert_eq!(daily.human_summary(), "Daily at 09:30");
+
+        let weekly = AutomationSchedule::Weekly {
+            weekdays: vec![5, 1, 3, 1],
+            hour: 8,
+            minute: 0,
+        }
+        .normalized()
+        .unwrap();
+        if let AutomationSchedule::Weekly { weekdays, .. } = &weekly {
+            assert_eq!(weekdays, &[1, 3, 5]);
+        } else {
+            panic!("expected weekly");
+        }
+        let next_weekly = weekly.next_run_after(now).unwrap();
+        assert!(next_weekly > now);
+        assert!(next_weekly <= now + 8 * 86400);
+
+        let cron = AutomationSchedule::Cron {
+            expression: "*/5 * * * *".into(),
+        }
+        .normalized()
+        .unwrap();
+        let next_cron = cron.next_run_after(now).unwrap();
+        assert!(next_cron > now);
+        assert!(next_cron <= now + 600);
+        assert_eq!(next_cron % 300, 0);
+    }
+
+    #[test]
+    fn cron_parser_rejects_invalid_expressions() {
+        assert!(ParsedCron::parse("* * *").is_err());
+        assert!(ParsedCron::parse("60 * * * *").is_err());
+        assert!(ParsedCron::parse("*/0 * * * *").is_err());
+        assert!(ParsedCron::parse("0 9 * * 1-5").is_ok());
+        assert!(ParsedCron::parse("15 14 1 * MON-FRI").is_ok());
+    }
+
+    #[test]
+    fn automation_manager_persists_crud_and_claims_due() {
+        let dir = temp_dir("crud");
+        let bus = EventBus::new();
+        let mgr = AutomationManager::new(&dir, bus.clone());
+
+        let created = mgr
+            .create(CreateAutomationRequest {
+                name: "Morning check".into(),
+                prompt: "Run git status and summarize changes.".into(),
+                project_id: "proj-1".into(),
+                schedule: AutomationSchedule::Interval { every_minutes: 30 },
+                engine: AutomationEngine::Auto,
+                thread_mode: AutomationThreadMode::NewThread,
+                reuse_session_id: None,
+                use_worktree: false,
+                enabled: true,
+                notify_on_run: true,
+                created_by: AutomationCreator::User,
+            })
+            .unwrap();
+        assert_eq!(mgr.list().len(), 1);
+        assert!(created.next_run_at.is_some());
+
+        // Reload from disk.
+        let reloaded = AutomationManager::new(&dir, bus);
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.get(&created.id).unwrap().name, "Morning check");
+
+        // Advance time past next_run_at and claim.
+        let due_at = created.next_run_at.unwrap() + 1;
+        let claimed = reloaded.claim_due(due_at);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, created.id);
+        let after = reloaded.get(&created.id).unwrap();
+        assert_eq!(after.status, AutomationStatus::Running);
+        assert!(after.next_run_at.unwrap() > due_at);
+
+        // Update and delete.
+        let updated = reloaded
+            .update(
+                &created.id,
+                UpdateAutomationRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!updated.enabled);
+        assert!(updated.next_run_at.is_none());
+
+        assert!(reloaded.delete(&created.id).is_some());
+        assert!(reloaded.list().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_agent_schedule_arguments() {
+        let daily = parse_schedule_from_args(&json!({
+            "schedule_type": "daily",
+            "time": "08:45"
+        }))
+        .unwrap();
+        assert_eq!(daily, AutomationSchedule::Daily { hour: 8, minute: 45 });
+
+        let weekly = parse_schedule_from_args(&json!({
+            "schedule_type": "weekly",
+            "weekdays": ["mon", "fri"],
+            "hour": 17,
+            "minute": 30
+        }))
+        .unwrap();
+        assert_eq!(
+            weekly,
+            AutomationSchedule::Weekly {
+                weekdays: vec![1, 5],
+                hour: 17,
+                minute: 30
+            }
+        );
+
+        let once = parse_schedule_from_args(&json!({
+            "schedule_type": "once",
+            "delay_minutes": 10
+        }))
+        .unwrap();
+        assert!(matches!(once, AutomationSchedule::Once { .. }));
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoint_enforces_capability_and_supports_agent_crud() {
+        let dir = temp_dir("mcp");
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap(),
+        );
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let proj = superviser_core::project::Project::new(proj_dir);
+        app.settings.lock().unwrap().projects.push(proj.clone());
+
+        // Missing or wrong-endpoint token is rejected with 401.
+        let pr_tok = app.mcp_caps.issue(
+            McpEndpointKind::Pr,
+            &proj.id,
+            AcpBackend::Claude,
+            1,
+            Some("sess-1"),
+            true,
+        );
+        let list_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list"
+        }))
+        .unwrap();
+        let (status, _) = handle_automations_mcp_jsonrpc(
+            &app,
+            Some(&proj.id),
+            "/automations/mcp",
+            Some(&pr_tok),
+            &list_req,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Valid Automations capability token works for tools/list and CRUD.
+        let tok = app.mcp_caps.issue(
+            McpEndpointKind::Automations,
+            &proj.id,
+            AcpBackend::Claude,
+            1,
+            Some("sess-1"),
+            true,
+        );
+        let (status, body) = handle_automations_mcp_jsonrpc(
+            &app,
+            Some(&proj.id),
+            "/automations/mcp",
+            Some(&tok),
+            &list_req,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let tools = body.unwrap()["result"]["tools"].as_array().unwrap().len();
+        assert_eq!(tools, ALL_AUTOMATION_TOOL_NAMES.len());
+
+        let create_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_AUTOMATION_CREATE,
+                "arguments": {
+                    "name": "Nightly audit",
+                    "prompt": "Check for clippy warnings.",
+                    "schedule_type": "daily",
+                    "time": "22:00"
+                }
+            }
+        }))
+        .unwrap();
+        let (status, body) = handle_automations_mcp_jsonrpc(
+            &app,
+            Some(&proj.id),
+            "/automations/mcp",
+            Some(&tok),
+            &create_req,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let res_body = body.unwrap();
+        assert_eq!(res_body["result"]["isError"], false);
+        let list = app.automations.list_for_project(&proj.id);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Nightly audit");
+        assert!(matches!(list[0].created_by, AutomationCreator::Agent { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

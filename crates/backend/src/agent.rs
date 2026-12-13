@@ -2267,6 +2267,21 @@ async fn run_project_turn(
     ));
     extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);
 
+    // Host-side scheduled automations management tools (read-only in Plan mode).
+    let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
+        app,
+        crate::automations::AutomationToolContext {
+            project_id: project.id.clone(),
+            session_id: chat.id.clone(),
+            harness: "builtin".into(),
+            model_id: app.chat_model(&project.id, &chat.id),
+            from_mcp: false,
+            trusted_host_client: true,
+            read_only: options.plan_mode,
+        },
+    ));
+    extra_tools.push(automation_provider.clone() as Arc<dyn ToolProvider>);
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
     system_prompt.push_str(
         "\n\n## Visuals\n\
@@ -2287,6 +2302,7 @@ async fn run_project_turn(
         system_prompt.push_str(&pp.prompt_guidance());
     }
     system_prompt.push_str(&thread_provider.prompt_guidance());
+    system_prompt.push_str(&automation_provider.prompt_guidance());
     let global_custom_prompt = app.custom_system_prompt();
     append_custom_system_prompts(
         &mut system_prompt,
