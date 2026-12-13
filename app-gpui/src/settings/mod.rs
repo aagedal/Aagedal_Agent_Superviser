@@ -2515,8 +2515,9 @@ impl SettingsWindow {
         let reserved_share = (1.0 - ai_share - judge_share).max(0.0);
 
         // Live catalog fit count so users immediately see how this knob filters Discover.
-        let fitting_count = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
-        let total_catalog_count = {
+        // Only compute when the popover is open so background/download repaints stay cheap.
+        let (fitting_count, total_catalog_count) = if self.show_memory_reserve_popover {
+            let fitting = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
             let names: HashSet<String> = self
                 .backend
                 .app
@@ -2530,7 +2531,9 @@ impl SettingsWindow {
                 })
                 .map(|m| m.name.to_ascii_lowercase())
                 .collect();
-            names.len()
+            (fitting, names.len())
+        } else {
+            (0, 0)
         };
 
         let active_summary = options

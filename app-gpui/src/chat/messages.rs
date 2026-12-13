@@ -1739,6 +1739,7 @@ impl ChatWindow {
 
     pub(super) fn render_block(
         &self,
+        block_idx: usize,
         block: &ChatBlock,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1850,11 +1851,6 @@ impl ChatWindow {
                             .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
                     )
                     .when(!text.is_empty() || cp_idx.is_some(), |col| {
-                        let block_idx = self
-                            .blocks
-                            .iter()
-                            .position(|b| std::ptr::eq(b, block))
-                            .unwrap_or(0);
                         let user_copy_id = 500_000 + block_idx;
                         let copied_user = self.copied_block == Some(user_copy_id);
                         let copy_text = text.clone();

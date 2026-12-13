@@ -13,6 +13,7 @@ mod about;
 mod backend;
 mod chat;
 mod design;
+mod format;
 mod learn;
 mod learn_view;
 mod main_window;
@@ -20,6 +21,7 @@ mod settings;
 mod setup;
 mod theme;
 mod tray;
+mod ui;
 mod windows;
 
 use gpui_kit::{ActivationPolicy, KeyBinding, Menu, MenuItem, QuitMode};

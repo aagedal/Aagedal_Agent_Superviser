@@ -982,7 +982,10 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.stream_notify_pending = false;
-        self.clear_file_caches();
+        // Refresh path existence & context breakdown without wiping parsed visual/mention caches
+        // for unchanged historical blocks (which are content-addressed by `(block_id, len, hash)`).
+        self.project_file_cache.borrow_mut().clear();
+        *self.context_breakdown_cache.borrow_mut() = None;
         if let Some(sid) = &self.active_session {
             self.working_since_by_session.remove(sid);
             self.working_phase_by_session.remove(sid);

@@ -565,48 +565,51 @@ impl MainWindow {
             loading_label: String,
         }
 
-        let rows: Vec<ServerModelRow> = self
-            .backend
-            .app
-            .installed()
-            .into_iter()
-            .filter_map(|m| {
-                let fit = self.backend.app.fit(&m.model)?;
-                let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
-                let running = matches!(state, Some(LoadState::Running { .. }));
-                let loading = matches!(state, Some(LoadState::Loading { .. }));
-                let loading_label = match state {
-                    Some(LoadState::Loading {
-                        progress: Some(frac),
-                        ..
-                    }) => format!("Loading {:.0}%", frac * 100.0),
-                    Some(LoadState::Loading { .. }) => "Loading…".into(),
-                    _ => String::new(),
-                };
-                let ctx_label = match state {
-                    Some(LoadState::Running { context }) => {
-                        superviser_core::catalog::format_context(*context)
-                    }
-                    _ => superviser_core::catalog::format_context(fit.context),
-                };
-                let fmt_tag = if m.model.format.is_mlx() {
-                    " · MLX"
-                } else if fit.kv_in_ram {
-                    " · KV RAM"
-                } else {
-                    ""
-                };
-                let meta = format!("{} · {ctx_label}{fmt_tag}", m.model.quant.label);
-                Some(ServerModelRow {
-                    id: m.id,
-                    name: m.model.name,
-                    meta,
-                    running,
-                    loading,
-                    loading_label,
+        let rows: Vec<ServerModelRow> = if self.show_server_model_popover {
+            self.backend
+                .app
+                .installed()
+                .into_iter()
+                .filter_map(|m| {
+                    let fit = self.backend.app.fit(&m.model)?;
+                    let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
+                    let running = matches!(state, Some(LoadState::Running { .. }));
+                    let loading = matches!(state, Some(LoadState::Loading { .. }));
+                    let loading_label = match state {
+                        Some(LoadState::Loading {
+                            progress: Some(frac),
+                            ..
+                        }) => format!("Loading {:.0}%", frac * 100.0),
+                        Some(LoadState::Loading { .. }) => "Loading…".into(),
+                        _ => String::new(),
+                    };
+                    let ctx_label = match state {
+                        Some(LoadState::Running { context }) => {
+                            superviser_core::catalog::format_context(*context)
+                        }
+                        _ => superviser_core::catalog::format_context(fit.context),
+                    };
+                    let fmt_tag = if m.model.format.is_mlx() {
+                        " · MLX"
+                    } else if fit.kv_in_ram {
+                        " · KV RAM"
+                    } else {
+                        ""
+                    };
+                    let meta = format!("{} · {ctx_label}{fmt_tag}", m.model.quant.label);
+                    Some(ServerModelRow {
+                        id: m.id,
+                        name: m.model.name,
+                        meta,
+                        running,
+                        loading,
+                        loading_label,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let running: Vec<_> = loaded
             .iter()

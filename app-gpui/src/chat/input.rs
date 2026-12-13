@@ -1059,10 +1059,7 @@ impl ChatWindow {
         } else if self.show_projects_popout {
             self.close_projects_popout(window, cx);
         } else if self.show_model_popover || self.show_reasoning_popover || self.show_context_popover {
-            self.show_model_popover = false;
-            self.show_reasoning_popover = false;
-            self.show_context_popover = false;
-            self.show_spec_how_explainer = false;
+            self.close_all_header_popovers();
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.show_shortcuts_help {
@@ -1232,8 +1229,49 @@ impl ChatWindow {
             .collect()
     }
 
-    pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Closes every top-level modal overlay so mutually exclusive modals can never stack.
+    pub(super) fn close_all_modals(&mut self) {
         self.show_new_chat_modal = false;
+        self.show_new_project_modal = false;
+        self.show_projects_popout = false;
+        self.show_shortcuts_help = false;
+        self.inspected_image = None;
+        self.new_project_error = None;
+        self.pending_core_folder_warning = None;
+    }
+
+    /// Resets every inline popover explainer flag so dismissing a popover never leaves stale state.
+    pub(super) fn clear_all_explainers(&mut self) {
+        self.show_spec_how_explainer = false;
+        self.show_kv_cache_explainer = false;
+        self.show_tokens_explainer = false;
+        self.show_worktree_explainer = false;
+        self.show_judge_explainer = false;
+        self.show_isolation_explainer = false;
+    }
+
+    /// Closes all header/composer popovers and their explainers in one atomic step.
+    pub(super) fn close_all_header_popovers(&mut self) {
+        self.show_model_popover = false;
+        self.show_reasoning_popover = false;
+        self.show_context_popover = false;
+        self.expanded_family_versions = None;
+        self.clear_all_explainers();
+    }
+
+    /// Returns `true` when any full-window modal overlay is open and should trap `ChatWindow` actions.
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.active_presentation.is_some()
+            || self.inspected_image.is_some()
+            || self.show_new_project_modal
+            || self.show_new_chat_modal
+            || self.show_projects_popout
+            || self.show_shortcuts_help
+    }
+
+    pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_projects_popout = true;
         self.projects_popout_selected = 1; // highlight "All projects" by default
         self.projects_popout_search.update(cx, |s, cx| {
@@ -1273,8 +1311,8 @@ impl ChatWindow {
             self.open_new_project_modal(window, cx);
             return;
         }
-        self.show_projects_popout = false;
-        self.show_new_project_modal = false;
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_new_chat_modal = true;
         self.new_chat_selected = 0;
         self.new_chat_search.update(cx, |s, cx| {
@@ -1317,11 +1355,9 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.new_project_kind = kind;
-        self.show_projects_popout = false;
-        self.show_new_chat_modal = false;
+        self.close_all_modals();
+        self.close_all_header_popovers();
         self.show_new_project_modal = true;
-        self.new_project_error = None;
-        self.pending_core_folder_warning = None;
         self.new_project_name_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);

@@ -5735,7 +5735,7 @@ impl Render for ChatWindow {
                 );
                 if !empty_assistant {
                     rendered_blocks.push(
-                        self.render_block(&self.blocks[bi], window, cx)
+                        self.render_block(bi, &self.blocks[bi], window, cx)
                             .into_any_element(),
                     );
                 }

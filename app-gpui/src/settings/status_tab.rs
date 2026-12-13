@@ -2258,37 +2258,15 @@ pub(super) fn format_uptime(secs: u64) -> String {
 }
 
 pub(super) fn format_compact_tokens(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format!("{:.2}M", tokens as f64 / 1_000_000.0)
-    } else if tokens >= 100_000 {
-        format!("{}k", (tokens + 500) / 1_000)
-    } else if tokens >= 1_000 {
-        format!("{:.1}k", tokens as f64 / 1_000.0)
-    } else {
-        tokens.to_string()
-    }
+    crate::format::format_tokens_compact(tokens)
 }
 
 pub(super) fn format_bytes_compact(bytes: u64) -> String {
-    if bytes >= 1 << 30 {
-        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
-    } else if bytes >= 1 << 20 {
-        format!("{:.1} MB", bytes as f64 / (1u64 << 20) as f64)
-    } else if bytes >= 1 << 10 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
+    crate::format::format_bytes_compact(bytes)
 }
 
 pub(super) fn format_duration_ms(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms} ms")
-    } else if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
-    } else {
-        format!("{}m {}s", ms / 60_000, (ms % 60_000) / 1_000)
-    }
+    crate::format::format_duration_ms(ms)
 }
 
 pub(super) fn format_relative_unix(epoch_secs: f64) -> String {

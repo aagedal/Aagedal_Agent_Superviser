@@ -639,44 +639,64 @@ impl ChatWindow {
         let output_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
         let thinking_color: Hsla = rgb(if is_dark { 0xc084fc } else { 0x9333ea }).into();
 
-        let mut all_slices = vec![ContextSlice {
-            label: if bd.image_count > 0 { "Text input" } else { "Input" },
-            detail: "prompts, files & tool outputs".into(),
-            tokens: bd.input_tokens,
-            color: input_color,
-        }];
-        if bd.image_count > 0 {
-            let img_detail: SharedString = format!(
-                "{} image{} · est. by dimensions & model",
-                bd.image_count,
-                if bd.image_count == 1 { "" } else { "s" }
-            )
-            .into();
+        let (all_slices, chart_slices, slice_total, kv_precision_tag) = if self.show_context_popover {
+            let mut all_slices = vec![ContextSlice {
+                label: if bd.image_count > 0 { "Text input" } else { "Input" },
+                detail: "prompts, files & tool outputs".into(),
+                tokens: bd.input_tokens,
+                color: input_color,
+            }];
+            if bd.image_count > 0 {
+                let img_detail: SharedString = format!(
+                    "{} image{} · est. by dimensions & model",
+                    bd.image_count,
+                    if bd.image_count == 1 { "" } else { "s" }
+                )
+                .into();
+                all_slices.push(ContextSlice {
+                    label: "Images",
+                    detail: img_detail,
+                    tokens: bd.image_tokens,
+                    color: image_color,
+                });
+            }
             all_slices.push(ContextSlice {
-                label: "Images",
-                detail: img_detail,
-                tokens: bd.image_tokens,
-                color: image_color,
+                label: "Output",
+                detail: "replies & tool calls".into(),
+                tokens: bd.output_tokens,
+                color: output_color,
             });
-        }
-        all_slices.push(ContextSlice {
-            label: "Output",
-            detail: "replies & tool calls".into(),
-            tokens: bd.output_tokens,
-            color: output_color,
-        });
-        all_slices.push(ContextSlice {
-            label: "Thinking",
-            detail: "model reasoning steps".into(),
-            tokens: bd.thinking_tokens,
-            color: thinking_color,
-        });
-        let chart_slices: Vec<ContextSlice> = all_slices
-            .iter()
-            .filter(|s| s.tokens > 0)
-            .cloned()
-            .collect();
-        let slice_total: u64 = all_slices.iter().map(|s| s.tokens).sum();
+            all_slices.push(ContextSlice {
+                label: "Thinking",
+                detail: "model reasoning steps".into(),
+                tokens: bd.thinking_tokens,
+                color: thinking_color,
+            });
+            let chart_slices: Vec<ContextSlice> = all_slices
+                .iter()
+                .filter(|s| s.tokens > 0)
+                .cloned()
+                .collect();
+            let slice_total: u64 = all_slices.iter().map(|s| s.tokens).sum();
+            let kv_precision_tag: Option<String> = if !self.engine.is_subscription() {
+                self.selected_model
+                    .as_deref()
+                    .and_then(|mid| self.backend.app.find_installed(mid))
+                    .and_then(|m| self.backend.app.fit(&m.model))
+                    .map(|f| {
+                        if f.kv_in_ram {
+                            format!("{} (RAM)", f.kv.short_label())
+                        } else {
+                            f.kv.short_label().to_string()
+                        }
+                    })
+            } else {
+                None
+            };
+            (all_slices, chart_slices, slice_total, kv_precision_tag)
+        } else {
+            (Vec::new(), Vec::new(), 0, None)
+        };
         let has_images = bd.image_count > 0;
 
         let used_fmt = format!("{approx}{}", format_tokens(bd.used));
@@ -702,21 +722,6 @@ impl ChatWindow {
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
         let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
             .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
-        let kv_precision_tag: Option<String> = if !self.engine.is_subscription() {
-            self.selected_model
-                .as_deref()
-                .and_then(|mid| self.backend.app.find_installed(mid))
-                .and_then(|m| self.backend.app.fit(&m.model))
-                .map(|f| {
-                    if f.kv_in_ram {
-                        format!("{} (RAM)", f.kv.short_label())
-                    } else {
-                        f.kv.short_label().to_string()
-                    }
-                })
-        } else {
-            None
-        };
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
 
@@ -731,10 +736,9 @@ impl ChatWindow {
                         this.show_context_popover = open;
                         if open {
                             this.show_model_popover = false;
+                            this.show_reasoning_popover = false;
                         } else {
-                            this.show_kv_cache_explainer = false;
-                            this.show_tokens_explainer = false;
-                            this.show_spec_how_explainer = false;
+                            this.clear_all_explainers();
                         }
                         cx.notify();
                     });
@@ -1437,66 +1441,99 @@ impl ChatWindow {
             selected: bool,
         }
 
+        let popover_open = self.show_model_popover;
         let active_sub = self.engine.subscription();
         let is_subscription = active_sub.is_some();
-        let in_active_thread = self.active_session.is_some()
+        let in_active_thread = popover_open
+            && self.active_session.is_some()
             && self
                 .blocks
                 .iter()
                 .any(|b| matches!(b, ChatBlock::User { .. } | ChatBlock::Assistant { .. }));
-        let enabled_providers = self.backend.app.enabled_subscription_providers();
-        let provider_launchable: HashMap<SubscriptionProvider, bool> = SubscriptionProvider::ALL
-            .iter()
-            .map(|&pr| {
-                let ok = self
-                    .provider_probes
-                    .get(&pr)
-                    .is_some_and(ProviderProbe::can_launch);
-                (pr, ok)
-            })
-            .collect();
+        let enabled_providers = if popover_open {
+            self.backend.app.enabled_subscription_providers()
+        } else {
+            Vec::new()
+        };
+        let provider_launchable: HashMap<SubscriptionProvider, bool> = if popover_open {
+            SubscriptionProvider::ALL
+                .iter()
+                .map(|&pr| {
+                    let ok = self
+                        .provider_probes
+                        .get(&pr)
+                        .is_some_and(ProviderProbe::can_launch);
+                    (pr, ok)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let sub_auth_needed = active_sub
             .and_then(|pr| self.provider_auth_needed.get(&pr).copied())
             .unwrap_or(false);
-        let all_sub_models = active_sub
-            .and_then(|pr| self.provider_models.get(&pr).cloned())
-            .unwrap_or_default();
-        let sub_hidden_count = active_sub
-            .map(|pr| {
-                all_sub_models
-                    .iter()
-                    .filter(|m| self.backend.app.is_subscription_model_hidden(pr, &m.id))
-                    .count()
-            })
-            .unwrap_or(0);
-        let sub_models: Vec<AcpModelOption> = active_sub
-            .map(|pr| {
-                all_sub_models
-                    .iter()
-                    .filter(|m| !self.backend.app.is_subscription_model_hidden(pr, &m.id))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let sub_families: Vec<CloudModelFamily> = active_sub
-            .map(|pr| self.cloud_model_families(pr))
-            .unwrap_or_default();
+        let all_sub_models = if popover_open || is_subscription {
+            active_sub
+                .and_then(|pr| self.provider_models.get(&pr).cloned())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let sub_hidden_count = if popover_open {
+            active_sub
+                .map(|pr| {
+                    all_sub_models
+                        .iter()
+                        .filter(|m| self.backend.app.is_subscription_model_hidden(pr, &m.id))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let sub_models: Vec<AcpModelOption> = if popover_open || is_subscription {
+            active_sub
+                .map(|pr| {
+                    all_sub_models
+                        .iter()
+                        .filter(|m| !self.backend.app.is_subscription_model_hidden(pr, &m.id))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let sub_families: Vec<CloudModelFamily> = if popover_open {
+            active_sub
+                .map(|pr| self.cloud_model_families(pr))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let resolved_sub = active_sub.and_then(|pr| self.resolved_cloud_model(pr));
-        let sub_selection = active_sub.and_then(|pr| self.backend.app.subscription_model_selection(pr));
+        let sub_selection = if popover_open {
+            active_sub.and_then(|pr| self.backend.app.subscription_model_selection(pr))
+        } else {
+            None
+        };
         let expanded_family = self.expanded_family_versions.clone();
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let provider_usage_map: HashMap<SubscriptionProvider, ProviderUsageLimits> = self
-            .provider_usage
-            .iter()
-            .filter(|(pr, _)| !self.provider_auth_needed.get(pr).copied().unwrap_or(false))
-            .map(|(&pr, u)| (pr, u.clone()))
-            .collect();
+        let provider_usage_map: HashMap<SubscriptionProvider, ProviderUsageLimits> = if popover_open {
+            self.provider_usage
+                .iter()
+                .filter(|(pr, _)| !self.provider_auth_needed.get(pr).copied().unwrap_or(false))
+                .map(|(&pr, u)| (pr, u.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let active_sub_usage = if sub_auth_needed {
             None
         } else {
-            active_sub.and_then(|pr| provider_usage_map.get(&pr).cloned())
+            active_sub.and_then(|pr| self.provider_usage.get(&pr).cloned())
         };
         let active_sub_usage_loading = active_sub
             .is_some_and(|pr| self.provider_usage_loading.contains(&pr));
@@ -1504,49 +1541,89 @@ impl ChatWindow {
             .is_some_and(|pr| self.provider_usage_last_failed.contains_key(&pr));
 
         let selected_id = self.selected_model.clone();
-        let rows: Vec<ModelRow> = self
-            .backend
-            .app
-            .installed()
-            .into_iter()
-            .filter_map(|m| {
-                let fit = self.backend.app.fit(&m.model)?;
-                let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
-                let running = matches!(state, Some(LoadState::Running { .. }));
-                let loading = matches!(state, Some(LoadState::Loading { .. }));
-                let progress = match state {
-                    Some(LoadState::Loading { progress, .. }) => *progress,
-                    _ => None,
-                };
-                let failed_error = match state {
-                    Some(LoadState::Failed { error }) => Some(error.clone()),
-                    _ => None,
-                };
-                let ctx_label = match state {
-                    Some(LoadState::Running { context }) => {
-                        superviser_core::catalog::format_context(*context)
-                    }
-                    _ => superviser_core::catalog::format_context(fit.context),
-                };
-                let meta = if fit.kv_in_ram {
-                    format!("{} · {ctx_label} · KV RAM", m.model.quant.label)
-                } else {
-                    format!("{} · {ctx_label}", m.model.quant.label)
-                };
-                let selected = selected_id.as_deref() == Some(m.id.as_str());
-                Some(ModelRow {
-                    id: m.id,
-                    name: m.model.name,
-                    format: m.model.format,
-                    meta,
-                    running,
-                    loading,
-                    progress,
-                    failed_error,
-                    selected,
+        // When the popover is closed, avoid enumerating every installed model and computing `fit()`
+        // on every frame — only resolve the active local model for the trigger pill.
+        let rows: Vec<ModelRow> = if popover_open {
+            self.backend
+                .app
+                .installed()
+                .into_iter()
+                .filter_map(|m| {
+                    let fit = self.backend.app.fit(&m.model)?;
+                    let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
+                    let running = matches!(state, Some(LoadState::Running { .. }));
+                    let loading = matches!(state, Some(LoadState::Loading { .. }));
+                    let progress = match state {
+                        Some(LoadState::Loading { progress, .. }) => *progress,
+                        _ => None,
+                    };
+                    let failed_error = match state {
+                        Some(LoadState::Failed { error }) => Some(error.clone()),
+                        _ => None,
+                    };
+                    let ctx_label = match state {
+                        Some(LoadState::Running { context }) => {
+                            superviser_core::catalog::format_context(*context)
+                        }
+                        _ => superviser_core::catalog::format_context(fit.context),
+                    };
+                    let meta = if fit.kv_in_ram {
+                        format!("{} · {ctx_label} · KV RAM", m.model.quant.label)
+                    } else {
+                        format!("{} · {ctx_label}", m.model.quant.label)
+                    };
+                    let selected = selected_id.as_deref() == Some(m.id.as_str());
+                    Some(ModelRow {
+                        id: m.id,
+                        name: m.model.name,
+                        format: m.model.format,
+                        meta,
+                        running,
+                        loading,
+                        progress,
+                        failed_error,
+                        selected,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else if !is_subscription {
+            selected_id
+                .as_deref()
+                .and_then(|mid| {
+                    let state = loaded.iter().find(|l| l.id == mid).map(|l| &l.state);
+                    let name = loaded
+                        .iter()
+                        .find(|l| l.id == mid)
+                        .map(|l| l.name.clone())
+                        .or_else(|| {
+                            self.backend
+                                .app
+                                .find_installed(mid)
+                                .map(|m| m.model.name)
+                        })?;
+                    Some(ModelRow {
+                        id: mid.to_string(),
+                        name,
+                        format: superviser_core::catalog::ModelFormat::Gguf,
+                        meta: String::new(),
+                        running: matches!(state, Some(LoadState::Running { .. })),
+                        loading: matches!(state, Some(LoadState::Loading { .. })),
+                        progress: match state {
+                            Some(LoadState::Loading { progress, .. }) => *progress,
+                            _ => None,
+                        },
+                        failed_error: match state {
+                            Some(LoadState::Failed { error }) => Some(error.clone()),
+                            _ => None,
+                        },
+                        selected: true,
+                    })
+                })
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let active_row = rows.iter().find(|r| r.selected);
         let trigger_label: SharedString = if let Some(provider) = active_sub {
