@@ -95,6 +95,7 @@ impl ChatWindow {
         self.desk_editing_title = false;
         self.desk_selected_meeting = None;
         self.active_presentation = None;
+        self.desk_inspected_doc = None;
         self.pause_desk_audio();
         let prefers_desk = self
             .active_project()
@@ -710,6 +711,7 @@ impl ChatWindow {
             .detach();
         }
         self.expanded_citation = None;
+        self.expanded_citation_full = None;
         self.expanded_consulted_msgs.clear();
         self.model_explanations
             .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
@@ -2799,6 +2801,7 @@ impl ChatWindow {
         self.rewind_menu_msg = None;
         self.citations_by_msg.clear();
         self.expanded_citation = None;
+        self.expanded_citation_full = None;
         self.expanded_consulted_msgs.clear();
         self.queued_followups.clear();
         self.queue_paused = false;

@@ -172,9 +172,16 @@ pub struct ChatWindow {
     desk_documents: Vec<superviser_backend::ProjectDocumentSummary>,
     desk_presentations: Vec<superviser_backend::ProjectPresentationSummary>,
     desk_selected_meeting: Option<superviser_backend::MeetingDetail>,
+    desk_inspected_doc: Option<desk_drawer::DeskInspectedDocument>,
+    desk_doc_inspect_gen: u64,
+    desk_doc_search_input: Entity<InputState>,
+    _desk_doc_search_sub: Subscription,
     desk_confirm_delete_meeting: Option<PathBuf>,
     desk_confirm_delete_deck: Option<PathBuf>,
     active_presentation: Option<presenter::ActivePresentation>,
+    pres_edit_title_input: Entity<InputState>,
+    pres_edit_bullets_input: Entity<TextareaState>,
+    pres_edit_notes_input: Entity<TextareaState>,
     presentation_load_gen: u64,
     desk_detail_gen: u64,
     memory_load_gen: u64,
@@ -330,6 +337,8 @@ pub struct ChatWindow {
     // Deterministic offline knowledge citations recorded per assistant turn
     citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
     expanded_citation: Option<(usize, u32)>,
+    expanded_citation_full: Option<(usize, u32, String)>,
+    citation_full_gen: u64,
     expanded_consulted_msgs: HashSet<usize>,
     // Multi-scope Diff Review Drawer
     show_diff_drawer: bool,
@@ -600,6 +609,24 @@ impl ChatWindow {
                 _ => {}
             },
         );
+        let desk_doc_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search inside document…"));
+        let desk_doc_search_sub = cx.subscribe_in(
+            &desk_doc_search_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Change => {
+                    this.search_inspected_desk_document(cx);
+                }
+                _ => {}
+            },
+        );
+        let pres_edit_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Slide title"));
+        let pres_edit_bullets_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("One bullet per line…"));
+        let pres_edit_notes_input =
+            cx.new(|cx| TextareaState::new(window, cx).placeholder("Speaker notes…"));
         let initial_desk_mode = selected_project
             .as_deref()
             .and_then(|pid| backend.app.project(pid))
@@ -948,9 +975,16 @@ impl ChatWindow {
             desk_documents: Vec::new(),
             desk_presentations: Vec::new(),
             desk_selected_meeting: None,
+            desk_inspected_doc: None,
+            desk_doc_inspect_gen: 0,
+            desk_doc_search_input,
+            _desk_doc_search_sub: desk_doc_search_sub,
             desk_confirm_delete_meeting: None,
             desk_confirm_delete_deck: None,
             active_presentation: None,
+            pres_edit_title_input,
+            pres_edit_bullets_input,
+            pres_edit_notes_input,
             presentation_load_gen: 0,
             desk_detail_gen: 0,
             memory_load_gen: 0,
@@ -1091,6 +1125,8 @@ impl ChatWindow {
             rewind_menu_msg: None,
             citations_by_msg: HashMap::new(),
             expanded_citation: None,
+            expanded_citation_full: None,
+            citation_full_gen: 0,
             expanded_consulted_msgs: HashSet::new(),
             show_diff_drawer: false,
             diff_scope: DiffScope::WorkingTree,
@@ -4307,6 +4343,8 @@ impl ChatWindow {
                                     .content(move |_, _, cx| {
                                         let pop_state = cx.entity().downgrade();
                                         let ent_img = plus_entity.clone();
+                                        let ent_doc = plus_entity.clone();
+                                        let ent_audio = plus_entity.clone();
                                         let ent_ws = plus_entity.clone();
                                         let ent_chk = plus_entity.clone();
                                         let ent_mem = plus_entity.clone();
@@ -4361,6 +4399,100 @@ impl ChatWindow {
                                                             .child("⌘⇧I"),
                                                     ),
                                             )
+                                            .when(plus_has_proj, |col| {
+                                                let pop_doc = cx.entity().downgrade();
+                                                let pop_aud = cx.entity().downgrade();
+                                                col.child(
+                                                    h_flex()
+                                                        .id("plus-opt-import-doc")
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(6.0))
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(pop) = pop_doc.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                            if let Some(v) = ent_doc.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.choose_and_import_document(window, cx);
+                                                                });
+                                                            }
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(IconName::FileText)
+                                                                        .size(px(13.0))
+                                                                        .text_color(p.muted),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text)
+                                                                        .child("Import document…"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.muted)
+                                                                .child("PDF / Office"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .id("plus-opt-transcribe-audio")
+                                                        .w_full()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(px(6.0))
+                                                        .hover(move |d| d.bg(p.chip))
+                                                        .on_click(move |_, window, cx| {
+                                                            if let Some(pop) = pop_aud.upgrade() {
+                                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                            }
+                                                            if let Some(v) = ent_audio.upgrade() {
+                                                                v.update(cx, |this, cx| {
+                                                                    this.choose_and_transcribe_audio(window, cx);
+                                                                });
+                                                            }
+                                                        })
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(IconName::AudioLines)
+                                                                        .size(px(13.0))
+                                                                        .text_color(p.muted),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text)
+                                                                        .child("Transcribe audio…"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(p.muted)
+                                                                .child("Local STT"),
+                                                        ),
+                                                )
+                                            })
                                             .when(plus_web_avail, |col| {
                                                 let pop_ws = cx.entity().downgrade();
                                                 col.child(
@@ -5697,18 +5829,19 @@ impl Render for ChatWindow {
             .key_context("ChatWindow")
             .can_drop(|value, _, _| {
                 value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
-                    paths
-                        .paths()
-                        .iter()
-                        .any(|path| attachments::is_supported_image_path(path))
+                    paths.paths().iter().any(|path| {
+                        attachments::is_supported_image_path(path)
+                            || superviser_docs::is_supported_document_file(path)
+                            || superviser_speech::is_supported_audio_file(path)
+                    })
                 })
             })
             .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                if paths
-                    .paths()
-                    .iter()
-                    .any(|path| attachments::is_supported_image_path(path))
-                {
+                if paths.paths().iter().any(|path| {
+                    attachments::is_supported_image_path(path)
+                        || superviser_docs::is_supported_document_file(path)
+                        || superviser_speech::is_supported_audio_file(path)
+                }) {
                     style
                         .border_2()
                         .border_color(drop_accent)
@@ -5718,7 +5851,7 @@ impl Render for ChatWindow {
                 }
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.attach_image_paths(paths.paths(), window, cx);
+                this.handle_dropped_external_paths(paths.paths(), window, cx);
             }))
             .drag_over::<ReferencedThread>(move |style, _, _, _| {
                 style

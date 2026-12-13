@@ -1001,6 +1001,9 @@ impl ChatWindow {
         if self.show_diff_drawer {
             self.refresh_diff_drawer(cx);
         }
+        if self.show_desk_drawer || self.chat_mode.is_desk() {
+            self.refresh_desk_files(cx);
+        }
         self.scroll_if_following();
 
         // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.

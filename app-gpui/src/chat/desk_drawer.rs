@@ -14,10 +14,24 @@ use superviser_backend::{
     list_project_meetings, list_project_presentations, read_meeting_detail,
 };
 use superviser_core::project::ProjectKind;
-use superviser_docs::DocumentKind;
-use superviser_speech::{
-    CaptureSource, LANGUAGES, format_timestamp, language_label, system_audio_supported,
+use superviser_docs::{
+    DocumentKind, DocumentSearchHit, DocumentSummary, export_markdown_to_docx, inspect_document,
+    is_supported_document_file, search_document,
 };
+use superviser_speech::{
+    CaptureSource, LANGUAGES, format_timestamp, is_supported_audio_file, language_label,
+    system_audio_supported,
+};
+
+/// Inline document outline + keyword search state inside the Desk Docs tab (zero LLM tokens).
+#[derive(Clone)]
+pub(super) struct DeskInspectedDocument {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub summary: DocumentSummary,
+    pub hits: Vec<DocumentSearchHit>,
+    pub searching: bool,
+}
 
 use super::*;
 use crate::settings::SettingsTab;
@@ -185,6 +199,7 @@ impl ChatWindow {
             self.desk_presentations.clear();
             self.pause_desk_audio();
             self.desk_selected_meeting = None;
+            self.desk_inspected_doc = None;
             cx.notify();
             return;
         };
@@ -245,6 +260,431 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Routes dropped files from Finder/Explorer: images attach to composer, documents import into
+    /// the project (if external) and insert `@rel_path`, and audio files transcribe locally.
+    pub(super) fn handle_dropped_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut images = Vec::new();
+        let mut docs = Vec::new();
+        let mut audio = Vec::new();
+        for p in paths {
+            if attachments::is_supported_image_path(p) {
+                images.push(p.clone());
+            } else if is_supported_document_file(p) {
+                docs.push(p.clone());
+            } else if is_supported_audio_file(p) {
+                audio.push(p.clone());
+            }
+        }
+        if !images.is_empty() {
+            self.attach_image_paths(&images, window, cx);
+        }
+        if !docs.is_empty() {
+            self.import_and_reference_documents(docs, window, cx);
+        }
+        if let Some(first_audio) = audio.into_iter().next() {
+            self.chat_mode = ChatMode::Desk;
+            self.show_desk_drawer = true;
+            self.show_diff_drawer = false;
+            self.desk_tab = DeskDrawerTab::Meetings;
+            self.transcribe_audio_path(first_audio, window, cx);
+        }
+    }
+
+    /// Opens the OS file picker to import a PDF, Word, PowerPoint, Excel/ODS, or CSV document
+    /// into `<project>/documents/` and reference it non-destructively in the composer.
+    pub(super) fn choose_and_import_document(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity().downgrade();
+        let win_handle = window.window_handle();
+        choose_file(
+            "Choose a document (PDF, DOCX, PPTX, XLSX, CSV) to import",
+            move |path, cx| {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.import_and_reference_documents(vec![path], window, cx);
+                    });
+                });
+            },
+            cx,
+        );
+    }
+
+    /// Copies external documents collision-safely into `<project>/documents/` off the UI thread
+    /// (keeping project-local files in place), refreshes Desk Docs, and appends `@rel_path ` into
+    /// the composer without overwriting any existing draft.
+    pub(super) fn import_and_reference_documents(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            self.attach_notice =
+                Some("Select or create a project first to import documents.".into());
+            cx.notify();
+            return;
+        };
+        let valid: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| is_supported_document_file(p))
+            .collect();
+        if valid.is_empty() {
+            self.attach_notice = Some(
+                "Unsupported document format (supported: PDF, DOCX, PPTX, XLSX/ODS, CSV).".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let win_handle = window.window_handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let canon_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let mut imported_rels = Vec::new();
+            let mut copied_count = 0usize;
+            for src in valid {
+                if !src.is_file() {
+                    continue;
+                }
+                let canon_src = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                if let Ok(rel) = canon_src.strip_prefix(&canon_root) {
+                    imported_rels.push(rel.to_string_lossy().to_string());
+                    continue;
+                }
+                let docs_dir = root.join("documents");
+                if let Err(e) = std::fs::create_dir_all(&docs_dir) {
+                    let _ = tx.send(Err(format!("Could not create documents/: {e}")));
+                    return;
+                }
+                let stem = src
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("document");
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let mut dest = if ext.is_empty() {
+                    docs_dir.join(stem)
+                } else {
+                    docs_dir.join(format!("{stem}.{ext}"))
+                };
+                let mut suffix = 2u32;
+                while dest.exists() {
+                    dest = if ext.is_empty() {
+                        docs_dir.join(format!("{stem}-{suffix}"))
+                    } else {
+                        docs_dir.join(format!("{stem}-{suffix}.{ext}"))
+                    };
+                    suffix += 1;
+                }
+                if let Err(e) = std::fs::copy(&src, &dest) {
+                    let _ = tx.send(Err(format!("Could not import {}: {e}", src.display())));
+                    return;
+                }
+                copied_count += 1;
+                let rel = dest
+                    .strip_prefix(&root)
+                    .unwrap_or(&dest)
+                    .to_string_lossy()
+                    .to_string();
+                imported_rels.push(rel);
+            }
+            let _ = tx.send(Ok((imported_rels, copied_count)));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.selected_project != origin_project {
+                        return;
+                    }
+                    match result {
+                        Ok((rels, copied_count)) if !rels.is_empty() => {
+                            let refs = rels
+                                .iter()
+                                .map(|r| format!("@{r}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            this.insert_composer_text_non_destructive(format!("{refs} "), window, cx);
+                            let msg = if copied_count > 0 {
+                                format!("Imported {} into documents/ and referenced in composer.", rels.join(", "))
+                            } else {
+                                format!("Referenced {} in composer.", rels.join(", "))
+                            };
+                            this.desk_notice = Some(msg.clone());
+                            this.attach_notice = Some(msg);
+                            this.refresh_desk_files(cx);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            this.desk_error = Some(err.clone());
+                            this.attach_notice = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// Inserts `snippet` into the composer without wiping any existing user draft.
+    pub(super) fn insert_composer_text_non_destructive(
+        &mut self,
+        snippet: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |s, cx| {
+            let existing = s.value().to_string();
+            let next = if existing.trim().is_empty() {
+                snippet
+            } else if existing.ends_with(char::is_whitespace) {
+                format!("{existing}{snippet}")
+            } else {
+                format!("{existing} {snippet}")
+            };
+            s.set_value(next, window, cx);
+            s.focus(window, cx);
+        });
+    }
+
+    /// Sends `prompt` immediately when the composer is empty and idle, or appends it cleanly to
+    /// any existing draft without clobbering the user's work.
+    pub(super) fn dispatch_or_append_desk_prompt(
+        &mut self,
+        prompt: String,
+        appended_notice: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.composer.read(cx).value().trim().to_string();
+        if existing.is_empty() && !self.busy {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+            self.send_current(window, cx);
+        } else if existing.is_empty() {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+        } else {
+            let combined = format!("{existing}\n\n{prompt}");
+            self.composer.update(cx, |s, cx| {
+                s.set_value(combined, window, cx);
+                s.focus(window, cx);
+            });
+            self.desk_notice = Some(appended_notice.to_string());
+        }
+        cx.notify();
+    }
+
+    /// Opens the inline zero-token Document Outline & Search Inspector inside the Desk Docs tab.
+    pub(super) fn inspect_desk_document(
+        &mut self,
+        path: PathBuf,
+        rel_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
+        let req_gen = self.desk_doc_inspect_gen;
+        self.desk_busy = Some(format!("Inspecting {rel_path}…"));
+        self.desk_error = None;
+        cx.notify();
+
+        let path_bg = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = inspect_document(&path_bg).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.desk_doc_inspect_gen != req_gen || this.selected_project != origin_project {
+                    return;
+                }
+                this.desk_busy = None;
+                match result {
+                    Ok(summary) => {
+                        this.desk_doc_search_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.desk_inspected_doc = Some(DeskInspectedDocument {
+                            path,
+                            rel_path,
+                            summary,
+                            hits: Vec::new(),
+                            searching: false,
+                        });
+                    }
+                    Err(e) => {
+                        this.desk_error = Some(format!("Could not inspect document: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a pure-Rust full-text search across the currently inspected document off the UI thread.
+    pub(super) fn search_inspected_desk_document(&mut self, cx: &mut Context<Self>) {
+        let query = self.desk_doc_search_input.read(cx).value().trim().to_string();
+        let Some(doc) = self.desk_inspected_doc.as_mut() else {
+            return;
+        };
+        if query.is_empty() {
+            doc.hits.clear();
+            doc.searching = false;
+            cx.notify();
+            return;
+        }
+        let path = doc.path.clone();
+        doc.searching = true;
+        self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
+        let req_gen = self.desk_doc_inspect_gen;
+        cx.notify();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = search_document(&path, &query, 24)
+                .map(|(_, hits)| hits)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.desk_doc_inspect_gen != req_gen {
+                    return;
+                }
+                if let Some(doc) = this.desk_inspected_doc.as_mut() {
+                    doc.searching = false;
+                    match res {
+                        Ok(hits) => doc.hits = hits,
+                        Err(_) => doc.hits.clear(),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Exports an assistant Markdown reply directly to a Word `.docx` file inside
+    /// `<project>/documents/` off the UI thread and opens it in the OS viewer.
+    pub(super) fn export_markdown_reply_to_docx(
+        &mut self,
+        markdown: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            self.attach_notice = Some("Select a project first to export a Word document.".into());
+            cx.notify();
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let first_heading = markdown
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("# ").map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty());
+        let base_slug: String = first_heading
+            .as_deref()
+            .unwrap_or("superviser-note")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .split('-')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-");
+        let slug = if base_slug.is_empty() {
+            "superviser-note".to_string()
+        } else {
+            base_slug.chars().take(42).collect()
+        };
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let docs_dir = root.join("documents");
+            if let Err(e) = std::fs::create_dir_all(&docs_dir) {
+                let _ = tx.send(Err(format!("Could not create documents/: {e}")));
+                return;
+            }
+            let mut dest = docs_dir.join(format!("{slug}.docx"));
+            let mut suffix = 2u32;
+            while dest.exists() {
+                dest = docs_dir.join(format!("{slug}-{suffix}.docx"));
+                suffix += 1;
+            }
+            let res = export_markdown_to_docx(&dest, first_heading.as_deref(), &markdown)
+                .map(|()| dest)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.selected_project != origin_project {
+                    return;
+                }
+                match res {
+                    Ok(path) => {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("document.docx")
+                            .to_string();
+                        let open_err = presenter::open_path_in_os(&path).err();
+                        let msg = format!("Exported documents/{fname}");
+                        this.desk_notice = Some(msg.clone());
+                        this.attach_notice = Some(msg);
+                        this.desk_error = open_err;
+                        this.refresh_desk_files(cx);
+                    }
+                    Err(err) => {
+                        let msg = format!("DOCX export failed: {err}");
+                        this.desk_error = Some(msg.clone());
+                        this.attach_notice = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Prompts the agent to inspect, read, and summarize a workspace document with exact page or
     /// slide source citations so the user can double-check every claim.
     pub(super) fn trigger_document_summary(
@@ -256,14 +696,12 @@ impl ChatWindow {
         let prompt = format!(
             "Inspect and summarize `{rel_path}`. Structure the summary into key takeaways, important numbers or decisions, and open questions—and include exact page/slide/sheet source citations for every key point so I can double-check them."
         );
-        self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
-            s.focus(window, cx);
-        });
-        if !self.busy {
-            self.send_current(window, cx);
-        }
-        cx.notify();
+        self.dispatch_or_append_desk_prompt(
+            prompt,
+            "Added document summary request to your composer draft.",
+            window,
+            cx,
+        );
     }
 
     /// Prompts the agent to turn a workspace document into an interactive GPUI slide deck.
@@ -276,32 +714,47 @@ impl ChatWindow {
         let prompt = format!(
             "Read `{rel_path}` and build a crisp executive slide presentation from it using `create_presentation`. Mix clear title, bullets, two-column, and visual slides (KPIs/charts/tables where numbers exist), and include exact page/slide source citations on each slide."
         );
-        self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
-            s.focus(window, cx);
-        });
-        if !self.busy {
-            self.send_current(window, cx);
-        }
-        cx.notify();
+        self.dispatch_or_append_desk_prompt(
+            prompt,
+            "Added slide deck request to your composer draft.",
+            window,
+            cx,
+        );
     }
 
-    /// Exports (or refreshes) the 16:9 vector PDF for a presentation deck off the UI thread and
-    /// opens it in the OS viewer.
-    pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+    /// Opens an up-to-date sibling PDF directly (without needlessly re-rendering), or exports a
+    /// fresh 16:9 vector PDF off the UI thread when missing or older than `.deck.json`.
+    pub(super) fn open_or_export_desk_deck_pdf(
+        &mut self,
+        deck_path: PathBuf,
+        existing_pdf: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
         let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         self.desk_error = None;
-        self.desk_notice = Some("Exporting presentation PDF…".to_string());
+        self.desk_notice = Some("Opening presentation PDF…".to_string());
         cx.notify();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res =
-                export_project_presentation_pdf(&root, &deck_path).map_err(|e| format!("{e:#}"));
+            if let Some(pdf_path) = existing_pdf
+                && pdf_path.is_file()
+                && let (Ok(deck_m), Ok(pdf_m)) = (
+                    std::fs::metadata(&deck_path).and_then(|m| m.modified()),
+                    std::fs::metadata(&pdf_path).and_then(|m| m.modified()),
+                )
+                && pdf_m >= deck_m
+            {
+                let _ = tx.send(Ok((pdf_path, false)));
+                return;
+            }
+            let res = export_project_presentation_pdf(&root, &deck_path)
+                .map(|p| (p, true))
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -310,7 +763,7 @@ impl ChatWindow {
                 .unwrap_or_else(|_| Err("PDF export cancelled.".to_string()));
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(pdf_path) => {
+                    Ok((pdf_path, exported)) => {
                         let fname = pdf_path
                             .file_name()
                             .and_then(|n| n.to_str())
@@ -319,8 +772,14 @@ impl ChatWindow {
                         let open_err = presenter::open_path_in_os(&pdf_path).err();
                         if this.selected_project == origin_project {
                             this.desk_error = open_err;
-                            this.desk_notice = Some(format!("Exported presentations/{fname}"));
-                            this.refresh_desk_files(cx);
+                            this.desk_notice = Some(if exported {
+                                format!("Exported presentations/{fname}")
+                            } else {
+                                format!("Opened presentations/{fname}")
+                            });
+                            if exported {
+                                this.refresh_desk_files(cx);
+                            }
                         }
                     }
                     Err(e) => {
@@ -337,6 +796,17 @@ impl ChatWindow {
             });
         })
         .detach();
+    }
+
+    /// Opens an existing up-to-date sibling PDF for `deck_path` or exports a fresh 16:9 vector PDF
+    /// off the UI thread and opens it in the OS viewer.
+    pub(super) fn export_desk_deck_pdf(&mut self, deck_path: PathBuf, cx: &mut Context<Self>) {
+        let sibling_pdf = deck_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".deck.json"))
+            .and_then(|stem| deck_path.parent().map(|p| p.join(format!("{stem}.pdf"))));
+        self.open_or_export_desk_deck_pdf(deck_path, sibling_pdf, cx);
     }
 
     /// Safely deletes a saved presentation deck (`.deck.json` + sibling `.pdf`) off the UI thread.
@@ -3300,13 +3770,347 @@ impl ChatWindow {
     }
 
     /// Documents tab inside the Desk drawer: lists readable PDF, DOCX, PPTX, Excel/ODS, and CSV
-    /// files in the workspace with one-click page-cited Summarize, Make Slides, and Open actions.
+    /// files in the workspace with inline outline/search inspector, one-click Import, page-cited
+    /// Summarize, Make Slides, and Open actions.
     fn render_desk_documents_tab(
         &self,
         filter_query: &str,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        // Inline zero-token Document Outline & Search Inspector when a document is selected.
+        if let Some(inspected) = self.desk_inspected_doc.as_ref() {
+            let rel_sum = inspected.rel_path.clone();
+            let rel_slides = inspected.rel_path.clone();
+            let open_path = inspected.path.clone();
+            let doc_query = self
+                .desk_doc_search_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+
+            let mut panel = v_flex()
+                .p_3()
+                .gap_2p5()
+                .rounded(crate::design::radius::MD)
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(p.line)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .id("desk-doc-back")
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py(px(2.0))
+                                .gap_1()
+                                .items_center()
+                                .rounded(crate::design::radius::SM)
+                                .hover(move |d| d.bg(p.hover))
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.desk_inspected_doc = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(px(12.0))
+                                        .text_color(p.muted),
+                                )
+                                .child("All documents"),
+                        )
+                        .child(
+                            Button::new("desk-doc-insp-open")
+                                .xsmall()
+                                .ghost()
+                                .label("Open ↗")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = presenter::open_path_in_os(&open_path) {
+                                        this.desk_error = Some(err);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(inspected.summary.title.clone().unwrap_or_else(|| {
+                                    inspected.summary.filename.clone()
+                                })),
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(format!(
+                            "{}  ·  {} {}  ·  {}",
+                            inspected.summary.kind.label(),
+                            inspected.summary.unit_count,
+                            inspected.summary.unit_kind.plural(),
+                            inspected.rel_path,
+                        ))),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Button::new("desk-doc-insp-sum")
+                                .xsmall()
+                                .primary()
+                                .icon(IconName::Sparkles)
+                                .label("Summarize")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.trigger_document_summary(rel_sum.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("desk-doc-insp-slides")
+                                .xsmall()
+                                .icon(IconName::Presentation)
+                                .label("Make slides")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.trigger_make_presentation_from_doc(
+                                        rel_slides.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.desk_doc_search_input).small()),
+                        )
+                        .when(!doc_query.is_empty(), |row| {
+                            row.child(
+                                Button::new("desk-doc-search-clear")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.desk_doc_search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.search_inspected_desk_document(cx);
+                                    })),
+                            )
+                        }),
+                );
+
+            if !doc_query.is_empty() {
+                if inspected.searching {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Searching document…"),
+                    );
+                } else if inspected.hits.is_empty() {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("No matches for \"{doc_query}\".")),
+                    );
+                } else {
+                    let mut hit_list = v_flex().gap_1p5();
+                    for (hi, hit) in inspected.hits.iter().enumerate() {
+                        let rel_ask = inspected.rel_path.clone();
+                        let cite_lbl = hit.short_cite.clone();
+                        let open_doc = inspected.path.clone();
+                        let open_page = (inspected.summary.kind == DocumentKind::Pdf)
+                            .then_some(hit.index);
+                        hit_list = hit_list.child(
+                            v_flex()
+                                .p_2()
+                                .gap_1()
+                                .rounded(crate::design::radius::SM)
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child(format!(
+                                                    "{} ({} match{})",
+                                                    hit.label,
+                                                    hit.match_count,
+                                                    if hit.match_count == 1 { "" } else { "es" }
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-doc-hit-ask-{hi}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Ask")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.insert_composer_text_non_destructive(
+                                                                format!(
+                                                                    "Regarding `{rel_ask}` ({cite_lbl}): "
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-doc-hit-open-{hi}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Open")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(err) =
+                                                                presenter::open_path_in_os_at_page(
+                                                                    &open_doc, open_page,
+                                                                )
+                                                            {
+                                                                this.desk_error = Some(err);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(hit.snippet.clone()),
+                                ),
+                        );
+                    }
+                    panel = panel.child(hit_list);
+                }
+            } else {
+                let mut outline_list = v_flex().gap_1p5();
+                for (oi, item) in inspected.summary.outline.iter().take(80).enumerate() {
+                    let rel_ask = inspected.rel_path.clone();
+                    let cite_lbl = item.short_cite.clone();
+                    let open_doc = inspected.path.clone();
+                    let open_page =
+                        (inspected.summary.kind == DocumentKind::Pdf).then_some(item.index);
+                    outline_list = outline_list.child(
+                        v_flex()
+                            .p_2()
+                            .gap_1()
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(if item.title.is_empty() {
+                                                item.label.clone()
+                                            } else {
+                                                format!("{} · {}", item.label, item.title)
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-doc-out-ask-{oi}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(format!("Ask {}", item.short_cite))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.insert_composer_text_non_destructive(
+                                                            format!(
+                                                                "Regarding `{rel_ask}` ({cite_lbl}): "
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "desk-doc-out-open-{oi}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("↗")
+                                                .tooltip("Open at this page")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Err(err) =
+                                                        presenter::open_path_in_os_at_page(
+                                                            &open_doc, open_page,
+                                                        )
+                                                    {
+                                                        this.desk_error = Some(err);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .when(!item.preview.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(item.preview.clone()),
+                                )
+                            }),
+                    );
+                }
+                panel = panel.child(outline_list);
+            }
+            return panel;
+        }
+
         let mut card = v_flex()
             .p_3()
             .gap_2p5()
@@ -3318,6 +4122,7 @@ impl ChatWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_1p5()
                     .child(
                         div()
                             .text_xs()
@@ -3326,18 +4131,32 @@ impl ChatWindow {
                             .child(format!("Workspace documents ({})", self.desk_documents.len())),
                     )
                     .child(
-                        Button::new("desk-refresh-docs")
-                            .xsmall()
-                            .ghost()
-                            .label("Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_desk_files(cx);
-                            })),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("desk-import-doc")
+                                    .xsmall()
+                                    .icon(IconName::Upload)
+                                    .label("Import…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.choose_and_import_document(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("desk-refresh-docs")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Refresh")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_desk_files(cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div().text_xs().text_color(p.muted).child(
-                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Summaries include clickable page & slide citations.",
+                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Click a document to browse its outline & search locally.",
                 ),
             );
 
@@ -3390,6 +4209,8 @@ impl ChatWindow {
             for (idx, doc) in filtered_docs.iter().take(doc_limit).enumerate() {
                 let rel_sum = doc.rel_path.clone();
                 let rel_slides = doc.rel_path.clone();
+                let rel_inspect = doc.rel_path.clone();
+                let inspect_path = doc.path.clone();
                 let open_path = doc.path.clone();
                 let icon = match doc.kind {
                     DocumentKind::Pptx => IconName::Presentation,
@@ -3399,12 +4220,23 @@ impl ChatWindow {
                 let size_str = attachments::format_bytes(doc.size_bytes as usize);
                 list = list.child(
                     v_flex()
+                        .id(("desk-doc-row", idx))
+                        .cursor_pointer()
                         .p_2p5()
                         .gap_1p5()
                         .rounded(crate::design::radius::SM)
                         .bg(p.bg)
                         .border_1()
                         .border_color(p.line)
+                        .hover(move |d| d.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.inspect_desk_document(
+                                inspect_path.clone(),
+                                rel_inspect.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
                         .child(
                             h_flex()
                                 .justify_between()
@@ -3452,12 +4284,16 @@ impl ChatWindow {
                                 .gap_1p5()
                                 .items_center()
                                 .flex_wrap()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!("desk-doc-sum-{idx}")))
                                         .xsmall()
                                         .icon(IconName::Sparkles)
                                         .label("Summarize")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.trigger_document_summary(
                                                 rel_sum.clone(),
                                                 window,
@@ -3474,6 +4310,7 @@ impl ChatWindow {
                                     .icon(IconName::Presentation)
                                     .label("Make slides")
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
                                         this.trigger_make_presentation_from_doc(
                                             rel_slides.clone(),
                                             window,
@@ -3489,6 +4326,7 @@ impl ChatWindow {
                                     .ghost()
                                     .label("Open")
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         if let Err(err) = presenter::open_path_in_os(&open_path) {
                                             this.desk_error = Some(err);
                                             cx.notify();
@@ -3702,10 +4540,17 @@ impl ChatWindow {
                                     )))
                                     .xsmall()
                                     .icon(IconName::Download)
-                                    .label(if has_pdf { "PDF" } else { "Export PDF" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.export_desk_deck_pdf(pdf_deck_path.clone(), cx);
+                                    .label(if has_pdf { "Open PDF" } else { "Export PDF" })
+                                    .on_click(cx.listener({
+                                        let existing_pdf = deck.pdf_path.clone();
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_or_export_desk_deck_pdf(
+                                                pdf_deck_path.clone(),
+                                                existing_pdf.clone(),
+                                                cx,
+                                            );
+                                        }
                                     })),
                                 )
                                 .child(
