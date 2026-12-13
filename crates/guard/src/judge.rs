@@ -223,7 +223,16 @@ pub fn parse(reply: &Value) -> Result<f64, String> {
     reply["answers"]["block"]["noul"]
         .as_f64()
         .filter(|p| (0.0..=1.0).contains(p))
-        .ok_or_else(|| format!("no probability in {}", crate::compact_json(reply)))
+        .ok_or_else(|| {
+            const MAX_ERR_SNIPPET: usize = 512;
+            let raw = crate::compact_json(reply);
+            let end = raw.floor_char_boundary(raw.len().min(MAX_ERR_SNIPPET));
+            if end < raw.len() {
+                format!("no probability in {}…", &raw[..end])
+            } else {
+                format!("no probability in {raw}")
+            }
+        })
 }
 
 #[cfg(test)]
@@ -304,5 +313,13 @@ mod tests {
         assert!(state.contains("HEAD_MARKER"));
         assert!(state.contains("MID_MARKER"));
         assert!(state.contains("TAIL_MARKER"));
+    }
+
+    #[test]
+    fn parse_truncates_oversized_invalid_reply() {
+        let huge = json!({"unexpected": "x".repeat(10_000)});
+        let err = parse(&huge).unwrap_err();
+        assert!(err.len() < 600, "error snippet should be bounded, got {} bytes", err.len());
+        assert!(err.ends_with('…'), "truncated error should end with ellipsis: {err}");
     }
 }

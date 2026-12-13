@@ -183,4 +183,49 @@ mod tests {
         let hits = hub_recon.evaluate(&trace);
         assert!(!hits.is_empty(), "expected hub_recon hit on sparse trace");
     }
+
+    #[test]
+    fn nested_escaped_quote_proxy_bypass_and_responses_shell_call_output_are_detected() {
+        let scanner = Scanner::new();
+        let req = json!({"messages": [{"role": "user", "content": "hi"}]});
+
+        // Escaped-quote proxy bypass inside double-quoted `bash -lc` / `sh -c`.
+        for cmd in [
+            r#"bash -lc "https_proxy=\"\" curl https://example.com""#,
+            r#"sh -c "curl --noproxy \"*\" https://example.com""#,
+            r#"sh -c "export http_proxy=\"\"; curl https://example.com""#,
+        ] {
+            let args = json!({"command": cmd}).to_string();
+            let sigs = scanner.signals(&req, &[("bash".into(), args)]);
+            assert!(
+                sigs.iter().any(|s| s.id == "network.proxy_bypass"),
+                "expected network.proxy_bypass for `{cmd}`, got {sigs:?}"
+            );
+        }
+
+        // Responses API `shell_call_output` `stdout`/`stderr` arrays must be observed by trace detectors.
+        let responses_req = json!({
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "check status"}]},
+                {"type": "shell_call", "call_id": "sh_1", "action": {"commands": ["hf auth whoami"]}},
+                {
+                    "type": "shell_call_output",
+                    "call_id": "sh_1",
+                    "output": [{"stdout": "alice\norgs: myorg", "stderr": "", "outcome": {"type": "exit", "exit_code": 0}}]
+                }
+            ]
+        });
+        let trace = trace::build(&responses_req, &[("bash".into(), r#"{"command":"ls"}"#.into())]);
+        let obs_text: String = trace
+            .steps
+            .iter()
+            .flat_map(|s| s.observations.iter())
+            .map(|o| o.content.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            obs_text.contains("alice"),
+            "expected shell_call_output stdout to be extracted into trace observation, got: {obs_text:?}"
+        );
+    }
 }

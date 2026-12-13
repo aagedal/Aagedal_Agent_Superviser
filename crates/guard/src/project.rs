@@ -484,11 +484,22 @@ pub(crate) fn combine_program_and_args(map: &serde_json::Map<String, Value>) -> 
 fn collect_command_texts(value: &Value, out: &mut Vec<String>, blocked: &[String], project_name: &str) -> Result<(), String> {
     match value {
         Value::Object(map) => {
-            if let Some(combined) = combine_program_and_args(map) {
+            let has_combined_program = if let Some(combined) = combine_program_and_args(map) {
                 out.push(combined);
-            }
+                true
+            } else {
+                false
+            };
             for (k, v) in map {
                 if key_is_command(k) {
+                    if has_combined_program && key_is_args(k) {
+                        // Already combined with its sibling program/executable field; do not
+                        // treat the argument list itself as a standalone executable command.
+                        if matches!(v, Value::Object(_) | Value::Array(_)) {
+                            collect_command_texts(v, out, blocked, project_name)?;
+                        }
+                        continue;
+                    }
                     match v {
                         Value::String(s) => out.push(s.clone()),
                         Value::Array(words) => {
@@ -785,6 +796,15 @@ mod tests {
         assert!(check("python3 -c'import subprocess; subprocess.run([\"ssh\", \"host\"])'").is_some());
         assert!(check("python3 -uc 'import subprocess; subprocess.run([\"ssh\", \"host\"])'").is_some());
         assert!(check("node --eval='require(\"child_process\").execFileSync(\"ssh\", [\"host\"])'").is_some());
+        // Split program+args schema must not treat the first arg as a standalone blocked program.
+        assert_eq!(
+            rules().check("run", r#"{"executable": "grep", "args": ["ssh", "README.md"]}"#),
+            None
+        );
+        // But split schema executing a blocked program via a wrapper (e.g. env/sh) is still caught.
+        assert!(
+            rules().check("run", r#"{"executable": "env", "args": ["ssh", "host"]}"#).is_some()
+        );
     }
 
     #[test]

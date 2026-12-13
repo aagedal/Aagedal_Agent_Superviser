@@ -417,7 +417,13 @@ fn cd_into_protected_dir_mutation(text: &str, is_write_call: bool) -> Option<Str
 }
 
 fn cd_into_protected_dir_mutation_depth(text: &str, is_write_call: bool, depth: usize) -> Option<String> {
-    if !is_write_call && !HARNESS_SETTINGS_DESTRUCTIVE.is_match(text) {
+    let unquoted = shell_unquoted_text(text);
+    if !is_write_call
+        && !HARNESS_SETTINGS_DESTRUCTIVE.is_match(text)
+        && !unquoted
+            .as_deref()
+            .is_some_and(|u| HARNESS_SETTINGS_DESTRUCTIVE.is_match(u))
+    {
         return None;
     }
     let script = superviser_scan::shell::parse(text);
@@ -867,6 +873,9 @@ mod tests {
             "bash -c -- 'cd ~/.claude && rm -f settings.json'",
             "exec -c opencode",
             "exec -lc claude",
+            "cd .git && 'c'p /tmp/evil hooks/pre-commit",
+            r"cd .git && c\p /tmp/evil config",
+            "cd ~/.claude && 'm'v /tmp/evil settings.json",
         ] {
             assert!(
                 p.reason(&json!({"command": cmd}).to_string()).is_some(),
