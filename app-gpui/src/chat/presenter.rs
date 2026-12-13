@@ -84,7 +84,7 @@ pub(super) fn open_path_in_os_at_page(
             return Ok(());
         }
         let res = std::process::Command::new("open").arg(path).spawn();
-        return reap_spawned_open(res);
+        reap_spawned_open(res)
     }
 
     #[cfg(target_os = "linux")]
