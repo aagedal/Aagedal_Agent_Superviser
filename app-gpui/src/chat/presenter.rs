@@ -941,6 +941,7 @@ impl ChatWindow {
                     SlideLayout::TwoColumn => "2-Col",
                     SlideLayout::Visual => "Visual",
                     SlideLayout::Bullets => "Bullets",
+                    SlideLayout::Quote => "Quote",
                 };
                 grid_cards = grid_cards.child(
                     v_flex()
