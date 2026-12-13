@@ -619,6 +619,14 @@ impl ChatWindow {
     // --- Multi-scope Diff Review Drawer (Working Tree vs This Chat) ---
 
     pub(super) fn toggle_diff_drawer(&mut self, scope: Option<DiffScope>, cx: &mut Context<Self>) {
+        if self.chat_mode.is_desk() {
+            if scope.is_some() {
+                self.chat_mode = ChatMode::Build;
+                self.pause_desk_audio();
+            } else {
+                return;
+            }
+        }
         if let Some(sc) = scope {
             self.diff_scope = sc;
             self.show_diff_drawer = true;
@@ -631,6 +639,7 @@ impl ChatWindow {
         }
         self.show_diff_drawer = !self.show_diff_drawer;
         if self.show_diff_drawer {
+            self.show_desk_drawer = false;
             self.inspected_subagent = None;
             self.subagent_full_view = false;
             self.refresh_diff_drawer(cx);

@@ -82,6 +82,14 @@ impl SettingsWindow {
         let active_reqs_count = proxy_stats
             .as_ref()
             .map_or(0, |s| s.active_requests.len());
+        let loaded_models_count = self
+            .backend
+            .app
+            .models()
+            .iter()
+            .filter(|m| !matches!(m.state, LoadState::Failed { .. }))
+            .count();
+        let needs_quit_confirm = active_reqs_count > 0 || loaded_models_count > 0;
 
         let llama_ver = self.connect_info.llama_ver.clone();
         let runtime_summary = {
@@ -235,6 +243,48 @@ impl SettingsWindow {
                             cx.notify();
                         })),
                 )
+        } else if self.confirm_quit_app {
+            h_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.warn)
+                        .child(if active_reqs_count > 0 {
+                            format!(
+                                "{active_reqs_count} request{} in flight — quit anyway?",
+                                if active_reqs_count == 1 { "" } else { "s" }
+                            )
+                        } else if loaded_models_count > 0 {
+                            format!(
+                                "{loaded_models_count} model{} loaded — quit app?",
+                                if loaded_models_count == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            "Quit Agent Superviser?".to_string()
+                        }),
+                )
+                .child(
+                    Button::new("status-confirm-quit")
+                        .danger()
+                        .small()
+                        .label("Quit app")
+                        .on_click(|_, _, cx| {
+                            cx.quit();
+                        }),
+                )
+                .child(
+                    Button::new("status-cancel-quit")
+                        .ghost()
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_quit_app = false;
+                            cx.notify();
+                        })),
+                )
         } else {
             h_flex()
                 .flex_shrink_0()
@@ -253,6 +303,7 @@ impl SettingsWindow {
                         .tooltip("Unload running models and stop listening for API requests")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if active_reqs_count > 0 {
+                                this.confirm_quit_app = false;
                                 this.confirm_stop_server = true;
                                 cx.notify();
                             } else {
@@ -282,9 +333,15 @@ impl SettingsWindow {
                         .small()
                         .label("Quit app")
                         .tooltip("Save conversations, shut down server, and quit Agent Superviser (⌘Q)")
-                        .on_click(|_, _, cx| {
-                            cx.quit();
-                        }),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if needs_quit_confirm {
+                                this.confirm_stop_server = false;
+                                this.confirm_quit_app = true;
+                                cx.notify();
+                            } else {
+                                cx.quit();
+                            }
+                        })),
                 )
         };
 
@@ -820,6 +877,10 @@ impl SettingsWindow {
                                 let is_failed = matches!(m.state, LoadState::Failed { .. });
                                 let (active_calls, idle_secs) =
                                     self.backend.app.model_runtime_activity(&m.id);
+                                let failed_error: Option<String> = match &m.state {
+                                    LoadState::Failed { error } => Some(error.clone()),
+                                    _ => None,
+                                };
                                 let (dot, state_text) = match &m.state {
                                     LoadState::Running { context } => {
                                         let act = if active_calls > 0 {
@@ -850,17 +911,12 @@ impl SettingsWindow {
                                         let st = stage.as_deref().unwrap_or("Loading…");
                                         (p.accent, format!("{st} {pct}").trim().to_string())
                                     }
-                                    LoadState::Failed { error } => {
-                                        let (clean, _) = split_notice_log_path(error);
-                                        (p.bad, clean)
-                                    }
+                                    LoadState::Failed { .. } => (p.bad, "Load failed".into()),
                                 };
-                                h_flex()
+                                v_flex()
                                     .px_2p5()
                                     .py_1p5()
-                                    .gap_2()
-                                    .items_center()
-                                    .justify_between()
+                                    .gap_1p5()
                                     .rounded(px(6.0))
                                     .bg(p.bg)
                                     .border_1()
@@ -873,117 +929,165 @@ impl SettingsWindow {
                                     })
                                     .child(
                                         h_flex()
-                                            .flex_1()
-                                            .min_w_0()
                                             .gap_2()
                                             .items_center()
-                                            .flex_wrap()
+                                            .justify_between()
                                             .child(
-                                                div()
-                                                    .size(px(7.0))
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .child(
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(dot),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .child(m.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(p.chip)
+                                                            .text_size(px(10.0))
+                                                            .font_family("Menlo")
+                                                            .text_color(p.muted)
+                                                            .child(m.alias.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1p5()
+                                                            .py(px(0.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(p.chip)
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child(m.format.label()),
+                                                    )
+                                                    .when_some(m.speculative.clone(), |row, spec| {
+                                                        row.child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(p.good.opacity(0.14))
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.good)
+                                                                .child(spec),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                h_flex()
                                                     .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(dot),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child(m.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(0.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(p.chip)
-                                                    .text_size(px(10.0))
-                                                    .font_family("Menlo")
-                                                    .text_color(p.muted)
-                                                    .child(m.alias.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(0.5))
-                                                    .rounded(px(4.0))
-                                                    .bg(p.chip)
-                                                    .text_size(px(10.0))
-                                                    .text_color(p.muted)
-                                                    .child(m.format.label()),
-                                            )
-                                            .when_some(m.speculative.clone(), |row, spec| {
-                                                row.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(0.5))
-                                                        .rounded(px(4.0))
-                                                        .bg(p.good.opacity(0.14))
-                                                        .text_size(px(10.0))
-                                                        .text_color(p.good)
-                                                        .child(spec),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .max_w(px(360.0))
-                                                    .truncate()
-                                                    .text_size(px(11.0))
-                                                    .font_family("Menlo")
-                                                    .text_color(if is_failed {
-                                                        p.bad
-                                                    } else if active_calls > 0 {
-                                                        p.accent
-                                                    } else {
-                                                        p.muted
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .max_w(px(360.0))
+                                                            .truncate()
+                                                            .text_size(px(11.0))
+                                                            .font_family("Menlo")
+                                                            .text_color(if is_failed {
+                                                                p.bad
+                                                            } else if active_calls > 0 {
+                                                                p.accent
+                                                            } else {
+                                                                p.muted
+                                                            })
+                                                            .child(state_text),
+                                                    )
+                                                    .when(is_failed, |row| {
+                                                        let retry_id = mid.clone();
+                                                        let retry_name = mname.clone();
+                                                        row.child(
+                                                            Button::new(("status-retry-model", ix))
+                                                                .primary()
+                                                                .xsmall()
+                                                                .label("Retry")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.request_load_model(
+                                                                            retry_id.clone(),
+                                                                            retry_name.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
                                                     })
-                                                    .child(state_text),
-                                            )
-                                            .when(is_failed, |row| {
-                                                let retry_id = mid.clone();
-                                                let retry_name = mname.clone();
-                                                row.child(
-                                                    Button::new(("status-retry-model", ix))
-                                                        .primary()
-                                                        .xsmall()
-                                                        .label("Retry")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.request_load_model(
-                                                                    retry_id.clone(),
-                                                                    retry_name.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new(("status-unload-model", ix))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label(if is_failed {
-                                                        "Dismiss"
-                                                    } else {
-                                                        "Unload"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.dispatch_unload(
-                                                                Some(mid.clone()),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                    .child(
+                                                        Button::new(("status-unload-model", ix))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label(if is_failed {
+                                                                "Dismiss"
+                                                            } else {
+                                                                "Unload"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.dispatch_unload(
+                                                                        Some(mid.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
                                             ),
                                     )
+                                    .when_some(failed_error, |card, raw_err| {
+                                        let (clean, log_path) = split_notice_log_path(&raw_err);
+                                        let tooltip_text = raw_err.clone();
+                                        card.child(
+                                            v_flex()
+                                                .id(("status-model-err", ix))
+                                                .w_full()
+                                                .min_w_0()
+                                                .pt_1()
+                                                .gap_0p5()
+                                                .border_t_1()
+                                                .border_color(p.bad.opacity(0.25))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(tooltip_text.clone()).build(w, cx)
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .text_size(px(11.0))
+                                                        .font_family("Menlo")
+                                                        .text_color(p.bad)
+                                                        .child(soft_break_long_tokens(&clean)),
+                                                )
+                                                .when_some(log_path, |col, path| {
+                                                    col.child(
+                                                        div()
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .text_size(px(10.5))
+                                                            .font_family("Menlo")
+                                                            .text_color(p.muted)
+                                                            .child(format!(
+                                                                "Log: {}",
+                                                                soft_break_long_tokens(&path)
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                    })
                             }))
                             .into_any_element()
                     })
@@ -1151,10 +1255,12 @@ impl SettingsWindow {
                                                 h_flex()
                                                     .flex_1()
                                                     .min_w_0()
+                                                    .overflow_hidden()
                                                     .gap_1p5()
                                                     .items_center()
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .px_1p5()
                                                             .py(px(0.5))
                                                             .rounded(px(4.0))
@@ -1169,6 +1275,8 @@ impl SettingsWindow {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .text_xs()
                                                             .font_family("Menlo")
                                                             .text_color(p.text)
@@ -1254,6 +1362,7 @@ impl SettingsWindow {
                                                             h_flex()
                                                                 .flex_1()
                                                                 .min_w_0()
+                                                                .overflow_hidden()
                                                                 .gap_1p5()
                                                                 .items_center()
                                                                 .child(
@@ -1270,6 +1379,8 @@ impl SettingsWindow {
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
                                                                         .text_xs()
                                                                         .font_family("Menlo")
                                                                         .text_color(p.text)
@@ -1564,6 +1675,11 @@ impl SettingsWindow {
                                         let btn = Button::new("startup-policy-specific")
                                             .xsmall()
                                             .disabled(default_id.is_none())
+                                            .when(default_id.is_none(), |b| {
+                                                b.tooltip(
+                                                    "Install a compatible model in Settings → Models first",
+                                                )
+                                            })
                                             .label("Specific model");
                                         let btn = if is_specific {
                                             btn.primary()
@@ -2051,6 +2167,8 @@ fn mini_chip(label: &str, p: crate::theme::Palette) -> impl IntoElement {
 fn mini_mono_chip(label: &str, p: crate::theme::Palette) -> impl IntoElement {
     div()
         .flex_shrink_0()
+        .max_w(px(160.0))
+        .truncate()
         .px_1p5()
         .py(px(0.5))
         .rounded(px(4.0))

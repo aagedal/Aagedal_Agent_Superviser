@@ -234,6 +234,11 @@ impl Render for LearnView {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.focus_handle.focus(window, cx);
                     cx.notify();
+                } else if this.section == LearnSection::Commands
+                    && this.cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
                 } else {
                     close_settings_overlay(cx);
                 }
@@ -241,7 +246,7 @@ impl Render for LearnView {
             // Left pane: full-height recessed sidebar with top mode switcher + concept stack
             .child(
                 v_flex()
-                    .w(px(356.0))
+                    .w(px(312.0))
                     .flex_shrink_0()
                     .h_full()
                     // Top 44px drag strip aligned identically to Chat & Server modes
@@ -270,9 +275,9 @@ impl Render for LearnView {
                                     .p(px(2.0))
                                     .gap(px(2.0))
                                     .rounded(crate::design::radius::MD)
-                                    .bg(p.chip)
+                                    .bg(if is_dark { p.bg } else { p.chip })
                                     .border_1()
-                                    .border_color(p.line.opacity(0.75))
+                                    .border_color(p.line.opacity(0.85))
                                     .child(
                                         h_flex()
                                             .id("learn-sec-concepts")
@@ -287,6 +292,9 @@ impl Render for LearnView {
                                                 if is_dark { p.surface_subtle } else { p.panel }
                                             } else {
                                                 hsla(0.0, 0.0, 0.0, 0.0)
+                                            })
+                                            .when(self.section == LearnSection::Concepts, |el| {
+                                                el.border_1().border_color(p.line)
                                             })
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -324,6 +332,9 @@ impl Render for LearnView {
                                             } else {
                                                 hsla(0.0, 0.0, 0.0, 0.0)
                                             })
+                                            .when(self.section == LearnSection::Commands, |el| {
+                                                el.border_1().border_color(p.line)
+                                            })
                                             .text_xs()
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(if self.section == LearnSection::Commands {
@@ -334,9 +345,11 @@ impl Render for LearnView {
                                             .when(self.section != LearnSection::Commands, |el| {
                                                 el.hover(|d| d.bg(p.hover).text_color(p.text))
                                             })
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.section = LearnSection::Commands;
                                                 this.right_scroll.set_offset(point(px(0.0), px(0.0)));
+                                                this.cmd_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }))
                                             .child(
@@ -368,9 +381,7 @@ impl Render for LearnView {
                                     .child(match self.section {
                                         LearnSection::Concepts => {
                                             let mut layers: Vec<gpui_kit::AnyElement> = Vec::new();
-                                            for (layer_ix, (title, subtitle, ids)) in
-                                                MAP_LAYERS.iter().enumerate()
-                                            {
+                                            for (title, subtitle, ids) in MAP_LAYERS {
                                                 let matching: Vec<&'static learn::ConceptGuide> =
                                                     ids.iter()
                                                         .filter_map(|id| learn::find_concept(id))
@@ -405,7 +416,7 @@ impl Render for LearnView {
                                                                     .child("↓"),
                                                             )
                                                         })
-                                                        .when(!show_arrow && layer_ix > 0, |col| {
+                                                        .when(!show_arrow && !layers.is_empty(), |col| {
                                                             col.mt_2()
                                                         })
                                                         .child(
@@ -564,6 +575,9 @@ impl Render for LearnView {
                                                     let active = cmd_text.trim() == *cmd;
                                                     v_flex()
                                                         .id(("learn-cmd-ex", i))
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
                                                         .cursor_pointer()
                                                         .px_2p5()
                                                         .py_2()
@@ -630,15 +644,20 @@ impl Render for LearnView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .bg(p.panel)
                             .border_b_1()
                             .border_color(p.line.opacity(0.6))
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_2()
                                     .items_center()
                                     .child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(p.text)
@@ -652,6 +671,8 @@ impl Render for LearnView {
                                     .when(self.section == LearnSection::Concepts, |row| {
                                         row.child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_xs()
                                                 .text_color(p.muted)
                                                 .child(selected.category.label()),
@@ -660,6 +681,7 @@ impl Render for LearnView {
                             )
                             .child(match self.section {
                                 LearnSection::Concepts => h_flex()
+                                    .flex_shrink_0()
                                     .gap_3()
                                     .items_center()
                                     .text_size(px(11.0))
@@ -689,12 +711,14 @@ impl Render for LearnView {
                                             .child("Connected"),
                                     )
                                     .into_any_element(),
-                                LearnSection::Commands => Tag::secondary()
-                                    .small()
-                                    .child(format!(
-                                        "{explained_count} {} explained",
-                                        if explained_count == 1 { "token" } else { "tokens" }
-                                    ))
+                                LearnSection::Commands => div()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Tag::secondary().small().child(format!(
+                                            "{explained_count} {} explained",
+                                            if explained_count == 1 { "token" } else { "tokens" }
+                                        )),
+                                    )
                                     .into_any_element(),
                             }),
                     )
@@ -857,7 +881,40 @@ impl Render for LearnView {
                                                                 )),
                                                         )
                                                     })
-                                                    .child(
+                                                    .child(if explained_count == 0 {
+                                                        let is_empty = cmd_text.trim().is_empty();
+                                                        v_flex()
+                                                            .p_4()
+                                                            .gap_1()
+                                                            .rounded(crate::design::radius::MD)
+                                                            .bg(p.surface_subtle)
+                                                            .border_1()
+                                                            .border_color(p.line.opacity(0.75))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.text)
+                                                                    .child(if is_empty {
+                                                                        "Enter a shell command to explain"
+                                                                    } else {
+                                                                        "No recognized commands or flags"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child(if is_empty {
+                                                                        "Type or paste a command above, or pick an example on the left to inspect its commands, flags, and shell operators."
+                                                                    } else {
+                                                                        "No built-in explanations matched this input. Try common CLI tools like git, rg, cargo, gh, find, or pick an example on the left."
+                                                                    }),
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
                                                         v_flex()
                                                             .gap_2()
                                                             .children(
@@ -959,8 +1016,9 @@ impl Render for LearnView {
                                                                                 ),
                                                                         )
                                                                     }),
-                                                            ),
-                                                    )
+                                                            )
+                                                            .into_any_element()
+                                                    })
                                                     .into_any_element(),
                                             }),
                                     ),

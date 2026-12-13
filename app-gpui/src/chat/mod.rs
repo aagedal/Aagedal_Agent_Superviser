@@ -164,6 +164,7 @@ pub struct ChatWindow {
     desk_inspecting_doc: Option<String>,
     desk_error: Option<String>,
     desk_notice: Option<String>,
+    desk_notice_gen: u64,
     desk_ticker_active: bool,
     desk_playback_ticker_active: bool,
     desk_files_gen: u64,
@@ -171,6 +172,7 @@ pub struct ChatWindow {
     desk_audio_gen: u64,
     dictation_ticker_active: bool,
     dictating_busy: bool,
+    dictating_starting: bool,
     desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
     desk_audio_files: Vec<superviser_backend::ProjectAudioFile>,
     desk_documents: Vec<superviser_backend::ProjectDocumentSummary>,
@@ -183,6 +185,7 @@ pub struct ChatWindow {
     _desk_doc_search_sub: Subscription,
     desk_confirm_delete_meeting: Option<PathBuf>,
     desk_confirm_delete_deck: Option<PathBuf>,
+    desk_confirm_clear_summary: bool,
     active_presentation: Option<presenter::ActivePresentation>,
     pres_edit_title_input: Entity<InputState>,
     pres_edit_bullets_input: Entity<TextareaState>,
@@ -215,7 +218,7 @@ pub struct ChatWindow {
     desk_editing_segment: Option<usize>,
     desk_segment_edit_input: Entity<InputState>,
     _desk_segment_edit_sub: Subscription,
-    desk_copied_transcript: bool,
+    desk_copied_target: Option<DeskCopyTarget>,
     post_edit_check_override: Option<String>,
     cached_post_edit_configured: Option<String>,
     cached_post_edit_detected: Option<String>,
@@ -314,6 +317,9 @@ pub struct ChatWindow {
     git_busy: Option<String>,
     git_drafting: bool,
     git_notice: Option<GitNotice>,
+    git_notice_copied: bool,
+    confirm_git_merge: Option<String>,
+    confirm_git_ship: bool,
     pr_watch_busy: bool,
     subagents: Vec<SubagentRecord>,
     inspected_subagent: Option<String>,
@@ -328,6 +334,8 @@ pub struct ChatWindow {
     patch_three_way_ready: HashSet<String>,
     patch_notice: HashMap<String, (String, bool)>,
     expanded_patch_preview: HashSet<String>,
+    confirm_discard_subagent_patch: Option<String>,
+    expanded_full_diffs: HashSet<usize>,
     // @file workspace autocomplete
     workspace_files: Vec<String>,
     workspace_files_project: Option<String>,
@@ -347,6 +355,7 @@ pub struct ChatWindow {
     citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
     expanded_citation: Option<(usize, u32)>,
     expanded_citation_full: Option<(usize, u32, String)>,
+    loading_citation_full: Option<(usize, u32)>,
     citation_full_gen: u64,
     expanded_consulted_msgs: HashSet<usize>,
     // Multi-scope Diff Review Drawer
@@ -384,6 +393,8 @@ pub struct ChatWindow {
     _command_palette_sub: Subscription,
     command_palette_selected: usize,
     command_palette_scroll: ScrollHandle,
+    projects_popout_scroll: ScrollHandle,
+    new_chat_modal_scroll: ScrollHandle,
     sidebar_collapsed: bool,
     renaming_session: Option<(String, String)>,
     rename_session_input: Entity<InputState>,
@@ -479,6 +490,7 @@ impl ChatWindow {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.command_palette_selected = 0;
+                    this.command_palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -496,10 +508,15 @@ impl ChatWindow {
         let rename_session_sub = cx.subscribe_in(
             &rename_session_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.commit_rename_session(window, cx);
                 }
+                InputEvent::Blur if this.renaming_session.is_some() => {
+                    this.renaming_session = None;
+                    cx.notify();
+                }
+                _ => {}
             },
         );
 
@@ -1017,6 +1034,7 @@ impl ChatWindow {
             desk_inspecting_doc: None,
             desk_error: None,
             desk_notice: None,
+            desk_notice_gen: 0,
             desk_ticker_active: false,
             desk_playback_ticker_active: false,
             desk_files_gen: 0,
@@ -1024,6 +1042,7 @@ impl ChatWindow {
             desk_audio_gen: 0,
             dictation_ticker_active: false,
             dictating_busy: false,
+            dictating_starting: false,
             desk_meetings: Vec::new(),
             desk_audio_files: Vec::new(),
             desk_documents: Vec::new(),
@@ -1036,6 +1055,7 @@ impl ChatWindow {
             _desk_doc_search_sub: desk_doc_search_sub,
             desk_confirm_delete_meeting: None,
             desk_confirm_delete_deck: None,
+            desk_confirm_clear_summary: false,
             active_presentation: None,
             pres_edit_title_input,
             pres_edit_bullets_input,
@@ -1068,7 +1088,7 @@ impl ChatWindow {
             desk_editing_segment: None,
             desk_segment_edit_input,
             _desk_segment_edit_sub: desk_segment_edit_sub,
-            desk_copied_transcript: false,
+            desk_copied_target: None,
             post_edit_check_override: None,
             cached_post_edit_configured: None,
             cached_post_edit_detected: None,
@@ -1157,6 +1177,9 @@ impl ChatWindow {
             git_busy: None,
             git_drafting: false,
             git_notice: None,
+            git_notice_copied: false,
+            confirm_git_merge: None,
+            confirm_git_ship: false,
             pr_watch_busy: false,
             subagents: Vec::new(),
             inspected_subagent: None,
@@ -1170,6 +1193,8 @@ impl ChatWindow {
             patch_three_way_ready: HashSet::new(),
             patch_notice: HashMap::new(),
             expanded_patch_preview: HashSet::new(),
+            confirm_discard_subagent_patch: None,
+            expanded_full_diffs: HashSet::new(),
             workspace_files: Vec::new(),
             workspace_files_project: None,
             workspace_files_loaded: false,
@@ -1185,6 +1210,7 @@ impl ChatWindow {
             citations_by_msg: HashMap::new(),
             expanded_citation: None,
             expanded_citation_full: None,
+            loading_citation_full: None,
             citation_full_gen: 0,
             expanded_consulted_msgs: HashSet::new(),
             show_diff_drawer: false,
@@ -1217,6 +1243,8 @@ impl ChatWindow {
             _command_palette_sub: command_palette_sub,
             command_palette_selected: 0,
             command_palette_scroll: ScrollHandle::new(),
+            projects_popout_scroll: ScrollHandle::new(),
+            new_chat_modal_scroll: ScrollHandle::new(),
             sidebar_collapsed: false,
             renaming_session: None,
             rename_session_input,
@@ -2388,6 +2416,7 @@ impl ChatWindow {
                         entity_branch.clone(),
                         cx.entity().downgrade(),
                         p,
+                        cx,
                     )
                 })
         });
@@ -3663,6 +3692,8 @@ impl ChatWindow {
         };
         let is_dictating = self.backend.app.speech.is_dictating();
         let dictating_busy = self.dictating_busy;
+        let dictating_starting = self.dictating_starting && !is_dictating;
+        let has_model_for_send = self.engine.is_subscription() || self.selected_model.is_some();
         let build_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
         let card_shadow = if is_dictating {
             crate::design::shadow::frame_accent(p.bad, centered, is_dark)
@@ -3690,7 +3721,7 @@ impl ChatWindow {
             })
             .flatten();
         let loaded_models = self.backend.app.models();
-        let stop_fg: Hsla = rgb(if is_dark { 0x1a0706 } else { 0xffffff }).into();
+        let stop_fg = p.bad_text;
 
         let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
 
@@ -3709,8 +3740,11 @@ impl ChatWindow {
         }
 
         // Slash autocomplete, @file autocomplete, follow-up queue, skills, memory, trust banner
-        if let Some(q) = slash_query {
-            dock = dock.child(self.render_slash_menu(q, p, cx));
+        if let Some(menu) = slash_query
+            .as_ref()
+            .and_then(|q| self.render_slash_menu(q, p, cx))
+        {
+            dock = dock.child(menu);
         }
         if let Some(menu) = self
             .active_at_query(cx)
@@ -3888,12 +3922,26 @@ impl ChatWindow {
                             })
                             .when(!pending_images_snapshot.is_empty(), |strip| {
                                 let count = pending_images_snapshot.len();
-                                let share_paths = self
-                                    .backend
-                                    .app
-                                    .settings
-                                    .lock_or_recover()
-                                    .include_image_paths;
+                                let active_root = self.project_root();
+                                let external_count = active_root
+                                    .as_deref()
+                                    .map(|root| {
+                                        pending_images_snapshot
+                                            .iter()
+                                            .filter(|img| {
+                                                img.attachment
+                                                    .source_path
+                                                    .as_deref()
+                                                    .and_then(|sp| {
+                                                        attachments::project_relative_image_path(
+                                                            sp, root,
+                                                        )
+                                                    })
+                                                    .is_none()
+                                            })
+                                            .count()
+                                    })
+                                    .unwrap_or(0);
                                 strip.child(
                                     h_flex()
                                         .w_full()
@@ -3902,22 +3950,31 @@ impl ChatWindow {
                                         .items_center()
                                         .children(pending_images_snapshot.iter().map(|attached| {
                                             let img_id = attached.id;
-                                            let mut size_label = attachments::format_bytes(
+                                            let in_project_rel = active_root.as_deref().and_then(|r| {
+                                                attached.attachment.source_path.as_deref().and_then(
+                                                    |sp| {
+                                                        attachments::project_relative_image_path(
+                                                            sp, r,
+                                                        )
+                                                    },
+                                                )
+                                            });
+                                            let size_label = attachments::format_bytes(
                                                 attached.attachment.size_bytes,
                                             );
-                                            if share_paths
-                                                && attached.attachment.source_path.is_some()
-                                            {
-                                                size_label.push_str(" · path");
-                                            }
+                                            let attached_for_copy = attached.clone();
                                             h_flex()
                                                 .items_center()
                                                 .gap_2()
                                                 .p_1p5()
-                                                .rounded(px(8.0))
+                                                .rounded(crate::design::radius::MD)
                                                 .bg(p.bg)
                                                 .border_1()
-                                                .border_color(p.line)
+                                                .border_color(if in_project_rel.is_some() {
+                                                    p.good.opacity(0.45)
+                                                } else {
+                                                    p.line
+                                                })
                                                 .when_some(
                                                     attached.preview.clone(),
                                                     |thumb, preview| {
@@ -3959,8 +4016,9 @@ impl ChatWindow {
                                                 )
                                                 .child(
                                                     v_flex()
-                                                        .max_w(px(140.0))
+                                                        .max_w(px(150.0))
                                                         .min_w_0()
+                                                        .gap_0p5()
                                                         .child(
                                                             div()
                                                                 .text_xs()
@@ -3976,17 +4034,83 @@ impl ChatWindow {
                                                                 ),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .text_size(px(10.0))
-                                                                .text_color(p.muted)
-                                                                .child(size_label),
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(size_label),
+                                                                )
+                                                                .when_some(
+                                                                    in_project_rel.clone(),
+                                                                    |row, rel| {
+                                                                        let tip = format!(
+                                                                            "In project workspace ({rel}) — agent can embed it in presentations, docs & code"
+                                                                        );
+                                                                        row.child(
+                                                                            div()
+                                                                                .id((
+                                                                                    "img-in-proj",
+                                                                                    img_id,
+                                                                                ))
+                                                                                .px_1()
+                                                                                .rounded(
+                                                                                    crate::design::radius::XS,
+                                                                                )
+                                                                                .bg(p.good
+                                                                                    .opacity(0.14))
+                                                                                .text_size(px(9.5))
+                                                                                .font_weight(
+                                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                                )
+                                                                                .text_color(p.good)
+                                                                                .tooltip(move |w, cx| {
+                                                                                    Tooltip::new(
+                                                                                        tip.clone(),
+                                                                                    )
+                                                                                    .build(w, cx)
+                                                                                })
+                                                                                .child("In project"),
+                                                                        )
+                                                                    },
+                                                                ),
                                                         ),
+                                                )
+                                                .when(
+                                                    in_project_rel.is_none()
+                                                        && active_root.is_some(),
+                                                    |chip| {
+                                                        chip.child(
+                                                            Button::new((
+                                                                "copy-pending-img-proj",
+                                                                img_id,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::FolderOpen)
+                                                            .label("Copy to project")
+                                                            .tooltip("Copy into assets/ so the agent can embed this image in presentations, docs, or code")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.copy_attached_image_to_project(
+                                                                        attached_for_copy.clone(),
+                                                                        false,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        )
+                                                    },
                                                 )
                                                 .child(
                                                     Button::new(("remove-pending-img", img_id))
                                                         .ghost()
                                                         .xsmall()
                                                         .label("×")
+                                                        .tooltip("Remove image")
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.remove_pending_image(
@@ -3996,6 +4120,21 @@ impl ChatWindow {
                                                         )),
                                                 )
                                         }))
+                                        .when(external_count > 1, |row| {
+                                            row.child(
+                                                Button::new("copy-all-pending-imgs-proj")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Copy all to project")
+                                                    .tooltip("Copy all external/pasted images into assets/ so the agent can access them")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.copy_all_pending_images_to_project(
+                                                            window, cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
                                         .when(count > 1, |row| {
                                             row.child(
                                                 Button::new("clear-pending-imgs")
@@ -4072,6 +4211,8 @@ impl ChatWindow {
                                         .flex_shrink_0()
                                         .child(if is_dictating {
                                             "Listening…"
+                                        } else if dictating_starting {
+                                            "Starting microphone…"
                                         } else {
                                             "Transcribing locally…"
                                         }),
@@ -4104,6 +4245,8 @@ impl ChatWindow {
                                             } else {
                                                 "Inserts at cursor when you stop"
                                             }
+                                        } else if dictating_starting {
+                                            "Preparing audio capture…"
                                         } else if composer_empty_now {
                                             "Placing text below…"
                                         } else {
@@ -4206,10 +4349,23 @@ impl ChatWindow {
                     && self.empty_hint_phase > 0;
                 let project_has_files = self.workspace_files_project == self.selected_project
                     && !self.workspace_files.is_empty();
-                let idea_pair = if composer_idle_ready && diff_drawer_has_changes {
+                let desk_has_content = project_has_files
+                    || !self.desk_meetings.is_empty()
+                    || !self.desk_documents.is_empty()
+                    || !self.desk_presentations.is_empty();
+                let idea_pair = if composer_idle_ready
+                    && !self.chat_mode.is_desk()
+                    && diff_drawer_has_changes
+                {
                     Some(DIFF_REVIEW_IDEA_PAIR)
                 } else if show_rotating_ideas {
-                    let pool = if project_has_files && has_dirty_git {
+                    let pool = if self.chat_mode.is_desk() {
+                        if desk_has_content {
+                            DESK_POPULATED_IDEAS
+                        } else {
+                            DESK_EMPTY_IDEAS
+                        }
+                    } else if project_has_files && has_dirty_git {
                         DIRTY_PROJECT_IDEAS
                     } else if project_has_files {
                         POPULATED_PROJECT_IDEAS
@@ -4220,8 +4376,8 @@ impl ChatWindow {
                 } else {
                     None
                 };
-                let placeholder_color = p.muted.opacity(0.68);
-                let link_underline = p.muted.opacity(0.55);
+                let placeholder_color = p.muted.opacity(0.86);
+                let link_underline = p.muted.opacity(0.62);
 
                 let editor_pad_x = gpui_kit::component::Size::Medium.input_px();
                 let editor_pad_y = gpui_kit::component::Size::Medium.input_py();
@@ -4277,10 +4433,20 @@ impl ChatWindow {
                                                     .text_color(p.bad.opacity(0.78))
                                                     .child("Speak now — your transcription will appear here…");
                                             }
+                                            if dictating_starting {
+                                                return row
+                                                    .text_color(p.accent.opacity(0.85))
+                                                    .child("Starting microphone…");
+                                            }
                                             if dictating_busy {
                                                 return row
                                                     .text_color(p.accent.opacity(0.85))
                                                     .child("Transcribing your voice locally…");
+                                            }
+                                            if !has_model_for_send {
+                                                return row
+                                                    .text_color(p.muted)
+                                                    .child("Select or download a model to start chatting…");
                                             }
                                             let row = row.child("Ask anything… ");
                                             match idea_pair {
@@ -4369,13 +4535,17 @@ impl ChatWindow {
                     )
             })
             // Unified bottom action row (Left: attach + mode/tool pills · Right: meta + model + send/stop)
+            // Wraps gracefully on narrow windows so Thinking, Mic, and Send are never clipped.
             .child(
                 h_flex()
                     .w_full()
+                    .min_w_0()
                     .px_3()
                     .pb_2p5()
                     .pt_1()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1p5()
                     .items_center()
                     .justify_between()
                     // Left controls: clean `+` menu + Build/Plan + active-only status pills
@@ -5092,11 +5262,23 @@ impl ChatWindow {
                                         }),
                                 )
                             })
+                            .when(self.busy && !steer_supported && has_draft, |row| {
+                                row.child(
+                                    div()
+                                        .pl_1()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("⌥↵ queues follow-up"),
+                                )
+                            })
                     })
                     // Right controls: session overrides, metrics, Model & Thinking chip, Send/Stop
                     .child(
                         h_flex()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .ml_auto()
+                            .flex_wrap()
+                            .justify_end()
                             .items_center()
                             .gap_1p5()
                             .when(has_session_overrides, |row| {
@@ -5171,15 +5353,30 @@ impl ChatWindow {
                                                 .danger()
                                                 .xsmall()
                                                 .label("Stop")
+                                                .tooltip("Stop generation (⌘.)")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.stop_current(cx);
                                                 })),
                                         )
                                         .into_any_element()
                                 } else {
+                                    let speech_ready = self.backend.app.speech.has_installed_model();
                                     h_flex()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .gap_1p5()
+                                        .when(has_draft, |row| {
+                                            row.child(
+                                                Button::new("queue-btn-busy")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .label("Queue")
+                                                    .tooltip("Queue follow-up for after this turn finishes (⌥↵)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.queue_followup_current(window, cx);
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             h_flex()
                                                 .id("composer-mic-btn-busy")
@@ -5207,22 +5404,59 @@ impl ChatWindow {
                                                 } else {
                                                     p.surface_subtle
                                                 })
-                                                .hover(move |d| d.bg(p.hover))
-                                                .tooltip(|w, cx| {
-                                                    Tooltip::new("Dictate steer/follow-up (⌘⇧V)").build(w, cx)
+                                                .hover(move |d| {
+                                                    d.bg(if is_dictating {
+                                                        p.bad.opacity(0.24)
+                                                    } else {
+                                                        p.hover
+                                                    })
+                                                })
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(if is_dictating {
+                                                    p.bad
+                                                } else if dictating_busy {
+                                                    p.accent
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .tooltip(move |w, cx| {
+                                                    let msg = if is_dictating {
+                                                        "Click to stop speaking and transcribe into the chat box (⌘⇧V)"
+                                                    } else if dictating_starting {
+                                                        "Starting microphone…"
+                                                    } else if dictating_busy {
+                                                        "Transcribing voice input locally…"
+                                                    } else if speech_ready {
+                                                        "Dictate steer or follow-up (⌘⇧V)"
+                                                    } else {
+                                                        "Set up a local speech model in Settings → Speech to enable voice input"
+                                                    };
+                                                    Tooltip::new(msg).build(w, cx)
                                                 })
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.toggle_composer_dictation(window, cx);
                                                 }))
                                                 .child(
-                                                    Icon::new(IconName::Mic)
-                                                        .size(px(13.0))
-                                                        .text_color(if is_dictating {
-                                                            p.bad
-                                                        } else {
-                                                            p.muted
-                                                        }),
-                                                ),
+                                                    Icon::new(if is_dictating {
+                                                        IconName::AudioLines
+                                                    } else if dictating_busy {
+                                                        IconName::AudioWaveform
+                                                    } else {
+                                                        IconName::Mic
+                                                    })
+                                                    .size(px(13.0))
+                                                    .text_color(if is_dictating {
+                                                        p.bad
+                                                    } else if dictating_busy {
+                                                        p.accent
+                                                    } else if speech_ready {
+                                                        p.text
+                                                    } else {
+                                                        p.muted
+                                                    }),
+                                                )
+                                                .when(is_dictating, |d| d.child("Stop")),
                                         )
                                         .child(
                                             h_flex()
@@ -5256,7 +5490,17 @@ impl ChatWindow {
                                 } else {
                                     p.muted.opacity(0.65)
                                 };
+                                let send_disabled_tip: &'static str = if !has_model_for_send {
+                                    "Select or download a model first"
+                                } else if self.compacting {
+                                    "Compacting conversation…"
+                                } else if self.selected_project.is_none() {
+                                    "Choose a project folder first"
+                                } else {
+                                    "Type a message (Enter sends · ⇧↵ newline)"
+                                };
                                 h_flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap_1p5()
                                     .child(
@@ -5306,11 +5550,13 @@ impl ChatWindow {
                                             })
                                             .tooltip(move |w, cx| {
                                                 let msg = if is_dictating {
-                                                    "Click to stop speaking and transcribe into the chat box"
+                                                    "Click to stop speaking and transcribe into the chat box (⌘⇧V)"
+                                                } else if dictating_starting {
+                                                    "Starting microphone…"
                                                 } else if dictating_busy {
                                                     "Transcribing voice input locally…"
                                                 } else if speech_ready {
-                                                    "Dictate into the chat box using your local Whisper/Parakeet model"
+                                                    "Dictate into the chat box using your local speech model (⌘⇧V)"
                                                 } else {
                                                     "Set up a local speech model in Settings → Speech to enable voice input"
                                                 };
@@ -5355,10 +5601,15 @@ impl ChatWindow {
                                             .when(can_send, |el| {
                                                 el.cursor_pointer()
                                                     .hover(move |d| d.bg(p.accent.opacity(0.88)))
-                                                    .tooltip(|w, cx| Tooltip::new("Send message (Enter)").build(w, cx))
+                                                    .tooltip(|w, cx| Tooltip::new("Send message (Enter · ⇧↵ newline)").build(w, cx))
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.send_current(window, cx);
                                                     }))
+                                            })
+                                            .when(!can_send, |el| {
+                                                el.tooltip(move |w, cx| {
+                                                    Tooltip::new(send_disabled_tip).build(w, cx)
+                                                })
                                             })
                                             .child("↑"),
                                     )
@@ -6198,18 +6449,7 @@ impl Render for ChatWindow {
                             .child(crate::main_window::render_mode_switcher(
                                 crate::main_window::NavView::Chat,
                                 p,
-                            ))
-                            .child(
-                                Button::new("collapse-sidebar-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::PanelLeftClose)
-                                    .tooltip("Hide sidebar (⌘B)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_collapsed = true;
-                                        cx.notify();
-                                    })),
-                            ),
+                            )),
                     )
                     // Sidebar body: search, project filter, thread list, archived, shortcuts
                     .child(
@@ -6234,7 +6474,7 @@ impl Render for ChatWindow {
                                             .primary()
                                             .small()
                                             .icon(IconName::SquarePen)
-                                            .tooltip("New chat — choose a project (⌘N)")
+                                            .tooltip("New chat — choose a project (⌘⇧N)")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_new_chat_modal(window, cx);
                                             })),
@@ -6637,6 +6877,22 @@ impl Render for ChatWindow {
                                                     .child("No matching chats."),
                                             )
                                         },
+                                    )
+                                    .when(
+                                        active_sessions.is_empty()
+                                            && search_empty
+                                            && !group_by_project
+                                            && !self.draft_open,
+                                        |col| {
+                                            col.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_3()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child("No chats yet."),
+                                            )
+                                        },
                                     ),
                             ),
                     )
@@ -6740,16 +6996,36 @@ impl Render for ChatWindow {
                                     }),
                             )
                             .child(
-                                Button::new("toggle-shortcuts-help")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Keyboard)
-                                    .label("Shortcuts")
-                                    .tooltip("Keyboard shortcuts (⌘/)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_shortcuts_help = !this.show_shortcuts_help;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new("toggle-shortcuts-help")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Keyboard)
+                                            .tooltip("Keyboard shortcuts (⌘/)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.show_shortcuts_help;
+                                                if next {
+                                                    this.close_all_modals();
+                                                    this.close_all_header_popovers();
+                                                }
+                                                this.show_shortcuts_help = next;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("collapse-sidebar-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::PanelLeftClose)
+                                            .tooltip("Hide sidebar (⌘B)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar_collapsed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
                     ),
@@ -6837,6 +7113,8 @@ impl Render for ChatWindow {
                                         )
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .flex_shrink(1.0)
                                                 .text_sm()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .truncate()
@@ -6872,6 +7150,8 @@ impl Render for ChatWindow {
                                                     h_flex()
                                                         .id("header-bg-approval-pill")
                                                         .flex_shrink_0()
+                                                        .max_w(px(220.0))
+                                                        .overflow_hidden()
                                                         .px_2()
                                                         .py(px(2.0))
                                                         .gap_1()
@@ -6898,6 +7178,9 @@ impl Render for ChatWindow {
                                                         ))
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
                                                                 .text_size(px(11.0))
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::MEDIUM,
@@ -7069,9 +7352,9 @@ impl Render for ChatWindow {
                                                 .hover(move |d| d.bg(p.hover))
                                                 .tooltip(move |w, cx| {
                                                     Tooltip::new(if open {
-                                                        "Hide workspace info panel"
+                                                        "Hide Workspace Inspector (⌘I)"
                                                     } else {
-                                                        "Show workspace info panel"
+                                                        "Show Workspace Inspector (⌘I)"
                                                     })
                                                     .build(w, cx)
                                                 })
@@ -7079,8 +7362,7 @@ impl Render for ChatWindow {
                                                     window.prevent_default();
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_info_panel = !this.show_info_panel;
-                                                    cx.notify();
+                                                    this.toggle_info_panel_drawer(cx);
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::PanelRight)
@@ -7199,26 +7481,47 @@ impl Render for ChatWindow {
                                         .gap_1()
                                         .items_center()
                                         .when(notice.is_error, |row| {
+                                            let copied_err = self.git_notice_copied;
                                             row.child(
                                                 Button::new("git-notice-copy")
                                                     .xsmall()
                                                     .ghost()
-                                                    .icon(IconName::Copy)
-                                                    .label("Copy")
-                                                    .on_click(move |_, _, cx| {
+                                                    .icon(if copied_err {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Copy
+                                                    })
+                                                    .label(if copied_err { "Copied" } else { "Copy" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
                                                                 copy_text.clone(),
                                                             ),
                                                         );
-                                                    }),
+                                                        this.git_notice_copied = true;
+                                                        cx.notify();
+                                                        cx.spawn(async move |weak, cx| {
+                                                            cx.background_executor()
+                                                                .timer(Duration::from_secs(2))
+                                                                .await;
+                                                            let _ = weak.update(cx, |this, cx| {
+                                                                this.git_notice_copied = false;
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    })),
                                             )
                                         })
                                         .when_some(notice.thread_link, |row, (pid, sid, eng)| {
+                                            let btn_lbl = notice
+                                                .thread_link_label
+                                                .clone()
+                                                .unwrap_or_else(|| "Open Thread →".into());
                                             row.child(
                                                 Button::new("git-notice-open-thread")
                                                     .xsmall()
-                                                    .label("Open Fix Thread →")
+                                                    .label(btn_lbl)
                                                     .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.git_notice = None;
                                                         this.open_session(pid.clone(), sid.clone(), eng, window, cx);
@@ -7231,9 +7534,16 @@ impl Render for ChatWindow {
                                                     .xsmall()
                                                     .primary()
                                                     .label("Open PR ↗")
-                                                    .on_click(move |_, _, _| {
-                                                        let _ = files::open_url(&url);
-                                                    }),
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Err(e) = files::open_url(&url) {
+                                                            this.git_notice = Some(GitNotice::new(
+                                                                format!("Couldn't open URL: {e}"),
+                                                                None,
+                                                                true,
+                                                            ));
+                                                            cx.notify();
+                                                        }
+                                                    })),
                                             )
                                         })
                                         .child(
@@ -7760,6 +8070,7 @@ impl Render for ChatWindow {
                             .then(|| self.git_status.as_ref().filter(|s| s.is_repo).cloned())
                             .flatten();
                         let show_empty_project_starters = centered_empty
+                            && !self.chat_mode.is_desk()
                             && self.workspace_files_loaded
                             && self.workspace_files_project == self.selected_project
                             && self.workspace_files.is_empty()
@@ -7823,36 +8134,46 @@ impl Render for ChatWindow {
                                                                             |hero, pr| {
                                                                                 hero
                                                                                     // Hero title with clickable project switcher
-                                                                                    .child(
+                                                                                    .child({
+                                                                                        let hero_prompt = match self.chat_mode {
+                                                                                            ChatMode::Desk => "What should we work on in",
+                                                                                            ChatMode::Plan => "What should we plan in",
+                                                                                            ChatMode::Build => "What should we build in",
+                                                                                        };
                                                                                         h_flex()
                                                                                             .mb_1()
                                                                                             .flex_wrap()
                                                                                             .justify_center()
                                                                                             .items_center()
-                                                                                            .gap_1()
+                                                                                            .gap_x_1p5()
+                                                                                            .gap_y_1()
                                                                                             .child(
                                                                                                 div()
                                                                                                     .text_size(px(26.0))
                                                                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                                                                     .text_color(p.text)
-                                                                                                    .child("What should we build in"),
+                                                                                                    .child(hero_prompt),
                                                                                             )
                                                                                             .child(
-                                                                                                self.render_hero_project_switcher(
-                                                                                                    &pr,
-                                                                                                    p,
-                                                                                                    is_dark,
-                                                                                                    cx,
-                                                                                                ),
+                                                                                                h_flex()
+                                                                                                    .items_center()
+                                                                                                    .child(
+                                                                                                        self.render_hero_project_switcher(
+                                                                                                            &pr,
+                                                                                                            p,
+                                                                                                            is_dark,
+                                                                                                            cx,
+                                                                                                        ),
+                                                                                                    )
+                                                                                                    .child(
+                                                                                                        div()
+                                                                                                            .text_size(px(26.0))
+                                                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                                            .text_color(p.text)
+                                                                                                            .child("?"),
+                                                                                                    ),
                                                                                             )
-                                                                                            .child(
-                                                                                                div()
-                                                                                                    .text_size(px(26.0))
-                                                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                                                    .text_color(p.text)
-                                                                                                    .child("?"),
-                                                                                            ),
-                                                                                    )
+                                                                                    })
                                                                                     // Centered composer card
                                                                                     .when_some(
                                                                                         empty_composer_dock,
@@ -7895,6 +8216,20 @@ impl Render for ChatWindow {
                                                         .track_scroll(&self.scroll_handle)
                                                         .size_full()
                                                         .overflow_y_scroll()
+                                                        .on_scroll(cx.listener(|_this, _, window, cx| {
+                                                            let ent = cx.entity().downgrade();
+                                                            window.defer(cx, move |_, cx| {
+                                                                if let Some(view) = ent.upgrade() {
+                                                                    view.update(cx, |this, cx| {
+                                                                        let prev = this.auto_scroll;
+                                                                        this.sync_scroll_state();
+                                                                        if this.auto_scroll != prev {
+                                                                            cx.notify();
+                                                                        }
+                                                                    });
+                                                                }
+                                                            });
+                                                        }))
                                                         .child(
                                                             v_flex()
                                                                 .w_full()
@@ -7926,7 +8261,7 @@ impl Render for ChatWindow {
                                     .when(full_sub, |col| {
                                         col.when_some(inspected_rec.as_ref(), |col, rec| {
                                             col.child(
-                                                self.render_subagent_inspector(rec, true, p, cx),
+                                                self.render_subagent_inspector(rec, true, p, window, cx),
                                             )
                                         })
                                     })
@@ -8018,7 +8353,7 @@ impl Render for ChatWindow {
                             .when_some(info_panel_elem, |row, panel| row.child(panel))
                             .when(!full_sub, |row| {
                                 row.when_some(inspected_rec, |row, rec| {
-                                    row.child(self.render_subagent_inspector(&rec, false, p, cx))
+                                    row.child(self.render_subagent_inspector(&rec, false, p, window, cx))
                                 })
                             })
                             .when(self.chat_mode.is_desk() && self.show_desk_drawer && !full_sub, |row| {
@@ -8039,7 +8374,7 @@ impl Render for ChatWindow {
                         h_flex()
                             .id("chat-toast-pill")
                             .absolute()
-                            .bottom(px(20.0))
+                            .top(px(54.0))
                             .right(px(20.0))
                             .px_3()
                             .py_2()
@@ -8047,8 +8382,6 @@ impl Render for ChatWindow {
                             .items_center()
                             .rounded(crate::design::radius::LG)
                             .bg(p.panel)
-                            .border_1()
-                            .border_color(p.line)
                             .shadow(crate::design::shadow::popover(is_dark))
                             .child(
                                 div()
@@ -8087,12 +8420,6 @@ impl Render for ChatWindow {
                     )
                 },
             )
-            .when(self.show_command_palette, |root| {
-                root.child(self.render_command_palette(p, cx))
-            })
-            .when(self.show_shortcuts_help, |root| {
-                root.child(self.render_shortcuts_help(p, cx))
-            })
             .when(self.show_projects_popout, |root| {
                 root.child(self.render_projects_popout(p, cx))
             })
@@ -8102,8 +8429,14 @@ impl Render for ChatWindow {
             .when(self.show_new_project_modal, |root| {
                 root.child(self.render_new_project_modal(p, cx))
             })
+            .when(self.show_shortcuts_help, |root| {
+                root.child(self.render_shortcuts_help(p, cx))
+            })
+            .when(self.show_command_palette, |root| {
+                root.child(self.render_command_palette(p, cx))
+            })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
-                root.child(self.render_image_lightbox(attached, p, cx))
+                root.child(self.render_image_lightbox(attached, p, window, cx))
             })
             .when_some(self.active_presentation.as_ref(), |root, pres| {
                 root.child(self.render_presentation_overlay(pres, window, cx))

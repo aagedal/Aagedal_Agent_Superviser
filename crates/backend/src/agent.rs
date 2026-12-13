@@ -976,9 +976,11 @@ pub fn send_with_options(
     }
     let project = app.project(project).context("that project no longer exists")?;
     let include_paths = app.settings.lock().unwrap().include_image_paths;
-    let path_note = include_paths
-        .then(|| crate::attachments::format_image_paths_note(images, Some(&project)))
-        .flatten();
+    let path_note = crate::attachments::format_image_paths_note_with_policy(
+        images,
+        Some(&project),
+        include_paths,
+    );
     let message = user_message(text, images, path_note.as_deref());
 
     // Pi-style mid-turn steering: if this chat is already busy, inject the guidance mid-loop!

@@ -715,7 +715,7 @@ impl ChatWindow {
                         let active_ed = resolved_editor;
                         row.child(
                             Popover::new("info-panel-editor-picker")
-                                .anchor(Anchor::BottomRight)
+                                .anchor(Anchor::TopRight)
                                 .arrow(false)
                                 .trigger(InfoRowChevronTrigger {
                                     id: "info-panel-editor-chevron".into(),
@@ -1011,8 +1011,8 @@ impl ChatWindow {
         } else {
             (
                 PrimaryGitAction::Refresh,
-                IconName::GitCommitHorizontal,
-                "Commit".into(),
+                IconName::RefreshCw,
+                "Refresh Git status".into(),
             )
         };
 
@@ -1057,7 +1057,7 @@ impl ChatWindow {
             // Row 1: Branch switcher popover
             .child(
                 Popover::new("info-panel-branch-pop")
-                    .anchor(Anchor::BottomRight)
+                    .anchor(Anchor::TopRight)
                     .arrow(false)
                     .trigger(InfoBranchRowTrigger {
                         label: branch_label.into(),
@@ -1077,6 +1077,7 @@ impl ChatWindow {
                             entity_branch.clone(),
                             cx.entity().downgrade(),
                             p,
+                            cx,
                         )
                     }),
             )
@@ -1167,7 +1168,7 @@ impl ChatWindow {
                     )
                     .child(
                         Popover::new("info-panel-git-actions-pop")
-                            .anchor(Anchor::BottomRight)
+                            .anchor(Anchor::TopRight)
                             .arrow(false)
                             .trigger(InfoRowChevronTrigger {
                                 id: "info-panel-git-actions-chevron".into(),
@@ -1541,7 +1542,7 @@ impl ChatWindow {
                     )
                     .child(
                         Popover::new("info-panel-pr-checks-pop")
-                            .anchor(Anchor::BottomRight)
+                            .anchor(Anchor::TopRight)
                             .arrow(false)
                             .trigger(InfoPrChecksTrigger {
                                 icon: pill_icon,
@@ -2144,17 +2145,24 @@ impl ChatWindow {
         );
 
         let bd_snap = bd.clone();
-        let can_compact = self.engine == ChatEngine::Builtin
+        let selected_is_running = self.selected_model.as_deref().is_some_and(|mid| {
+            self.backend
+                .app
+                .models()
+                .iter()
+                .any(|m| m.id == mid && matches!(m.state, LoadState::Running { .. }))
+        });
+        let show_compact = self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
+            && selected_is_running
             && !self.busy
-            && !self.compacting
             && bd.used > 0;
         let compacting = self.compacting;
         let ent = cx.entity().clone();
 
         v_flex().w_full().px_2p5().py_2().child(
             Popover::new("info-panel-context-pop")
-                .anchor(Anchor::TopRight)
+                .anchor(Anchor::BottomRight)
                 .arrow(false)
                 .trigger(InfoContextRowTrigger {
                     ratio,
@@ -2226,7 +2234,7 @@ impl ChatWindow {
                         .when_some(kv_hit, |col, hit| {
                             col.child(row("Prompt cache hit", format!("{hit}%")))
                         })
-                        .when(can_compact, |col| {
+                        .when(show_compact, |col| {
                             col.child(
                                 h_flex()
                                     .pt_1p5()

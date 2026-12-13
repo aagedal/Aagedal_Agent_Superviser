@@ -75,6 +75,13 @@ enum FinishTarget {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecklistStatus {
+    Done,
+    InProgress,
+    Pending,
+}
+
 struct ModeCardSpec {
     id: &'static str,
     btn_id: &'static str,
@@ -129,13 +136,20 @@ impl SetupWindow {
         let project_name_sub = cx.subscribe_in(
             &project_name_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.error = None;
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } => {
+                InputEvent::PressEnter { secondary: false, .. } => {
                     this.create_developer_project(cx);
+                }
+                InputEvent::PressEnter { secondary: true, .. } => {
+                    if !this.backend.app.mode_chosen() {
+                        this.try_quick_start(window, cx);
+                    } else {
+                        this.advance_or_finish(window, cx);
+                    }
                 }
                 _ => {}
             },
@@ -146,6 +160,28 @@ impl SetupWindow {
             let baseline_done = dl.done;
             downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
         }
+
+        let initial_step = if backend.app.mode_chosen() {
+            let mode = backend.app.mode();
+            let steps = SetupStep::for_mode(mode);
+            let has_model = backend
+                .app
+                .installed()
+                .iter()
+                .any(|m| backend.app.fit(&m.model).is_some())
+                || downloads.keys().any(|id| is_chat_model_download(id));
+            let has_project = !backend.app.settings.lock_or_recover().projects.is_empty();
+            let target = if !has_model {
+                SetupStep::Model
+            } else if mode == AppMode::Chat && !has_project {
+                SetupStep::Folder
+            } else {
+                SetupStep::Start
+            };
+            steps.iter().position(|&s| s == target).unwrap_or(0)
+        } else {
+            0
+        };
 
         let mut rx = backend.app.bus.subscribe_filtered(
             superviser_backend::EventMask::DOWNLOAD
@@ -214,7 +250,7 @@ impl SetupWindow {
             backend,
             focus_handle,
             step_focus_handles,
-            step: 0,
+            step: initial_step,
             chosen_model: None,
             chosen_project: None,
             project_name_input,
@@ -359,6 +395,18 @@ impl SetupWindow {
                         .gap_2()
                         .child(
                             Button::new(gpui_kit::SharedString::from(format!(
+                                "{id_prefix}-cancel"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_core_folder_warning = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            Button::new(gpui_kit::SharedString::from(format!(
                                 "{id_prefix}-pick-other"
                             )))
                             .ghost()
@@ -459,35 +507,52 @@ impl SetupWindow {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.backend.app.mode_chosen() {
-            return;
+    fn try_quick_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = self.resolved_model();
+        let has_downloading = self.downloads.keys().any(|id| is_chat_model_download(id));
+        let model_ok = ready.is_some() || has_downloading;
+        let proj_id = self.resolved_project().map(|pr| pr.id);
+        if model_ok && proj_id.is_some() {
+            let model_id = ready.map(|(id, _, _)| id);
+            switch_mode(AppMode::Chat, false, cx);
+            self.finish_setup(FinishTarget::Chat, proj_id, model_id, window, cx);
         }
+    }
+
+    fn advance_or_finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let steps = self.steps();
+        if self.step + 1 < steps.len() {
+            self.go_to_step(self.step + 1, cx);
+        } else {
+            let mode = self.backend.app.mode();
+            let model_id = self.resolved_model().map(|(id, _, _)| id);
+            let has_downloading = self.downloads.keys().any(|id| is_chat_model_download(id));
+            let model_ok = model_id.is_some() || has_downloading;
+            match mode {
+                AppMode::Chat => {
+                    let proj_id = self.resolved_project().map(|pr| pr.id);
+                    if proj_id.is_some() && model_ok {
+                        self.finish_setup(FinishTarget::Chat, proj_id, model_id, window, cx);
+                    }
+                }
+                AppMode::Server => {
+                    if model_ok {
+                        self.finish_setup(FinishTarget::ServerConnect, None, model_id, window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         if key == "enter" && (mods.platform || mods.control) {
             cx.stop_propagation();
-            let steps = self.steps();
-            if self.step + 1 < steps.len() {
-                self.go_to_step(self.step + 1, cx);
+            if !self.backend.app.mode_chosen() {
+                self.try_quick_start(window, cx);
             } else {
-                let mode = self.backend.app.mode();
-                let model_id = self.resolved_model().map(|(id, _, _)| id);
-                let has_downloading = self.downloads.keys().any(|id| is_chat_model_download(id));
-                let model_ok = model_id.is_some() || has_downloading;
-                match mode {
-                    AppMode::Chat => {
-                        let proj_id = self.resolved_project().map(|pr| pr.id);
-                        if proj_id.is_some() && model_ok {
-                            self.finish_setup(FinishTarget::Chat, proj_id, model_id, window, cx);
-                        }
-                    }
-                    AppMode::Server => {
-                        if model_ok {
-                            self.finish_setup(FinishTarget::ServerConnect, None, model_id, window, cx);
-                        }
-                    }
-                }
+                self.advance_or_finish(window, cx);
             }
         }
     }
@@ -573,6 +638,23 @@ impl SetupWindow {
                         0.0
                     };
                     let eta = format_eta(dl.done, dl.total, started, baseline_done);
+                    let progress_text = if dl.total > 0 {
+                        format!(
+                            "Downloading {} — {} / {} ({:.0}%){eta}",
+                            dl.name,
+                            gib(dl.done),
+                            gib(dl.total),
+                            pct
+                        )
+                    } else if dl.done > 0 {
+                        format!(
+                            "Downloading {} — {}",
+                            dl.name,
+                            crate::format::format_bytes_compact(dl.done)
+                        )
+                    } else {
+                        format!("Starting download of {}…", dl.name)
+                    };
                     let dl_id = dl.id.clone();
                     v_flex()
                         .p_3()
@@ -588,18 +670,15 @@ impl SetupWindow {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(format!(
-                                            "Downloading {} — {} / {} ({:.0}%){eta}",
-                                            dl.name,
-                                            gib(dl.done),
-                                            gib(dl.total),
-                                            pct
-                                        )),
+                                        .child(progress_text),
                                 )
                                 .child(
                                     Button::new(("setup-cancel-dl", i))
+                                        .flex_shrink_0()
                                         .small()
                                         .label("Cancel")
                                         .on_click(cx.listener(move |this, _, _, _| {
@@ -650,12 +729,21 @@ impl SetupWindow {
     }
 
     fn checklist_row(
-        done: bool,
+        id: &'static str,
+        status: ChecklistStatus,
         title: &str,
         detail: &str,
+        jump_step: Option<usize>,
         p: crate::theme::Palette,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let (badge_bg, badge_fg, badge_glyph) = match status {
+            ChecklistStatus::Done => (p.good.opacity(0.18), p.good, "✓"),
+            ChecklistStatus::InProgress => (p.accent.opacity(0.16), p.accent, "…"),
+            ChecklistStatus::Pending => (p.warn.opacity(0.18), p.warn, "!"),
+        };
         h_flex()
+            .id(id)
             .p_3()
             .gap_3()
             .items_center()
@@ -663,28 +751,50 @@ impl SetupWindow {
             .bg(p.panel)
             .border_1()
             .border_color(p.line)
+            .when_some(jump_step, |row, step_ix| {
+                row.cursor_pointer()
+                    .hover(move |s| s.border_color(p.accent))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to_step(step_ix, cx);
+                    }))
+            })
             .child(
                 h_flex()
                     .size(px(22.0))
+                    .flex_shrink_0()
                     .rounded_full()
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .bg(if done {
-                        p.good.opacity(0.18)
-                    } else {
-                        p.warn.opacity(0.18)
-                    })
-                    .text_color(if done { p.good } else { p.warn })
-                    .child(if done { "✓" } else { "!" }),
+                    .bg(badge_bg)
+                    .text_color(badge_fg)
+                    .child(badge_glyph),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_sm()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(title.to_string()),
             )
-            .child(div().text_sm().text_color(p.muted).child(detail.to_string()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(detail.to_string()),
+            )
+            .when(jump_step.is_some(), |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .child("Set up →"),
+                )
+            })
     }
 
     fn mode_card(
@@ -874,6 +984,15 @@ impl Render for SetupWindow {
             let proj_id = project.as_ref().map(|pr| pr.id.clone());
             let model_id = ready.as_ref().map(|(id, _, _)| id.clone());
             let can_quick_start = model_ok && proj_id.is_some();
+            let quick_start_disabled_tip = if can_quick_start {
+                None
+            } else if !model_ok && proj_id.is_none() {
+                Some("Download or select a model and choose a project folder first")
+            } else if !model_ok {
+                Some("Download or select a model first")
+            } else {
+                Some("Create or choose a project folder first")
+            };
             let _ = (chat_already_ready, server_already_ready);
 
             return v_flex()
@@ -883,9 +1002,14 @@ impl Render for SetupWindow {
                 .track_focus(&self.focus_handle)
                 .key_context("SetupWindow")
                 .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                    if this.error.take().is_some() {
+                    if this.pending_core_folder_warning.take().is_some()
+                        || this.error.take().is_some()
+                    {
                         cx.notify();
                     }
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_key_down(ev, window, cx);
                 }))
                 .child(
                     div().flex_1().min_h_0().w_full().child(
@@ -940,6 +1064,7 @@ impl Render for SetupWindow {
                                                             .child(
                                                                 h_flex()
                                                                     .size(px(22.0))
+                                                                    .flex_shrink_0()
                                                                     .rounded_full()
                                                                     .items_center()
                                                                     .justify_center()
@@ -1008,6 +1133,7 @@ impl Render for SetupWindow {
                                                             .gap_0p5()
                                                             .child(
                                                                 h_flex()
+                                                                    .flex_wrap()
                                                                     .gap_1p5()
                                                                     .items_center()
                                                                     .child(
@@ -1017,9 +1143,11 @@ impl Render for SetupWindow {
                                                                             .child(pick.offer.model.name.clone()),
                                                                     )
                                                                     .child(
-                                                                        Tag::primary()
-                                                                            .small()
-                                                                            .child("Good place to start"),
+                                                                        div().flex_shrink_0().child(
+                                                                            Tag::primary()
+                                                                                .small()
+                                                                                .child("Good place to start"),
+                                                                        ),
                                                                     ),
                                                             )
                                                             .child(
@@ -1037,49 +1165,84 @@ impl Render for SetupWindow {
                                                                     )),
                                                             ),
                                                     )
-                                                    .child(if let Some(lid) = local_id {
-                                                        Button::new("quick-use-top")
-                                                            .primary()
-                                                            .small()
-                                                            .label("Use this")
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.chosen_model = Some(lid.clone());
-                                                                cx.notify();
-                                                            }))
-                                                            .into_any_element()
-                                                    } else if top_pick_downloading {
-                                                        Tag::secondary()
-                                                            .small()
-                                                            .child("Downloading…")
-                                                            .into_any_element()
-                                                    } else {
-                                                        Button::new("quick-dl-top")
-                                                            .primary()
-                                                            .small()
-                                                            .label(format!(
-                                                                "Download ({})",
-                                                                whole_gib(pick.offer.model.quant.size)
-                                                            ))
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.error = None;
-                                                                match this.backend.start_download_model(model_to_dl.clone()) {
-                                                                    Ok(id) => {
-                                                                        this.chosen_model = Some(id);
-                                                                    }
-                                                                    Err(e) => {
-                                                                        this.error = Some(e);
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            }))
-                                                            .into_any_element()
-                                                    })
+                                                    .child(
+                                                        div().flex_shrink_0().child(
+                                                            if let Some(lid) = local_id {
+                                                                Button::new("quick-use-top")
+                                                                    .primary()
+                                                                    .small()
+                                                                    .label("Use this")
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.chosen_model = Some(lid.clone());
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .into_any_element()
+                                                            } else if top_pick_downloading {
+                                                                Tag::secondary()
+                                                                    .small()
+                                                                    .child("Downloading…")
+                                                                    .into_any_element()
+                                                            } else {
+                                                                Button::new("quick-dl-top")
+                                                                    .primary()
+                                                                    .small()
+                                                                    .label(format!(
+                                                                        "Download ({})",
+                                                                        whole_gib(pick.offer.model.quant.size)
+                                                                    ))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.error = None;
+                                                                        match this.backend.start_download_model(model_to_dl.clone()) {
+                                                                            Ok(id) => {
+                                                                                this.chosen_model = Some(id);
+                                                                            }
+                                                                            Err(e) => {
+                                                                                this.error = Some(e);
+                                                                            }
+                                                                        }
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .into_any_element()
+                                                            },
+                                                        ),
+                                                    )
                                                     .into_any_element()
                                             } else {
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child("Open Settings → Models to pick a model for this machine.")
+                                                v_flex()
+                                                    .p_3()
+                                                    .gap_2()
+                                                    .rounded(px(8.0))
+                                                    .bg(p.surface_subtle)
+                                                    .border_1()
+                                                    .border_color(p.line)
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                            .text_color(p.text)
+                                                            .child("No recommended starter model matched automatically."),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child("This Mac's automatic memory budget didn't match a default catalog pick. You can browse all models or add a local model in Settings → Models."),
+                                                    )
+                                                    .child(
+                                                        h_flex().child(
+                                                            Button::new("quick-open-settings-models")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Open Settings → Models")
+                                                                .on_click(|_, _, cx| {
+                                                                    switch_mode(AppMode::Chat, false, cx);
+                                                                    open_settings_and_close_setup(
+                                                                        Some(SettingsTab::Models),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                        ),
+                                                    )
                                                     .into_any_element()
                                             }),
                                     )
@@ -1099,6 +1262,7 @@ impl Render for SetupWindow {
                                                     .child(
                                                         h_flex()
                                                             .size(px(22.0))
+                                                            .flex_shrink_0()
                                                             .rounded_full()
                                                             .items_center()
                                                             .justify_center()
@@ -1141,7 +1305,7 @@ impl Render for SetupWindow {
                                                                 div()
                                                                     .text_xs()
                                                                     .text_color(p.muted)
-                                                                    .truncate()
+                                                                    .when(project.is_some(), |d| d.truncate())
                                                                     .child(
                                                                         project
                                                                             .as_ref()
@@ -1152,12 +1316,14 @@ impl Render for SetupWindow {
                                                             .when(project.is_none(), |col| {
                                                                 col.child(
                                                                     h_flex()
+                                                                        .flex_wrap()
                                                                         .pt_1()
                                                                         .gap_1p5()
                                                                         .items_center()
                                                                         .child(
                                                                             div()
-                                                                                .w(px(170.0))
+                                                                                .flex_1()
+                                                                                .min_w(px(140.0))
                                                                                 .child(
                                                                                     Input::new(&self.project_name_input)
                                                                                         .small(),
@@ -1165,6 +1331,7 @@ impl Render for SetupWindow {
                                                                         )
                                                                         .child(
                                                                             Button::new("quick-create-dev-folder")
+                                                                                .flex_shrink_0()
                                                                                 .primary()
                                                                                 .small()
                                                                                 .label("Create in ~/Developer")
@@ -1174,6 +1341,7 @@ impl Render for SetupWindow {
                                                                         )
                                                                         .child(
                                                                             Button::new("quick-choose-folder")
+                                                                                .flex_shrink_0()
                                                                                 .ghost()
                                                                                 .small()
                                                                                 .label("Use existing…")
@@ -1218,6 +1386,7 @@ impl Render for SetupWindow {
                                     // Bottom bar: Start chatting + quiet Server Mode link
                                     .child(
                                         h_flex()
+                                            .flex_wrap()
                                             .pt_2()
                                             .justify_between()
                                             .items_center()
@@ -1235,6 +1404,9 @@ impl Render for SetupWindow {
                                                 Button::new("quick-start-chat")
                                                     .primary()
                                                     .disabled(!can_quick_start)
+                                                    .when_some(quick_start_disabled_tip, |btn, tip| {
+                                                        btn.tooltip(tip)
+                                                    })
                                                     .label(if downloading_model.is_some() && ready.is_none() {
                                                         "Open Chat while downloading →"
                                                     } else {
@@ -1323,7 +1495,24 @@ impl Render for SetupWindow {
             (SetupStep::Model, AppMode::Chat) => "Next: choose a folder",
             (SetupStep::Model, AppMode::Server) => "Next: start",
             (SetupStep::Folder, _) => "Next: start",
-            (SetupStep::Start, _) => "Done",
+            (SetupStep::Start, AppMode::Chat) => "Start chatting",
+            (SetupStep::Start, AppMode::Server) => "Start server",
+        };
+        let finish_proj_id = project.as_ref().map(|pr| pr.id.clone());
+        let finish_model_id = ready.as_ref().map(|(id, _, _)| id.clone());
+        let finish_model_ok = finish_model_id.is_some() || downloading_model.is_some();
+        let can_start = match mode {
+            AppMode::Chat => finish_proj_id.is_some() && finish_model_ok,
+            AppMode::Server => finish_model_ok,
+        };
+        let start_disabled_tip = if can_start {
+            None
+        } else if mode == AppMode::Chat && !finish_model_ok && finish_proj_id.is_none() {
+            Some("Download or select a model and choose a project folder first")
+        } else if !finish_model_ok {
+            Some("Download or select a model first")
+        } else {
+            Some("Create or choose a project folder first")
         };
 
         v_flex()
@@ -1352,7 +1541,9 @@ impl Render for SetupWindow {
                 this.go_to_step((this.step + 1).min(max), cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                if this.error.take().is_some() {
+                if this.pending_core_folder_warning.take().is_some()
+                    || this.error.take().is_some()
+                {
                     cx.notify();
                 }
             }))
@@ -1501,6 +1692,7 @@ impl Render for SetupWindow {
                                                 .child(
                                                     h_flex()
                                                         .size(px(22.0))
+                                                        .flex_shrink_0()
                                                         .rounded_full()
                                                         .items_center()
                                                         .justify_center()
@@ -1538,7 +1730,7 @@ impl Render for SetupWindow {
                                                             div()
                                                                 .text_xs()
                                                                 .truncate()
-                                                                .opacity(0.8)
+                                                                .opacity(0.92)
                                                                 .child(note),
                                                         ),
                                                 )
@@ -1624,6 +1816,45 @@ impl Render for SetupWindow {
                                                     )),
                                             )
                                         })
+                                        .when(picks.is_empty(), |col| {
+                                            col.child(
+                                                v_flex()
+                                                    .p_4()
+                                                    .gap_2()
+                                                    .rounded(px(10.0))
+                                                    .bg(p.panel)
+                                                    .border_1()
+                                                    .border_color(p.line)
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child("No recommended catalog picks for this machine"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child("No default catalog model matched this machine's automatic memory budget. Open Settings → Models to browse all models, adjust memory limits, or use a local model."),
+                                                    )
+                                                    .child(
+                                                        h_flex().pt_1().child(
+                                                            Button::new("setup-empty-open-models")
+                                                                .primary()
+                                                                .small()
+                                                                .label("Open Settings → Models")
+                                                                .on_click(|_, _, cx| {
+                                                                    open_settings_and_close_setup(
+                                                                        Some(SettingsTab::Models),
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                        ),
+                                                    ),
+                                            )
+                                        })
                                         .children(picks.iter().enumerate().map(|(i, pick)| {
                                             let role = match pick.role {
                                                 Role::MostCapable => "Most capable",
@@ -1661,17 +1892,21 @@ impl Render for SetupWindow {
                                                 .rounded(px(10.0))
                                                 .bg(p.panel)
                                                 .border_1()
-                                                .border_color(if i == 0 || is_selected {
-                                                    p.accent
-                                                } else {
-                                                    p.line
-                                                })
+                                                .border_color(
+                                                    if is_selected || (ready.is_none() && i == 0) {
+                                                        p.accent
+                                                    } else {
+                                                        p.line
+                                                    },
+                                                )
                                                 .child(
                                                     v_flex()
                                                         .flex_1()
+                                                        .min_w_0()
                                                         .gap_1()
                                                         .child(
                                                             h_flex()
+                                                                .flex_wrap()
                                                                 .gap_2()
                                                                 .items_baseline()
                                                                 .child(
@@ -1684,6 +1919,8 @@ impl Render for SetupWindow {
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .text_xs()
                                                                         .text_color(p.muted)
                                                                         .child(
@@ -1718,7 +1955,7 @@ impl Render for SetupWindow {
                                                             )
                                                         }),
                                                 )
-                                                .child(if is_selected {
+                                                .child(div().flex_shrink_0().child(if is_selected {
                                                     Tag::success()
                                                         .small()
                                                         .child("Ready ✓")
@@ -1769,7 +2006,7 @@ impl Render for SetupWindow {
                                                             },
                                                         ))
                                                         .into_any_element()
-                                                })
+                                                }))
                                         }))
                                         .into_any_element(),
                                     SetupStep::Folder => v_flex()
@@ -1882,18 +2119,36 @@ impl Render for SetupWindow {
                                         )
                                         .into_any_element(),
                                     SetupStep::Start => {
-                                        let proj_id = project.as_ref().map(|pr| pr.id.clone());
-                                        let model_id = ready.as_ref().map(|(id, _, _)| id.clone());
-                                        let model_ok =
-                                            model_id.is_some() || downloading_model.is_some();
-                                        let can_start = match mode {
-                                            AppMode::Chat => proj_id.is_some() && model_ok,
-                                            AppMode::Server => model_ok,
-                                        };
                                         let guard_detail = match self.backend.app.guard_url() {
                                             Some(url) => format!("Guarded OpenAI API at {url}"),
                                             None => "Guard proxy ready on localhost".into(),
                                         };
+                                        let model_status = if ready.is_some() {
+                                            ChecklistStatus::Done
+                                        } else if downloading_model.is_some() {
+                                            ChecklistStatus::InProgress
+                                        } else {
+                                            ChecklistStatus::Pending
+                                        };
+                                        let model_jump = (model_status == ChecklistStatus::Pending)
+                                            .then(|| {
+                                                steps
+                                                    .iter()
+                                                    .position(|&s| s == SetupStep::Model)
+                                            })
+                                            .flatten();
+                                        let folder_status = if project.is_some() {
+                                            ChecklistStatus::Done
+                                        } else {
+                                            ChecklistStatus::Pending
+                                        };
+                                        let folder_jump = (folder_status == ChecklistStatus::Pending)
+                                            .then(|| {
+                                                steps
+                                                    .iter()
+                                                    .position(|&s| s == SetupStep::Folder)
+                                            })
+                                            .flatten();
                                         v_flex()
                                             .gap_3()
                                             .child(
@@ -1906,30 +2161,40 @@ impl Render for SetupWindow {
                                                 v_flex()
                                                     .gap_2()
                                                     .child(Self::checklist_row(
-                                                        true,
+                                                        "check-mode",
+                                                        ChecklistStatus::Done,
                                                         "Mode",
                                                         match mode {
                                                             AppMode::Chat => "Chat mode (integrated app)",
                                                             AppMode::Server => "Server mode (local guarded API)",
                                                         },
+                                                        None,
                                                         p,
+                                                        cx,
                                                     ))
                                                     .child(Self::checklist_row(
-                                                        ready.is_some(),
+                                                        "check-model",
+                                                        model_status,
                                                         "Model",
                                                         &model_note,
+                                                        model_jump,
                                                         p,
+                                                        cx,
                                                     ))
                                                     .when(mode == AppMode::Chat, |col| {
                                                         col.child(Self::checklist_row(
-                                                            project.is_some(),
+                                                            "check-folder",
+                                                            folder_status,
                                                             "Folder",
                                                             &folder_note,
+                                                            folder_jump,
                                                             p,
+                                                            cx,
                                                         ))
                                                     })
                                                     .child(Self::checklist_row(
-                                                        true,
+                                                        "check-safety",
+                                                        ChecklistStatus::Done,
                                                         match mode {
                                                             AppMode::Chat => "Safety",
                                                             AppMode::Server => "Local API",
@@ -1940,7 +2205,9 @@ impl Render for SetupWindow {
                                                             }
                                                             AppMode::Server => &guard_detail,
                                                         },
+                                                        None,
                                                         p,
+                                                        cx,
                                                     )),
                                             )
                                             .when(judge_fits, |col| {
@@ -2003,34 +2270,6 @@ impl Render for SetupWindow {
                                                         }),
                                                 )
                                             })
-                                            .child(
-                                                h_flex().mt_2().child(
-                                                    Button::new("start-app")
-                                                        .primary()
-                                                        .disabled(!can_start)
-                                                        .label(match mode {
-                                                            AppMode::Chat => "Start chatting",
-                                                            AppMode::Server => "Start server",
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                let target = match mode {
-                                                                    AppMode::Chat => FinishTarget::Chat,
-                                                                    AppMode::Server => {
-                                                                        FinishTarget::ServerConnect
-                                                                    }
-                                                                };
-                                                                this.finish_setup(
-                                                                    target,
-                                                                    proj_id.clone(),
-                                                                    model_id.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                            )
                                             .into_any_element()
                                     }
                                 }),
@@ -2056,17 +2295,37 @@ impl Render for SetupWindow {
                                 cx.notify();
                             })),
                     )
-                    .child(
+                    .child(if cur_step == SetupStep::Start {
+                        Button::new("setup-finish")
+                            .primary()
+                            .label(next_button_label)
+                            .disabled(!can_start)
+                            .when_some(start_disabled_tip, |btn, tip| btn.tooltip(tip))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let target = match mode {
+                                    AppMode::Chat => FinishTarget::Chat,
+                                    AppMode::Server => FinishTarget::ServerConnect,
+                                };
+                                this.finish_setup(
+                                    target,
+                                    finish_proj_id.clone(),
+                                    finish_model_id.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                    } else {
                         Button::new("setup-next")
                             .primary()
                             .label(next_button_label)
-                            .disabled(cur_ix + 1 >= step_count)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let max = this.steps().len().saturating_sub(1);
                                 this.step = (this.step + 1).min(max);
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                            .into_any_element()
+                    }),
             )
             .into_any_element()
     }

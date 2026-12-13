@@ -713,7 +713,6 @@ impl ChatWindow {
             && self.active_session.is_some()
             && selected_is_running
             && !self.busy
-            && !self.compacting
             && !self.blocks.is_empty();
         let compacting = self.compacting;
         let has_turns = self
@@ -1765,7 +1764,7 @@ impl ChatWindow {
                     .id("header-model-thinking-popover-scroll")
                     .w(px(332.0))
                     .max_h(max_pop_h)
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .pr_1()
                     .child(
                         v_flex()
@@ -2222,8 +2221,6 @@ impl ChatWindow {
                                 } else {
                                     v_flex()
                                         .id("pop-sub-model-list")
-                                        .max_h(px(260.0))
-                                        .overflow_y_scroll()
                                         .gap_1()
                                         .children(sub_families.iter().enumerate().map(|(i, fam)| {
                                             let fid = fam.family_id.clone();
@@ -2524,8 +2521,6 @@ impl ChatWindow {
                             } else {
                                 v_flex()
                                     .id("pop-model-list")
-                                    .max_h(px(210.0))
-                                    .overflow_y_scroll()
                                     .gap_0p5()
                                     .children(rows.iter().enumerate().map(|(i, row)| {
                                         let row_id = row.id.clone();

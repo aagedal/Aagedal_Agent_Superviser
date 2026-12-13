@@ -37,9 +37,9 @@ use super::*;
 use crate::settings::SettingsTab;
 use crate::windows::{choose_file, open_settings};
 
-/// Compact dropdown trigger for choosing the live recording audio source inside the Desk drawer.
+/// Compact icon-only dropdown trigger for choosing the live recording audio source inside the Desk drawer.
 struct DeskSourceDropdownTrigger {
-    label: SharedString,
+    source: CaptureSource,
     bg: Hsla,
     hover_bg: Hsla,
     border: Hsla,
@@ -64,12 +64,15 @@ impl IntoElement for DeskSourceDropdownTrigger {
 
     fn into_element(self) -> Self::Element {
         let hover_bg = self.hover_bg;
+        let tip = format!("Audio source: {} — click to change", self.source.label());
+        let includes_mic = !matches!(self.source, CaptureSource::SystemOnly);
+        let includes_sys = self.source.includes_system();
         h_flex()
             .id("desk-source-dropdown-trigger")
             .h(px(28.0))
             .cursor_pointer()
-            .px_2p5()
-            .gap_1p5()
+            .px_2()
+            .gap_1()
             .items_center()
             .justify_between()
             .rounded(crate::design::radius::SM)
@@ -77,22 +80,26 @@ impl IntoElement for DeskSourceDropdownTrigger {
             .border_1()
             .border_color(self.border)
             .hover(move |d| d.bg(hover_bg))
-            .child(
-                Icon::new(IconName::Mic)
-                    .size(px(12.0))
-                    .flex_shrink_0()
-                    .text_color(self.muted),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(self.text)
-                    .child(self.label),
-            )
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .when(includes_mic, |row| {
+                row.child(
+                    Icon::new(IconName::Mic)
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(self.text),
+                )
+            })
+            .when(includes_sys, |row| {
+                row.child(
+                    Icon::new(IconName::Volume2)
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(self.text),
+                )
+            })
             .child(
                 Icon::new(IconName::ChevronDown)
-                    .size(px(11.5))
+                    .size(px(11.0))
                     .flex_shrink_0()
                     .text_color(self.muted),
             )
@@ -785,6 +792,7 @@ impl ChatWindow {
                     Err(e) => {
                         if this.selected_project == origin_project {
                             let msg = format!("PDF export failed: {e}");
+                            this.desk_notice = None;
                             this.desk_error = Some(msg.clone());
                             if !this.show_desk_drawer || !this.chat_mode.is_desk() {
                                 this.attach_notice = Some(msg);
@@ -906,10 +914,11 @@ impl ChatWindow {
                             .update(cx, |s, cx| s.set_value(notes_val, window, cx));
                         this.desk_selected_meeting = Some(detail);
                         this.desk_confirm_delete_meeting = None;
+                        this.desk_confirm_clear_summary = false;
                         this.desk_editing_title = false;
                         this.desk_renaming_speaker = None;
                         this.desk_editing_segment = None;
-                        this.desk_copied_transcript = false;
+                        this.desk_copied_target = None;
                         this.desk_transcript_search_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         this.show_desk_drawer = true;
@@ -926,15 +935,51 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Shows a transient Desk drawer notice and auto-dismisses it after ~4.5 seconds.
+    pub(super) fn set_desk_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.desk_notice_gen = self.desk_notice_gen.wrapping_add(1);
+        let notice_gen = self.desk_notice_gen;
+        self.desk_notice = Some(msg.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(4500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.desk_notice_gen == notice_gen {
+                    this.desk_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Closes the inline meeting viewer and returns to the Desk overview.
+    /// Automatically persists any unsaved notes edits so users don't lose work on Back / Esc.
     pub(super) fn close_desk_meeting(&mut self, cx: &mut Context<Self>) {
+        if let (Some(proj), Some(current)) = (self.active_project(), self.desk_selected_meeting.as_ref()) {
+            let notes_draft = self.desk_detail_notes_input.read(cx).value().to_string();
+            if notes_draft.trim() != current.notes.trim() {
+                let root = proj.main().to_path_buf();
+                let path = current.path.clone();
+                let title = current.title.clone();
+                let app = self.backend.app.clone();
+                self.backend.tokio.spawn_blocking(move || {
+                    let _ = app
+                        .speech
+                        .update_meeting_metadata(&root, &path, &title, &notes_draft);
+                });
+            }
+        }
         self.pause_desk_audio();
         self.desk_selected_meeting = None;
         self.desk_confirm_delete_meeting = None;
+        self.desk_confirm_clear_summary = false;
         self.desk_editing_title = false;
         self.desk_renaming_speaker = None;
         self.desk_editing_segment = None;
-        self.desk_copied_transcript = false;
+        self.desk_copied_target = None;
         cx.notify();
     }
 
@@ -954,6 +999,7 @@ impl ChatWindow {
         let Some(current) = self.desk_selected_meeting.as_ref() else {
             return;
         };
+        self.desk_confirm_clear_summary = false;
         let new_speaker = self
             .desk_speaker_rename_input
             .read(cx)
@@ -1022,6 +1068,7 @@ impl ChatWindow {
         let Some(current) = self.desk_selected_meeting.as_ref() else {
             return;
         };
+        self.desk_confirm_clear_summary = false;
         let new_text = self
             .desk_segment_edit_input
             .read(cx)
@@ -1080,6 +1127,7 @@ impl ChatWindow {
         let Some(current) = self.desk_selected_meeting.as_ref() else {
             return;
         };
+        self.desk_confirm_clear_summary = false;
         let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         let path = current.path.clone();
@@ -1198,21 +1246,23 @@ impl ChatWindow {
 
     pub(super) fn copy_desk_meeting_text(
         &mut self,
+        target: DeskCopyTarget,
         text: String,
         notice: &str,
         cx: &mut Context<Self>,
     ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.desk_copied_transcript = true;
-        self.desk_notice = Some(notice.to_string());
-        cx.notify();
+        self.desk_copied_target = Some(target);
+        self.set_desk_notice(notice, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.desk_copied_transcript = false;
-                cx.notify();
+                if this.desk_copied_target == Some(target) {
+                    this.desk_copied_target = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1233,6 +1283,7 @@ impl ChatWindow {
     ) {
         self.backend.app.speech.cancel_dictation();
         self.dictating_busy = false;
+        self.dictating_starting = false;
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -1250,10 +1301,16 @@ impl ChatWindow {
         let Some(current) = self.desk_selected_meeting.as_ref() else {
             return;
         };
+        self.desk_confirm_clear_summary = false;
         let origin_project = Some(proj.id.clone());
         let root = proj.main().to_path_buf();
         let path = current.path.clone();
-        let new_title = self.desk_detail_title_input.read(cx).value().to_string();
+        let new_title_raw = self.desk_detail_title_input.read(cx).value().to_string();
+        let new_title = if new_title_raw.trim().is_empty() {
+            current.title.clone()
+        } else {
+            new_title_raw
+        };
         let new_notes = self.desk_detail_notes_input.read(cx).value().to_string();
         self.desk_detail_gen = self.desk_detail_gen.wrapping_add(1);
         let req_gen = self.desk_detail_gen;
@@ -1587,15 +1644,19 @@ impl ChatWindow {
             return;
         }
         let Some(proj) = self.active_project() else {
-            self.desk_error = Some("Select or create a project first to record a meeting.".into());
+            let msg = "Select or create a project first to record a meeting.".to_string();
+            self.desk_error = Some(msg.clone());
+            if !self.show_desk_drawer {
+                self.attach_notice = Some(msg);
+            }
             cx.notify();
             return;
         };
         if !self.backend.app.speech.has_installed_model() {
-            self.desk_error = Some(
-                "No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper (Handy models are auto-detected)."
-                    .into(),
-            );
+            let msg = "No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper.".to_string();
+            self.desk_error = Some(msg.clone());
+            self.show_desk_drawer = true;
+            self.desk_tab = DeskDrawerTab::Meetings;
             cx.notify();
             return;
         }
@@ -1645,7 +1706,9 @@ impl ChatWindow {
                     }
                     Err(e) => {
                         if this.selected_project == origin_project {
-                            this.desk_error = Some(e);
+                            this.desk_error = Some(e.clone());
+                            this.show_desk_drawer = true;
+                            this.desk_tab = DeskDrawerTab::Meetings;
                         }
                     }
                 }
@@ -1938,7 +2001,9 @@ impl ChatWindow {
         }
         if self.backend.app.speech.is_dictating() {
             self.dictating_busy = true;
+            self.dictating_starting = false;
             let origin_chat_gen = self.chat_gen;
+            let origin_key = (self.selected_project.clone(), self.active_session.clone());
             let rx = self.backend.stop_dictation();
             let win_handle = window.window_handle();
             cx.notify();
@@ -1953,37 +2018,51 @@ impl ChatWindow {
                             Ok(text) => {
                                 let clean = text.trim();
                                 if !clean.is_empty() {
-                                    this.composer.update(cx, |s, cx| {
-                                        let existing = s.value().to_string();
-                                        let sel = s.selected_range();
-                                        let start = sel.start.min(existing.len());
-                                        let end = sel.end.min(existing.len());
-                                        let needs_leading_space = start > 0
-                                            && existing.is_char_boundary(start)
-                                            && existing[..start]
-                                                .chars()
-                                                .next_back()
-                                                .is_some_and(|c| !c.is_whitespace());
-                                        let needs_trailing_space = end < existing.len()
-                                            && existing.is_char_boundary(end)
-                                            && existing[end..].chars().next().is_some_and(|c| {
-                                                !c.is_whitespace()
-                                                    && !matches!(
-                                                        c,
-                                                        '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
-                                                    )
-                                            });
-                                        let mut to_insert = String::with_capacity(clean.len() + 2);
-                                        if needs_leading_space {
-                                            to_insert.push(' ');
+                                    if this.chat_gen == origin_chat_gen {
+                                        this.composer.update(cx, |s, cx| {
+                                            let existing = s.value().to_string();
+                                            let sel = s.selected_range();
+                                            let start = sel.start.min(existing.len());
+                                            let end = sel.end.min(existing.len());
+                                            let needs_leading_space = start > 0
+                                                && existing.is_char_boundary(start)
+                                                && existing[..start]
+                                                    .chars()
+                                                    .next_back()
+                                                    .is_some_and(|c| !c.is_whitespace());
+                                            let needs_trailing_space = end < existing.len()
+                                                && existing.is_char_boundary(end)
+                                                && existing[end..].chars().next().is_some_and(|c| {
+                                                    !c.is_whitespace()
+                                                        && !matches!(
+                                                            c,
+                                                            '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
+                                                        )
+                                                });
+                                            let mut to_insert = String::with_capacity(clean.len() + 2);
+                                            if needs_leading_space {
+                                                to_insert.push(' ');
+                                            }
+                                            to_insert.push_str(clean);
+                                            if needs_trailing_space {
+                                                to_insert.push(' ');
+                                            }
+                                            s.focus(window, cx);
+                                            s.replace(to_insert, window, cx);
+                                        });
+                                    } else {
+                                        let entry = this.thread_ui_states.entry(origin_key).or_default();
+                                        if !entry.draft_text.is_empty()
+                                            && !entry.draft_text.ends_with(char::is_whitespace)
+                                        {
+                                            entry.draft_text.push(' ');
                                         }
-                                        to_insert.push_str(clean);
-                                        if needs_trailing_space {
-                                            to_insert.push(' ');
-                                        }
-                                        s.focus(window, cx);
-                                        s.replace(to_insert, window, cx);
-                                    });
+                                        entry.draft_text.push_str(clean);
+                                        this.attach_notice = Some(
+                                            "Saved voice dictation to your previous thread's draft."
+                                                .into(),
+                                        );
+                                    }
                                 } else {
                                     this.focus_composer(window, cx);
                                 }
@@ -2014,6 +2093,7 @@ impl ChatWindow {
             return;
         }
         self.dictating_busy = true;
+        self.dictating_starting = true;
         let origin_chat_gen = self.chat_gen;
         let rx = self.backend.start_dictation();
         let win_handle = window.window_handle();
@@ -2025,6 +2105,7 @@ impl ChatWindow {
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.dictating_busy = false;
+                    this.dictating_starting = false;
                     match res {
                         Ok(()) => {
                             // Keep the composer focused so the blinking caret marks the exact insertion point.
@@ -2374,7 +2455,7 @@ impl ChatWindow {
                     )
                     .child(
                         div().text_xs().text_color(p.text.opacity(0.88)).child(
-                            "Transcripts are saved to meetings/ and excluded locally via .git/info/exclude so they won't clutter commits. For non-code work, keep an Office project in ~/Documents.",
+                            "Transcripts are saved to meetings/ and automatically ignored by Git so they won't clutter commits. For non-code work, keep an Office project in ~/Documents.",
                         ),
                     )
                     .child(
@@ -2396,29 +2477,79 @@ impl ChatWindow {
 
         // Error / Notice / Busy status strips
         if let Some(err) = &self.desk_error {
+            let needs_speech = !self.backend.app.speech.has_installed_model();
             body = body.child(
-                div()
+                h_flex()
                     .p_2p5()
+                    .gap_2()
+                    .items_start()
+                    .justify_between()
                     .rounded(crate::design::radius::MD)
                     .bg(p.bad.opacity(0.12))
                     .border_1()
                     .border_color(p.bad.opacity(0.45))
-                    .text_xs()
-                    .text_color(p.bad)
-                    .child(err.clone()),
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(p.bad).child(err.clone()))
+                            .when(needs_speech, |col| {
+                                col.child(
+                                    h_flex().child(
+                                        Button::new("desk-err-open-speech")
+                                            .xsmall()
+                                            .label("Open Speech Settings")
+                                            .on_click(|_, _, cx| {
+                                                open_settings(Some(SettingsTab::Speech), cx);
+                                            }),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("desk-error-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.desk_error = None;
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if let Some(notice) = &self.desk_notice {
             body = body.child(
-                div()
+                h_flex()
                     .p_2p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
                     .rounded(crate::design::radius::MD)
                     .bg(p.good.opacity(0.10))
                     .border_1()
                     .border_color(p.good.opacity(0.35))
-                    .text_xs()
-                    .text_color(p.good)
-                    .child(notice.clone()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.good)
+                            .child(notice.clone()),
+                    )
+                    .child(
+                        Button::new("desk-notice-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.desk_notice = None;
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         if let Some((tr_label, tr_progress)) = &transcribing_progress {
@@ -2599,6 +2730,7 @@ impl ChatWindow {
                 .text_color(if selected { p.accent } else { p.muted })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.desk_tab = tab;
+                    this.desk_notice = None;
                     cx.notify();
                     this.refresh_desk_files(cx);
                 }))
@@ -2727,44 +2859,46 @@ impl ChatWindow {
             );
         }
 
-        // Compact Desk filter bar (filters Meetings, Audio, Docs, and Slides).
-        sub_bars.push(
-            h_flex()
-                .w_full()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
-                .items_center()
-                .border_b_1()
-                .border_color(p.line.opacity(0.75))
-                .bg(p.panel)
-                .child(
-                    Icon::new(IconName::Search)
-                        .size(px(12.0))
-                        .flex_shrink_0()
-                        .text_color(p.muted),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.desk_filter_input).small()),
-                )
-                .when(!filter_query.is_empty(), |row| {
-                    row.child(
-                        Button::new("desk-filter-clear")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip("Clear filter")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.desk_filter_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                cx.notify();
-                            })),
+        // Compact Desk filter bar (hidden while inspecting a single document, which has its own search).
+        if !(active_tab == DeskDrawerTab::Documents && self.desk_inspected_doc.is_some()) {
+            sub_bars.push(
+                h_flex()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.line.opacity(0.75))
+                    .bg(p.panel)
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(p.muted),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.desk_filter_input).small()),
+                    )
+                    .when(!filter_query.is_empty(), |row| {
+                        row.child(
+                            Button::new("desk-filter-clear")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Clear filter")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.desk_filter_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
 
         if active_tab == DeskDrawerTab::Documents {
             body = body.child(self.render_desk_documents_tab(&filter_query, p, cx));
@@ -2864,73 +2998,14 @@ impl ChatWindow {
                     }))
             });
 
-        let model_status_card = v_flex()
-            .p_3()
-            .gap_2()
-            .rounded(crate::design::radius::MD)
-            .bg(p.surface_subtle)
-            .border_1()
-            .border_color(p.line)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .truncate()
-                                    .child(match &active_model {
-                                        Some(m) => m.name.clone(),
-                                        None => "No speech model installed".to_string(),
-                                    }),
-                            )
-                            .child(
-                                div().text_xs().text_color(p.muted).child(format!(
-                                    "VAD: {}  ·  AEC: {}",
-                                    if settings.use_vad { "Silero" } else { "Off" },
-                                    if settings.enable_aec { "On" } else { "Off" },
-                                )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(lang_dropdown)
-                            .child(
-                                Button::new("desk-open-speech-settings")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if active_model.is_some() {
-                                        "Models"
-                                    } else {
-                                        "Download"
-                                    })
-                                    .on_click(|_, _, cx| {
-                                        open_settings(Some(SettingsTab::Speech), cx);
-                                    }),
-                            ),
-                    ),
-            );
-        body = body.child(model_status_card);
-
-        // 3. Live Meeting Recorder card (with clean dropdown for audio source)
+        // 2. Unified Live Meeting Recorder card (merged speech language, model icon & icon-only source picker)
         let active_source = settings.capture_source;
         let ent_src = cx.entity();
         let source_dropdown = Popover::new("desk-record-source-dropdown")
             .anchor(Anchor::BottomLeft)
             .arrow(false)
             .trigger(DeskSourceDropdownTrigger {
-                label: active_source.label().into(),
+                source: active_source,
                 bg: p.bg,
                 hover_bg: p.hover,
                 border: p.line,
@@ -2956,13 +3031,15 @@ impl ChatWindow {
                     ),
                 ];
                 v_flex()
-                    .w(px(220.0))
+                    .w(px(232.0))
                     .gap_0p5()
                     .children(sources.into_iter().enumerate().map(|(i, (src, label, hint))| {
                         let is_sel = active_source == src;
                         let disabled = src.includes_system() && !sys_ok;
                         let ent_pick = ent.clone();
                         let pop_pick = pop_state.clone();
+                        let has_mic = !matches!(src, CaptureSource::SystemOnly);
+                        let has_sys = src.includes_system();
                         h_flex()
                             .id(("desk-src-opt", i))
                             .w_full()
@@ -2988,6 +3065,26 @@ impl ChatWindow {
                                     });
                                 })
                             })
+                            .child(
+                                h_flex()
+                                    .gap_0p5()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when(has_mic, |r| {
+                                        r.child(
+                                            Icon::new(IconName::Mic)
+                                                .size(px(12.5))
+                                                .text_color(if disabled { p.muted } else { p.text }),
+                                        )
+                                    })
+                                    .when(has_sys, |r| {
+                                        r.child(
+                                            Icon::new(IconName::Volume2)
+                                                .size(px(12.5))
+                                                .text_color(if disabled { p.muted } else { p.text }),
+                                        )
+                                    }),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -3018,6 +3115,11 @@ impl ChatWindow {
                     }))
             });
 
+        let speech_models_tip = match &active_model {
+            Some(m) => format!("Speech model: {} — manage speech models", m.name),
+            None => "No speech model installed — open Speech models".to_string(),
+        };
+
         let mut recorder_card = v_flex()
             .p_3()
             .gap_2p5()
@@ -3033,13 +3135,16 @@ impl ChatWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_1p5()
                     .child(
                         h_flex()
+                            .min_w_0()
                             .gap_1p5()
                             .items_center()
                             .child(
                                 div()
                                     .size(px(8.0))
+                                    .flex_shrink_0()
                                     .rounded_full()
                                     .bg(if is_recording {
                                         if is_paused { p.warn } else { p.bad }
@@ -3052,6 +3157,7 @@ impl ChatWindow {
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
+                                    .truncate()
                                     .child(if is_recording {
                                         if is_paused {
                                             "Recording paused"
@@ -3063,17 +3169,65 @@ impl ChatWindow {
                                     }),
                             ),
                     )
-                    .when_some(active_meeting.as_ref().filter(|m| m.recording), |row, m| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .font_family("Menlo")
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(if is_paused { p.warn } else { p.bad })
-                                .child(format_timestamp(m.elapsed_secs as f32)),
-                        )
-                    }),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .flex_shrink_0()
+                            .when_some(active_meeting.as_ref().filter(|m| m.recording), |row, m| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family("Menlo")
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(if is_paused { p.warn } else { p.bad })
+                                        .child(format_timestamp(m.elapsed_secs as f32)),
+                                )
+                            })
+                            .when(!is_recording, |row| row.child(lang_dropdown))
+                            .child(
+                                Button::new("desk-open-speech-settings")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Cpu)
+                                    .tooltip(speech_models_tip)
+                                    .on_click(|_, _, cx| {
+                                        open_settings(Some(SettingsTab::Speech), cx);
+                                    }),
+                            ),
+                    ),
             );
+
+        if active_model.is_none() {
+            recorder_card = recorder_card.child(
+                h_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.warn.opacity(0.10))
+                    .border_1()
+                    .border_color(p.warn.opacity(0.30))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(p.text)
+                            .child("Install a speech model to record meetings."),
+                    )
+                    .child(
+                        Button::new("desk-install-speech-model")
+                            .xsmall()
+                            .label("Models")
+                            .on_click(|_, _, cx| {
+                                open_settings(Some(SettingsTab::Speech), cx);
+                            }),
+                    ),
+            );
+        }
 
         // Keep meeting title editable before AND during recording (live edits sync to markdown).
         recorder_card = recorder_card.child(Input::new(&self.desk_meeting_title_input));
@@ -3086,12 +3240,13 @@ impl ChatWindow {
                 .child(
                     Button::new("desk-record-toggle")
                         .small()
-                        .primary()
+                        .when(is_recording, |b| b.danger())
+                        .when(!is_recording, |b| b.primary().icon(IconName::CircleDot))
                         .disabled(active_model.is_none() || self.desk_busy.is_some())
                         .label(if is_recording {
                             "Stop & view transcript"
                         } else {
-                            "Start recording"
+                            "Record"
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_meeting_recording(window, cx);
@@ -3184,7 +3339,11 @@ impl ChatWindow {
                                                     .h_full()
                                                     .w(gpui_kit::relative(sys_w / 100.0))
                                                     .rounded_full()
-                                                    .bg(p.accent),
+                                                    .bg(rgb(if cx.theme().mode == ThemeMode::Dark {
+                                                        0x60a5fa
+                                                    } else {
+                                                        0x2563eb
+                                                    })),
                                             ),
                                     ),
                             )
@@ -3273,9 +3432,15 @@ impl ChatWindow {
                             )),
                     );
                 }
+                let other_speaker_color: Hsla = rgb(if cx.theme().mode == ThemeMode::Dark {
+                    0x60a5fa
+                } else {
+                    0x2563eb
+                })
+                .into();
                 for seg in live.segments.iter().rev().take(LIVE_FEED_LIMIT).rev() {
                     let is_you = matches!(seg.speaker, superviser_speech::SpeakerChannel::You);
-                    let badge_color = if is_you { p.good } else { p.accent };
+                    let badge_color = if is_you { p.good } else { other_speaker_color };
                     seg_list = seg_list.child(
                         v_flex()
                             .gap_0p5()
@@ -3439,41 +3604,50 @@ impl ChatWindow {
                         }))
                         .child(
                             h_flex()
-                                .justify_between()
-                                .items_center()
+                                .w_full()
+                                .min_w_0()
                                 .gap_1p5()
+                                .items_center()
                                 .child(
-                                    h_flex()
+                                    Icon::new(if has_audio {
+                                        IconName::FilePlay
+                                    } else {
+                                        IconName::FileText
+                                    })
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(if has_audio { p.accent } else { p.muted }),
+                                )
+                                .child(
+                                    div()
                                         .flex_1()
                                         .min_w_0()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            Icon::new(if has_audio {
-                                                IconName::FilePlay
-                                            } else {
-                                                IconName::FileText
-                                            })
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(if has_audio { p.accent } else { p.muted }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(p.text)
-                                                .truncate()
-                                                .child(m.title.clone()),
-                                        ),
-                                )
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(m.title.clone()),
+                                ),
+                        )
+                        .when(!meta_line.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(meta_line),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
                                 .child(
                                     h_flex()
                                         .gap_1()
                                         .items_center()
-                                        .flex_shrink_0()
                                         .when(has_audio, |row| {
                                             row.child(
                                                 h_flex()
@@ -3492,7 +3666,13 @@ impl ChatWindow {
                                                     )
                                                     .child("Audio"),
                                             )
-                                        })
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .flex_shrink_0()
                                         .child(
                                             div()
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -3554,15 +3734,6 @@ impl ChatWindow {
                                         ),
                                 ),
                         )
-                        .when(!meta_line.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .truncate()
-                                    .child(meta_line),
-                            )
-                        })
                         .when(!m.preview.is_empty(), |col| {
                             col.child(
                                 div()
@@ -3694,7 +3865,7 @@ impl ChatWindow {
         if filtered_audio.is_empty() {
             audio_card = audio_card.child(
                 div().text_xs().text_color(p.muted).child(if self.desk_audio_files.is_empty() {
-                    "Import any .mp3, .m4a, .wav, .flac, .ogg, .mp4, or .mov file to transcribe locally without FFmpeg."
+                    "Import any .mp3, .m4a, .wav, .flac, .ogg, .mp4, or .mov file to transcribe locally."
                 } else {
                     "No project audio files match the current filter."
                 }),
@@ -4184,7 +4355,7 @@ impl ChatWindow {
             )
             .child(
                 div().text_xs().text_color(p.muted).child(
-                    "Pure-Rust reader for PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV. Click a document to browse its outline & search locally.",
+                    "Reads PDF, Word (.docx), PowerPoint (.pptx), Excel/ODS, and CSV locally. Click a document to browse its outline and search.",
                 ),
             );
 
@@ -4420,7 +4591,7 @@ impl ChatWindow {
             )
             .child(
                 div().text_xs().text_color(p.muted).child(
-                    "Native GPUI slide decks with Metal charts, KPIs, tables, speaker notes, and pure-Rust 16:9 PDF export.",
+                    "Interactive slide decks with charts, KPIs, tables, speaker notes, and 16:9 PDF export.",
                 ),
             );
 
@@ -5285,38 +5456,75 @@ impl ChatWindow {
                                 h_flex()
                                     .gap_1()
                                     .items_center()
-                                    .child(
+                                    .child({
+                                        let copied_sum =
+                                            self.desk_copied_target == Some(DeskCopyTarget::Summary);
                                         Button::new("desk-detail-copy-summary")
                                             .xsmall()
                                             .ghost()
-                                            .icon(IconName::Copy)
-                                            .label("Copy")
+                                            .icon(if copied_sum {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            })
+                                            .label(if copied_sum { "Copied" } else { "Copy" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.copy_desk_meeting_text(
+                                                    DeskCopyTarget::Summary,
                                                     summary_copy.clone(),
                                                     "Copied summary to clipboard.",
                                                     cx,
                                                 );
-                                            })),
-                                    )
-                                    .child(
+                                            }))
+                                    })
+                                    .child(if self.desk_confirm_clear_summary {
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("desk-detail-clear-summary-confirm")
+                                                    .xsmall()
+                                                    .danger()
+                                                    .label("Remove")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.clear_desk_meeting_summary(window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("desk-detail-clear-summary-cancel")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.desk_confirm_clear_summary = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
                                         Button::new("desk-detail-clear-summary")
                                             .xsmall()
                                             .ghost()
                                             .icon(IconName::Trash)
                                             .tooltip("Remove saved summary")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.clear_desk_meeting_summary(window, cx);
-                                            })),
-                                    ),
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.desk_confirm_clear_summary = true;
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                    }),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
-                            .line_height(px(17.0))
                             .text_color(p.text)
-                            .child(detail.summary.clone()),
+                            .child(
+                                TextView::markdown("desk-meeting-summary-md", detail.summary.clone())
+                                    .selectable(true),
+                            ),
                     ),
             );
         }
@@ -5453,22 +5661,25 @@ impl ChatWindow {
                             ),
                     )
                     .when(!detail.lines.is_empty(), |row| {
+                        let copied_tr =
+                            self.desk_copied_target == Some(DeskCopyTarget::Transcript);
                         row.child(
                             Button::new("desk-detail-copy-transcript")
                                 .xsmall()
                                 .ghost()
-                                .icon(if self.desk_copied_transcript {
+                                .icon(if copied_tr {
                                     IconName::Check
                                 } else {
                                     IconName::Copy
                                 })
-                                .label(if self.desk_copied_transcript {
+                                .label(if copied_tr {
                                     "Copied"
                                 } else {
                                     "Copy"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.copy_desk_meeting_text(
+                                        DeskCopyTarget::Transcript,
                                         full_transcript_copy.clone(),
                                         "Copied transcript to clipboard.",
                                         cx,
@@ -5593,9 +5804,15 @@ impl ChatWindow {
                 let can_seek = audio_for_seek.is_some() && start_secs.is_some();
                 let text_for_edit = line.text.clone();
 
+                let other_speaker_color: Hsla = rgb(if cx.theme().mode == ThemeMode::Dark {
+                    0x60a5fa
+                } else {
+                    0x2563eb
+                })
+                .into();
                 let speaker_color = match line.speaker.as_deref() {
                     Some("You") => p.good,
-                    Some(_) => p.accent,
+                    Some(_) => other_speaker_color,
                     None => p.muted,
                 };
 

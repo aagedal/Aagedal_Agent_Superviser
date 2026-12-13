@@ -488,6 +488,7 @@ impl ChatWindow {
         rec: &SubagentRecord,
         full_view: bool,
         p: crate::theme::Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (glyph, color) = Self::subagent_status_visual(rec.state, p);
@@ -516,8 +517,11 @@ impl ChatWindow {
         let root = if full_view {
             v_flex().flex_1().min_w_0().min_h_0().bg(p.bg)
         } else {
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
+            let split_w = 420.0_f32.clamp(min_w, max_w);
             v_flex()
-                .w(px(420.0))
+                .w(px(split_w))
                 .flex_shrink_0()
                 .min_h_0()
                 .h_full()
@@ -558,6 +562,8 @@ impl ChatWindow {
                                 )
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(p.muted)
                                         .truncate()
@@ -569,6 +575,7 @@ impl ChatWindow {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child("⌘⌥[ / ⌘⌥] siblings · ⌘⇧↑ back"),
@@ -932,12 +939,13 @@ impl ChatWindow {
                                                                         .ghost()
                                                                         .label("Copy output")
                                                                         .on_click(cx.listener(
-                                                                            move |_, _, _, cx| {
+                                                                            move |this, _, _, cx| {
                                                                                 cx.write_to_clipboard(
                                                                                     ClipboardItem::new_string(
                                                                                         out_for_clip.clone(),
                                                                                     ),
                                                                                 );
+                                                                                this.show_toast("Copied step output".to_string(), None, cx);
                                                                             },
                                                                         )),
                                                                     ),
@@ -1120,22 +1128,59 @@ impl ChatWindow {
                                                                     )),
                                                             )
                                                         })
-                                                        .child(
-                                                            Button::new("subagent-patch-discard")
-                                                                .xsmall()
-                                                                .ghost()
-                                                                .disabled(is_busy)
-                                                                .label("Discard")
-                                                                .tooltip("Remove the saved worktree patch without modifying your workspace")
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.discard_subagent_patch(
-                                                                            sid_discard.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
+                                                        .child({
+                                                            let confirming_discard = self
+                                                                .confirm_discard_subagent_patch
+                                                                .as_deref()
+                                                                == Some(sid_discard.as_str());
+                                                            if confirming_discard {
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Button::new("subagent-patch-discard-confirm")
+                                                                            .xsmall()
+                                                                            .danger()
+                                                                            .disabled(is_busy)
+                                                                            .label("Confirm discard")
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.confirm_discard_subagent_patch = None;
+                                                                                    this.discard_subagent_patch(
+                                                                                        sid_discard.clone(),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            )),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new("subagent-patch-discard-cancel")
+                                                                            .xsmall()
+                                                                            .ghost()
+                                                                            .label("Cancel")
+                                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                                this.confirm_discard_subagent_patch = None;
+                                                                                cx.notify();
+                                                                            })),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
+                                                                Button::new("subagent-patch-discard")
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .disabled(is_busy)
+                                                                    .label("Discard")
+                                                                    .tooltip("Remove the saved worktree patch without modifying your workspace")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.confirm_discard_subagent_patch =
+                                                                                Some(sid_discard.clone());
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .into_any_element()
+                                                            }
+                                                        })
                                                         .into_any_element(),
                                                 }),
                                         )
@@ -1159,7 +1204,16 @@ impl ChatWindow {
                                             Some(Ok(report)) if !report.files.is_empty() => {
                                                 let mut diff_rows: Vec<(Hsla, Hsla, String)> =
                                                     Vec::new();
-                                                for file in &report.files {
+                                                let mut omitted_lines: usize = 0;
+                                                let mut omitted_files: usize = 0;
+                                                for (file_idx, file) in report.files.iter().enumerate() {
+                                                    if diff_rows.len() >= 260 {
+                                                        omitted_files = report.files.len() - file_idx;
+                                                        for rem in &report.files[file_idx..] {
+                                                            omitted_lines += rem.patch.lines().count();
+                                                        }
+                                                        break;
+                                                    }
                                                     diff_rows.push((
                                                         p.chip,
                                                         p.text,
@@ -1168,7 +1222,10 @@ impl ChatWindow {
                                                             file.path, file.added, file.removed
                                                         ),
                                                     ));
+                                                    let total_file_lines = file.patch.lines().count();
+                                                    let mut shown_file_lines = 0usize;
                                                     for line in file.patch.lines().take(180) {
+                                                        shown_file_lines += 1;
                                                         if line.starts_with("diff --git")
                                                             || line.starts_with("index ")
                                                         {
@@ -1177,11 +1234,11 @@ impl ChatWindow {
                                                         let (bg, fg) = if line.starts_with('+')
                                                             && !line.starts_with("+++")
                                                         {
-                                                            (p.good.opacity(0.14), p.good)
+                                                            (p.good.opacity(0.14), p.text)
                                                         } else if line.starts_with('-')
                                                             && !line.starts_with("---")
                                                         {
-                                                            (p.bad.opacity(0.14), p.bad)
+                                                            (p.bad.opacity(0.14), p.text)
                                                         } else if line.starts_with("@@") {
                                                             (p.accent.opacity(0.10), p.accent)
                                                         } else {
@@ -1192,35 +1249,57 @@ impl ChatWindow {
                                                             break;
                                                         }
                                                     }
-                                                    if diff_rows.len() >= 260 {
-                                                        break;
-                                                    }
+                                                    omitted_lines += total_file_lines.saturating_sub(shown_file_lines);
                                                 }
                                                 card.child(
                                                     div()
                                                         .id("subagent-patch-diff-scroll")
                                                         .max_h(px(260.0))
-                                                        .overflow_y_scroll()
-                                                        .rounded(px(5.0))
+                                                        .overflow_y_scrollbar()
+                                                        .rounded(crate::design::radius::SM)
                                                         .border_1()
                                                         .border_color(p.line)
                                                         .bg(p.bg)
                                                         .child(
-                                                            v_flex().w_full().children(
-                                                                diff_rows.into_iter().map(
-                                                                    |(bg, fg, line)| {
+                                                            v_flex()
+                                                                .w_full()
+                                                                .children(
+                                                                    diff_rows.into_iter().map(
+                                                                        |(bg, fg, line)| {
+                                                                            div()
+                                                                                .w_full()
+                                                                                .px_2()
+                                                                                .py(px(0.5))
+                                                                                .bg(bg)
+                                                                                .text_size(px(11.0))
+                                                                                .font_family("Menlo")
+                                                                                .text_color(fg)
+                                                                                .child(line)
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .when(omitted_lines > 0 || omitted_files > 0, |col| {
+                                                                    let note = if omitted_files > 0 {
+                                                                        format!(
+                                                                            "… {omitted_lines} more lines across {omitted_files} more file{} not shown in preview",
+                                                                            if omitted_files == 1 { "" } else { "s" }
+                                                                        )
+                                                                    } else {
+                                                                        format!("… {omitted_lines} more diff lines not shown in preview")
+                                                                    };
+                                                                    col.child(
                                                                         div()
                                                                             .w_full()
                                                                             .px_2()
-                                                                            .py(px(0.5))
-                                                                            .bg(bg)
-                                                                            .text_size(px(11.0))
-                                                                            .font_family("Menlo")
-                                                                            .text_color(fg)
-                                                                            .child(line)
-                                                                    },
-                                                                ),
-                                                            ),
+                                                                            .py_1()
+                                                                            .border_t_1()
+                                                                            .border_color(p.line)
+                                                                            .bg(p.warn.opacity(0.10))
+                                                                            .text_xs()
+                                                                            .text_color(p.warn)
+                                                                            .child(note),
+                                                                    )
+                                                                }),
                                                         ),
                                                 )
                                             }
@@ -1233,7 +1312,7 @@ impl ChatWindow {
                                             Some(Err(err)) => card.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(p.muted)
+                                                    .text_color(p.bad)
                                                     .child(err),
                                             ),
                                             None => card.child(
@@ -1388,6 +1467,13 @@ impl ChatWindow {
                                     Button::new("subagent-followup-send")
                                         .primary()
                                         .xsmall()
+                                        .disabled(
+                                            self.subagent_followup_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .is_empty(),
+                                        )
                                         .label("Ask")
                                         .tooltip("Ask a follow-up in this sub-agent's context without adding tokens to the parent chat")
                                         .on_click(cx.listener(|this, _, window, cx| {

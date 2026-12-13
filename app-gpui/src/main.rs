@@ -124,13 +124,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
         items: vec![
             MenuItem::action("About Agent Superviser", OpenAboutAction),
             MenuItem::separator(),
-            MenuItem::action(
-                match mode {
-                    AppMode::Chat => "Settings…",
-                    AppMode::Server => "Server Window…",
-                },
-                OpenSettingsAction,
-            ),
+            MenuItem::action("Settings…", OpenSettingsAction),
             MenuItem::action(
                 match mode {
                     AppMode::Chat => "Switch to Server Mode",
@@ -220,6 +214,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
         items: vec![
             MenuItem::action("Minimize", MinimizeWindow),
             MenuItem::separator(),
+            MenuItem::action("Learn…", OpenLearnAction),
             MenuItem::action("Keyboard Shortcuts", ToggleShortcutsHelp),
         ],
     });
@@ -669,8 +664,10 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", SelectStep3, Some("SetupWindow")),
         KeyBinding::new("cmd-4", SelectStep4, Some("SetupWindow")),
         KeyBinding::new("cmd-[", PrevStep, Some("SetupWindow")),
+        KeyBinding::new("cmd-[", PrevStep, Some("SetupWindow > Input")),
         KeyBinding::new("alt-left", PrevStep, Some("SetupWindow")),
         KeyBinding::new("cmd-]", NextStep, Some("SetupWindow")),
+        KeyBinding::new("cmd-]", NextStep, Some("SetupWindow > Input")),
         KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
         KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
         KeyBinding::new("escape", Dismiss, Some("AboutWindow")),

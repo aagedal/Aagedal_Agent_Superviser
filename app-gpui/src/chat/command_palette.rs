@@ -100,6 +100,7 @@ impl ChatWindow {
         self.close_all_header_popovers();
         self.show_command_palette = true;
         self.command_palette_selected = 0;
+        self.command_palette_scroll.scroll_to_item(0);
         self.command_palette_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -166,15 +167,17 @@ impl ChatWindow {
             PaletteAction::ToggleSidebar,
             930,
         );
-        push_action(
-            if self.show_diff_drawer { "Close Diff Review Drawer" } else { "Open Diff Review Drawer" },
-            Some("Inspect working tree and chat diffs"),
-            Some("⌘⇧D"),
-            IconName::GitCompare,
-            "diff review changes git",
-            PaletteAction::ToggleDiffDrawer,
-            920,
-        );
+        if !self.chat_mode.is_desk() {
+            push_action(
+                if self.show_diff_drawer { "Close Diff Review Drawer" } else { "Open Diff Review Drawer" },
+                Some("Inspect working tree and chat diffs"),
+                Some("⌘⇧D"),
+                IconName::GitCompare,
+                "diff review changes git",
+                PaletteAction::ToggleDiffDrawer,
+                920,
+            );
+        }
         push_action(
             if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
             Some("Toggle workspace status, Git, tasks & context inspector"),
@@ -237,15 +240,22 @@ impl ChatWindow {
             880,
         );
         if self.selected_project.is_some() {
-            push_action(
-                "Git commit changes",
-                Some("Stage, draft commit message, and commit or push"),
-                Some("⌘⇧G"),
-                IconName::GitCommitHorizontal,
-                "git commit push stage",
-                PaletteAction::ToggleGitCommit,
-                875,
-            );
+            let can_git_commit = !self.chat_mode.is_desk()
+                && self
+                    .git_status
+                    .as_ref()
+                    .is_some_and(|s| s.is_repo && s.dirty_count() > 0);
+            if can_git_commit {
+                push_action(
+                    "Git commit changes",
+                    Some("Stage, draft commit message, and commit or push"),
+                    Some("⌘⇧G"),
+                    IconName::GitCommitHorizontal,
+                    "git commit push stage",
+                    PaletteAction::ToggleGitCommit,
+                    875,
+                );
+            }
             push_action(
                 "Find in current transcript",
                 Some("Search messages in the active conversation"),
@@ -255,17 +265,22 @@ impl ChatWindow {
                 PaletteAction::OpenTranscriptFind,
                 860,
             );
-            push_action(
-                "Copy last assistant reply",
-                Some("Copy the latest response markdown to clipboard"),
-                Some("⌘⇧C"),
-                IconName::Copy,
-                "copy clipboard reply answer",
-                PaletteAction::CopyLastReply,
-                855,
-            );
+            let has_assistant_reply = self.blocks.iter().any(|b| {
+                matches!(b, ChatBlock::Assistant { text, .. } if !text.trim().is_empty())
+            });
+            if has_assistant_reply {
+                push_action(
+                    "Copy last assistant reply",
+                    Some("Copy the latest response markdown to clipboard"),
+                    Some("⌘⇧C"),
+                    IconName::Copy,
+                    "copy clipboard reply answer",
+                    PaletteAction::CopyLastReply,
+                    855,
+                );
+            }
         }
-        if self.active_session.is_some() {
+        if let (Some(pid), Some(sid)) = (self.selected_project.as_deref(), self.active_session.as_deref()) {
             push_action(
                 "Rename current thread",
                 Some("Give this conversation a custom title"),
@@ -275,15 +290,17 @@ impl ChatWindow {
                 PaletteAction::RenameCurrentChat,
                 852,
             );
-            push_action(
-                "Archive current thread",
-                Some("Move this thread to Archived (undoable)"),
-                Some("⌘⇧A"),
-                IconName::Archive,
-                "archive hide thread",
-                PaletteAction::ArchiveCurrentChat,
-                850,
-            );
+            if !self.is_archived(pid, sid) {
+                push_action(
+                    "Archive current thread",
+                    Some("Move this thread to Archived (undoable)"),
+                    Some("⌘⇧A"),
+                    IconName::Archive,
+                    "archive hide thread",
+                    PaletteAction::ArchiveCurrentChat,
+                    850,
+                );
+            }
         }
         if self.engine == ChatEngine::Builtin && self.selected_project.is_some() {
             push_action(
@@ -559,17 +576,17 @@ impl ChatWindow {
             PaletteAction::ToggleGitCommit => self.toggle_commit_panel(window, cx),
             PaletteAction::ToggleSkills => {
                 self.show_skills_panel = !self.show_skills_panel;
-                self.focus_composer(window, cx);
-                cx.notify();
-            }
-            PaletteAction::ToggleMemory => {
-                self.show_memory_panel = !self.show_memory_panel;
-                if self.show_memory_panel {
-                    self.refresh_project_memory(cx);
+                if self.show_skills_panel {
+                    self.refresh_skills();
+                    self.show_memory_panel = false;
+                    self.skill_editor = None;
                 } else {
                     self.focus_composer(window, cx);
                 }
                 cx.notify();
+            }
+            PaletteAction::ToggleMemory => {
+                self.toggle_memory_panel(window, cx);
             }
             PaletteAction::CopyLastReply => {
                 self.copy_last_assistant_reply(window, cx);
@@ -637,7 +654,12 @@ impl ChatWindow {
                 cx.notify();
             }
             PaletteAction::SelectModel(mid) => {
-                self.select_model(mid, cx);
+                if self.engine.is_subscription() {
+                    self.selected_model = Some(mid);
+                    self.request_switch_engine(ChatEngine::Builtin, window, cx);
+                } else {
+                    self.select_model(mid, cx);
+                }
                 self.focus_composer(window, cx);
             }
         }
@@ -672,8 +694,6 @@ impl ChatWindow {
                 .max_h(px(460.0))
                 .rounded(crate::design::radius::XL)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.line)
                 .shadow(crate::design::shadow::dialog(is_dark))
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -704,29 +724,27 @@ impl ChatWindow {
                 )
                 // Result rows
                 .child(
-                    div()
+                    v_flex()
                         .id("command-palette-list")
                         .flex_1()
                         .min_h_0()
+                        .w_full()
+                        .gap(px(2.0))
                         .overflow_y_scroll()
                         .track_scroll(&self.command_palette_scroll)
                         .p_1p5()
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap(px(2.0))
-                                .when(entries.is_empty(), |col| {
-                                    col.child(
-                                        div()
-                                            .py_6()
-                                            .px_3()
-                                            .text_center()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child("No matching commands, threads, projects, or models."),
-                                    )
-                                })
-                                .children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                        .when(entries.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .py_6()
+                                    .px_3()
+                                    .text_center()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("No matching commands, threads, projects, or models."),
+                            )
+                        })
+                        .children(entries.into_iter().enumerate().map(|(idx, entry)| {
                                     let is_sel = idx == selected;
                                     let action = entry.action.clone();
                                     let title: SharedString = entry.title.into();
@@ -822,7 +840,6 @@ impl ChatWindow {
                                             row.child(crate::ui::kbd_badge(keys, p))
                                         })
                                 })),
-                        ),
                 )
                 // Footer hint
                 .child(

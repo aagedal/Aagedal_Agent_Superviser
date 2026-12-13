@@ -189,7 +189,10 @@ impl ChatWindow {
                         };
 
                         v_flex()
+                            .id(("cmd-explain-pop", block_id))
                             .w(px(320.0))
+                            .max_h(px(380.0))
+                            .overflow_y_scrollbar()
                             .gap_2()
                             .child(
                                 h_flex()
@@ -1531,13 +1534,18 @@ impl ChatWindow {
                         })
                         .when(!diff.is_empty(), |body| {
                             const MAX_INLINE_DIFF_LINES: usize = 400;
-                            let omitted = diff.len().saturating_sub(MAX_INLINE_DIFF_LINES);
+                            let show_all = self.expanded_full_diffs.contains(&block_id);
+                            let limit = if show_all { diff.len() } else { MAX_INLINE_DIFF_LINES };
+                            let omitted = diff.len().saturating_sub(limit);
+                            let can_open_diff_drawer = approval.is_none()
+                                && !self.chat_mode.is_desk()
+                                && self.git_status.as_ref().is_some_and(|s| s.is_repo);
                             body.child(
                                 div()
                                     .id(("tool-diff", block_id))
                                     .max_h(px(320.0))
-                                    .overflow_y_scroll()
-                                    .rounded(px(6.0))
+                                    .overflow_y_scrollbar()
+                                    .rounded(crate::design::radius::SM)
                                     .border_1()
                                     .border_color(p.line)
                                     .bg(p.bg)
@@ -1545,7 +1553,7 @@ impl ChatWindow {
                                     .child(
                                         v_flex()
                                             .w_full()
-                                            .children(diff.iter().take(MAX_INLINE_DIFF_LINES).map(|line| {
+                                            .children(diff.iter().take(limit).map(|line| {
                                                 let (prefix, bg, fg) = match line.kind {
                                                     DiffKind::Same => (" ", p.bg, p.muted),
                                                     DiffKind::Del => ("-", p.bad.opacity(0.14), p.text),
@@ -1568,56 +1576,149 @@ impl ChatWindow {
                                             }))
                                             .when(omitted > 0, |col| {
                                                 let diff_target = subject.to_string();
+                                                let total_lines = diff.len();
                                                 col.child(
                                                     h_flex()
-                                                        .id(("open-full-diff", block_id))
                                                         .flex_shrink_0()
                                                         .px_2()
                                                         .py_1()
-                                                        .gap_1p5()
+                                                        .gap_2()
                                                         .items_center()
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .text_color(p.accent)
-                                                        .hover(|d| d.bg(p.hover))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.open_diff_drawer_for_file(
-                                                                diff_target.clone(),
-                                                                cx,
-                                                            );
-                                                        }))
-                                                        .child(format!(
-                                                            "… {omitted} more diff lines omitted — Open in Diff Review →"
-                                                        )),
+                                                        .justify_between()
+                                                        .flex_wrap()
+                                                        .border_t_1()
+                                                        .border_color(p.line)
+                                                        .child(
+                                                            h_flex()
+                                                                .id(("expand-full-diff", block_id))
+                                                                .cursor_pointer()
+                                                                .px_1p5()
+                                                                .py(px(2.0))
+                                                                .rounded(crate::design::radius::XS)
+                                                                .text_xs()
+                                                                .text_color(p.accent)
+                                                                .hover(move |d| d.bg(p.hover))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.expanded_full_diffs.insert(block_id);
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(format!(
+                                                                    "… {omitted} more lines — Show all {total_lines} lines"
+                                                                )),
+                                                        )
+                                                        .when(can_open_diff_drawer, |row| {
+                                                            row.child(
+                                                                h_flex()
+                                                                    .id(("open-full-diff", block_id))
+                                                                    .cursor_pointer()
+                                                                    .px_1p5()
+                                                                    .py(px(2.0))
+                                                                    .rounded(crate::design::radius::XS)
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .hover(move |d| d.bg(p.hover).text_color(p.text))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_diff_drawer_for_file(
+                                                                            diff_target.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    }))
+                                                                    .child("Open in Diff Review →"),
+                                                            )
+                                                        }),
                                                 )
                                             }),
                                     ),
                             )
                         })
                         .when_some(output.clone(), |body, out| {
+                            let out_copy_id = 700_000 + block_id;
+                            let copied_out = self.copied_block == Some(out_copy_id);
+                            let out_for_clip = out.clone();
                             body.child(
-                                div()
-                                    .id(("tool-out", block_id))
-                                    .max_h(px(260.0))
-                                    .overflow_y_scroll()
-                                    .px_2()
-                                    .py_1p5()
-                                    .rounded(px(6.0))
+                                v_flex()
+                                    .rounded(crate::design::radius::SM)
                                     .bg(p.chip)
-                                    .font_family("Menlo")
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(out),
+                                    .overflow_hidden()
+                                    .child(
+                                        h_flex()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .justify_between()
+                                            .items_center()
+                                            .border_b_1()
+                                            .border_color(p.line.opacity(0.6))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(p.muted)
+                                                    .child("Output"),
+                                            )
+                                            .child(
+                                                Button::new(("tool-out-copy", block_id))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(if copied_out {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Copy
+                                                    })
+                                                    .label(if copied_out { "Copied" } else { "Copy" })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                out_for_clip.clone(),
+                                                            ),
+                                                        );
+                                                        this.copied_block = Some(out_copy_id);
+                                                        cx.notify();
+                                                        cx.spawn(async move |this, cx| {
+                                                            cx.background_executor()
+                                                                .timer(Duration::from_secs(2))
+                                                                .await;
+                                                            let _ = this.update(cx, |this, cx| {
+                                                                if this.copied_block == Some(out_copy_id) {
+                                                                    this.copied_block = None;
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        })
+                                                        .detach();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("tool-out", block_id))
+                                            .max_h(px(260.0))
+                                            .overflow_y_scrollbar()
+                                            .px_2()
+                                            .py_1p5()
+                                            .font_family("Menlo")
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(out),
+                                    ),
                             )
                         })
                         .when_some(approval.clone(), |body, pending| {
                             let req_id = pending.request_id.clone();
+                            let first_allow_always_idx = pending
+                                .options
+                                .iter()
+                                .position(|o| o.kind == "allow_always");
+                            let first_reject_idx = pending
+                                .options
+                                .iter()
+                                .position(|o| o.kind.starts_with("reject"));
                             body.child(
                                 v_flex()
                                     .px_3()
                                     .py_2()
-                                    .rounded(px(6.0))
+                                    .rounded(crate::design::radius::SM)
                                     .bg(p.chip)
                                     .border_1()
                                     .border_color(p.warn.opacity(0.6))
@@ -1647,25 +1748,47 @@ impl ChatWindow {
                                             .children(pending.options.into_iter().enumerate().map(
                                                 |(i, opt)| {
                                                     let is_primary = opt.kind == "allow_once";
+                                                    let is_reject = opt.kind.starts_with("reject");
+                                                    let is_session_auto = opt.option_id == "allow_session";
+                                                    let is_first_always = first_allow_always_idx == Some(i);
+                                                    let is_first_reject = first_reject_idx == Some(i);
+                                                    let tip: Option<&'static str> = if is_primary {
+                                                        Some("Allow this single request (⌘↵)")
+                                                    } else if is_session_auto && is_first_always {
+                                                        Some("Auto-allow remaining requests in this session — hard denylist stays active, resettable from composer (⌘⇧↵)")
+                                                    } else if is_session_auto {
+                                                        Some("Auto-allow remaining requests in this session — hard denylist stays active, resettable from composer")
+                                                    } else if is_first_always {
+                                                        Some("Allow matching requests for this session (⌘⇧↵)")
+                                                    } else if is_first_reject {
+                                                        Some("Deny this request (⌘⌫)")
+                                                    } else {
+                                                        None
+                                                    };
                                                     let req = req_id.clone();
                                                     let opt_clone = opt.clone();
-                                                    Button::new((
+                                                    let mut btn = Button::new((
                                                         "perm-opt",
                                                         block_id.saturating_mul(16).saturating_add(i),
                                                     ))
-                                                        .when(is_primary, |b| b.primary())
-                                                        .small()
-                                                        .label(opt.label)
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.answer_permission(
-                                                                    block_id,
-                                                                    req.clone(),
-                                                                    opt_clone.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
+                                                    .when(is_primary, |b| b.primary())
+                                                    .when(is_reject, |b| b.ghost())
+                                                    .small()
+                                                    .label(opt.label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.answer_permission(
+                                                                block_id,
+                                                                req.clone(),
+                                                                opt_clone.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ));
+                                                    if let Some(t) = tip {
+                                                        btn = btn.tooltip(t);
+                                                    }
+                                                    btn
                                                 },
                                             )),
                                     ),
@@ -2266,15 +2389,24 @@ impl ChatWindow {
                         })
                     })
                     .children(guard_notes.iter().map(|note| {
-                        div()
+                        h_flex()
                             .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.0))
-                            .bg(p.warn.opacity(0.14))
-                            .text_color(p.warn)
-                            .text_xs()
-                            .child(format_guard_note(note))
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.warn.opacity(0.12))
+                            .border_1()
+                            .border_color(p.warn.opacity(0.35))
+                            .overflow_hidden()
+                            .child(div().w(px(3.0)).flex_shrink_0().bg(p.warn))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(p.text)
+                                    .text_xs()
+                                    .child(format_guard_note(note)),
+                            )
                     }))
                     .when(show_actions, |col| {
                         let copy_tip: SharedString = if copied {
@@ -2598,7 +2730,11 @@ impl ChatWindow {
                                     .flex_1()
                                     .text_xs()
                                     .text_color(p.muted.opacity(0.75))
-                                    .child("Click to view summary"),
+                                    .child(if *open {
+                                        "Click to hide summary"
+                                    } else {
+                                        "Click to view summary"
+                                    }),
                             ),
                     )
                     .when(*open, |card| {
@@ -2626,7 +2762,13 @@ impl ChatWindow {
                     })
             }
             ChatBlock::StatusNote { text, is_error } => {
-                let last_user_prompt = if *is_error && !self.busy && !self.compacting {
+                let status_idx = self
+                    .blocks
+                    .iter()
+                    .position(|b| std::ptr::eq(b, block))
+                    .unwrap_or(0);
+                let is_trailing = status_idx + 1 == self.blocks.len();
+                let last_user_prompt = if *is_error && is_trailing && !self.busy && !self.compacting {
                     self.blocks.iter().rev().find_map(|b| match b {
                         ChatBlock::User { text, .. } if !text.trim().is_empty() => {
                             Some(text.clone())
@@ -2636,11 +2778,6 @@ impl ChatWindow {
                 } else {
                     None
                 };
-                let status_idx = self
-                    .blocks
-                    .iter()
-                    .position(|b| std::ptr::eq(b, block))
-                    .unwrap_or(0);
                 let status_copy_id = 900_000 + status_idx;
                 let copied_status = self.copied_block == Some(status_copy_id);
                 let copy_text = text.clone();
@@ -2719,10 +2856,17 @@ impl ChatWindow {
                                         .ghost()
                                         .label("Retry")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            let prev_draft =
+                                                this.composer.read(cx).value().to_string();
                                             this.composer.update(cx, |s, cx| {
                                                 s.set_value(prompt.clone(), window, cx);
                                             });
                                             this.send_current(window, cx);
+                                            if !prev_draft.is_empty() {
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value(prev_draft, window, cx);
+                                                });
+                                            }
                                         })),
                                 )
                             }),
@@ -3305,6 +3449,24 @@ impl ChatWindow {
                                         })),
                                 )
                             })
+                            .child({
+                                let pid_ren = pid_arch.clone();
+                                let sid_ren = sid_arch.clone();
+                                Button::new(("session-rename", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Pencil)
+                                    .tooltip("Rename thread (⌘⇧U)")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.begin_rename_session(
+                                            pid_ren.clone(),
+                                            sid_ren.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })
                             .child(
                                 Button::new(("session-arch", idx))
                                     .ghost()
@@ -3487,12 +3649,15 @@ impl ChatWindow {
             .is_some_and(|(m, r, _)| *m == msg_idx && *r == ref_id)
         {
             self.expanded_citation_full = None;
+            self.loading_citation_full = None;
             cx.notify();
             return;
         }
         self.citation_full_gen = self.citation_full_gen.wrapping_add(1);
         let req_gen = self.citation_full_gen;
         let origin_chat_gen = self.chat_gen;
+        self.loading_citation_full = Some((msg_idx, ref_id));
+        cx.notify();
         let selector = section
             .as_deref()
             .and_then(presenter::parse_cited_unit_selector);
@@ -3523,6 +3688,7 @@ impl ChatWindow {
                 if this.citation_full_gen != req_gen || this.chat_gen != origin_chat_gen {
                     return;
                 }
+                this.loading_citation_full = None;
                 match res {
                     Ok(full_text) if !full_text.trim().is_empty() => {
                         this.expanded_citation_full = Some((msg_idx, ref_id, full_text));
@@ -3782,16 +3948,25 @@ impl ChatWindow {
                                 .gap_2()
                                 .child(
                                     v_flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .truncate()
                                                 .child(format!(
                                                     "[{}] {}",
                                                     cite.ref_id, cite.article_title
                                                 )),
                                         )
-                                        .child(div().text_xs().text_color(p.muted).child(meta)),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .truncate()
+                                                .child(meta),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
@@ -3799,11 +3974,16 @@ impl ChatWindow {
                                         .items_center()
                                         .flex_shrink_0()
                                         .when_some(local_full, |row, lp| {
+                                            let loading_full = self.loading_citation_full
+                                                == Some((msg_idx, cite_ref_id));
                                             row.child(
                                                 Button::new(("kcite-card-full", block_id))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label(if showing_full {
+                                                    .disabled(loading_full)
+                                                    .label(if loading_full {
+                                                        "Loading…"
+                                                    } else if showing_full {
                                                         "Show excerpt"
                                                     } else {
                                                         "Full page"
@@ -3836,6 +4016,19 @@ impl ChatWindow {
                                                         local_btn.clone(),
                                                         cx,
                                                     );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("kcite-card-close", block_id))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close citation preview (Esc)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.expanded_citation = None;
+                                                    this.expanded_citation_full = None;
+                                                    this.loading_citation_full = None;
+                                                    cx.notify();
                                                 })),
                                         ),
                                 ),

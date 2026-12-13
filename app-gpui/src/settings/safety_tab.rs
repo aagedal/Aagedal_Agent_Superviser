@@ -41,6 +41,10 @@ impl SettingsWindow {
         let judge_mem = judge_model
             .as_ref()
             .map_or(0, |j| j.judge_required());
+        let judge_failed_error = match &judge_status {
+            JudgeStatus::Failed { error } => Some(error.clone()),
+            _ => None,
+        };
         let (judge_status_label, judge_status_color) = match &judge_status {
             JudgeStatus::Idle => (
                 if judge_on {
@@ -52,7 +56,7 @@ impl SettingsWindow {
             ),
             JudgeStatus::Loading => ("Loading d3-mini…".into(), p.accent),
             JudgeStatus::Running => ("Running".into(), p.good),
-            JudgeStatus::Failed { error } => (format!("Failed: {error}"), p.bad),
+            JudgeStatus::Failed { .. } => ("Failed".into(), p.bad),
         };
 
         v_flex()
@@ -102,11 +106,102 @@ impl SettingsWindow {
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .text_color(judge_status_color)
                                     .child(judge_status_label),
                             ),
                     )
+                    .when_some(judge_failed_error, |card, err| {
+                        let (primary_text, log_path) = split_notice_log_path(&err);
+                        let has_log = log_path.is_some();
+                        let err_copy = err.clone();
+                        let copied = self.copied_field.as_deref() == Some("judge-err");
+                        card.child(
+                            v_flex()
+                                .p_2p5()
+                                .gap_1p5()
+                                .rounded(px(6.0))
+                                .bg(p.bad.opacity(0.10))
+                                .border_1()
+                                .border_color(p.bad.opacity(0.4))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.bad)
+                                                .child("Decision judge failed to start"),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .items_center()
+                                                .when(has_log, |row| {
+                                                    row.child(
+                                                        Button::new("judge-err-open-logs")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::FolderOpen)
+                                                            .label("Open logs")
+                                                            .on_click(|_, _, cx| {
+                                                                open_logs_folder(cx);
+                                                            }),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("judge-err-copy")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Copy)
+                                                        .label(if copied { "Copied" } else { "Copy" })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.copy_text(
+                                                                    "judge-err",
+                                                                    err_copy.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(soft_break_long_tokens(&primary_text)),
+                                )
+                                .when_some(log_path, |banner, path| {
+                                    banner.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(5.0))
+                                            .bg(p.bg)
+                                            .border_1()
+                                            .border_color(p.line)
+                                            .text_size(px(11.0))
+                                            .font_family("Menlo")
+                                            .text_color(p.muted)
+                                            .child(format!(
+                                                "Log: {}",
+                                                soft_break_long_tokens(&path)
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
                     .child(div().text_xs().text_color(p.muted).child(if judge_fits {
                         format!(
                             "Uses about {} of memory beside your chat model when running.",
@@ -145,10 +240,12 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("judge-enabled")
                             .checked(judge_on)
-                            .disabled(!judge_fits || !judge_installed)
+                            .disabled(!judge_fits || !judge_installed || self.judge_saving)
                             .label("Check WARN calls with the decision judge")
                             .on_click(cx.listener(move |this, checked, _, cx| {
                                 let enable = *checked;
+                                this.judge_saving = true;
+                                cx.notify();
                                 let (tx, rx) = tokio::sync::oneshot::channel();
                                 let app = this.backend.app.clone();
                                 this.backend.tokio.spawn(async move {
@@ -159,11 +256,15 @@ impl SettingsWindow {
                                     let _ = tx.send(res);
                                 });
                                 cx.spawn(async move |this, cx| {
-                                    if let Ok(Err(e)) = rx.await {
-                                        let _ = this.update(cx, |this, cx| {
+                                    let res = rx.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.judge_saving = false;
+                                        if let Ok(Err(e)) = res {
                                             this.set_notice(e, true, cx);
-                                        });
-                                    }
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    });
                                 })
                                 .detach();
                             })),
@@ -171,10 +272,12 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("judge-fail-closed")
                             .checked(judge_fail_closed)
-                            .disabled(!judge_on)
+                            .disabled(!judge_on || self.judge_saving)
                             .label("Block the call if the judge doesn't answer within 30 seconds")
                             .on_click(cx.listener(move |this, checked, _, cx| {
                                 let fc = *checked;
+                                this.judge_saving = true;
+                                cx.notify();
                                 let (tx, rx) = tokio::sync::oneshot::channel();
                                 let app = this.backend.app.clone();
                                 this.backend.tokio.spawn(async move {
@@ -185,11 +288,15 @@ impl SettingsWindow {
                                     let _ = tx.send(res);
                                 });
                                 cx.spawn(async move |this, cx| {
-                                    if let Ok(Err(e)) = rx.await {
-                                        let _ = this.update(cx, |this, cx| {
+                                    let res = rx.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.judge_saving = false;
+                                        if let Ok(Err(e)) = res {
                                             this.set_notice(e, true, cx);
-                                        });
-                                    }
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    });
                                 })
                                 .detach();
                             })),
@@ -399,17 +506,52 @@ impl SettingsWindow {
                                     .gap_1p5()
                                     .items_center()
                                     .when(total_count > 0, |row| {
-                                        row.child(
-                                            Button::new("clear-guard-feed")
-                                                .ghost()
-                                                .xsmall()
-                                                .label("Clear feed")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.expanded_guard_call = None;
-                                                    this.backend.app.clear_events();
-                                                    cx.notify();
-                                                })),
-                                        )
+                                        if self.confirm_clear_guard_feed {
+                                            row.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(
+                                                        Button::new("confirm-clear-guard-feed")
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Confirm clear")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.confirm_clear_guard_feed =
+                                                                        false;
+                                                                    this.expanded_guard_call = None;
+                                                                    this.backend.app.clear_events();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("cancel-clear-guard-feed")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.confirm_clear_guard_feed =
+                                                                        false;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        } else {
+                                            row.child(
+                                                Button::new("clear-guard-feed")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Clear feed")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_clear_guard_feed = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }
                                     })
                                     .child(
                                         Button::new("open-logs-folder")
@@ -470,23 +612,43 @@ impl SettingsWindow {
                         )
                     })
                     .when(filtered.is_empty(), |box_| {
-                        box_.child(
-                            div()
-                                .text_sm()
-                                .text_color(p.muted)
-                                .child(if total_count == 0 {
-                                    match mode {
-                                        AppMode::Chat => {
-                                            "No tool calls recorded yet. Calls made by the chat agent appear here live."
-                                        }
-                                        AppMode::Server => {
-                                            "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
-                                        }
+                        if total_count == 0 {
+                            box_.child(
+                                div().text_sm().text_color(p.muted).child(match mode {
+                                    AppMode::Chat => {
+                                        "No tool calls recorded yet. Calls made by the chat agent appear here live."
                                     }
-                                } else {
-                                    "No tool calls match the current filter."
+                                    AppMode::Server => {
+                                        "No tool calls recorded yet. Calls made by external harnesses through the local API appear here live."
+                                    }
                                 }),
-                        )
+                            )
+                        } else {
+                            box_.child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.muted)
+                                            .child("No tool calls match the current filter."),
+                                    )
+                                    .child(
+                                        Button::new("safety-reset-filter")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Reset filter")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.safety_verdict_filter = SafetyFilter::All;
+                                                this.safety_search_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        }
                     })
                     .children(filtered.iter().take(100).enumerate().map(|(i, ev)| {
                         let (label, color) = match ev.verdict {
@@ -519,8 +681,19 @@ impl SettingsWindow {
                             }))
                             .child(
                                 h_flex()
-                                    .gap_2p5()
+                                    .gap_2()
                                     .items_start()
+                                    .child(
+                                        Icon::new(if is_open {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .mt(px(2.0))
+                                        .text_color(p.muted),
+                                    )
                                     .child(
                                         div()
                                             .w(px(48.0))
@@ -538,14 +711,18 @@ impl SettingsWindow {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .child(format!("{}: {}", ev.tool, ev.summary)),
+                                                    .child(format!(
+                                                        "{}: {}",
+                                                        ev.tool,
+                                                        soft_break_long_tokens(&ev.summary)
+                                                    )),
                                             )
                                             .when_some(ev.reason.clone(), |col, reason| {
                                                 col.child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(p.muted)
-                                                        .child(reason),
+                                                        .child(soft_break_long_tokens(&reason)),
                                                 )
                                             }),
                                     )

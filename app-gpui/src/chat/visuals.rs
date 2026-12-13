@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::chart::{AreaChart, BarChart, LineChart, PieChart};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Corners, Div, Hsla, IntoElement, ParentElement, SharedString,
-    Styled, div, px, rgb,
+    AnyElement, App, ClipboardItem, Corners, Div, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, rgb,
 };
 use serde_json::Value;
 
@@ -746,13 +747,16 @@ pub(super) fn render_visual_card(
                             col.child(div().text_xs().text_color(p.muted).child(s))
                         }),
                 )
-                .child(copy_data_button(copy_btn_id, copy_json.clone())),
+                .when(!copy_json.is_empty(), |row| {
+                    row.child(copy_data_button(copy_btn_id, copy_json.clone()))
+                }),
         );
     }
 
     // 1. KPI cards strip
     if !spec.kpis.is_empty() {
-        let show_copy_for_kpi_only = spec.title.is_none()
+        let show_copy_for_kpi_only = !copy_json.is_empty()
+            && spec.title.is_none()
             && spec.subtitle.is_none()
             && spec.charts.is_empty()
             && spec.tables.is_empty();
@@ -815,7 +819,8 @@ pub(super) fn render_visual_card(
     // 2. Charts grid (2-up side-by-side when 2+ charts, full width for 1 chart)
     if !spec.charts.is_empty() {
         let two_up = spec.charts.len() >= 2;
-        let show_copy_on_first = spec.title.is_none() && spec.subtitle.is_none();
+        let show_copy_on_first =
+            !copy_json.is_empty() && spec.title.is_none() && spec.subtitle.is_none();
         root = root.child(
             h_flex()
                 .w_full()
@@ -833,8 +838,10 @@ pub(super) fn render_visual_card(
 
     // 3. Rich comparison matrix tables
     if !spec.tables.is_empty() {
-        let show_copy_on_first =
-            spec.title.is_none() && spec.subtitle.is_none() && spec.charts.is_empty();
+        let show_copy_on_first = !copy_json.is_empty()
+            && spec.title.is_none()
+            && spec.subtitle.is_none()
+            && spec.charts.is_empty();
         for (ti, table) in spec.tables.iter().enumerate() {
             let copy_here =
                 (show_copy_on_first && ti == 0).then(|| (copy_btn_id, copy_json.clone()));
@@ -938,6 +945,23 @@ fn render_chart_card(
     card.child(body)
 }
 
+fn contrast_fg_for(bg: Hsla) -> Hsla {
+    let rgba = bg.to_rgb();
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(rgba.r) + 0.7152 * lin(rgba.g) + 0.0722 * lin(rgba.b);
+    if lum > 0.32 {
+        rgb(0x0b1020).into()
+    } else {
+        rgb(0xffffff).into()
+    }
+}
+
 /// Horizontal comparison bar rows matching the crisp T3 Code dashboard aesthetic:
 /// colored dot + label on left, proportional rounded bar with optional inline pill badge,
 /// and right-aligned monospace value.
@@ -947,26 +971,24 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
         .iter()
         .map(|d| d.value.max(0.0))
         .fold(0.0_f64, f64::max);
-    let badge_fg: Hsla = if is_dark {
-        rgb(0x0b1020).into()
-    } else {
-        rgb(0xffffff).into()
-    };
 
     v_flex()
         .w_full()
         .gap_2()
         .children(chart.items.iter().enumerate().map(|(i, item)| {
             let color = resolve_color(item.color.as_deref(), i, p, is_dark);
-            let frac = if max_val > 0.0 {
-                (item.value.max(0.0) / max_val).clamp(0.04, 1.0) as f32
+            let badge_fg = contrast_fg_for(color);
+            let is_positive = item.value > 0.0 && max_val > 0.0;
+            let frac = if is_positive {
+                (item.value / max_val).clamp(0.02, 1.0) as f32
             } else {
-                0.04
+                0.0
             };
             let val_text = item
                 .display
                 .clone()
                 .unwrap_or_else(|| format_number(item.value, chart.unit.as_deref()));
+            let full_label = item.label.clone();
 
             h_flex()
                 .w_full()
@@ -975,10 +997,12 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
                 // Dot + label
                 .child(
                     h_flex()
+                        .id(("hbar-label", i))
                         .w(px(96.0))
                         .flex_shrink_0()
                         .items_center()
                         .gap_1p5()
+                        .tooltip(move |w, cx| Tooltip::new(full_label.clone()).build(w, cx))
                         .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(color))
                         .child(
                             div()
@@ -999,11 +1023,11 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
                         .h(px(20.0))
                         .flex()
                         .items_center()
-                        .child(
+                        .child(if is_positive {
                             h_flex()
                                 .h(px(18.0))
                                 .w(gpui_kit::relative(frac))
-                                .min_w(px(if item.badge.is_some() { 34.0 } else { 8.0 }))
+                                .min_w(px(if item.badge.is_some() { 34.0 } else { 6.0 }))
                                 .px_1p5()
                                 .items_center()
                                 .overflow_hidden()
@@ -1020,8 +1044,16 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
                                             .truncate()
                                             .child(badge),
                                     )
-                                }),
-                        ),
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .h(px(14.0))
+                                .w(px(2.0))
+                                .rounded_full()
+                                .bg(p.line)
+                                .into_any_element()
+                        }),
                 )
                 // Right-aligned value
                 .child(
@@ -1230,7 +1262,7 @@ fn render_pie_body(
 /// Rich comparison matrix table supporting colored status pills (`PASS`/`FAIL`/`WARN`)
 /// and quiet muted sub-details inside every cell.
 fn render_table_card(
-    _table_id: usize,
+    table_id: usize,
     table: &TableSpec,
     copy_json: Option<(usize, String)>,
     p: Palette,
@@ -1308,106 +1340,123 @@ fn render_table_card(
                 )
             },
         )
-        // Column headers
+        // Scrollable table grid (horizontal scroll when 4+ columns prevent column crushing)
         .child(
-            h_flex()
+            div()
+                .id(("visual-table-scroll", table_id))
                 .w_full()
-                .pb_1p5()
-                .gap_2()
-                .items_end()
-                .border_b_1()
-                .border_color(p.line)
-                .children(table.columns.iter().enumerate().map(|(ci, col)| {
-                    let right = col_right_aligned.get(&ci).copied().unwrap_or(false);
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .when(right, |d| d.text_right())
-                        .text_size(px(11.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(p.muted)
-                        .child(col.clone())
-                })),
-        )
-        // Data rows
-        .child(
-            v_flex()
-                .w_full()
-                .children(table.rows.iter().enumerate().map(|(ri, row)| {
-                    let is_last = ri + 1 == table.rows.len();
-                    h_flex()
+                .when(col_count >= 4, |d| d.overflow_x_scroll())
+                .child(
+                    v_flex()
                         .w_full()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .when(!is_last, |r| r.border_b_1().border_color(p.line.opacity(0.6)))
-                        .children((0..col_count).map(|ci| {
-                            let right = col_right_aligned.get(&ci).copied().unwrap_or(false);
-                            let cell = row.get(ci);
-                            let mut box_ = v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .when(right, |c| c.items_end());
-                            if let Some(c) = cell {
-                                if let Some(badge) = &c.badge {
-                                    let tone_col = resolve_color(
-                                        c.tone.as_deref().or(Some(badge.as_str())),
-                                        0,
-                                        p,
-                                        is_dark,
-                                    );
-                                    box_ = box_.child(
-                                        h_flex().child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.5))
-                                                .rounded(px(5.0))
-                                                .bg(tone_col.opacity(0.18))
-                                                .border_1()
-                                                .border_color(tone_col.opacity(0.4))
-                                                .text_size(px(10.0))
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .font_family("Menlo")
-                                                .text_color(tone_col)
-                                                .child(badge.clone()),
-                                        ),
-                                    );
-                                }
-                                if let Some(text) = &c.text {
-                                    let text_col = c
-                                        .tone
-                                        .as_deref()
-                                        .map(|t| resolve_color(Some(t), 0, p, is_dark))
-                                        .unwrap_or(p.text);
-                                    box_ = box_.child(
-                                        div()
-                                            .text_xs()
-                                            .when(ci == 0 || c.mono, |d| {
-                                                d.font_weight(if ci == 0 {
-                                                    gpui_kit::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui_kit::FontWeight::MEDIUM
-                                                })
-                                            })
-                                            .when(c.mono, |d| d.font_family("Menlo"))
-                                            .text_color(text_col)
-                                            .child(text.clone()),
-                                    );
-                                }
-                                if let Some(detail) = &c.detail {
-                                    box_ = box_.child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_family("Menlo")
-                                            .text_color(p.muted)
-                                            .child(detail.clone()),
-                                    );
-                                }
-                            }
-                            box_
-                        }))
-                })),
+                        .when(col_count >= 4, |d| d.min_w(px((col_count as f32) * 96.0)))
+                        // Column headers
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .pb_1p5()
+                                .gap_2()
+                                .items_end()
+                                .border_b_1()
+                                .border_color(p.line)
+                                .children(table.columns.iter().enumerate().map(|(ci, col)| {
+                                    let right = col_right_aligned.get(&ci).copied().unwrap_or(false);
+                                    div()
+                                        .flex_1()
+                                        .min_w(if col_count >= 4 { px(88.0) } else { px(0.0) })
+                                        .when(right, |d| d.text_right())
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.muted)
+                                        .child(col.clone())
+                                })),
+                        )
+                        // Data rows
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .children(table.rows.iter().enumerate().map(|(ri, row)| {
+                                    let is_last = ri + 1 == table.rows.len();
+                                    h_flex()
+                                        .w_full()
+                                        .py_2()
+                                        .gap_2()
+                                        .items_center()
+                                        .when(!is_last, |r| {
+                                            r.border_b_1().border_color(p.line.opacity(0.6))
+                                        })
+                                        .children((0..col_count).map(|ci| {
+                                            let right = col_right_aligned
+                                                .get(&ci)
+                                                .copied()
+                                                .unwrap_or(false);
+                                            let cell = row.get(ci);
+                                            let mut box_ = v_flex()
+                                                .flex_1()
+                                                .min_w(if col_count >= 4 { px(88.0) } else { px(0.0) })
+                                                .gap_0p5()
+                                                .when(right, |c| c.items_end());
+                                            if let Some(c) = cell {
+                                                if let Some(badge) = &c.badge {
+                                                    let tone_col = resolve_color(
+                                                        c.tone.as_deref().or(Some(badge.as_str())),
+                                                        0,
+                                                        p,
+                                                        is_dark,
+                                                    );
+                                                    box_ = box_.child(
+                                                        h_flex().child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py(px(1.5))
+                                                                .rounded(px(5.0))
+                                                                .bg(tone_col.opacity(0.18))
+                                                                .border_1()
+                                                                .border_color(tone_col.opacity(0.4))
+                                                                .text_size(px(10.0))
+                                                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                                                .font_family("Menlo")
+                                                                .text_color(tone_col)
+                                                                .child(badge.clone()),
+                                                        ),
+                                                    );
+                                                }
+                                                if let Some(text) = &c.text {
+                                                    let text_col = c
+                                                        .tone
+                                                        .as_deref()
+                                                        .map(|t| resolve_color(Some(t), 0, p, is_dark))
+                                                        .unwrap_or(p.text);
+                                                    box_ = box_.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .when(ci == 0 || c.mono, |d| {
+                                                                d.font_weight(if ci == 0 {
+                                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui_kit::FontWeight::MEDIUM
+                                                                })
+                                                            })
+                                                            .when(c.mono, |d| d.font_family("Menlo"))
+                                                            .text_color(text_col)
+                                                            .child(text.clone()),
+                                                    );
+                                                }
+                                                if let Some(detail) = &c.detail {
+                                                    box_ = box_.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_family("Menlo")
+                                                            .text_color(p.muted)
+                                                            .child(detail.clone()),
+                                                    );
+                                                }
+                                            }
+                                            box_
+                                        }))
+                                })),
+                        ),
+                ),
         )
 }
 

@@ -118,10 +118,22 @@ impl SettingsWindow {
                     } else {
                         harness.label().to_string()
                     };
+                    let tip = if !supported {
+                        Some("Linux VM supports Sandboxed Shell and OpenCode")
+                    } else if !installed {
+                        Some("Install this CLI first to launch it here")
+                    } else if !guard_ready {
+                        Some("Start the local server on the Status tab first")
+                    } else if needs_model {
+                        Some("Load a model first to launch this harness")
+                    } else {
+                        None
+                    };
                     let mut btn = Button::new(("launch-harness", ix))
                         .xsmall()
                         .label(label)
-                        .disabled(!enabled);
+                        .disabled(!enabled)
+                        .when_some(tip, |b, t| b.tooltip(t));
                     if harness == sandbox::ExternalHarness::Shell && enabled {
                         btn = btn.primary();
                     }
@@ -173,7 +185,10 @@ impl SettingsWindow {
                 let expanded = self.expanded_guide == Some(id);
                 let snippet_copy_row = g.snippet.clone();
                 let snippet_copy_drawer = g.snippet.clone();
-                let copied = self.copied_field == Some(id);
+                let env_copy_key = format!("env-{id}");
+                let guide_copy_key = format!("guide-{id}");
+                let copied_env = self.copied_field.as_deref() == Some(env_copy_key.as_str());
+                let copied_guide = self.copied_field.as_deref() == Some(guide_copy_key.as_str());
                 let auto = g.auto_setup;
                 let configured = auto.is_some_and(|h| self.connect_info.configured_harnesses.contains(&h));
                 let installed = is_installed(id);
@@ -337,10 +352,14 @@ impl SettingsWindow {
                                                 "copy-env-{id}"
                                             )))
                                             .small()
-                                            .disabled(!guard_ready)
-                                            .label(if copied { "Copied" } else { "Copy env" })
+                                            .disabled(!guard_ready || !api_key_ready)
+                                            .label(if copied_env { "Copied" } else { "Copy env" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(id, snippet_copy_row.clone(), cx);
+                                                this.copy_text(
+                                                    env_copy_key.clone(),
+                                                    snippet_copy_row.clone(),
+                                                    cx,
+                                                );
                                             })),
                                         ),
                                     })
@@ -387,14 +406,29 @@ impl SettingsWindow {
                                                 "copy-guide-{id}"
                                             )))
                                             .xsmall()
-                                            .label(if copied { "Copied" } else { "Copy config" })
+                                            .disabled(!guard_ready || !api_key_ready)
+                                            .label(if copied_guide {
+                                                "Copied"
+                                            } else {
+                                                "Copy config"
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.copy_text(id, snippet_copy_drawer.clone(), cx);
+                                                this.copy_text(
+                                                    guide_copy_key.clone(),
+                                                    snippet_copy_drawer.clone(),
+                                                    cx,
+                                                );
                                             })),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .id(gpui_kit::SharedString::from(format!(
+                                            "guide-snippet-{id}"
+                                        )))
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_x_scroll()
                                         .p_2()
                                         .rounded(px(6.0))
                                         .bg(p.bg)
@@ -555,16 +589,32 @@ impl SettingsWindow {
                                     .child("Local guarded API"),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(if has_connect_model {
-                                        format!(
-                                            "{connect_model_count} model{} advertised on /v1/models",
-                                            if connect_model_count == 1 { "" } else { "s" }
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(if has_connect_model {
+                                                format!(
+                                                    "{connect_model_count} model{} advertised on /v1/models",
+                                                    if connect_model_count == 1 { "" } else { "s" }
+                                                )
+                                            } else {
+                                                "No compatible models installed".into()
+                                            }),
+                                    )
+                                    .when(!has_connect_model, |row| {
+                                        row.child(
+                                            Button::new("connect-browse-models")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Browse models")
+                                                .on_click(|_, _, cx| {
+                                                    open_settings(Some(SettingsTab::Models), cx);
+                                                }),
                                         )
-                                    } else {
-                                        "No compatible models installed".into()
                                     }),
                             ),
                     )
@@ -592,7 +642,7 @@ impl SettingsWindow {
                                 Button::new("copy-url")
                                     .small()
                                     .disabled(!guard_ready)
-                                    .label(if self.copied_field == Some("url") {
+                                    .label(if self.copied_field.as_deref() == Some("url") {
                                         "Copied"
                                     } else {
                                         "Copy"
@@ -650,7 +700,7 @@ impl SettingsWindow {
                                 Button::new("copy-model")
                                     .small()
                                     .disabled(!has_connect_model)
-                                    .label(if self.copied_field == Some("model") {
+                                    .label(if self.copied_field.as_deref() == Some("model") {
                                         "Copied"
                                     } else {
                                         "Copy"
@@ -694,7 +744,7 @@ impl SettingsWindow {
                                 Button::new("copy-key")
                                     .small()
                                     .disabled(!api_key_ready)
-                                    .label(if self.copied_field == Some("key") {
+                                    .label(if self.copied_field.as_deref() == Some("key") {
                                         "Copied"
                                     } else {
                                         "Copy"
@@ -729,6 +779,7 @@ impl SettingsWindow {
                             } else {
                                 Button::new("regen-key")
                                     .small()
+                                    .disabled(!api_key_ready)
                                     .label("Regenerate")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_regen_key = true;
@@ -736,7 +787,16 @@ impl SettingsWindow {
                                     }))
                                     .into_any_element()
                             }),
-                    ),
+                    )
+                    .when(self.confirm_regen_key, |card| {
+                        card.child(
+                            div()
+                                .pl(px(80.0))
+                                .text_xs()
+                                .text_color(p.warn)
+                                .child("Existing harness configs will need re-setup."),
+                        )
+                    }),
             )
             // Compact Guard scope + sandboxed launcher card (only shown when projects exist)
             .when(!projects.is_empty(), |col| {
@@ -841,16 +901,32 @@ impl SettingsWindow {
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(if has_connect_model {
-                                        format!(
-                                            "{connect_model_count} available model{} · loads on demand",
-                                            if connect_model_count == 1 { "" } else { "s" }
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(if has_connect_model {
+                                                format!(
+                                                    "{connect_model_count} available model{} · loads on demand",
+                                                    if connect_model_count == 1 { "" } else { "s" }
+                                                )
+                                            } else {
+                                                "Install a model to enable Auto set up".into()
+                                            }),
+                                    )
+                                    .when(!has_connect_model, |row| {
+                                        row.child(
+                                            Button::new("connect-harnesses-browse-models")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Browse models")
+                                                .on_click(|_, _, cx| {
+                                                    open_settings(Some(SettingsTab::Models), cx);
+                                                }),
                                         )
-                                    } else {
-                                        "Install a model to enable Auto set up".into()
                                     }),
                             ),
                     )

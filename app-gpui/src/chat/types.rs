@@ -783,12 +783,19 @@ pub(super) enum GitPanel {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeskCopyTarget {
+    Summary,
+    Transcript,
+}
+
 #[derive(Clone)]
 pub(super) struct GitNotice {
     pub(super) text: String,
     pub(super) url: Option<String>,
     pub(super) is_error: bool,
     pub(super) thread_link: Option<(String, String, ChatEngine)>,
+    pub(super) thread_link_label: Option<String>,
 }
 
 impl GitNotice {
@@ -798,6 +805,7 @@ impl GitNotice {
             url,
             is_error,
             thread_link: None,
+            thread_link_label: None,
         }
     }
 }
@@ -1345,6 +1353,76 @@ pub(super) const EMPTY_FOLDER_IDEAS: &[PromptIdeaPair] = &[
         (
             "Build an expense calculator",
             "Create a clean interactive budget and expense tracker in index.html with category breakdowns and CSV export.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input in Desk mode
+/// when the workspace already contains meetings, documents, or presentations.
+pub(super) const DESK_POPULATED_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Summarize a meeting",
+            "Read my latest meeting transcript in meetings/ and summarize the key decisions, open questions, and action items with owners.",
+        ),
+        (
+            "Build a slide deck",
+            "Create a clean presentation deck (.deck.json) in presentations/ summarizing the key findings from the documents and meetings in this folder.",
+        ),
+    ),
+    (
+        (
+            "Analyze a document",
+            "Inspect the documents in this folder, summarize the main takeaways with citations, and highlight any numbers or risks I should pay attention to.",
+        ),
+        (
+            "Extract action items",
+            "Review the meetings and notes in this folder and compile a prioritized action-item checklist with owners and next steps.",
+        ),
+    ),
+    (
+        (
+            "Draft an executive brief",
+            "Write a concise one-page executive brief synthesizing the key points from the files and transcripts in this folder.",
+        ),
+        (
+            "Compare documents",
+            "Compare the documents in this folder and highlight the key differences, overlapping themes, and anything that conflicts.",
+        ),
+    ),
+];
+
+/// Rotating placeholder prompt pairs shown inside an idle empty chat input in Desk mode
+/// when the workspace folder does not have any documents or meetings yet.
+pub(super) const DESK_EMPTY_IDEAS: &[PromptIdeaPair] = &[
+    (
+        (
+            "Build a slide deck",
+            "Help me create a polished presentation deck (.deck.json) in presentations/: ask me for the topic and audience, then draft the slides.",
+        ),
+        (
+            "Draft a meeting agenda",
+            "Create a clear, time-boxed meeting agenda with goals, discussion topics, and space for decisions and action items.",
+        ),
+    ),
+    (
+        (
+            "Write a proposal",
+            "Help me draft a concise proposal document covering the problem, recommended approach, timeline, and key risks.",
+        ),
+        (
+            "Outline a report",
+            "Ask a few quick questions about my audience and goals, then create a structured outline for a clear, persuasive report.",
+        ),
+    ),
+    (
+        (
+            "Draft a decision memo",
+            "Write a concise decision memo comparing options, trade-offs, and a clear recommendation.",
+        ),
+        (
+            "Plan a quarterly review",
+            "Draft a quarterly review structure with KPI highlights, wins, blockers, and next-quarter priorities.",
         ),
     ),
 ];

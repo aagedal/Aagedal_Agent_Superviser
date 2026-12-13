@@ -472,6 +472,16 @@ impl ChatWindow {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .command_palette_search
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .rename_session_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .projects_popout_search
                 .read(cx)
                 .focus_handle(cx)
@@ -1054,6 +1064,7 @@ impl ChatWindow {
                 match key {
                     "down" if total > 0 => {
                         self.new_chat_selected = (self.new_chat_selected + 1) % total;
+                        self.new_chat_modal_scroll.scroll_to_item(self.new_chat_selected);
                         cx.notify();
                         return true;
                     }
@@ -1063,6 +1074,7 @@ impl ChatWindow {
                         } else {
                             self.new_chat_selected - 1
                         };
+                        self.new_chat_modal_scroll.scroll_to_item(self.new_chat_selected);
                         cx.notify();
                         return true;
                     }
@@ -1092,6 +1104,7 @@ impl ChatWindow {
                     "down" if total > 0 => {
                         self.projects_popout_selected =
                             (self.projects_popout_selected + 1) % total;
+                        self.projects_popout_scroll.scroll_to_item(self.projects_popout_selected);
                         cx.notify();
                         return true;
                     }
@@ -1101,6 +1114,7 @@ impl ChatWindow {
                         } else {
                             self.projects_popout_selected - 1
                         };
+                        self.projects_popout_scroll.scroll_to_item(self.projects_popout_selected);
                         cx.notify();
                         return true;
                     }
@@ -1492,8 +1506,39 @@ impl ChatWindow {
             || self.rewind_menu_msg.take().is_some()
         {
             cx.notify();
+        } else if self.expanded_citation.is_some() || self.expanded_citation_full.is_some() {
+            self.expanded_citation = None;
+            self.expanded_citation_full = None;
+            self.loading_citation_full = None;
+            cx.notify();
+        } else if let Some(pending) = self.pending_send.take() {
+            self.restore_pending_send_if_queued(pending);
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.confirm_delete_chat.take().is_some()
+            || self.pending_harness_switch.take().is_some()
+            || self.mid_thread_model_warning.take().is_some()
+            || self.pending_handoff.take().is_some()
+            || self.confirm_discard_subagent_patch.take().is_some()
+            || self.confirm_git_merge.take().is_some()
+            || self.desk_confirm_delete_meeting.take().is_some()
+            || self.desk_confirm_delete_deck.take().is_some()
+        {
+            self.focus_composer(window, cx);
+            cx.notify();
+        } else if self.confirm_git_ship {
+            self.confirm_git_ship = false;
+            cx.notify();
+        } else if self.desk_confirm_clear_summary {
+            self.desk_confirm_clear_summary = false;
+            cx.notify();
+        } else if let Some(GitPanel::Commit { confirm_discard, .. }) = self.git_panel.as_mut()
+            && confirm_discard.take().is_some()
+        {
+            cx.notify();
         } else if self.git_panel.is_some() {
             self.git_panel = None;
+            self.confirm_git_merge = None;
             self.focus_composer(window, cx);
             cx.notify();
         } else if self.show_diff_drawer && self.diff_show_filter {
@@ -1519,10 +1564,9 @@ impl ChatWindow {
             }
             self.focus_composer(window, cx);
             cx.notify();
-        } else if self.desk_confirm_delete_meeting.take().is_some()
-            || self.desk_confirm_delete_deck.take().is_some()
-            || self.desk_inspecting_doc.take().is_some()
-        {
+        } else if self.desk_inspected_doc.take().is_some() || self.desk_inspecting_doc.take().is_some() {
+            self.desk_doc_inspect_gen += 1;
+            self.desk_doc_search_gen += 1;
             cx.notify();
         } else if self.desk_selected_meeting.is_some() {
             self.close_desk_meeting(cx);
@@ -1540,18 +1584,13 @@ impl ChatWindow {
             self.subagent_full_view = false;
             self.focus_composer(window, cx);
             cx.notify();
-        } else if let Some(pending) = self.pending_send.take() {
-            self.restore_pending_send_if_queued(pending);
-            self.focus_composer(window, cx);
-            cx.notify();
-        } else if self.confirm_delete_chat.take().is_some()
-            || self.pending_harness_switch.take().is_some()
-            || self.mid_thread_model_warning.take().is_some()
-            || self.pending_handoff.take().is_some()
+        } else if self.attach_notice.take().is_some()
+            || self.toast.take().is_some()
+            || self.git_notice.take().is_some()
+            || self.desk_notice.take().is_some()
+            || self.desk_error.take().is_some()
+            || self.stale_pin_warning.take().is_some()
         {
-            self.focus_composer(window, cx);
-            cx.notify();
-        } else if self.attach_notice.take().is_some() {
             cx.notify();
         } else if self
             .sidebar_search
@@ -1588,6 +1627,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_blocking_modal() {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
@@ -1696,8 +1738,10 @@ impl ChatWindow {
     pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_all_modals();
         self.close_all_header_popovers();
+        self.sidebar_collapsed = false;
         self.show_projects_popout = true;
         self.projects_popout_selected = 1; // highlight "All projects" by default
+        self.projects_popout_scroll.scroll_to_item(0);
         self.projects_popout_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);

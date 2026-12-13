@@ -220,6 +220,7 @@ impl ChatWindow {
                     url: None,
                     is_error: false,
                     thread_link: Some((project_id, session_id, harness_to_engine(&harness))),
+                    thread_link_label: Some("Open Thread →".into()),
                 });
                 cx.notify();
             }
@@ -246,6 +247,7 @@ impl ChatWindow {
                         target_session_id,
                         harness_to_engine(&target_harness),
                     )),
+                    thread_link_label: Some("Open Thread →".into()),
                 });
                 cx.notify();
             }
@@ -338,6 +340,7 @@ impl ChatWindow {
                         } else {
                             None
                         },
+                        thread_link_label: Some("Open Fix Thread →".into()),
                     });
                     let active_matches = self.active_session.as_deref() == Some(session_id.as_str());
                     if active_matches {

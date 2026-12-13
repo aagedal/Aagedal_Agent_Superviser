@@ -25,11 +25,13 @@ impl SettingsWindow {
             self.knowledge_searching = false;
             self.knowledge_search_results.clear();
             self.knowledge_search_error = None;
+            self.last_knowledge_query = None;
             cx.notify();
             return;
         }
         self.knowledge_searching = true;
         self.knowledge_search_error = None;
+        let query_done = query.clone();
         let rx = self.backend.search_kiwix_catalog(query);
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -45,10 +47,12 @@ impl SettingsWindow {
                     Ok(entries) => {
                         this.knowledge_search_results = entries;
                         this.knowledge_search_error = None;
+                        this.last_knowledge_query = Some(query_done);
                     }
                     Err(err) => {
                         this.knowledge_search_results.clear();
                         this.knowledge_search_error = Some(err);
+                        this.last_knowledge_query = None;
                     }
                 }
                 cx.notify();
@@ -182,10 +186,13 @@ impl SettingsWindow {
         let p = palette(is_dark);
         let libraries = self.backend.app.knowledge.libraries();
         let packs = self.backend.app.knowledge.packs();
-        let settings = self.backend.app.knowledge.settings();
         let updates = self.backend.app.knowledge.cached_updates();
         let pack_updates = self.backend.app.knowledge.cached_pack_updates();
         let now_secs = now_unix_secs();
+        let knowledge_query_blank = self.knowledge_search_input.read(cx).value().trim().is_empty();
+        let show_knowledge_clear = !self.knowledge_search_results.is_empty()
+            || self.last_knowledge_query.is_some()
+            || self.knowledge_search_error.is_some();
 
         let update_by_key: HashMap<String, LibraryUpdateStatus> = updates
             .into_iter()
@@ -514,43 +521,71 @@ impl SettingsWindow {
                                         .gap_2()
                                         .child(
                                             h_flex()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .gap_2()
                                                 .items_center()
                                                 .child(
-                                                    Checkbox::new(("kpack-en", idx))
-                                                        .checked(pack.enabled)
-                                                        .on_click(cx.listener(
-                                                            move |this, checked, _, cx| {
-                                                                if let Err(e) = this
-                                                                    .backend
-                                                                    .app
-                                                                    .knowledge
-                                                                    .set_pack_enabled(&key_toggle, *checked)
-                                                                {
-                                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                                }
-                                                                cx.notify();
-                                                            },
-                                                        )),
+                                                    div()
+                                                        .id(("kpack-en-tip", idx))
+                                                        .flex_shrink_0()
+                                                        .tooltip(|w, cx| {
+                                                            Tooltip::new("Uncheck to pause offline search for this guide pack without deleting its files")
+                                                                .build(w, cx)
+                                                        })
+                                                        .child(
+                                                            Checkbox::new(("kpack-en", idx))
+                                                                .checked(pack.enabled)
+                                                                .on_click(cx.listener(
+                                                                    move |this, checked, _, cx| {
+                                                                        if let Err(e) = this
+                                                                            .backend
+                                                                            .app
+                                                                            .knowledge
+                                                                            .set_pack_enabled(
+                                                                                &key_toggle,
+                                                                                *checked,
+                                                                            )
+                                                                        {
+                                                                            this.set_notice(
+                                                                                format!("{e:#}"),
+                                                                                true,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
                                                 )
                                                 .child(
                                                     v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .child(
                                                             h_flex()
                                                                 .gap_1p5()
                                                                 .items_center()
+                                                                .min_w_0()
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .text_sm()
                                                                         .font_weight(
                                                                             gpui_kit::FontWeight::MEDIUM,
                                                                         )
                                                                         .child(pack.title.clone()),
                                                                 )
-                                                                .child(Tag::secondary().small().child("Guide Pack")),
+                                                                .child(
+                                                                    Tag::secondary()
+                                                                        .small()
+                                                                        .child("Guide Pack"),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_xs()
                                                                 .text_color(p.muted)
                                                                 .child(meta_parts.join(" · ")),
@@ -559,6 +594,7 @@ impl SettingsWindow {
                                         )
                                         .child(
                                             h_flex()
+                                                .flex_shrink_0()
                                                 .gap_1p5()
                                                 .items_center()
                                                 .when_some(
@@ -753,41 +789,76 @@ impl SettingsWindow {
                                         .gap_2()
                                         .child(
                                             h_flex()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .gap_2()
                                                 .items_center()
                                                 .child(
-                                                    Checkbox::new(("klib-en", idx))
-                                                        .checked(lib.enabled)
-                                                        .on_click(cx.listener(
-                                                            move |this, checked, _, cx| {
-                                                                let app = this.backend.app.clone();
-                                                                let k = key_toggle.clone();
-                                                                let on = *checked;
-                                                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                                                this.backend.tokio.spawn(async move {
-                                                                    let res = app
-                                                                        .knowledge
-                                                                        .set_enabled(&k, on)
-                                                                        .await
-                                                                        .map_err(|e| format!("{e:#}"));
-                                                                    let _ = tx.send(res);
-                                                                });
-                                                                cx.spawn(async move |this, cx| {
-                                                                    if let Ok(Err(err)) = rx.await {
-                                                                        let _ = this.update(cx, |this, cx| {
-                                                                            this.set_notice(err, true, cx);
-                                                                        });
-                                                                    }
-                                                                })
-                                                                .detach();
-                                                                cx.notify();
-                                                            },
-                                                        )),
+                                                    div()
+                                                        .id(("klib-en-tip", idx))
+                                                        .flex_shrink_0()
+                                                        .tooltip(|w, cx| {
+                                                            Tooltip::new("Uncheck to pause offline search for this library without deleting its files")
+                                                                .build(w, cx)
+                                                        })
+                                                        .child(
+                                                            Checkbox::new(("klib-en", idx))
+                                                                .checked(lib.enabled)
+                                                                .on_click(cx.listener(
+                                                                    move |this, checked, _, cx| {
+                                                                        let app =
+                                                                            this.backend.app.clone();
+                                                                        let k = key_toggle.clone();
+                                                                        let on = *checked;
+                                                                        let (tx, rx) =
+                                                                            tokio::sync::oneshot::channel();
+                                                                        this.backend.tokio.spawn(
+                                                                            async move {
+                                                                                let res = app
+                                                                                    .knowledge
+                                                                                    .set_enabled(
+                                                                                        &k, on,
+                                                                                    )
+                                                                                    .await
+                                                                                    .map_err(|e| {
+                                                                                        format!(
+                                                                                            "{e:#}"
+                                                                                        )
+                                                                                    });
+                                                                                let _ = tx.send(res);
+                                                                            },
+                                                                        );
+                                                                        cx.spawn(
+                                                                            async move |this, cx| {
+                                                                                if let Ok(Err(err)) =
+                                                                                    rx.await
+                                                                                {
+                                                                                    let _ = this.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.set_notice(
+                                                                                                err,
+                                                                                                true,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .detach();
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
                                                 )
                                                 .child(
                                                     v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_sm()
                                                                 .font_weight(
                                                                     gpui_kit::FontWeight::MEDIUM,
@@ -796,6 +867,7 @@ impl SettingsWindow {
                                                         )
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_xs()
                                                                 .text_color(p.muted)
                                                                 .child(meta_parts.join(" · ")),
@@ -804,6 +876,7 @@ impl SettingsWindow {
                                         )
                                         .child(
                                             h_flex()
+                                                .flex_shrink_0()
                                                 .gap_1p5()
                                                 .items_center()
                                                 .when_some(
@@ -907,6 +980,10 @@ impl SettingsWindow {
                                 })
                                 // Archived older snapshots (when keep_old_versions was used)
                                 .when(!archived.is_empty(), |card| {
+                                    let confirming_clean =
+                                        self.confirm_clean_old_knowledge.as_deref()
+                                            == Some(lib.key.as_str());
+                                    let key_clean_confirm = key_clean.clone();
                                     card.child(
                                         v_flex()
                                             .mt_1()
@@ -918,8 +995,12 @@ impl SettingsWindow {
                                                 h_flex()
                                                     .justify_between()
                                                     .items_center()
+                                                    .gap_2()
                                                     .child(
                                                         div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_xs()
                                                             .text_color(p.muted)
                                                             .child(format!(
@@ -928,60 +1009,143 @@ impl SettingsWindow {
                                                                 format_bytes(archived_bytes)
                                                             )),
                                                     )
-                                                    .child(
-                                                        Button::new(("klib-clean-old", idx))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Clean up old versions")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let app =
-                                                                        this.backend.app.clone();
-                                                                    let k = key_clean.clone();
-                                                                    let (tx, rx) = tokio::sync::oneshot::channel();
-                                                                    this.backend.tokio.spawn(
-                                                                        async move {
-                                                                            let res = app
-                                                                                .knowledge
-                                                                                .delete_old_versions(&k)
-                                                                                .await
-                                                                                .map_err(|e| format!("{e:#}"));
-                                                                            let _ = tx.send(res);
+                                                    .child(if confirming_clean {
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                Button::new((
+                                                                    "klib-clean-old-yes",
+                                                                    idx,
+                                                                ))
+                                                                .danger()
+                                                                .xsmall()
+                                                                .label("Confirm clean up")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.confirm_clean_old_knowledge =
+                                                                            None;
+                                                                        let app = this
+                                                                            .backend
+                                                                            .app
+                                                                            .clone();
+                                                                        let k = key_clean_confirm
+                                                                            .clone();
+                                                                        let (tx, rx) =
+                                                                            tokio::sync::oneshot::channel();
+                                                                        this.backend.tokio.spawn(
+                                                                            async move {
+                                                                                let res = app
+                                                                                    .knowledge
+                                                                                    .delete_old_versions(&k)
+                                                                                    .await
+                                                                                    .map_err(|e| {
+                                                                                        format!(
+                                                                                            "{e:#}"
+                                                                                        )
+                                                                                    });
+                                                                                let _ =
+                                                                                    tx.send(res);
+                                                                            },
+                                                                        );
+                                                                        cx.spawn(
+                                                                            async move |this, cx| {
+                                                                                if let Ok(Err(
+                                                                                    err,
+                                                                                )) = rx.await
+                                                                                {
+                                                                                    let _ = this.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.set_notice(
+                                                                                                err,
+                                                                                                true,
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            },
+                                                                        )
+                                                                        .detach();
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "klib-clean-old-no",
+                                                                    idx,
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("Cancel")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.confirm_clean_old_knowledge =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                Button::new(("klib-clean-old", idx))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("Clean up old versions")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.confirm_clean_old_knowledge =
+                                                                                Some(key_clean.clone());
+                                                                            cx.notify();
                                                                         },
-                                                                    );
-                                                                    cx.spawn(async move |this, cx| {
-                                                                        if let Ok(Err(err)) = rx.await {
-                                                                            let _ = this.update(cx, |this, cx| {
-                                                                                this.set_notice(err, true, cx);
-                                                                            });
-                                                                        }
-                                                                    })
-                                                                    .detach();
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
+                                                                    )),
+                                                            )
+                                                            .into_any_element()
+                                                    }),
                                             )
                                             .children(archived.into_iter().enumerate().map(
                                                 |(s_idx, snap)| {
                                                     let snap_id_use = snap.id.clone();
                                                     let snap_id_del = snap.id.clone();
+                                                    let snap_id_del_confirm = snap.id.clone();
                                                     let key_use = lib.key.clone();
                                                     let key_sdel = lib.key.clone();
+                                                    let key_sdel_confirm = lib.key.clone();
                                                     let bid = idx * 64 + s_idx;
+                                                    let confirming_snap = self
+                                                        .confirm_delete_knowledge_snapshot
+                                                        .as_ref()
+                                                        .is_some_and(|(k, sid)| {
+                                                            k == &lib.key && sid == &snap.id
+                                                        });
                                                     h_flex()
                                                         .justify_between()
                                                         .items_center()
+                                                        .gap_2()
                                                         .text_xs()
                                                         .text_color(p.muted)
-                                                        .child(format!(
-                                                            "{} · {}",
-                                                            snap.id,
-                                                            format_bytes(snap.size_bytes)
-                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(format!(
+                                                                    "{} · {}",
+                                                                    snap.id,
+                                                                    format_bytes(snap.size_bytes)
+                                                                )),
+                                                        )
                                                         .child(
                                                             h_flex()
+                                                                .flex_shrink_0()
                                                                 .gap_1()
+                                                                .items_center()
                                                                 .child(
                                                                     Button::new(("ksnap-use", bid))
                                                                         .ghost()
@@ -1023,21 +1187,49 @@ impl SettingsWindow {
                                                                             },
                                                                         )),
                                                                 )
-                                                                .child(
-                                                                    Button::new(("ksnap-del", bid))
+                                                                .when(!confirming_snap, |row| {
+                                                                    row.child(
+                                                                        Button::new((
+                                                                            "ksnap-del",
+                                                                            bid,
+                                                                        ))
                                                                         .ghost()
                                                                         .xsmall()
                                                                         .label("Delete")
                                                                         .on_click(cx.listener(
                                                                             move |this, _, _, cx| {
+                                                                                this.confirm_delete_knowledge_snapshot =
+                                                                                    Some((
+                                                                                        key_sdel.clone(),
+                                                                                        snap_id_del.clone(),
+                                                                                    ));
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                })
+                                                                .when(confirming_snap, |row| {
+                                                                    row.child(
+                                                                        Button::new((
+                                                                            "ksnap-del-yes",
+                                                                            bid,
+                                                                        ))
+                                                                        .danger()
+                                                                        .xsmall()
+                                                                        .label("Confirm")
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                this.confirm_delete_knowledge_snapshot =
+                                                                                    None;
                                                                                 let app = this
                                                                                     .backend
                                                                                     .app
                                                                                     .clone();
-                                                                                let k = key_sdel
-                                                                                    .clone();
+                                                                                let k =
+                                                                                    key_sdel_confirm
+                                                                                        .clone();
                                                                                 let sid =
-                                                                                    snap_id_del
+                                                                                    snap_id_del_confirm
                                                                                         .clone();
                                                                                 let (tx, rx) = tokio::sync::oneshot::channel();
                                                                                 this.backend
@@ -1063,7 +1255,24 @@ impl SettingsWindow {
                                                                                 cx.notify();
                                                                             },
                                                                         )),
-                                                                ),
+                                                                    )
+                                                                    .child(
+                                                                        Button::new((
+                                                                            "ksnap-del-no",
+                                                                            bid,
+                                                                        ))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label("Cancel")
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.confirm_delete_knowledge_snapshot =
+                                                                                    None;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                }),
                                                         )
                                                 },
                                             )),
@@ -1072,84 +1281,10 @@ impl SettingsWindow {
                         })),
                 )
             })
-            // Update & retention settings card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2p5()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Update & storage settings"),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("Suggest updates when a library is older than:"),
-                            )
-                            .child(h_flex().gap_1p5().flex_wrap().children(
-                                STALE_THRESHOLD_PRESETS_DAYS.iter().enumerate().map(
-                                    |(i, &preset)| {
-                                        let active = settings.stale_after_days == preset;
-                                        let mut btn = Button::new(("kstale", i))
-                                            .xsmall()
-                                            .label(stale_preset_label(preset));
-                                        if active {
-                                            btn = btn.primary();
-                                        }
-                                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            let mut next = this.backend.app.knowledge.settings();
-                                            next.stale_after_days = preset;
-                                            if let Err(e) =
-                                                this.backend.app.knowledge.update_settings(next)
-                                            {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                    },
-                                ),
-                            )),
-                    )
-                    .child(
-                        Checkbox::new("knowledge-keep-old")
-                            .checked(settings.keep_old_versions)
-                            .label("Keep older versions on disk when updating")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                let mut next = this.backend.app.knowledge.settings();
-                                next.keep_old_versions = *checked;
-                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(
-                        "Off by default so updating large archives like full English Wikipedia doesn't silently double disk usage. Only the active snapshot is searched.",
-                    ))
-                    .child(
-                        Checkbox::new("knowledge-auto-check")
-                            .checked(settings.auto_check_updates)
-                            .label("Automatically check for newer library & guide pack releases when online")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                let mut next = this.backend.app.knowledge.settings();
-                                next.auto_check_updates = *checked;
-                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
+            // Update & retention settings card (above starter picks when libraries are installed)
+            .when(!libraries.is_empty(), |col| {
+                col.child(self.render_knowledge_settings_card(p, cx))
+            })
             // Curated Agent Guide Packs & Starter Libraries
             .child(self.render_curated_packs_section(&installed_pack_keys, cx))
             .child(self.render_curated_section(
@@ -1166,6 +1301,10 @@ impl SettingsWindow {
                 100,
                 cx,
             ))
+            // Update & retention settings card (below starter picks on first run when 0 libraries installed)
+            .when(libraries.is_empty(), |col| {
+                col.child(self.render_knowledge_settings_card(p, cx))
+            })
             // Live Kiwix OPDS search
             .child(
                 v_flex()
@@ -1190,7 +1329,7 @@ impl SettingsWindow {
                                 Button::new("knowledge-opds-search")
                                     .primary()
                                     .small()
-                                    .disabled(self.knowledge_searching)
+                                    .disabled(self.knowledge_searching || knowledge_query_blank)
                                     .label(if self.knowledge_searching {
                                         "Searching…"
                                     } else {
@@ -1199,11 +1338,46 @@ impl SettingsWindow {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_knowledge_search(cx);
                                     })),
-                            ),
+                            )
+                            .when(show_knowledge_clear, |row| {
+                                row.child(
+                                    Button::new("knowledge-opds-clear")
+                                        .ghost()
+                                        .small()
+                                        .label("Clear")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.knowledge_search_gen =
+                                                this.knowledge_search_gen.wrapping_add(1);
+                                            this.knowledge_searching = false;
+                                            this.knowledge_search_results.clear();
+                                            this.knowledge_search_error = None;
+                                            this.last_knowledge_query = None;
+                                            this.knowledge_search_input.update(cx, |s, cx| {
+                                                s.set_value("", window, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .when_some(self.knowledge_search_error.as_ref(), |card, err| {
                         card.child(div().text_xs().text_color(p.bad).child(err.clone()))
                     })
+                    .when(
+                        self.knowledge_search_results.is_empty()
+                            && !self.knowledge_searching
+                            && self.knowledge_search_error.is_none()
+                            && self.last_knowledge_query.is_some(),
+                        |card| {
+                            let q = self.last_knowledge_query.as_deref().unwrap_or("");
+                            card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(format!("No libraries found for '{q}'.")),
+                            )
+                        },
+                    )
                     .when(!self.knowledge_search_results.is_empty(), |card| {
                         card.child(v_flex().gap_1p5().children(
                             self.knowledge_search_results
@@ -1244,38 +1418,127 @@ impl SettingsWindow {
                                                 )),
                                         )
                                         .child(
-                                            Button::new(("kopds-dl", idx))
-                                                .small()
-                                                .disabled(
-                                                    downloading || entry.acquisition_url.is_none(),
-                                                )
-                                                .label(if downloading {
-                                                    "Downloading…"
-                                                } else if already {
-                                                    "Update"
-                                                } else {
-                                                    "Download"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if already {
-                                                        this.trigger_knowledge_update(
-                                                            key.clone(),
-                                                            remote.clone(),
-                                                            cx,
-                                                        );
-                                                    } else if let Err(err) = this
-                                                        .backend
-                                                        .start_download_knowledge(remote.clone(), false)
-                                                    {
-                                                        this.set_notice(err, true, cx);
+                                            div().flex_shrink_0().child(
+                                                Button::new(("kopds-dl", idx))
+                                                    .small()
+                                                    .disabled(
+                                                        downloading
+                                                            || entry.acquisition_url.is_none(),
+                                                    )
+                                                    .label(if downloading {
+                                                        "Downloading…"
+                                                    } else if already {
+                                                        "Update"
                                                     } else {
-                                                        cx.notify();
-                                                    }
-                                                })),
+                                                        "Download"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if already {
+                                                                this.trigger_knowledge_update(
+                                                                    key.clone(),
+                                                                    remote.clone(),
+                                                                    cx,
+                                                                );
+                                                            } else if let Err(err) = this
+                                                                .backend
+                                                                .start_download_knowledge(
+                                                                    remote.clone(),
+                                                                    false,
+                                                                )
+                                                            {
+                                                                this.set_notice(err, true, cx);
+                                                            } else {
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                            ),
                                         )
                                 }),
                         ))
                     }),
+            )
+    }
+
+    fn render_knowledge_settings_card(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = self.backend.app.knowledge.settings();
+        v_flex()
+            .p_3()
+            .gap_2p5()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Update & storage settings"),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Suggest updates when a library is older than:"),
+                    )
+                    .child(h_flex().gap_1p5().flex_wrap().children(
+                        STALE_THRESHOLD_PRESETS_DAYS.iter().enumerate().map(|(i, &preset)| {
+                            let active = settings.stale_after_days == preset;
+                            let mut btn = Button::new(("kstale", i))
+                                .xsmall()
+                                .label(stale_preset_label(preset));
+                            if active {
+                                btn = btn.primary();
+                            }
+                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = this.backend.app.knowledge.settings();
+                                next.stale_after_days = preset;
+                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                    )),
+            )
+            .child(
+                Checkbox::new("knowledge-keep-old")
+                    .checked(settings.keep_old_versions)
+                    .label("Keep older versions on disk when updating")
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        let mut next = this.backend.app.knowledge.settings();
+                        next.keep_old_versions = *checked;
+                        if let Err(e) = this.backend.app.knowledge.update_settings(next) {
+                            this.set_notice(format!("{e:#}"), true, cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_xs().text_color(p.muted).child(
+                "Off by default so updating large archives like full English Wikipedia doesn't silently double disk usage. Only the active snapshot is searched.",
+            ))
+            .child(
+                Checkbox::new("knowledge-auto-check")
+                    .checked(settings.auto_check_updates)
+                    .label(
+                        "Automatically check for newer library & guide pack releases when online",
+                    )
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        let mut next = this.backend.app.knowledge.settings();
+                        next.auto_check_updates = *checked;
+                        if let Err(e) = this.backend.app.knowledge.update_settings(next) {
+                            this.set_notice(format!("{e:#}"), true, cx);
+                        }
+                        cx.notify();
+                    })),
             )
     }
 
