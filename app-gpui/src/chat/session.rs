@@ -133,12 +133,13 @@ impl ChatWindow {
         if project_id.is_empty() {
             return;
         }
+        self.save_current_thread_ui_state(cx);
         self.stash_busy_acp_blocks();
         if self.active_presentation.is_some() {
             self.close_presentation(window, cx);
         }
         self.reset_for_project_switch(Some(project_id), cx);
-        self.show_chat(None, window, cx);
+        self.show_chat_after_save(None, false, window, cx);
         self.refresh_sidebar_search(cx);
         self.refresh_sessions(cx);
     }
@@ -151,6 +152,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_current_thread_ui_state(cx);
         self.stash_busy_acp_blocks();
         self.done_sessions.remove(&session_id);
         let engine_changed = self.engine != session_engine;
@@ -177,7 +179,7 @@ impl ChatWindow {
             }
             self.reset_for_project_switch(Some(project_id), cx);
         }
-        self.show_chat(Some(session_id), window, cx);
+        self.show_chat_after_save(Some(session_id), false, window, cx);
     }
 
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
@@ -595,7 +597,7 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_current_thread_ui_state(&mut self, cx: &App) {
         // Save per-thread UI state (draft text, images, referenced threads, active skill,
         // follow-up queue, scroll position) before switching away so nothing leaks or gets wiped.
         let prev_key = (self.selected_project.clone(), self.active_session.clone());
@@ -622,6 +624,23 @@ impl ChatWindow {
         } else {
             self.thread_ui_states.remove(&prev_key);
         }
+    }
+
+    pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_chat_after_save(session_id, true, window, cx);
+    }
+
+    fn show_chat_after_save(
+        &mut self,
+        session_id: Option<String>,
+        save_prev: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if save_prev {
+            self.save_current_thread_ui_state(cx);
+        }
+        self.renaming_session = None;
 
         self.stash_busy_acp_blocks();
         self.chat_gen += 1;
@@ -803,6 +822,9 @@ impl ChatWindow {
         }
 
         let (Some(pid), Some(sid)) = (self.selected_project.clone(), session_id) else {
+            if self.selected_project.is_some() {
+                self.focus_composer(window, cx);
+            }
             cx.notify();
             return;
         };
@@ -1038,7 +1060,12 @@ impl ChatWindow {
                             this.handle_app_event(ev, window, cx);
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
-                        this.jump_to_bottom();
+                        if this.auto_scroll {
+                            this.jump_to_bottom();
+                        } else {
+                            let cur = this.scroll_handle.offset();
+                            this.scroll_handle.set_offset(point(cur.x, this.last_offset_y));
+                        }
                     }
                     Err(err) => {
                         if let Some(provider) = this.engine.subscription()
@@ -1228,6 +1255,12 @@ impl ChatWindow {
         self.working_phase_by_session.remove(&chat_id_for_cleanup);
         self.pending_approvals_by_session.remove(&chat_id_for_cleanup);
         self.done_sessions.remove(&chat_id_for_cleanup);
+        self.errored_sessions.remove(&chat_id_for_cleanup);
+        self.thread_ui_states
+            .remove(&(Some(pid.clone()), Some(chat_id_for_cleanup.clone())));
+        if self.renaming_session.as_ref().is_some_and(|(p, s)| p == &pid && s == &chat_id_for_cleanup) {
+            self.renaming_session = None;
+        }
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
         self.archived.remove(&acp_cleanup_key);
         self.acp_live_blocks.remove(&acp_cleanup_key);
@@ -1463,6 +1496,112 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Collision-safely copies an attached image (dragged from outside or pasted from clipboard)
+    /// into `<project>/assets/` off the UI thread so sandboxed agents & presentations can access it.
+    /// When `insert_ref_if_sent` is true and the image is no longer in `pending_images` (e.g. opened
+    /// from an earlier chat message in the lightbox), appends `@assets/...` into the composer.
+    pub(super) fn copy_attached_image_to_project(
+        &mut self,
+        attached: AttachedImage,
+        insert_ref_if_sent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.active_project() else {
+            self.attach_notice =
+                Some("Select or create a project first to save images into the workspace.".into());
+            cx.notify();
+            return;
+        };
+        let origin_project = Some(proj.id.clone());
+        let root = proj.main().to_path_buf();
+        let img_id = attached.id;
+        let att_clone = attached.attachment.clone();
+        let win_handle = window.window_handle();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = attachments::copy_image_into_project(&att_clone, &root)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.selected_project != origin_project {
+                        return;
+                    }
+                    match res {
+                        Ok((dest_abs, rel)) => {
+                            let dest_str = dest_abs.display().to_string();
+                            let mut updated_pending = false;
+                            for item in &mut this.pending_images {
+                                if item.id == img_id {
+                                    item.attachment.source_path = Some(dest_str.clone());
+                                    updated_pending = true;
+                                }
+                            }
+                            if let Some(insp) = this.inspected_image.as_mut()
+                                && insp.id == img_id
+                            {
+                                insp.attachment.source_path = Some(dest_str.clone());
+                            }
+                            if insert_ref_if_sent && !updated_pending {
+                                this.insert_composer_text_non_destructive(
+                                    format!("@{rel} "),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            this.refresh_workspace_files(cx);
+                            this.show_toast(
+                                if insert_ref_if_sent && !updated_pending {
+                                    format!("Saved to {rel} and referenced in composer")
+                                } else {
+                                    format!("Saved to {rel} — agent can now use it")
+                                },
+                                None,
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            this.attach_notice = Some(format!("Could not copy image to project: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_all_pending_images_to_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let to_copy: Vec<AttachedImage> = self
+            .pending_images
+            .iter()
+            .filter(|img| {
+                img.attachment
+                    .source_path
+                    .as_deref()
+                    .and_then(|sp| attachments::project_relative_image_path(sp, &root))
+                    .is_none()
+            })
+            .cloned()
+            .collect();
+        for img in to_copy {
+            self.copy_attached_image_to_project(img, false, window, cx);
+        }
+    }
+
     pub(super) fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer.read(cx).value().to_string();
         let text = raw.trim().to_string();
@@ -1538,7 +1677,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/check`, `/shell`, `/web-search`, `/tasks`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -1968,9 +2107,11 @@ impl ChatWindow {
                             return Err("Stopped.".into());
                         }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
-                        let path_note = include_paths
-                            .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
-                            .flatten();
+                        let path_note = attachments::format_image_paths_note_with_policy(
+                            &raw_images,
+                            Some(&proj),
+                            include_paths,
+                        );
                         if let Err(e) = eng.prompt_with_reasoning(
                             app.bus.clone(),
                             &sid,
@@ -2100,9 +2241,11 @@ impl ChatWindow {
                             return Err("Stopped.".into());
                         }
                         let include_paths = app.settings.lock_or_recover().include_image_paths;
-                        let path_note = include_paths
-                            .then(|| attachments::format_image_paths_note(&raw_images, Some(&proj)))
-                            .flatten();
+                        let path_note = attachments::format_image_paths_note_with_policy(
+                            &raw_images,
+                            Some(&proj),
+                            include_paths,
+                        );
                         if let Err(e) = eng.prompt(
                             app.bus.clone(),
                             &sid,
@@ -3371,9 +3514,18 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_tasks_command(&mut self, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "The live `/tasks` checklist is only available with the Local harness.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
         if self.tasks.is_empty() {
             self.blocks.push(ChatBlock::StatusNote {
-                text: "No tasks recorded in this chat yet. Entropy's `tasks` tool automatically populates a live checklist during multi-step work.".into(),
+                text: "No tasks recorded in this chat yet. The `tasks` tool automatically populates a live checklist during multi-step work.".into(),
                 is_error: false,
             });
             self.scroll_if_following();
@@ -3601,6 +3753,15 @@ impl ChatWindow {
     }
 
     pub(super) fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/plan` mode is only available with the Local harness.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
         let next = if self.chat_mode.is_plan() {
             ChatMode::Build
         } else {
@@ -3610,6 +3771,15 @@ impl ChatWindow {
     }
 
     pub(super) fn toggle_desk_mode(&mut self, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/desk` mode is only available with the Local harness.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
         let next = if self.chat_mode.is_desk() {
             ChatMode::Build
         } else {
@@ -3635,6 +3805,15 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_check_command(&mut self, mode: Option<String>, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Post-edit `/check` is only available with the Local harness.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
         let Some(raw) = mode else {
             self.toggle_post_edit_check(cx);
             return;

@@ -1,6 +1,6 @@
 //! Image attachments shared by native GPUI, Tauri web UI, OpenCode ACP, and the built-in agent.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -250,11 +250,135 @@ pub fn detect_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Returns the workspace-relative forward-slash path if `source_path` is strictly inside `project_root`.
+pub fn project_relative_image_path(source_path: &str, project_root: &Path) -> Option<String> {
+    let raw = source_path.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let main = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let path = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+    let rel = path.strip_prefix(&main).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    (!rel_str.is_empty()).then_some(rel_str)
+}
+
+fn extension_for_mime(mime_type: &str) -> &'static str {
+    match mime_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/tiff" => "tiff",
+        _ => "png",
+    }
+}
+
+fn sanitize_asset_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "image".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Collision-safely copies an attached image (from `source_path` on disk or its base64 bytes for
+/// clipboard pastes) into `<project_root>/assets/` so sandboxed agents and slide decks can access it.
+/// If the image is already inside `project_root`, returns the existing path without duplicating it.
+pub fn copy_image_into_project(
+    attachment: &ImageAttachment,
+    project_root: &Path,
+) -> anyhow::Result<(PathBuf, String)> {
+    if let Some(src_raw) = attachment.source_path.as_deref()
+        && let Some(rel) = project_relative_image_path(src_raw, project_root)
+    {
+        let existing = std::fs::canonicalize(src_raw).unwrap_or_else(|_| PathBuf::from(src_raw));
+        return Ok((existing, rel));
+    }
+
+    let assets_dir = project_root.join("assets");
+    std::fs::create_dir_all(&assets_dir)
+        .with_context(|| format!("could not create {}", assets_dir.display()))?;
+
+    let src_path = attachment
+        .source_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+
+    let name_path = src_path
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&attachment.name));
+    let stem = sanitize_asset_stem(
+        name_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image"),
+    );
+    let ext = name_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| extension_for_mime(&attachment.mime_type).to_string());
+
+    let mut dest = assets_dir.join(format!("{stem}.{ext}"));
+    let mut suffix = 2u32;
+    while dest.exists() {
+        dest = assets_dir.join(format!("{stem}-{suffix}.{ext}"));
+        suffix += 1;
+    }
+
+    if let Some(src) = src_path {
+        std::fs::copy(&src, &dest).with_context(|| {
+            format!("could not copy {} into {}", src.display(), dest.display())
+        })?;
+    } else {
+        let bytes = BASE64
+            .decode(attachment.data_base64.trim())
+            .with_context(|| format!("{} has invalid image data", attachment.name))?;
+        std::fs::write(&dest, bytes)
+            .with_context(|| format!("could not write {}", dest.display()))?;
+    }
+
+    let rel = dest
+        .strip_prefix(project_root)
+        .unwrap_or(&dest)
+        .to_string_lossy()
+        .replace('\\', "/");
+    Ok((dest, rel))
+}
+
 /// Formats a metadata note listing the local file paths of dragged/picked images so the agent
-/// can inspect metadata (EXIF, dimensions) or run local image processing tools on them.
+/// can inspect metadata (EXIF, dimensions), embed workspace assets, or run local image tools.
 pub fn format_image_paths_note(
     images: &[ImageAttachment],
     project: Option<&Project>,
+) -> Option<String> {
+    format_image_paths_note_with_policy(images, project, true)
+}
+
+/// Like [`format_image_paths_note`], always sharing workspace-relative paths for images inside
+/// the active project while gating external host paths behind `include_external_paths`.
+pub fn format_image_paths_note_with_policy(
+    images: &[ImageAttachment],
+    project: Option<&Project>,
+    include_external_paths: bool,
 ) -> Option<String> {
     let mut lines = Vec::new();
     for img in images {
@@ -263,18 +387,31 @@ pub fn format_image_paths_note(
             continue;
         };
         let display_path = match project {
-            Some(proj) if proj.isolation == Isolation::LinuxVm => {
-                let main = std::fs::canonicalize(proj.main())
-                    .unwrap_or_else(|_| proj.main().to_path_buf());
-                let p = std::fs::canonicalize(raw_path)
-                    .unwrap_or_else(|_| std::path::PathBuf::from(raw_path));
-                if let Ok(rel) = p.strip_prefix(&main) {
-                    format!("/workspace/{}", rel.display())
+            Some(proj) => {
+                if let Some(rel) = project_relative_image_path(raw_path, proj.main()) {
+                    if proj.isolation == Isolation::LinuxVm {
+                        format!("/workspace/{rel} (workspace path: {rel})")
+                    } else {
+                        format!("{rel} (inside project workspace)")
+                    }
+                } else if !include_external_paths {
+                    continue;
+                } else if proj.isolation == Isolation::LinuxVm {
+                    format!(
+                        "{raw_path} (host path outside Linux VM — not accessible to tools; ask the user to click \"Copy to project\" on the image)"
+                    )
                 } else {
-                    format!("{raw_path} (host path, outside Linux VM)")
+                    format!(
+                        "{raw_path} (outside project sandbox — tools & presentations cannot read it directly; ask the user to click \"Copy to project\" on the image)"
+                    )
                 }
             }
-            _ => raw_path.to_string(),
+            None => {
+                if !include_external_paths {
+                    continue;
+                }
+                raw_path.to_string()
+            }
         };
         lines.push(format!("- {}: {}", img.name, display_path));
     }
@@ -530,6 +667,61 @@ mod tests {
         vm_proj.isolation = Isolation::LinuxVm;
         let vm_note = format_image_paths_note(std::slice::from_ref(&att), Some(&vm_proj)).unwrap();
         assert!(vm_note.contains("- shot.png: /workspace/assets/shot.png"));
+
+        let mut mac_proj = Project::new("/tmp/proj".into());
+        mac_proj.isolation = Isolation::MacosSandbox;
+        let mac_note = format_image_paths_note_with_policy(
+            std::slice::from_ref(&att),
+            Some(&mac_proj),
+            false,
+        )
+        .unwrap();
+        assert!(mac_note.contains("- shot.png: assets/shot.png (inside project workspace)"));
+
+        att.source_path = Some("/tmp/outside/photo.png".into());
+        assert_eq!(
+            format_image_paths_note_with_policy(
+                std::slice::from_ref(&att),
+                Some(&mac_proj),
+                false,
+            ),
+            None
+        );
+        let ext_note = format_image_paths_note(std::slice::from_ref(&att), Some(&mac_proj)).unwrap();
+        assert!(ext_note.contains("Copy to project"));
+    }
+
+    #[test]
+    fn copies_pasted_and_external_images_into_project_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-att-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pasted = ImageAttachment::from_bytes("Pasted image".into(), "image/png", TINY_PNG).unwrap();
+        let (dest, rel) = copy_image_into_project(&pasted, &dir).unwrap();
+        assert_eq!(rel, "assets/Pasted-image.png");
+        assert!(dest.is_file());
+
+        // Collision-safe second copy
+        let (dest2, rel2) = copy_image_into_project(&pasted, &dir).unwrap();
+        assert_eq!(rel2, "assets/Pasted-image-2.png");
+        assert!(dest2.is_file());
+
+        // Already inside project returns existing path without duplicating
+        let mut local = pasted.clone();
+        local.source_path = Some(dest.display().to_string());
+        let (same_dest, same_rel) = copy_image_into_project(&local, &dir).unwrap();
+        assert_eq!(same_rel, "assets/Pasted-image.png");
+        assert_eq!(
+            std::fs::canonicalize(same_dest).unwrap(),
+            std::fs::canonicalize(dest).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

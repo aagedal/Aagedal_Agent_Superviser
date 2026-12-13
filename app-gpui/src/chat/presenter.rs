@@ -775,16 +775,19 @@ impl ChatWindow {
         let top_bar = h_flex()
             .w_full()
             .px_5()
-            .py_2p5()
+            .py_2()
+            .flex_wrap()
             .justify_between()
             .items_center()
-            .gap_3()
+            .gap_x_3()
+            .gap_y_1p5()
             .bg(sp.panel.opacity(0.94))
             .border_b_1()
             .border_color(sp.line)
             .child(
                 h_flex()
-                    .min_w_0()
+                    .flex_1()
+                    .min_w(px(180.0))
                     .gap_2p5()
                     .items_center()
                     .child(
@@ -827,9 +830,10 @@ impl ChatWindow {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
-                    .flex_shrink_0()
+                    .flex_wrap()
+                    .justify_end()
                     .child(theme_pills)
                     .child(
                         Button::new("pres-toggle-grid")
@@ -999,20 +1003,36 @@ impl ChatWindow {
                     .child(format!("{} / {}", idx + 1, total)),
             );
 
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let stage_px = if is_fullscreen { 24.0 } else { 32.0 };
+        let stage_py = if is_fullscreen { 16.0 } else { 24.0 };
+        let edit_reserve = if pres.editing { 360.0 } else { 0.0 };
+        let notes_reserve = if pres.show_notes { 136.0 } else { 0.0 };
+        let avail_w = (vp_w - stage_px * 2.0 - edit_reserve).max(360.0);
+        let avail_h = (vp_h - 108.0 - stage_py * 2.0 - notes_reserve).max(240.0);
+        let card_w = avail_w.min(avail_h * (16.0 / 9.0));
+        let card_h = card_w * (9.0 / 16.0);
+
         let slide_card = v_flex()
-            .w_full()
-            .max_w(px(1140.0))
-            .flex_1()
-            .min_h(px(420.0))
-            .max_h(px(680.0))
+            .w(px(card_w))
+            .h(px(card_h))
+            .flex_shrink_0()
             .rounded(px(16.0))
             .bg(sp.bg)
             .border_1()
             .border_color(sp.line)
             .shadow(crate::design::shadow::frame_lifted(is_dark))
             .overflow_hidden()
-            // Top accent stripe
-            .child(div().w_full().h(px(4.0)).flex_shrink_0().bg(sp.accent))
+            // Top accent stripe (inset from rounded corners so it never pokes past the radius)
+            .child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .flex_shrink_0()
+                    .child(div().w_full().h(px(3.0)).rounded_b_full().bg(sp.accent)),
+            )
             .child(
                 div()
                     .id(("pres-slide-scroll", idx))
@@ -1025,8 +1045,13 @@ impl ChatWindow {
 
         // Bottom navigation + optional speaker notes bar
         let mut dots = h_flex().gap_1p5().items_center().flex_wrap().justify_center();
-        for i in 0..total {
+        for (i, s) in pres.deck.slides.iter().enumerate() {
             let active = i == idx;
+            let dot_tip = if s.title.trim().is_empty() {
+                format!("Slide {}", i + 1)
+            } else {
+                format!("Slide {}: {}", i + 1, s.title.trim())
+            };
             dots = dots.child(
                 div()
                     .id(("pres-dot", i))
@@ -1036,6 +1061,7 @@ impl ChatWindow {
                     .rounded_full()
                     .bg(if active { sp.accent } else { sp.line })
                     .hover(move |d| d.bg(sp.accent.opacity(0.75)))
+                    .tooltip(move |w, cx| Tooltip::new(dot_tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.presentation_jump(i, cx);
                     })),
@@ -1203,8 +1229,8 @@ impl ChatWindow {
             let edit_panel = v_flex()
                 .w(px(340.0))
                 .flex_shrink_0()
-                .h_full()
-                .max_h(px(680.0))
+                .h(px(card_h))
+                .min_h_0()
                 .p_4()
                 .gap_3()
                 .rounded(px(14.0))
@@ -1216,6 +1242,7 @@ impl ChatWindow {
                 })
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .justify_between()
                         .items_center()
                         .child(
@@ -1234,40 +1261,49 @@ impl ChatWindow {
                 )
                 .child(
                     v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(sp.muted).child("Title"))
-                        .child(Input::new(&self.pres_edit_title_input)),
-                )
-                .child(
-                    v_flex()
+                        .id("pres-edit-fields-scroll")
                         .flex_1()
-                        .min_h(px(140.0))
-                        .gap_1()
+                        .min_h_0()
+                        .gap_3()
+                        .overflow_y_scrollbar()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(sp.muted)
-                                .child("Bullet points (one per line)"),
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(sp.muted).child("Title"))
+                                .child(Input::new(&self.pres_edit_title_input)),
                         )
                         .child(
-                            div()
+                            v_flex()
                                 .flex_1()
                                 .min_h(px(120.0))
-                                .child(Textarea::new(&self.pres_edit_bullets_input)),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_xs().text_color(sp.muted).child("Speaker notes"))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(sp.muted)
+                                        .child("Bullet points (one per line)"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h(px(100.0))
+                                        .child(Textarea::new(&self.pres_edit_bullets_input)),
+                                ),
+                        )
                         .child(
-                            div()
-                                .h(px(96.0))
-                                .child(Textarea::new(&self.pres_edit_notes_input)),
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_xs().text_color(sp.muted).child("Speaker notes"))
+                                .child(
+                                    div()
+                                        .h(px(96.0))
+                                        .child(Textarea::new(&self.pres_edit_notes_input)),
+                                ),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .justify_end()
                         .child(
@@ -1294,8 +1330,8 @@ impl ChatWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px_8()
-                .py_6()
+                .px(px(stage_px))
+                .py(px(stage_py))
                 .gap_5()
                 .items_center()
                 .justify_center()
@@ -1306,8 +1342,8 @@ impl ChatWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px_8()
-                .py_6()
+                .px(px(stage_px))
+                .py(px(stage_py))
                 .items_center()
                 .justify_center()
                 .child(slide_card)
@@ -1508,32 +1544,37 @@ fn render_slide_body(
             wrap = wrap
                 .child(render_slide_header_gpui(slide, sp))
                 .child(
-                    v_flex()
+                    h_flex()
                         .mt_4()
-                        .p_8()
-                        .gap_4()
                         .rounded(px(12.0))
                         .bg(sp.surface_subtle)
                         .border_1()
                         .border_color(sp.line)
-                        .border_l_4()
-                        .border_color(sp.accent)
+                        .overflow_hidden()
+                        .child(div().w(px(4.0)).flex_shrink_0().bg(sp.accent))
                         .child(
-                            div()
-                                .text_size(px(26.0))
-                                .line_height(px(36.0))
-                                .text_color(sp.text)
-                                .child(format!("“{quote}”")),
-                        )
-                        .when_some(slide.quote_author.clone(), |col, author| {
-                            col.child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(sp.accent)
-                                    .child(format!("— {author}")),
-                            )
-                        }),
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .p_8()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .text_size(px(26.0))
+                                        .line_height(px(36.0))
+                                        .text_color(sp.text)
+                                        .child(format!("“{quote}”")),
+                                )
+                                .when_some(slide.quote_author.clone(), |col, author| {
+                                    col.child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(sp.accent)
+                                            .child(format!("— {author}")),
+                                    )
+                                }),
+                        ),
                 );
         }
         SlideLayout::Image => {

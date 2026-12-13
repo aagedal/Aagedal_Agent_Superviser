@@ -1595,7 +1595,17 @@ impl ChatWindow {
                     && this.project_root() == origin_root;
                 if same_target {
                     match res {
-                        Ok(Ok(_msg)) => {
+                        Ok(Ok(msg)) => {
+                            this.confirm_git_merge = None;
+                            this.git_notice = Some(GitNotice::new(
+                                if msg.trim().is_empty() {
+                                    "Pull request merged.".to_string()
+                                } else {
+                                    msg
+                                },
+                                None,
+                                false,
+                            ));
                             this.refresh_git(true, cx);
                         }
                         Ok(Err(err)) => {
@@ -1651,6 +1661,7 @@ impl ChatWindow {
         entity_branch: Entity<Self>,
         pop_state: gpui_kit::WeakEntity<gpui_kit::component::popover::PopoverState>,
         p: crate::theme::Palette,
+        cx: &App,
     ) -> Div {
         let ent_create = entity_branch.clone();
         let ent_refresh = entity_branch.clone();
@@ -1699,8 +1710,21 @@ impl ChatWindow {
                 div()
                     .id(SharedString::from(format!("{id_prefix}-scroll")))
                     .max_h(px(200.0))
-                    .overflow_y_scroll()
-                    .child(v_flex().gap_0p5().children(branches.iter().enumerate().map(
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .when(branches.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("No branches yet — commit or create one below."),
+                                )
+                            })
+                            .children(branches.iter().enumerate().map(
                         |(i, br)| {
                             let bname = br.name.clone();
                             let is_cur = br.is_current;
@@ -1764,11 +1788,13 @@ impl ChatWindow {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(div().flex_1().child(Input::new(&input_ref).small()))
-                            .child(
+                            .child(div().flex_1().min_w_0().child(Input::new(&input_ref).small()))
+                            .child({
+                                let can_create = !input_ref.read(cx).value().trim().is_empty();
                                 Button::new(SharedString::from(format!("{id_prefix}-create")))
                                     .xsmall()
                                     .primary()
+                                    .disabled(!can_create)
                                     .label("Create")
                                     .on_click(move |_, window, cx| {
                                         let name =
@@ -1784,8 +1810,8 @@ impl ChatWindow {
                                                 this.run_checkout_branch(name, true, cx);
                                             });
                                         }
-                                    }),
-                            ),
+                                    })
+                            }),
                     ),
             )
     }
@@ -1893,7 +1919,7 @@ impl ChatWindow {
                                 }),
                         )
                     })
-                    .when(dirty == 0 && st.ahead == 0 && st.behind == 0, |row| {
+                    .when(dirty == 0, |row| {
                         let diff_open = self.show_diff_drawer;
                         row.child(
                             Button::new("git-open-diff-clean")
@@ -1918,7 +1944,7 @@ impl ChatWindow {
                                 })),
                         )
                     })
-                    .when(st.ahead > 0, |row| {
+                    .when(st.ahead > 0 && !(st.has_remote && push_actionable), |row| {
                         row.child(
                             div()
                                 .text_xs()
@@ -1979,17 +2005,48 @@ impl ChatWindow {
                         }
                     })
                     .when(can_one_click_ship, |row| {
-                        row.child(
-                            Button::new("git-one-click-ship")
-                                .xsmall()
-                                .primary()
-                                .disabled(git_busy)
-                                .label("Commit & PR")
-                                .tooltip("One-click AI ship: branches off main if needed, writes commit & PR messages, commits, pushes, and opens a GitHub PR")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.run_one_click_ship(false, window, cx);
-                                })),
-                        )
+                        if self.confirm_git_ship {
+                            row.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("git-one-click-ship-confirm")
+                                            .xsmall()
+                                            .primary()
+                                            .disabled(git_busy)
+                                            .label("Confirm & open PR")
+                                            .tooltip("Stage all changes, commit, push, and open a GitHub PR")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_git_ship = false;
+                                                this.run_one_click_ship(false, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("git-one-click-ship-cancel")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_git_ship = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        } else {
+                            row.child(
+                                Button::new("git-one-click-ship")
+                                    .xsmall()
+                                    .primary()
+                                    .disabled(git_busy)
+                                    .label("Commit & PR")
+                                    .tooltip("AI ship: branches off main if needed, writes commit & PR messages, commits, pushes, and opens a GitHub PR")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_git_ship = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        }
                     })
                     .when(dirty > 0, |row| {
                         row.child(
@@ -2143,8 +2200,9 @@ impl ChatWindow {
                 ..
             } => {
                 let files_list = st.map(|s| s.dirty_files.as_slice()).unwrap_or(&[]);
-                let shown: Vec<_> = files_list.iter().take(12).cloned().collect();
-                let extra = files_list.len().saturating_sub(shown.len());
+                let all_files: Vec<_> = files_list.to_vec();
+                let all_paths_for_sel: Vec<String> =
+                    files_list.iter().map(|f| f.path.clone()).collect();
                 let selected_count = files_list
                     .iter()
                     .filter(|f| selected_files.contains(&f.path))
@@ -2152,6 +2210,7 @@ impl ChatWindow {
                 let can_push = st.is_some_and(|s| s.has_remote && !s.detached);
                 let missing_identity = st.is_some_and(|s| !s.git_identity_configured);
                 let confirm_path = confirm_discard.clone();
+                let msg_empty = message_input.read(cx).value().trim().is_empty();
 
                 v_flex()
                     .flex_shrink_0()
@@ -2204,18 +2263,67 @@ impl ChatWindow {
                                     )),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("Click files to include/exclude, or discard individual files"),
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .when(files_list.len() > 1, |r| {
+                                        r.child(
+                                            Button::new("git-commit-sel-all")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(selected_count == files_list.len())
+                                                .label("All")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(GitPanel::Commit {
+                                                        selected_files,
+                                                        ..
+                                                    }) = &mut this.git_panel
+                                                    {
+                                                        *selected_files =
+                                                            all_paths_for_sel.iter().cloned().collect();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("git-commit-sel-none")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(selected_count == 0)
+                                                .label("None")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(GitPanel::Commit {
+                                                        selected_files,
+                                                        ..
+                                                    }) = &mut this.git_panel
+                                                    {
+                                                        selected_files.clear();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Click files to include/exclude, or discard"),
+                                    ),
                             ),
                     )
-                    .when(!shown.is_empty(), |col| {
+                    .when(!all_files.is_empty(), |col| {
                         col.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(shown.into_iter().enumerate().map(|(fi, f)| {
+                            div()
+                                .id("git-commit-files-scroll")
+                                .w_full()
+                                .max_h(px(140.0))
+                                .overflow_y_scrollbar()
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .gap_1()
+                                        .children(all_files.into_iter().enumerate().map(|(fi, f)| {
                                     let is_checked = selected_files.contains(&f.path);
                                     let path_toggle = f.path.clone();
                                     let path_disc = f.path.clone();
@@ -2313,6 +2421,7 @@ impl ChatWindow {
                                                 Button::new(("git-file-disc-ok", fi))
                                                     .danger()
                                                     .xsmall()
+                                                    .disabled(busy)
                                                     .label("Discard")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.run_discard_file(
@@ -2338,22 +2447,15 @@ impl ChatWindow {
                                                     })),
                                             )
                                         })
-                                }))
-                                .when(extra > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(format!("+{extra} more")),
-                                    )
-                                }),
+                                })),
+                                ),
                         )
                     })
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(div().flex_1().child(Input::new(message_input).small()))
+                            .child(div().flex_1().min_w_0().child(Input::new(message_input).small()))
                             .when(has_model, |row| {
                                 row.child(
                                     Button::new("git-ai-commit")
@@ -2388,7 +2490,7 @@ impl ChatWindow {
                             .child(
                                 Button::new("git-commit-only")
                                     .small()
-                                    .disabled(busy || selected_count == 0)
+                                    .disabled(busy || self.git_drafting || selected_count == 0 || msg_empty)
                                     .label("Commit")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.submit_commit(false, window, cx);
@@ -2399,7 +2501,7 @@ impl ChatWindow {
                                     Button::new("git-commit-push")
                                         .small()
                                         .primary()
-                                        .disabled(busy || selected_count == 0)
+                                        .disabled(busy || self.git_drafting || selected_count == 0 || msg_empty)
                                         .label("Commit & Push")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_commit(true, window, cx);
@@ -2927,7 +3029,10 @@ impl ChatWindow {
                 let is_draft = *draft;
                 let will_watch = *watch_after;
                 let will_push = st.is_some_and(|s| s.upstream.is_none() || s.ahead > 0);
-                let gh_ok = st.is_some_and(|s| s.gh_available);
+                let gh_installed = st.is_some_and(|s| s.gh_available);
+                let gh_authed = st.is_some_and(|s| s.gh_authenticated);
+                let gh_ok = gh_installed && gh_authed;
+                let pr_title_empty = title_input.read(cx).value().trim().is_empty();
 
                 v_flex()
                     .flex_shrink_0()
@@ -3007,10 +3112,30 @@ impl ChatWindow {
                     )
                     .when(!gh_ok, |col| {
                         col.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.warn)
-                                .child("GitHub CLI (`gh`) not found on PATH. Install it with `brew install gh` and run `gh auth login`."),
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.warn)
+                                        .child(if !gh_installed {
+                                            "GitHub CLI (gh) is not installed yet. Set up Git to install and sign in."
+                                        } else {
+                                            "GitHub CLI is installed, but you are not signed in yet."
+                                        }),
+                                )
+                                .child(
+                                    Button::new("git-pr-setup-link")
+                                        .xsmall()
+                                        .label("Set up Git →")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_git_setup_panel(window, cx);
+                                        })),
+                                ),
                         )
                     })
                     .child(Input::new(title_input).small())
@@ -3048,7 +3173,7 @@ impl ChatWindow {
                                         Button::new("git-pr-submit")
                                             .small()
                                             .primary()
-                                            .disabled(busy || !gh_ok)
+                                            .disabled(busy || self.git_drafting || !gh_ok || pr_title_empty)
                                             .label(if is_draft {
                                                 "Create Draft PR"
                                             } else {
@@ -3754,16 +3879,54 @@ impl ChatWindow {
                                                 );
                                             })),
                                     )
-                                    .child(
-                                        Button::new("prw-merge-now")
-                                            .xsmall()
-                                            .primary()
-                                            .disabled(self.pr_watch_busy || !can_merge)
-                                            .label(format!("Merge ({})", policy.merge_method.label()))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_pr_watch_merge(wid_merge_now.clone(), cx);
-                                            })),
-                                    ),
+                                    .child({
+                                        let confirming_merge = self.confirm_git_merge.as_deref()
+                                            == Some(wid_merge_now.as_str());
+                                        if confirming_merge {
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("prw-merge-confirm")
+                                                        .xsmall()
+                                                        .danger()
+                                                        .disabled(self.pr_watch_busy || !can_merge)
+                                                        .label(format!(
+                                                            "Confirm {}",
+                                                            policy.merge_method.label()
+                                                        ))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.confirm_git_merge = None;
+                                                            this.run_pr_watch_merge(
+                                                                wid_merge_now.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("prw-merge-cancel")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.confirm_git_merge = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            Button::new("prw-merge-now")
+                                                .xsmall()
+                                                .primary()
+                                                .disabled(self.pr_watch_busy || !can_merge)
+                                                .label(format!("Merge ({})", policy.merge_method.label()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.confirm_git_merge = Some(wid_merge_now.clone());
+                                                    cx.notify();
+                                                }))
+                                                .into_any_element()
+                                        }
+                                    }),
                             ),
                     )
             }
@@ -3785,6 +3948,10 @@ impl ChatWindow {
             .id("projects-popout-backdrop")
             .absolute()
             .inset_0()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_projects_popout(window, cx);
             }))
@@ -3801,6 +3968,10 @@ impl ChatWindow {
                     .rounded(crate::design::radius::LG)
                     .bg(p.panel)
                     .shadow(crate::design::shadow::popover(is_dark))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(|_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -3844,7 +4015,8 @@ impl ChatWindow {
                             .py_1p5()
                             .rounded(px(6.0))
                             .cursor_pointer()
-                            .when(selected == 1 || all_active, |d| d.bg(p.chip))
+                            .when(selected == 1, |d| d.bg(p.selected))
+                            .when(selected != 1 && all_active, |d| d.bg(p.chip.opacity(0.6)))
                             .hover(|d| d.bg(p.chip))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.filter_project = None;
@@ -3885,54 +4057,51 @@ impl ChatWindow {
                     )
                     .child(div().w_full().h(px(1.0)).bg(p.line).my(px(2.0)))
                     .child(
-                        div()
+                        v_flex()
                             .id("popout-projects-scroll")
                             .flex_1()
                             .min_h_0()
                             .max_h(px(280.0))
+                            .w_full()
+                            .gap_0p5()
                             .overflow_y_scroll()
-                            .child(
-                                v_flex()
+                            .track_scroll(&self.projects_popout_scroll)
+                            .when(projects.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("No matching projects"),
+                                )
+                            })
+                            .children(projects.into_iter().enumerate().map(|(i, proj)| {
+                                let row_idx = i + 2;
+                                let pid = proj.id.clone();
+                                let is_filtered =
+                                    self.filter_project.as_deref() == Some(proj.id.as_str());
+                                let (bg, fg) = project_badge_colors(&proj.id, is_dark);
+                                let mono = project_monogram(&proj.name);
+                                div()
+                                    .id(("popout-proj", i))
                                     .w_full()
-                                    .gap_0p5()
-                                    .when(projects.is_empty(), |col| {
-                                        col.child(
-                                            div()
-                                                .px_2()
-                                                .py_2()
-                                                .text_xs()
-                                                .text_color(p.muted)
-                                                .child("No matching projects"),
-                                        )
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded(crate::design::radius::SM)
+                                    .cursor_pointer()
+                                    .when(selected == row_idx, |d| d.bg(p.selected))
+                                    .when(selected != row_idx && is_filtered, |d| {
+                                        d.bg(p.chip.opacity(0.6))
                                     })
-                                    .children(projects.into_iter().enumerate().map(
-                                        |(i, proj)| {
-                                            let row_idx = i + 2;
-                                            let pid = proj.id.clone();
-                                            let is_filtered = self.filter_project.as_deref()
-                                                == Some(proj.id.as_str());
-                                            let (bg, fg) = project_badge_colors(&proj.id, is_dark);
-                                            let mono = project_monogram(&proj.name);
-                                            div()
-                                                .id(("popout-proj", i))
-                                                .w_full()
-                                                .px_2()
-                                                .py_1p5()
-                                                .rounded(px(6.0))
-                                                .cursor_pointer()
-                                                .when(selected == row_idx || is_filtered, |d| {
-                                                    d.bg(p.chip)
-                                                })
-                                                .hover(|d| d.bg(p.chip))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.filter_project = Some(pid.clone());
-                                                        this.refresh_sidebar_search(cx);
-                                                        this.close_projects_popout(window, cx);
-                                                    },
-                                                ))
-                                                .child(
-                                                    h_flex()
+                                    .hover(|d| d.bg(p.hover))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.filter_project = Some(pid.clone());
+                                        this.refresh_sidebar_search(cx);
+                                        this.close_projects_popout(window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
                                                         .w_full()
                                                         .items_center()
                                                         .justify_between()
@@ -3981,7 +4150,6 @@ impl ChatWindow {
                                                 )
                                         },
                                     )),
-                            ),
                     ),
             )
     }
@@ -3997,29 +4165,31 @@ impl ChatWindow {
         let selected = self.new_chat_selected;
         let add_idx = projects.len();
 
-        h_flex()
-            .id("new-chat-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.5))
-            .items_start()
-            .justify_center()
-            .pt(px(72.0))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.close_new_chat_modal(window, cx);
-            }))
-            .child(
-                v_flex()
-                    .id("new-chat-modal-card")
-                    .w(px(520.0))
-                    .max_h(px(460.0))
-                    .rounded(crate::design::radius::XL)
-                    .bg(p.panel)
-                    .shadow(crate::design::shadow::dialog(is_dark))
-                    .overflow_hidden()
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
+        let view_close_nc = cx.entity().downgrade();
+        crate::ui::modal_backdrop("new-chat-modal-backdrop", is_dark, move |window, cx| {
+            if let Some(view) = view_close_nc.upgrade() {
+                view.update(cx, |this, cx| this.close_new_chat_modal(window, cx));
+            }
+        })
+        .items_start()
+        .pt(px(72.0))
+        .child(
+            v_flex()
+                .id("new-chat-modal-card")
+                .w(px(520.0))
+                .max_w_full()
+                .max_h(px(460.0))
+                .rounded(crate::design::radius::XL)
+                .bg(p.panel)
+                .shadow(crate::design::shadow::dialog(is_dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
                     // Search header
                     .child(
                         h_flex()
@@ -4055,19 +4225,28 @@ impl ChatWindow {
                             .child("Choose a project for this new chat"),
                     )
                     .child(
-                        div()
+                        v_flex()
                             .id("new-chat-modal-list")
                             .flex_1()
                             .min_h_0()
                             .max_h(px(320.0))
+                            .w_full()
+                            .gap_0p5()
                             .overflow_y_scroll()
+                            .track_scroll(&self.new_chat_modal_scroll)
                             .px_2()
                             .pb_2()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_0p5()
-                                    .children(projects.into_iter().enumerate().map(|(i, proj)| {
+                            .when(projects.is_empty() && !query.trim().is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_3()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("No matching projects"),
+                                )
+                            })
+                            .children(projects.into_iter().enumerate().map(|(i, proj)| {
                                         let pid = proj.id.clone();
                                         let is_current = self.selected_project.as_deref()
                                             == Some(proj.id.as_str());
@@ -4214,7 +4393,6 @@ impl ChatWindow {
                                                     ),
                                             ),
                                     ),
-                            ),
                     )
                     // Keyboard hints footer
                     .child(
@@ -4615,7 +4793,8 @@ impl ChatWindow {
             (
                 "Composer, Modes & Approvals",
                 &[
-                    ("⇧Tab", "Cycle Build / Plan / Desk mode (built-in harness)"),
+                    ("↵ / ⇧↵", "Send message / Insert a new line"),
+                    ("⇧Tab", "Cycle Build / Plan / Desk mode (Local harness)"),
                     ("↑ / ↓ / Tab / ↵", "Navigate / commands & @file workspace autocomplete"),
                     ("↵  (while busy)", "Steer the running agent mid-turn"),
                     ("⌥↵  (while busy)", "Queue follow-up message for after this turn"),
@@ -4659,11 +4838,9 @@ impl ChatWindow {
             v_flex()
                 .id("shortcuts-help-modal")
                 .w(px(640.0))
-                .max_w(px(720.0))
-                .max_h(px(560.0))
+                .max_w_full()
+                .max_h_full()
                 .rounded(crate::design::radius::XL)
-                .border_1()
-                .border_color(p.line)
                 .bg(p.panel)
                 .shadow(crate::design::shadow::dialog(is_dark))
                 .overflow_hidden()
@@ -4762,6 +4939,7 @@ impl ChatWindow {
         &self,
         attached: &AttachedImage,
         p: crate::theme::Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let est_tok = self.estimate_attached_image_tokens(attached);
@@ -4776,76 +4954,145 @@ impl ChatWindow {
         let meta_line = meta_parts.join(" · ");
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let source_path = attached.attachment.source_path.clone();
+        let active_root = self.project_root();
+        let in_project_rel = active_root.as_deref().and_then(|r| {
+            source_path
+                .as_deref()
+                .and_then(|sp| attachments::project_relative_image_path(sp, r))
+        });
+        let attached_for_copy = attached.clone();
+        let vp = window.viewport_size();
+        let card_max_w = (f32::from(vp.width) - 64.0).clamp(320.0, 1040.0);
+        let card_max_h = (f32::from(vp.height) - 64.0).clamp(280.0, 760.0);
+        let img_max_w = (card_max_w - 64.0).max(240.0);
+        let img_max_h = (card_max_h - 140.0).max(160.0);
+        let view_close_img = cx.entity().downgrade();
 
-        h_flex()
-            .id("image-lightbox-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.76))
-            .items_center()
-            .justify_center()
-            .p_6()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.inspected_image = None;
-                this.focus_composer(window, cx);
-                cx.notify();
-            }))
-            .child(
-                v_flex()
-                    .id("image-lightbox-card")
-                    .max_w(px(1040.0))
-                    .max_h(px(760.0))
-                    .rounded(crate::design::radius::XL)
-                    .bg(p.panel)
-                    .shadow(crate::design::shadow::dialog(is_dark))
-                    .overflow_hidden()
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_4()
-                            .py_2p5()
-                            .gap_3()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(p.line)
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_baseline()
-                                    .gap_2()
-                                    .child(
+        crate::ui::modal_backdrop("image-lightbox-backdrop", is_dark, move |window, cx| {
+            if let Some(view) = view_close_img.upgrade() {
+                view.update(cx, |this, cx| {
+                    this.inspected_image = None;
+                    this.focus_composer(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .p_6()
+        .child(
+            v_flex()
+                .id("image-lightbox-card")
+                .max_w(px(card_max_w))
+                .max_h(px(card_max_h))
+                .rounded(crate::design::radius::XL)
+                .bg(p.panel)
+                .shadow(crate::design::shadow::dialog(is_dark))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(attached.attachment.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(meta_line),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when(active_root.is_some() && in_project_rel.is_none(), |row| {
+                                    row.child(
+                                        Button::new("image-lightbox-copy-to-project")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::FolderOpen)
+                                            .label("Copy to project")
+                                            .tooltip("Copy into assets/ so the agent can embed this image in presentations, docs, or code")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.copy_attached_image_to_project(
+                                                    attached_for_copy.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when_some(in_project_rel.clone(), |row, rel| {
+                                    let rel_ref = rel.clone();
+                                    row.child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(attached.attachment.name.clone()),
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(p.good.opacity(0.14))
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.good)
+                                            .child(format!("In project · {rel}")),
                                     )
                                     .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(meta_line),
-                                    ),
-                            )
-                            .child(
-                                Button::new("image-lightbox-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.inspected_image = None;
-                                        this.focus_composer(window, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
+                                        Button::new("image-lightbox-insert-ref")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Insert @path")
+                                            .tooltip("Insert @path into the composer")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.insert_composer_text_non_destructive(
+                                                    format!("@{rel_ref} "),
+                                                    window,
+                                                    cx,
+                                                );
+                                                this.inspected_image = None;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("image-lightbox-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.inspected_image = None;
+                                            this.focus_composer(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
                     .child(
                         h_flex()
                             .flex_1()
@@ -4856,10 +5103,10 @@ impl ChatWindow {
                             .bg(p.bg)
                             .child(if let Some(preview) = attached.preview.clone() {
                                 img(preview)
-                                    .max_w(px(960.0))
-                                    .max_h(px(620.0))
+                                    .max_w(px(img_max_w))
+                                    .max_h(px(img_max_h))
                                     .object_fit(ObjectFit::Contain)
-                                    .rounded(px(6.0))
+                                    .rounded(crate::design::radius::SM)
                                     .into_any_element()
                             } else {
                                 div()

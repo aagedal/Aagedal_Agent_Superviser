@@ -289,55 +289,60 @@ impl ChatWindow {
         query: &str,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Option<Stateful<Div>> {
         let items = self.slash_menu_items(query);
-        let selected_idx = if items.is_empty() {
-            0
-        } else {
-            self.slash_selected.min(items.len() - 1)
-        };
+        if items.is_empty() {
+            return None;
+        }
+        let selected_idx = self.slash_selected.min(items.len() - 1);
         let query_owned = query.to_string();
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
 
-        v_flex()
-            .id("slash-menu-scroll")
-            .track_scroll(&self.slash_menu_scroll)
-            .flex_shrink_0()
-            .mx_4()
-            .mb_1()
-            .p_2()
-            .gap_1()
-            .max_h(px(220.0))
-            .overflow_y_scroll()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.line)
-            .bg(p.panel)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .px_2()
-                    .pb_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(p.muted)
-                            .child("Slash commands & skills  ·  ↑↓ navigate  ·  Enter/Tab select  ·  Esc close"),
-                    )
-                    .child(
-                        Button::new("slash-menu-close")
-                            .ghost()
-                            .xsmall()
-                            .label("×")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show_slash_menu = false;
-                                this.slash_dismissed_query = Some(query_owned.clone());
-                                this.focus_composer(window, cx);
-                                cx.notify();
-                            })),
-                    ),
-            )
+        Some(
+            v_flex()
+                .id("slash-menu-scroll")
+                .track_scroll(&self.slash_menu_scroll)
+                .flex_shrink_0()
+                .mx_4()
+                .mb_1()
+                .p_2()
+                .gap_1()
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .rounded(crate::design::radius::LG)
+                .shadow(crate::design::shadow::popover(is_dark))
+                .bg(p.panel)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .pb_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.muted)
+                                .child("Slash commands & skills  ·  ↑↓ navigate  ·  Enter/Tab select  ·  Esc close"),
+                        )
+                        .child(
+                            Button::new("slash-menu-close")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .tooltip("Close (Esc)")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.show_slash_menu = false;
+                                    this.slash_dismissed_query = Some(query_owned.clone());
+                                    this.focus_composer(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
             .children(items.into_iter().enumerate().map(|(i, item)| {
                 let is_selected = i == selected_idx;
                 match item {
@@ -423,7 +428,9 @@ impl ChatWindow {
                         .py(px(5.0))
                         .gap_2()
                         .items_center()
-                        .rounded(px(6.0))
+                        .rounded(crate::design::radius::SM)
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
                         .when(is_selected, move |d| d.bg(p.chip))
                         .hover(move |d| d.bg(p.chip))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -431,6 +438,7 @@ impl ChatWindow {
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(if self.chat_mode.is_desk() { p.good } else { p.text })
@@ -438,6 +446,9 @@ impl ChatWindow {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child(if self.chat_mode.is_desk() {
@@ -1031,6 +1042,9 @@ impl ChatWindow {
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child(format!(
@@ -1041,6 +1055,7 @@ impl ChatWindow {
                         .into_any_element(),
                 }
             }))
+        )
     }
 
     pub(super) fn render_skills_panel(
@@ -1107,7 +1122,7 @@ impl ChatWindow {
             })
             .when(self.skills.is_empty(), |col| {
                 col.child(div().text_xs().text_color(p.muted).child(
-                    "No skills yet. Click “+ New skill” or type /new-skill to save reusable instructions (stored in .opencode/skills/ so OpenCode can use them too).",
+                    "No skills yet. Click “+ New skill” or type /new-skill to save reusable instructions (stored in .entropy/skills/).",
                 ))
             })
             .children(self.skills.iter().cloned().enumerate().map(|(i, skill)| {
@@ -1153,9 +1168,10 @@ impl ChatWindow {
                             .primary()
                             .xsmall()
                             .label("Use")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.active_skill = Some(s_use.clone());
                                 this.show_skills_panel = false;
+                                this.focus_composer(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -1198,7 +1214,8 @@ impl ChatWindow {
                             Button::new(("skill-del", i))
                                 .ghost()
                                 .xsmall()
-                                .label("×")
+                                .icon(IconName::Trash)
+                                .tooltip("Delete skill")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm_delete_skill = Some(name_confirm.clone());
                                     cx.notify();
@@ -1224,12 +1241,15 @@ impl ChatWindow {
         };
 
         v_flex()
+            .id("skill-editor-scroll")
             .flex_shrink_0()
             .mx_4()
             .mb_2()
             .p_3()
             .gap_2()
-            .rounded(px(8.0))
+            .max_h(px(360.0))
+            .overflow_y_scrollbar()
+            .rounded(crate::design::radius::MD)
             .border_1()
             .border_color(p.accent.opacity(0.6))
             .bg(p.panel)
@@ -1700,7 +1720,7 @@ impl ChatWindow {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .when(self.active_session.is_some(), |row| {
+                            .when(self.active_session.is_some() && self.engine == ChatEngine::Builtin, |row| {
                                 row.child(
                                     Button::new("memory-learn-btn")
                                         .ghost()
@@ -1818,10 +1838,15 @@ impl ChatWindow {
             return;
         }
         if self.engine != ChatEngine::Builtin {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: "`/learn` is available in built-in Entropy chats.".into(),
-                is_error: false,
-            });
+            let msg = "`/learn` is only available with the Local harness.".to_string();
+            if from_panel {
+                self.memory_notice = Some((msg, true));
+            } else {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: msg,
+                    is_error: false,
+                });
+            }
             cx.notify();
             return;
         }
