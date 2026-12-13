@@ -3930,12 +3930,35 @@ impl App {
             // Delay the first runtime update check slightly so startup stays snappy.
             let next_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(20)));
             let update_running = Arc::new(AtomicBool::new(false));
+            let call_detector = Arc::new(Mutex::new(superviser_speech::CallStartDetector::new()));
             loop {
                 interval.tick().await;
                 let Some(app) = app.upgrade() else {
                     break;
                 };
                 app.check_health_and_idle().await;
+
+                // Opt-in, passive call-start notification (off by default; never auto-records).
+                if app.speech.settings().notify_on_call_detected {
+                    let already_recording =
+                        app.speech.is_recording() || app.speech.is_dictating();
+                    let det = Arc::clone(&call_detector);
+                    if let Ok(Some(call_app)) = tokio::task::spawn_blocking(move || {
+                        let detected = superviser_speech::detect_active_call_app();
+                        det.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .observe(detected, already_recording, Instant::now())
+                    })
+                    .await
+                    {
+                        crate::notify::send_system_notification(
+                            "Meeting detected",
+                            Some(call_app),
+                            "Open Desk mode and click Record whenever you'd like to transcribe this call.",
+                            false,
+                        );
+                    }
+                }
 
                 let due_now = {
                     let next = *next_update_at.lock().unwrap();

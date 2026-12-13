@@ -887,6 +887,17 @@ impl SettingsWindow {
                             })),
                     )
                     .child(
+                        Checkbox::new("speech-notify-call")
+                            .checked(settings.notify_on_call_detected)
+                            .label("Notify me when a video or audio call starts (optional reminder — never auto-records)")
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let _ = this.backend.app.speech.update_settings(|s| {
+                                    s.notify_on_call_detected = *checked;
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         div().text_xs().text_color(p.muted).child(
                             if cfg!(target_os = "macos") {
                                 "Mic audio is labeled 'You' and system audio (captured via macOS CoreAudio Process Tap without Screen Recording permission) is labeled 'Other'. Recording is always user-initiated."
