@@ -1274,6 +1274,9 @@ where
                         );
                     }
                 }
+                // `python3 -m venv` + `pip` hardcodes the staging venv path in `#!` shebangs and
+                // `activate` scripts; rewrite them to the final `venv` path before swapping.
+                relocate_venv_scripts(&staging, &venv);
                 Ok(())
             }
         }
@@ -1567,10 +1570,14 @@ def _ok(h):
 def _wrap(fn):
     def inner(self, *a, **kw):
         if not _ok(self):
+            body = b'{"error":{"message":"unauthorized"}}'
             self.send_response(401)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b'{"error":{"message":"unauthorized"}}')
+            self.wfile.write(body)
+            self.close_connection = True
             return
         return fn(self, *a, **kw)
     return inner
@@ -1580,6 +1587,37 @@ for m in ("do_GET", "do_POST", "do_PUT", "do_DELETE", "do_OPTIONS"):
 sys.argv = ["mlx_lm.server"] + sys.argv[1:]
 s.main()
 "#;
+
+/// Rewrites hardcoded staging-directory paths in `#!` console script shebangs and `activate*`
+/// shims inside `staging/bin/` to point at `final_venv` before atomically renaming `staging`.
+fn relocate_venv_scripts(staging: &Path, final_venv: &Path) {
+    let Some(staging_str) = staging.to_str() else { return };
+    let Some(final_str) = final_venv.to_str() else { return };
+    if staging_str == final_str {
+        return;
+    }
+    let bin_dir = staging.join("bin");
+    let Ok(entries) = std::fs::read_dir(&bin_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() || meta.len() > 256 * 1024 {
+            continue;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let is_script = bytes.starts_with(b"#!") || name.starts_with("activate");
+        if !is_script {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        if !text.contains(staging_str) {
+            continue;
+        }
+        let updated = text.replace(staging_str, final_str);
+        let _ = std::fs::write(&path, updated.as_bytes());
+    }
+}
 
 /// Parses a `#!` Python shebang (including pip/`uv`'s polyglot `#!/bin/sh\n'''exec' '<python>' ...`
 /// shims for paths with spaces) from an entrypoint script so we invoke the exact virtualenv Python
@@ -2413,5 +2451,48 @@ mod tests {
         assert!(cfg("deberta-v2").is_non_chat());
         assert!(cfg("xlm_roberta_large").is_non_chat());
         assert!(cfg("stable_diffusion_xl").is_non_chat());
+    }
+
+    #[test]
+    fn auth_wrapper_401_sets_content_length_and_connection_close() {
+        assert!(MLX_LM_AUTH_WRAPPER.contains(r#"send_header("Content-Length""#));
+        assert!(MLX_LM_AUTH_WRAPPER.contains(r#"send_header("Connection", "close")"#));
+        assert!(MLX_LM_AUTH_WRAPPER.contains("self.close_connection = True"));
+    }
+
+    #[test]
+    fn relocate_venv_scripts_rewrites_staging_shebangs_and_activate() {
+        let root = std::env::temp_dir().join(format!("superviser-mlx-reloc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let staging = root.join("mlx-venv.staging-abc123");
+        let final_venv = root.join("mlx-venv");
+        std::fs::create_dir_all(staging.join("bin")).unwrap();
+
+        let script = staging.join("bin/mlx_lm.server");
+        std::fs::write(
+            &script,
+            format!("#!{}/bin/python\nimport sys\n", staging.display()),
+        )
+        .unwrap();
+        let activate = staging.join("bin/activate");
+        std::fs::write(
+            &activate,
+            format!("VIRTUAL_ENV=\"{}\"\nexport VIRTUAL_ENV\n", staging.display()),
+        )
+        .unwrap();
+
+        relocate_venv_scripts(&staging, &final_venv);
+
+        let updated_script = std::fs::read_to_string(&script).unwrap();
+        assert!(
+            updated_script.starts_with(&format!("#!{}/bin/python\n", final_venv.display())),
+            "unexpected shebang: {updated_script}"
+        );
+        let updated_activate = std::fs::read_to_string(&activate).unwrap();
+        assert!(
+            updated_activate.contains(&format!("VIRTUAL_ENV=\"{}\"", final_venv.display())),
+            "unexpected activate: {updated_activate}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
