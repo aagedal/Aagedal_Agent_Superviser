@@ -132,7 +132,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             IconName::Settings,
             (active == NavView::Settings).then_some("Settings"),
             active == NavView::Settings,
-            "Settings: models, projects, knowledge & safety (⌘,)",
+            "Settings: models, projects, knowledge, speech & safety (⌘,)",
             NavView::Settings,
         ))
         .child(segment(
@@ -140,7 +140,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             IconName::BookOpen,
             (active == NavView::Learn).then_some("Learn"),
             active == NavView::Learn,
-            "Learn: interactive concept map & shell command explainer",
+            "Learn: interactive concept map & shell command explainer (⌘⇧L)",
             NavView::Learn,
         ))
 }

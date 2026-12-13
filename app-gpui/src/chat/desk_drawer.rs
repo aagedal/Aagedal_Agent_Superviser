@@ -1561,6 +1561,8 @@ impl ChatWindow {
         self.show_desk_drawer = !self.show_desk_drawer;
         if self.show_desk_drawer {
             self.show_diff_drawer = false;
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
             self.refresh_desk_files(cx);
         } else {
             self.pause_desk_audio();
@@ -2325,7 +2327,7 @@ impl ChatWindow {
             });
 
         let (min_w, max_w) =
-            Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+            self.active_drawer_width_bounds(window.viewport_size().width.as_f32());
         let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
         let filter_query = self
             .desk_filter_input
@@ -2555,9 +2557,10 @@ impl ChatWindow {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.pause_desk_audio();
                                     this.show_desk_drawer = false;
+                                    this.focus_composer(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -3785,9 +3788,10 @@ impl ChatWindow {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.pause_desk_audio();
                         this.show_desk_drawer = false;
+                        this.focus_composer(window, cx);
                         cx.notify();
                     })),
             )

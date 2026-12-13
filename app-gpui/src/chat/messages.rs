@@ -540,10 +540,6 @@ impl ChatWindow {
         let group_open = self.expanded_work_groups.contains(&group_id) || has_pending_approval;
 
         let pure_cli = all_same_cli(blocks);
-        let pure_thought = !blocks.is_empty()
-            && blocks
-                .iter()
-                .all(|b| matches!(b, ChatBlock::Thinking { .. }));
         let any_running = blocks
             .iter()
             .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.status == "running…"));
@@ -626,20 +622,7 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .text_color(icon_color),
             )
-            .child(if pure_thought && !group_open {
-                crate::learn::inline_explainer_popover(
-                    format!("wg-thought-exp-{group_id}"),
-                    summary,
-                    &crate::learn::THOUGHT_CONCEPT,
-                    None,
-                    px(12.0),
-                    gpui_kit::FontWeight::NORMAL,
-                    p.muted,
-                    p.muted.opacity(0.55),
-                    p,
-                )
-                .into_any_element()
-            } else {
+            .child(
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -653,9 +636,8 @@ impl ChatWindow {
                     } else {
                         p.muted
                     })
-                    .child(summary)
-                    .into_any_element()
-            })
+                    .child(summary),
+            )
             .when_some(live_hint, |row, hint| {
                 row.child(
                     div()
@@ -1385,17 +1367,14 @@ impl ChatWindow {
                             .text_color(icon_color),
                     )
                     .when(is_execute, |row| {
-                        row.child(crate::learn::inline_explainer_popover(
-                            format!("tool-exp-{block_id}"),
-                            "Run",
-                            tool_guide,
-                            tool_context_note.clone(),
-                            px(12.0),
-                            gpui_kit::FontWeight::MEDIUM,
-                            verb_text_color,
-                            verb_underline_color,
-                            p,
-                        ))
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(verb_text_color)
+                                .child("Run"),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1407,18 +1386,28 @@ impl ChatWindow {
                                 .child(thought_preview(subject)),
                         )
                     })
-                    .when(!is_execute, |row| {
+                    .when(is_open, |row| {
                         row.child(crate::learn::inline_explainer_popover(
                             format!("tool-exp-{block_id}"),
-                            verb.clone(),
+                            "?",
                             tool_guide,
                             tool_context_note.clone(),
-                            px(12.0),
+                            px(11.0),
                             gpui_kit::FontWeight::MEDIUM,
-                            verb_text_color,
+                            p.muted,
                             verb_underline_color,
                             p,
                         ))
+                    })
+                    .when(!is_execute, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(verb_text_color)
+                                .child(verb.clone()),
+                        )
                         .when(!subject.is_empty(), |row| {
                             row.child(
                                 div()
@@ -1578,15 +1567,28 @@ impl ChatWindow {
                                                     .child(rendered)
                                             }))
                                             .when(omitted > 0, |col| {
+                                                let diff_target = subject.to_string();
                                                 col.child(
-                                                    div()
+                                                    h_flex()
+                                                        .id(("open-full-diff", block_id))
                                                         .flex_shrink_0()
                                                         .px_2()
                                                         .py_1()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .cursor_pointer()
                                                         .text_xs()
-                                                        .text_color(p.muted)
+                                                        .text_color(p.accent)
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_diff_drawer_for_file(
+                                                                diff_target.clone(),
+                                                                cx,
+                                                            );
+                                                        }))
                                                         .child(format!(
-                                                            "… {omitted} more diff lines omitted (open Diff Review Drawer for full view)"
+                                                            "… {omitted} more diff lines omitted — Open in Diff Review →"
                                                         )),
                                                 )
                                             }),
@@ -2787,6 +2789,7 @@ impl ChatWindow {
             .get(&s.id)
             .map(|since| format_working_compact(since.elapsed().as_secs()));
         let is_done = self.done_sessions.contains(&s.id);
+        let is_errored = self.errored_sessions.contains(&s.id);
         let rel_time = s.updated_at.map(format_relative_time);
         let monogram = project_monogram(&s.project_name);
         let (badge_bg, badge_fg) = project_badge_colors(&s.project_id, is_dark);
@@ -2983,6 +2986,14 @@ impl ChatWindow {
                                 .child(format!("Working {elapsed}")),
                         )
                         .into_any_element()
+                } else if is_errored {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.bad)
+                        .child("✕ Error")
+                        .into_any_element()
                 } else if is_done {
                     div()
                         .flex_shrink_0()
@@ -3085,6 +3096,14 @@ impl ChatWindow {
                                 .text_color(p.accent)
                                 .child(elapsed),
                         )
+                        .into_any_element()
+                } else if is_errored {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.bad)
+                        .child("✕ Error")
                         .into_any_element()
                 } else if is_done {
                     div()

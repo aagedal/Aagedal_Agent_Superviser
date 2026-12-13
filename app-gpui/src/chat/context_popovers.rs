@@ -2736,6 +2736,7 @@ impl ChatWindow {
                     ReasoningLevel::Low,
                     ReasoningLevel::Medium,
                     ReasoningLevel::High,
+                    ReasoningLevel::Max,
                 ],
                 true,
             )
@@ -2786,6 +2787,18 @@ impl ChatWindow {
             "header-reasoning-trigger".into()
         };
 
+        let reasoning_short_label: Option<SharedString> = can_configure.then(|| {
+            match effective_lvl {
+                ReasoningLevel::Off => "Off",
+                ReasoningLevel::Low => "Low",
+                ReasoningLevel::Medium => "Med",
+                ReasoningLevel::High => "High",
+                ReasoningLevel::Max => "Max",
+                ReasoningLevel::Default => "Auto",
+            }
+            .into()
+        });
+
         Popover::new(pop_id)
             .anchor(if in_composer {
                 Anchor::BottomRight
@@ -2809,6 +2822,7 @@ impl ChatWindow {
             })
             .trigger(ReasoningTrigger {
                 id: trig_id,
+                label: reasoning_short_label,
                 icon_color,
                 bg_color: if in_composer { p.panel.opacity(0.0) } else { p.bg },
                 border_color: if in_composer { p.line.opacity(0.7) } else { p.line },

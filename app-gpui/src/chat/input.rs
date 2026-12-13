@@ -717,7 +717,7 @@ impl ChatWindow {
         if let Some((block_id, text)) = last {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.copied_block = Some(block_id);
-            cx.notify();
+            self.show_toast("Copied last assistant reply".into(), None, cx);
         }
     }
 
@@ -1193,6 +1193,7 @@ impl ChatWindow {
                 match key {
                     "down" if !items.is_empty() => {
                         self.slash_selected = (self.slash_selected + 1) % items.len();
+                        self.slash_menu_scroll.scroll_to_item(self.slash_selected + 1);
                         cx.notify();
                         return true;
                     }
@@ -1202,6 +1203,7 @@ impl ChatWindow {
                         } else {
                             self.slash_selected - 1
                         };
+                        self.slash_menu_scroll.scroll_to_item(self.slash_selected + 1);
                         cx.notify();
                         return true;
                     }

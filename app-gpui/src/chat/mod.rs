@@ -253,6 +253,10 @@ pub struct ChatWindow {
     working_phase_by_session: HashMap<String, WorkingPhase>,
     pending_approvals_by_session: HashMap<String, Vec<(String, PendingApproval)>>,
     done_sessions: HashSet<String>,
+    errored_sessions: HashSet<String>,
+    thread_ui_states: HashMap<(Option<String>, Option<String>), ThreadUiState>,
+    toast: Option<ChatToast>,
+    slash_menu_scroll: ScrollHandle,
     creating_session: bool,
     sending_pre_turn: bool,
     buffered_events: Vec<AppEvent>,
@@ -1103,6 +1107,10 @@ impl ChatWindow {
             working_phase_by_session: HashMap::new(),
             pending_approvals_by_session: HashMap::new(),
             done_sessions: HashSet::new(),
+            errored_sessions: HashSet::new(),
+            thread_ui_states: HashMap::new(),
+            toast: None,
+            slash_menu_scroll: ScrollHandle::new(),
             creating_session: false,
             sending_pre_turn: false,
             buffered_events: Vec::new(),
@@ -3662,7 +3670,7 @@ impl ChatWindow {
         } else if dictating_busy {
             crate::design::shadow::frame_accent(p.accent, centered, is_dark)
         } else if self.busy {
-            crate::design::shadow::frame_accent(p.bad, centered, is_dark)
+            crate::design::shadow::frame_accent(p.accent.opacity(0.85), centered, is_dark)
         } else if is_builtin && self.chat_mode.is_plan() {
             crate::design::shadow::frame_accent(p.warn, centered, is_dark)
         } else if is_builtin && self.chat_mode.is_desk() {
@@ -3693,8 +3701,9 @@ impl ChatWindow {
             dock = dock.child(self.render_tasks_strip(p, cx));
         }
 
-        // Sticky approval card right above the composer whenever the agent awaits permission.
+        // Sticky approval card right above the composer when scrolled away from the inline card.
         if !centered
+            && !self.auto_scroll
             && let Some(approval_card) = self.render_sticky_approval_dock(steer_supported, p, cx)
         {
             dock = dock.child(approval_card);
@@ -5170,25 +5179,74 @@ impl ChatWindow {
                                         .into_any_element()
                                 } else {
                                     h_flex()
-                                        .id("stop-btn")
-                                        .h(px(28.0))
-                                        .px_3()
-                                        .cursor_pointer()
                                         .items_center()
-                                        .justify_center()
-                                        .gap_1()
-                                        .rounded_full()
-                                        .bg(p.bad)
-                                        .hover(move |d| d.bg(p.bad.opacity(0.88)))
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(stop_fg)
-                                        .tooltip(|w, cx| Tooltip::new("Stop generation (⌘.)").build(w, cx))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.stop_current(cx);
-                                        }))
-                                        .child("■")
-                                        .child("Stop")
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .id("composer-mic-btn-busy")
+                                                .h(px(28.0))
+                                                .when(!is_dictating && !dictating_busy, |d| d.w(px(28.0)))
+                                                .when(is_dictating || dictating_busy, |d| d.px_2())
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if is_dictating {
+                                                    p.bad.opacity(0.65)
+                                                } else if dictating_busy {
+                                                    p.accent.opacity(0.5)
+                                                } else {
+                                                    p.line
+                                                })
+                                                .bg(if is_dictating {
+                                                    p.bad.opacity(0.16)
+                                                } else if dictating_busy {
+                                                    p.accent.opacity(0.12)
+                                                } else {
+                                                    p.surface_subtle
+                                                })
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(|w, cx| {
+                                                    Tooltip::new("Dictate steer/follow-up (⌘⇧V)").build(w, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_composer_dictation(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Mic)
+                                                        .size(px(13.0))
+                                                        .text_color(if is_dictating {
+                                                            p.bad
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .id("stop-btn")
+                                                .h(px(28.0))
+                                                .px_3()
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .bg(p.bad)
+                                                .hover(move |d| d.bg(p.bad.opacity(0.88)))
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(stop_fg)
+                                                .tooltip(|w, cx| Tooltip::new("Stop generation (⌘.)").build(w, cx))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.stop_current(cx);
+                                                }))
+                                                .child("■")
+                                                .child("Stop"),
+                                        )
                                         .into_any_element()
                                 }
                             } else {
@@ -5834,7 +5892,7 @@ impl Render for ChatWindow {
             let drawer_w = if (self.chat_mode.is_desk() && self.show_desk_drawer)
                 || (!self.chat_mode.is_desk() && self.show_diff_drawer)
             {
-                let (min_w, max_w) = Self::diff_drawer_width_bounds(viewport_w);
+                let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
                 self.diff_drawer_width.clamp(min_w, max_w)
             } else {
                 0.0
@@ -5866,7 +5924,7 @@ impl Render for ChatWindow {
                     return;
                 }
                 let (min_w, max_w) =
-                    Self::diff_drawer_width_bounds(window.viewport_size().width.as_f32());
+                    this.active_drawer_width_bounds(window.viewport_size().width.as_f32());
                 let delta = start_x - ev.position.x.as_f32();
                 let next = (start_w + delta).clamp(min_w, max_w);
                 if (next - this.diff_drawer_width).abs() >= 0.5 {
@@ -6784,6 +6842,75 @@ impl Render for ChatWindow {
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .truncate()
                                                 .child(active_title),
+                                        )
+                                        .when_some(
+                                            self.pending_approvals_by_session.iter().find_map(
+                                                |(sid, reqs)| {
+                                                    if reqs.is_empty()
+                                                        || self.active_session.as_deref()
+                                                            == Some(sid.as_str())
+                                                    {
+                                                        return None;
+                                                    }
+                                                    self.sessions
+                                                        .iter()
+                                                        .find(|s| &s.id == sid)
+                                                        .map(|s| {
+                                                            (
+                                                                s.project_id.clone(),
+                                                                s.id.clone(),
+                                                                s.engine,
+                                                                self.display_session_title(s),
+                                                            )
+                                                        })
+                                                },
+                                            ),
+                                            |row, (bg_pid, bg_sid, bg_eng, bg_title)| {
+                                                let tip = format!(
+                                                    "Jump to pending tool approval in “{bg_title}”"
+                                                );
+                                                row.child(
+                                                    h_flex()
+                                                        .id("header-bg-approval-pill")
+                                                        .flex_shrink_0()
+                                                        .px_2()
+                                                        .py(px(2.0))
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .rounded_full()
+                                                        .bg(p.warn.opacity(0.16))
+                                                        .border_1()
+                                                        .border_color(p.warn.opacity(0.45))
+                                                        .cursor_pointer()
+                                                        .hover(|d| d.bg(p.warn.opacity(0.24)))
+                                                        .tooltip(move |w, cx| {
+                                                            Tooltip::new(tip.clone()).build(w, cx)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.open_session(
+                                                                    bg_pid.clone(),
+                                                                    bg_sid.clone(),
+                                                                    bg_eng,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(
+                                                                    gpui_kit::FontWeight::MEDIUM,
+                                                                )
+                                                                .text_color(p.warn)
+                                                                .child(format!(
+                                                                    "⚠ Approval: {}",
+                                                                    thought_preview(&bg_title)
+                                                                )),
+                                                        ),
+                                                )
+                                            },
                                         )
                                         .when_some(self.active_parent_id.clone(), |row, parent_id| {
                                             let parent_title = self
@@ -7902,6 +8029,64 @@ impl Render for ChatWindow {
                                 row.child(self.render_diff_drawer(p, window, cx))
                             })
                     }),
+            )
+            .when_some(
+                self.toast
+                    .as_ref()
+                    .filter(|t| t.created_at.elapsed() < Duration::from_secs(6))
+                    .cloned(),
+                |root, toast| {
+                    root.child(
+                        h_flex()
+                            .id("chat-toast-pill")
+                            .absolute()
+                            .bottom(px(20.0))
+                            .right(px(20.0))
+                            .px_3()
+                            .py_2()
+                            .gap_2p5()
+                            .items_center()
+                            .rounded(crate::design::radius::LG)
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.line)
+                            .shadow(crate::design::shadow::popover(is_dark))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(toast.message.clone()),
+                            )
+                            .when_some(toast.undo_archive.clone(), |bar, (pid, sid)| {
+                                bar.child(
+                                    Button::new("toast-undo-archive")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Undo")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toast = None;
+                                            this.archive_chat(
+                                                pid.clone(),
+                                                sid.clone(),
+                                                false,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("toast-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toast = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
             )
             .when(self.show_command_palette, |root| {
                 root.child(self.render_command_palette(p, cx))
