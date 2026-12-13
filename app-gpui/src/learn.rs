@@ -1099,7 +1099,9 @@ pub fn resolve_tool_guide(
             "transcribe_audio" | "read_meeting_transcript" => Some(&TOOL_AUDIO_GUIDE),
             "inspect_document"
             | "read_document"
+            | "read_document_image"
             | "search_document"
+            | "inspect_image"
             | "create_presentation"
             | "export_docx" => Some(&TOOL_DOCUMENTS_GUIDE),
             "web_search" | "websearch" | "search_web" => Some(&TOOL_WEB_SEARCH_GUIDE),

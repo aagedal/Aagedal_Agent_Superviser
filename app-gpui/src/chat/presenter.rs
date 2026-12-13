@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use gpui_kit::component::input::Textarea;
 use superviser_backend::export_project_presentation_pdf;
 use superviser_docs::{
-    DeckChartKind, DeckTableCell, DeckTheme, PresentationDeck, SlideLayout, SlideSpec, load_deck,
-    save_deck,
+    DeckChartKind, DeckImage, DeckImageFit, DeckTableCell, DeckTheme, PresentationDeck,
+    SlideLayout, SlideSpec, detect_image_mime, load_deck, save_deck, transcode_image_to_png,
 };
 
 use super::*;
@@ -23,12 +23,94 @@ pub(super) struct ActivePresentation {
     pub path: PathBuf,
     pub project_root: PathBuf,
     pub deck: PresentationDeck,
+    pub slide_images: HashMap<String, Arc<Image>>,
     pub slide_idx: usize,
     pub show_notes: bool,
     pub show_grid: bool,
     pub editing: bool,
     pub entered_fullscreen: bool,
     pub status_msg: Option<String>,
+}
+
+const MAX_PRESENTER_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Loads all unique slide images referenced by `deck` strictly inside `project_root` on a
+/// background thread so GPUI rendering never blocks on disk I/O.
+fn load_deck_slide_images(
+    project_root: &std::path::Path,
+    deck: &PresentationDeck,
+) -> HashMap<String, Arc<Image>> {
+    use std::io::Read as _;
+
+    let mut out = HashMap::new();
+    let Ok(canon_root) = std::fs::canonicalize(project_root) else {
+        return out;
+    };
+    for slide in &deck.slides {
+        let Some(spec) = slide.image.as_ref() else {
+            continue;
+        };
+        if out.contains_key(&spec.path) {
+            continue;
+        }
+        let rel = std::path::Path::new(spec.path.trim());
+        if rel.as_os_str().is_empty()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            continue;
+        }
+        let joined = canon_root.join(rel);
+        let Ok(sym_meta) = std::fs::symlink_metadata(&joined) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(&joined) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() > MAX_PRESENTER_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canon) else {
+            continue;
+        };
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        if file
+            .take(MAX_PRESENTER_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_PRESENTER_IMAGE_BYTES
+        {
+            continue;
+        }
+        if let Some(mime) = detect_image_mime(&bytes) {
+            if let Some(format) = ImageFormat::from_mime_type(mime) {
+                out.insert(spec.path.clone(), Arc::new(Image::from_bytes(format, bytes)));
+            } else if matches!(mime, "image/avif" | "image/jxl")
+                && let Ok(png_bytes) = transcode_image_to_png(&bytes)
+            {
+                out.insert(
+                    spec.path.clone(),
+                    Arc::new(Image::from_bytes(ImageFormat::Png, png_bytes)),
+                );
+            }
+        }
+    }
+    out
 }
 
 /// Opens any local file (PDF, DOCX, PPTX, XLSX, etc.) in the OS default viewer without blocking
@@ -245,9 +327,15 @@ impl ChatWindow {
         self.presentation_load_gen = self.presentation_load_gen.wrapping_add(1);
         let req_gen = self.presentation_load_gen;
         let path_bg = path.clone();
+        let root_bg = project_root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res = load_deck(&path_bg).map_err(|e| format!("{e:#}"));
+            let res = load_deck(&path_bg)
+                .map(|deck| {
+                    let images = load_deck_slide_images(&root_bg, &deck);
+                    (deck, images)
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -259,11 +347,12 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok(deck) => {
+                    Ok((deck, slide_images)) => {
                         this.active_presentation = Some(ActivePresentation {
                             path,
                             project_root,
                             deck,
+                            slide_images,
                             slide_idx: 0,
                             show_notes: false,
                             show_grid: false,
@@ -815,7 +904,8 @@ impl ChatWindow {
             );
 
         // Slide canvas (responsive 16:9 card centered inside the stage)
-        let slide_body = render_slide_body(&pres.deck, slide, idx, sp, is_dark);
+        let slide_body =
+            render_slide_body(&pres.deck, slide, idx, &pres.slide_images, sp, is_dark);
 
         let slide_footer = h_flex()
             .w_full()
@@ -1009,6 +1099,7 @@ impl ChatWindow {
                     SlideLayout::Visual => "Visual",
                     SlideLayout::Bullets => "Bullets",
                     SlideLayout::Quote => "Quote",
+                    SlideLayout::Image => "Image",
                 };
                 grid_cards = grid_cards.child(
                     v_flex()
@@ -1281,6 +1372,7 @@ fn render_slide_body(
     deck: &PresentationDeck,
     slide: &SlideSpec,
     slide_idx: usize,
+    slide_images: &HashMap<String, Arc<Image>>,
     sp: Palette,
     is_dark: bool,
 ) -> Div {
@@ -1301,9 +1393,11 @@ fn render_slide_body(
             if let Some(d) = &deck.date {
                 meta_parts.push(d.clone());
             }
-            wrap = wrap
+            let text_col = v_flex()
+                .flex_1()
+                .min_w_0()
                 .justify_center()
-                .pt_12()
+                .gap_5()
                 .when_some(slide.kicker.clone(), |col, k| {
                     col.child(
                         div()
@@ -1341,6 +1435,29 @@ fn render_slide_body(
                             .child(meta_parts.join("  ·  ")),
                     )
                 });
+
+            if let Some(img_spec) = &slide.image {
+                wrap = wrap.justify_center().child(
+                    h_flex()
+                        .w_full()
+                        .gap_6()
+                        .items_center()
+                        .child(text_col)
+                        .child(
+                            div()
+                                .w(px(420.0))
+                                .flex_shrink_0()
+                                .child(render_slide_image_card_gpui(
+                                    img_spec,
+                                    slide_images,
+                                    380.0,
+                                    sp,
+                                )),
+                        ),
+                );
+            } else {
+                wrap = wrap.justify_center().pt_12().child(text_col);
+            }
         }
         SlideLayout::Section => {
             wrap = wrap.justify_center().pt_12().child(
@@ -1419,13 +1536,55 @@ fn render_slide_body(
                         }),
                 );
         }
+        SlideLayout::Image => {
+            wrap = wrap.child(render_slide_header_gpui(slide, sp));
+            if let Some(img_spec) = &slide.image {
+                if !slide.bullets.is_empty() {
+                    let img_card = div().flex_1().min_w_0().child(render_slide_image_card_gpui(
+                        img_spec,
+                        slide_images,
+                        380.0,
+                        sp,
+                    ));
+                    let bullets_card = v_flex()
+                        .w(px(360.0))
+                        .flex_shrink_0()
+                        .p_5()
+                        .gap_3()
+                        .rounded(px(12.0))
+                        .bg(sp.surface_subtle)
+                        .border_1()
+                        .border_color(sp.line)
+                        .child(render_slide_bullets_gpui(&slide.bullets, 15.0, sp));
+                    wrap = wrap.child(
+                        h_flex()
+                            .w_full()
+                            .gap_5()
+                            .items_stretch()
+                            .child(img_card)
+                            .child(bullets_card),
+                    );
+                } else {
+                    wrap = wrap.child(render_slide_image_card_gpui(
+                        img_spec,
+                        slide_images,
+                        420.0,
+                        sp,
+                    ));
+                }
+            }
+            wrap = wrap.when_some(slide.callout.clone(), |col, callout| {
+                col.child(render_slide_callout_gpui(&callout, sp))
+            });
+        }
         SlideLayout::TwoColumn => {
             let left_items = if !slide.left_bullets.is_empty() {
                 &slide.left_bullets
             } else {
                 &slide.bullets
             };
-            let right_has_visual = !slide.charts.is_empty() || slide.table.is_some();
+            let right_has_image = slide.image.is_some();
+            let right_has_visual = !right_has_image && (!slide.charts.is_empty() || slide.table.is_some());
 
             let left_card = v_flex()
                 .flex_1()
@@ -1447,37 +1606,46 @@ fn render_slide_body(
                 })
                 .child(render_slide_bullets_gpui(left_items, 16.0, sp));
 
-            let right_card = v_flex()
-                .flex_1()
-                .min_w_0()
-                .p_5()
-                .gap_3()
-                .rounded(px(12.0))
-                .bg(sp.surface_subtle)
-                .border_1()
-                .border_color(sp.line)
-                .when(right_has_visual, |col| {
-                    let vspec = slide_to_visual_spec(slide);
-                    col.child(visuals::render_visual_card(
-                        90_000 + slide_idx as u64,
-                        String::new(),
-                        &vspec,
-                        sp,
-                        is_dark,
-                    ))
-                })
-                .when(!right_has_visual, |col| {
-                    col.when_some(slide.right_title.clone(), |c, t| {
-                        c.child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(sp.accent)
-                                .child(t),
-                        )
+            let right_card: Div = if let Some(img_spec) = &slide.image {
+                div().flex_1().min_w_0().child(render_slide_image_card_gpui(
+                    img_spec,
+                    slide_images,
+                    360.0,
+                    sp,
+                ))
+            } else {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .p_5()
+                    .gap_3()
+                    .rounded(px(12.0))
+                    .bg(sp.surface_subtle)
+                    .border_1()
+                    .border_color(sp.line)
+                    .when(right_has_visual, |col| {
+                        let vspec = slide_to_visual_spec(slide);
+                        col.child(visuals::render_visual_card(
+                            90_000 + slide_idx as u64,
+                            String::new(),
+                            &vspec,
+                            sp,
+                            is_dark,
+                        ))
                     })
-                    .child(render_slide_bullets_gpui(&slide.right_bullets, 16.0, sp))
-                });
+                    .when(!right_has_visual, |col| {
+                        col.when_some(slide.right_title.clone(), |c, t| {
+                            c.child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(sp.accent)
+                                    .child(t),
+                            )
+                        })
+                        .child(render_slide_bullets_gpui(&slide.right_bullets, 16.0, sp))
+                    })
+            };
 
             wrap = wrap
                 .child(render_slide_header_gpui(slide, sp))
@@ -1499,6 +1667,14 @@ fn render_slide_body(
                         &vspec,
                         sp,
                         is_dark,
+                    ))
+                })
+                .when_some(slide.image.as_ref(), |col, img_spec| {
+                    col.child(render_slide_image_card_gpui(
+                        img_spec,
+                        slide_images,
+                        if has_visual { 280.0 } else { 400.0 },
+                        sp,
                     ))
                 })
                 .when(!slide.bullets.is_empty(), |col| {
@@ -1527,15 +1703,123 @@ fn render_slide_body(
                         sp,
                         is_dark,
                     ))
-                })
-                .child(render_slide_bullets_gpui(&slide.bullets, 18.0, sp))
-                .when_some(slide.callout.clone(), |col, callout| {
-                    col.child(render_slide_callout_gpui(&callout, sp))
                 });
+            if let Some(img_spec) = &slide.image {
+                wrap = wrap.child(
+                    h_flex()
+                        .w_full()
+                        .gap_6()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(render_slide_bullets_gpui(&slide.bullets, 16.0, sp)),
+                        )
+                        .child(
+                            div()
+                                .w(px(420.0))
+                                .flex_shrink_0()
+                                .child(render_slide_image_card_gpui(
+                                    img_spec,
+                                    slide_images,
+                                    340.0,
+                                    sp,
+                                )),
+                        ),
+                );
+            } else {
+                wrap = wrap.child(render_slide_bullets_gpui(&slide.bullets, 18.0, sp));
+            }
+            wrap = wrap.when_some(slide.callout.clone(), |col, callout| {
+                col.child(render_slide_callout_gpui(&callout, sp))
+            });
         }
     }
 
     wrap
+}
+
+fn render_slide_image_card_gpui(
+    spec: &DeckImage,
+    slide_images: &HashMap<String, Arc<Image>>,
+    max_height_px: f32,
+    sp: Palette,
+) -> Div {
+    let fit = match spec.fit {
+        DeckImageFit::Contain => ObjectFit::Contain,
+        DeckImageFit::Cover => ObjectFit::Cover,
+    };
+    let mut card = v_flex()
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded(px(12.0))
+        .bg(sp.surface_subtle)
+        .border_1()
+        .border_color(sp.line);
+
+    if let Some(loaded) = slide_images.get(&spec.path).cloned() {
+        let mut frame = div()
+            .w_full()
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        if spec.fit == DeckImageFit::Cover {
+            frame = frame.h(px(max_height_px));
+        } else {
+            frame = frame.max_h(px(max_height_px));
+        }
+        let img_el = if spec.fit == DeckImageFit::Cover {
+            img(loaded)
+                .w_full()
+                .h(px(max_height_px))
+                .object_fit(fit)
+        } else {
+            img(loaded)
+                .w_full()
+                .max_h(px(max_height_px))
+                .object_fit(fit)
+        };
+        card = card.child(frame.child(img_el));
+    } else {
+        let label = spec
+            .alt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!("Image unavailable: {a}"))
+            .unwrap_or_else(|| format!("Image unavailable: {}", spec.path));
+        card = card.child(
+            v_flex()
+                .w_full()
+                .h(px((max_height_px * 0.65).max(160.0)))
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(sp.bg)
+                .border_1()
+                .border_color(sp.line)
+                .child(div().text_sm().text_color(sp.muted).child(label)),
+        );
+    }
+
+    if let Some(caption) = spec
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(sp.muted)
+                .child(caption.to_string()),
+        );
+    }
+
+    card
 }
 
 fn render_slide_header_gpui(slide: &SlideSpec, sp: Palette) -> Div {

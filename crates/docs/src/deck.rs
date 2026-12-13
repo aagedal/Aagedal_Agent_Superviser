@@ -48,6 +48,33 @@ pub enum SlideLayout {
     Visual,
     /// Highlighted quote or executive takeaway slide.
     Quote,
+    /// Dedicated image showcase slide (hero image + optional caption/bullets).
+    Image,
+}
+
+/// How an embedded slide image scales inside its container.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeckImageFit {
+    /// Fit the whole image inside the frame while preserving aspect ratio (no cropping).
+    #[default]
+    Contain,
+    /// Fill the entire frame while preserving aspect ratio (cropping overflow).
+    Cover,
+}
+
+/// An image embedded on a presentation slide (resolved relative to the project root).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckImage {
+    /// Relative path to an image file inside the project workspace (e.g. `"assets/diagram.png"`
+    /// or `"presentations/assets/fig1.jpg"`).
+    pub path: String,
+    #[serde(default)]
+    pub alt: Option<String>,
+    #[serde(default)]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub fit: DeckImageFit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +210,10 @@ pub struct SlideSpec {
     pub charts: Vec<DeckChart>,
     #[serde(default)]
     pub table: Option<DeckTable>,
+    /// Optional slide image (displayed prominently in `image`, `two_column`, `visual`, or `bullets`
+    /// layouts, and embedded directly into the 16:9 PDF export).
+    #[serde(default)]
+    pub image: Option<DeckImage>,
     #[serde(default)]
     pub callout: Option<String>,
     #[serde(default)]
@@ -219,6 +250,30 @@ pub fn validate_deck(deck: &PresentationDeck) -> anyhow::Result<()> {
         bail!("Presentation deck exceeds the 80-slide safety limit.");
     }
     for (s_idx, slide) in deck.slides.iter().enumerate() {
+        if let Some(img) = &slide.image {
+            let trimmed = img.path.trim();
+            if trimmed.is_empty() {
+                bail!("Slide {} image requires a non-empty `path`.", s_idx + 1);
+            }
+            if trimmed.contains('\0') {
+                bail!("Slide {} image path contains an invalid NUL byte.", s_idx + 1);
+            }
+            let p = Path::new(trimmed);
+            if p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            }) {
+                bail!(
+                    "Slide {} image path '{}' must be a relative path inside the project workspace.",
+                    s_idx + 1,
+                    img.path
+                );
+            }
+        }
         for (c_idx, chart) in slide.charts.iter().enumerate() {
             for item in &chart.items {
                 if !item.value.is_finite() {

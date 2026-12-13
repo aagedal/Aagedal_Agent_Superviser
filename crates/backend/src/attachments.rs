@@ -98,9 +98,20 @@ impl ImageAttachment {
                 MAX_IMAGE_BYTES / (1024 * 1024)
             );
         }
-        let mime = detect_mime_from_bytes(&bytes)
-            .with_context(|| format!("{name} is not a supported image (PNG, JPEG, WebP, GIF, BMP, TIFF)"))?;
-        let mut att = Self::from_bytes(name, mime, &bytes)?;
+        let detected = superviser_docs::detect_image_mime(&bytes).with_context(|| {
+            format!(
+                "{name} is not a supported image (PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, JPEG XL)"
+            )
+        })?;
+        // Transcode AVIF and JPEG XL to PNG for GPUI thumbnails and vision-model compatibility
+        // while keeping `source_path` pointing at the original file for `inspect_image`.
+        let mut att = if matches!(detected, "image/avif" | "image/jxl") {
+            let png = superviser_docs::transcode_image_to_png(&bytes)
+                .with_context(|| format!("decoding {detected} image {name}"))?;
+            Self::from_bytes(name, "image/png", &png)?
+        } else {
+            Self::from_bytes(name, detected, &bytes)?
+        };
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         att.source_path = Some(resolved.display().to_string());
         Ok(att)
@@ -203,6 +214,8 @@ pub fn mime_from_extension(path: &Path) -> Option<&'static str> {
         "gif" => Some("image/gif"),
         "bmp" => Some("image/bmp"),
         "tif" | "tiff" => Some("image/tiff"),
+        "avif" => Some("image/avif"),
+        "jxl" => Some("image/jxl"),
         _ => None,
     }
 }

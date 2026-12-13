@@ -76,6 +76,44 @@ impl UnitKind {
     }
 }
 
+/// Metadata describing one embedded image detected on a document page, slide, or worksheet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentImageRef {
+    /// 1-based image index within this page, slide, or worksheet.
+    pub index: usize,
+    /// Filename or archive/XObject label (e.g. `"image1.png"`, `"Im0"`).
+    pub name: String,
+    /// Canonical MIME type (e.g. `"image/png"`, `"image/jpeg"`).
+    pub mime_type: String,
+    /// Pixel width when known.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Pixel height when known.
+    #[serde(default)]
+    pub height: Option<u32>,
+    /// Encoded payload size in bytes when known.
+    #[serde(default)]
+    pub size_bytes: Option<usize>,
+    /// Optional alt text, description, or shape name from the source document.
+    #[serde(default)]
+    pub alt: Option<String>,
+}
+
+/// Extracted embedded image payload from a document page, slide, or worksheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedDocumentImage {
+    /// 1-based page/slide/sheet index where this image appears.
+    pub unit_index: usize,
+    /// Human-readable unit label (e.g. `"Page 2"`, `"Slide 4"`).
+    pub unit_label: String,
+    /// Short citation (e.g. `"p. 2"`, `"slide 4"`).
+    pub unit_short_cite: String,
+    /// Metadata describing this image.
+    pub info: DocumentImageRef,
+    /// Raw encoded image bytes (PNG, JPEG, WebP, GIF, BMP, or TIFF).
+    pub bytes: Vec<u8>,
+}
+
 /// One extracted page, slide, worksheet, or logical section inside a document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentUnit {
@@ -92,6 +130,9 @@ pub struct DocumentUnit {
     /// Optional speaker notes (PPTX) or footnotes (DOCX).
     pub notes: Option<String>,
     pub char_count: usize,
+    /// Embedded images detected on this page, slide, or worksheet.
+    #[serde(default)]
+    pub images: Vec<DocumentImageRef>,
 }
 
 /// Compact outline entry returned by `inspect_document` without pulling full text into context.
@@ -103,6 +144,8 @@ pub struct DocumentOutlineItem {
     pub title: String,
     pub preview: String,
     pub char_count: usize,
+    #[serde(default)]
+    pub image_count: usize,
 }
 
 /// High-level metadata + outline of a document.
@@ -115,6 +158,8 @@ pub struct DocumentSummary {
     pub unit_count: usize,
     pub title: Option<String>,
     pub total_chars: usize,
+    #[serde(default)]
+    pub total_images: usize,
     pub outline: Vec<DocumentOutlineItem>,
 }
 

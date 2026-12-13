@@ -2,18 +2,21 @@
 //! Excel/OpenDocument spreadsheets (`.xlsx`, `.xls`, `.xlsb`, `.ods`), and `.csv`/`.tsv`,
 //! preserving exact 1-based page, slide, and worksheet numbers for verifiable citations.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use calamine::{Data, Reader, open_workbook_auto};
+use lopdf::{Document as PdfDocument, Object as PdfObject, ObjectId as PdfObjectId, Stream as PdfStream};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 
+use crate::image_meta::{detect_image_mime, inspect_image_bytes};
 use crate::types::{
-    DocumentKind, DocumentOutlineItem, DocumentReadResult, DocumentSearchHit, DocumentSummary,
-    DocumentUnit,
+    DocumentImageRef, DocumentKind, DocumentOutlineItem, DocumentReadResult, DocumentSearchHit,
+    DocumentSummary, DocumentUnit, ExtractedDocumentImage,
 };
 
 /// File extensions handled by `superviser-docs`.
@@ -189,6 +192,39 @@ pub fn search_document(
     Ok((summary, hits))
 }
 
+/// Extracts one embedded image by 1-based `unit_index` (page/slide/sheet) and 1-based
+/// `image_index` within that unit, returning encoded image bytes (PNG, JPEG, WebP, GIF, BMP, or
+/// TIFF) ready for visual inspection or saving to disk.
+pub fn extract_document_image(
+    path: &Path,
+    unit_index: usize,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    if unit_index == 0 {
+        bail!("Page/slide/sheet number must be >= 1.");
+    }
+    if image_index == 0 {
+        bail!("Image index must be >= 1.");
+    }
+    if !path.is_file() {
+        bail!("Document file not found: {}", path.display());
+    }
+    let kind = detect_document_kind(path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unsupported document format: {} (supported: {})",
+            path.display(),
+            SUPPORTED_DOCUMENT_EXTENSIONS.join(", ")
+        )
+    })?;
+    match kind {
+        DocumentKind::Pdf => extract_pdf_image(path, unit_index, image_index),
+        DocumentKind::Docx => extract_docx_image(path, unit_index, image_index),
+        DocumentKind::Pptx => extract_pptx_image(path, unit_index, image_index),
+        DocumentKind::Spreadsheet => extract_xlsx_image(path, unit_index, image_index),
+        DocumentKind::Csv => bail!("CSV/TSV files do not contain embedded images."),
+    }
+}
+
 fn extract_all_units(path: &Path) -> anyhow::Result<(DocumentKind, Vec<DocumentUnit>)> {
     if !path.is_file() {
         bail!("Document file not found: {}", path.display());
@@ -217,6 +253,7 @@ fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> Doc
         .unwrap_or("document")
         .to_string();
     let total_chars: usize = units.iter().map(|u| u.char_count).sum();
+    let total_images: usize = units.iter().map(|u| u.images.len()).sum();
     let title = units
         .first()
         .and_then(|u| u.title.clone())
@@ -243,6 +280,7 @@ fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> Doc
                 title: u.title.clone().unwrap_or_else(|| u.label.clone()),
                 preview: truncate_str_chars(&preview_src, 140),
                 char_count: u.char_count,
+                image_count: u.images.len(),
             }
         })
         .collect();
@@ -255,24 +293,38 @@ fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> Doc
         unit_count: units.len(),
         title,
         total_chars,
+        total_images,
         outline,
     }
 }
 
 // ---------------------------------------------------------------------------
-// PDF extraction (exact 1-based page numbers via `pdf-extract`)
+// PDF extraction (exact 1-based page numbers via `pdf-extract` + images via `lopdf`)
 // ---------------------------------------------------------------------------
+
+const MAX_PDF_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_IMAGE_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
 
 fn extract_pdf_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let pages = pdf_extract::extract_text_by_pages(path)
         .with_context(|| format!("extracting text from PDF {}", path.display()))?;
+    let page_images = collect_pdf_page_image_refs(path);
 
     let mut units = Vec::with_capacity(pages.len());
     for (idx, raw_page) in pages.into_iter().enumerate() {
         let page_num = idx + 1;
+        let images = page_images.get(&page_num).cloned().unwrap_or_default();
         let cleaned = normalize_extracted_text(&raw_page);
         let text = if cleaned.is_empty() {
-            "[No embedded text detected on this page — page may be a scanned image.]".to_string()
+            if images.is_empty() {
+                "[No embedded text detected on this page — page may be a scanned image.]".to_string()
+            } else {
+                format!(
+                    "[No embedded text detected on this page — {} embedded image{} found; call `read_document_image` to inspect visually.]",
+                    images.len(),
+                    if images.len() == 1 { "" } else { "s" }
+                )
+            }
         } else {
             cleaned
         };
@@ -286,9 +338,514 @@ fn extract_pdf_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text,
             notes: None,
             char_count,
+            images,
         });
     }
     Ok(units)
+}
+
+fn collect_pdf_page_image_refs(path: &Path) -> BTreeMap<usize, Vec<DocumentImageRef>> {
+    let mut map = BTreeMap::new();
+    let Ok(doc) = PdfDocument::load(path) else {
+        return map;
+    };
+    for (page_no, page_id) in doc.get_pages() {
+        let objs = collect_pdf_page_image_objects(&doc, page_id);
+        let mut refs = Vec::new();
+        for (idx, (name, obj_id)) in objs.into_iter().enumerate() {
+            if let Ok(stream) = doc.get_object(obj_id).and_then(PdfObject::as_stream) {
+                let info = pdf_stream_to_image_ref(idx + 1, &name, stream);
+                refs.push(info);
+            }
+        }
+        if !refs.is_empty() {
+            map.insert(page_no as usize, refs);
+        }
+    }
+    map
+}
+
+fn collect_pdf_page_image_objects(
+    doc: &PdfDocument,
+    page_id: PdfObjectId,
+) -> Vec<(String, PdfObjectId)> {
+    let mut out = Vec::new();
+    let mut seen_images: HashSet<PdfObjectId> = HashSet::new();
+    let mut seen_forms: HashSet<PdfObjectId> = HashSet::new();
+
+    if let Ok((direct_res, inherited_ids)) = doc.get_page_resources(page_id) {
+        if let Some(res_dict) = direct_res {
+            walk_pdf_resources_for_images(
+                doc,
+                res_dict,
+                0,
+                &mut seen_images,
+                &mut seen_forms,
+                &mut out,
+            );
+        }
+        for res_id in inherited_ids {
+            if let Ok(res_dict) = doc.get_dictionary(res_id) {
+                walk_pdf_resources_for_images(
+                    doc,
+                    res_dict,
+                    0,
+                    &mut seen_images,
+                    &mut seen_forms,
+                    &mut out,
+                );
+            }
+        }
+    }
+    out
+}
+
+fn walk_pdf_resources_for_images(
+    doc: &PdfDocument,
+    resources: &lopdf::Dictionary,
+    depth: usize,
+    seen_images: &mut HashSet<PdfObjectId>,
+    seen_forms: &mut HashSet<PdfObjectId>,
+    out: &mut Vec<(String, PdfObjectId)>,
+) {
+    if depth > 6 || out.len() >= 64 {
+        return;
+    }
+    let Ok(xobj_entry) = resources.get(b"XObject") else {
+        return;
+    };
+    let xobj_dict = match xobj_entry {
+        PdfObject::Dictionary(d) => d,
+        PdfObject::Reference(id) => match doc.get_dictionary(*id) {
+            Ok(d) => d,
+            Err(_) => return,
+        },
+        _ => return,
+    };
+
+    for (name_bytes, val) in xobj_dict.iter() {
+        if out.len() >= 64 {
+            break;
+        }
+        let Ok(obj_id) = val.as_reference() else {
+            continue;
+        };
+        let Ok(stream) = doc.get_object(obj_id).and_then(PdfObject::as_stream) else {
+            continue;
+        };
+        let subtype = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|o| o.as_name().ok());
+        match subtype {
+            Some(b"Image") => {
+                // Skip soft-mask-only image masks without actual image payload if zero-sized
+                let w = stream
+                    .dict
+                    .get(b"Width")
+                    .ok()
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
+                let h = stream
+                    .dict
+                    .get(b"Height")
+                    .ok()
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
+                if w > 0 && h > 0 && seen_images.insert(obj_id) {
+                    let name = String::from_utf8_lossy(name_bytes).into_owned();
+                    out.push((name, obj_id));
+                }
+            }
+            Some(b"Form") => {
+                if seen_forms.insert(obj_id)
+                    && let Ok(sub_res) = stream.dict.get(b"Resources")
+                {
+                    let sub_dict = match sub_res {
+                        PdfObject::Dictionary(d) => Some(d),
+                        PdfObject::Reference(id) => doc.get_dictionary(*id).ok(),
+                        _ => None,
+                    };
+                    if let Some(d) = sub_dict {
+                        walk_pdf_resources_for_images(
+                            doc,
+                            d,
+                            depth + 1,
+                            seen_images,
+                            seen_forms,
+                            out,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pdf_stream_filters(stream: &PdfStream) -> Vec<String> {
+    let mut filters = Vec::new();
+    if let Ok(f) = stream.dict.get(b"Filter") {
+        match f {
+            PdfObject::Name(n) => filters.push(String::from_utf8_lossy(n).into_owned()),
+            PdfObject::Array(arr) => {
+                for item in arr {
+                    if let Ok(n) = item.as_name() {
+                        filters.push(String::from_utf8_lossy(n).into_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    filters
+}
+
+fn pdf_stream_to_image_ref(index: usize, name: &str, stream: &PdfStream) -> DocumentImageRef {
+    let width = stream
+        .dict
+        .get(b"Width")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .and_then(|v| u32::try_from(v).ok());
+    let height = stream
+        .dict
+        .get(b"Height")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .and_then(|v| u32::try_from(v).ok());
+    let filters = pdf_stream_filters(stream);
+    let is_jpeg = filters.last().is_some_and(|f| f == "DCTDecode");
+    let mime_type = if is_jpeg {
+        "image/jpeg".to_string()
+    } else {
+        "image/png".to_string()
+    };
+    let ext = if is_jpeg { "jpg" } else { "png" };
+    let display_name = if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{name}.{ext}")
+    };
+    DocumentImageRef {
+        index,
+        name: display_name,
+        mime_type,
+        width,
+        height,
+        size_bytes: Some(stream.content.len()),
+        alt: None,
+    }
+}
+
+fn extract_pdf_image(
+    path: &Path,
+    page_num: usize,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    let doc = PdfDocument::load(path)
+        .with_context(|| format!("opening PDF {} for image extraction", path.display()))?;
+    let pages = doc.get_pages();
+    let total_pages = pages.len();
+    let Some(&page_id) = pages.get(&(page_num as u32)) else {
+        bail!(
+            "Page {page_num} is out of range for {} (available pages: 1..={total_pages}).",
+            path.display()
+        );
+    };
+    let objs = collect_pdf_page_image_objects(&doc, page_id);
+    if objs.is_empty() {
+        bail!("Page {page_num} of {} contains no embedded images.", path.display());
+    }
+    let Some((name, obj_id)) = objs.get(image_index - 1) else {
+        bail!(
+            "Image {image_index} is out of range on Page {page_num} (available images: 1..={}).",
+            objs.len()
+        );
+    };
+    let stream = doc
+        .get_object(*obj_id)
+        .and_then(PdfObject::as_stream)
+        .context("reading PDF image XObject stream")?;
+
+    let (bytes, mime_type, w, h) = decode_pdf_image_xobject(&doc, stream)?;
+    let ext = match mime_type.as_str() {
+        "image/jpeg" => "jpg",
+        _ => "png",
+    };
+    let display_name = if name.contains('.') {
+        name.clone()
+    } else {
+        format!("{name}.{ext}")
+    };
+    Ok(ExtractedDocumentImage {
+        unit_index: page_num,
+        unit_label: format!("Page {page_num}"),
+        unit_short_cite: format!("p. {page_num}"),
+        info: DocumentImageRef {
+            index: image_index,
+            name: display_name,
+            mime_type,
+            width: Some(w),
+            height: Some(h),
+            size_bytes: Some(bytes.len()),
+            alt: None,
+        },
+        bytes,
+    })
+}
+
+fn decode_pdf_image_xobject(
+    doc: &PdfDocument,
+    stream: &PdfStream,
+) -> anyhow::Result<(Vec<u8>, String, u32, u32)> {
+    let width = stream
+        .dict
+        .get(b"Width")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| anyhow::anyhow!("PDF image XObject has invalid /Width."))?;
+    let height = stream
+        .dict
+        .get(b"Height")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(|| anyhow::anyhow!("PDF image XObject has invalid /Height."))?;
+    if u64::from(width) * u64::from(height) > MAX_PDF_IMAGE_PIXELS {
+        bail!("PDF image ({width}x{height}) exceeds safety pixel limit.");
+    }
+
+    let filters = pdf_stream_filters(stream);
+    // Direct JPEG pass-through when encoded with DCTDecode (and no SMask requiring alpha compositing).
+    let has_smask = stream.dict.get(b"SMask").is_ok();
+    if filters.len() == 1 && filters[0] == "DCTDecode" && !has_smask {
+        if stream.content.len() as u64 > MAX_IMAGE_ENTRY_BYTES {
+            bail!("PDF JPEG image exceeds 20 MiB safety limit.");
+        }
+        if detect_image_mime(&stream.content) == Some("image/jpeg") {
+            return Ok((stream.content.clone(), "image/jpeg".to_string(), width, height));
+        }
+    }
+
+    // If DCTDecode + SMask, decode JPEG via `image` crate and composite SMask into RGBA PNG.
+    if filters.last().is_some_and(|f| f == "DCTDecode") {
+        let jpeg_bytes = if filters.len() == 1 {
+            stream.content.clone()
+        } else {
+            stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone())
+        };
+        let dyn_img = image::load_from_memory(&jpeg_bytes)
+            .context("decoding DCTDecode PDF image stream")?;
+        let mut rgba = dyn_img.to_rgba8();
+        if let Some(alpha) = extract_pdf_smask_bytes(doc, stream, width, height) {
+            for (px, a) in rgba.pixels_mut().zip(alpha.into_iter()) {
+                px.0[3] = a;
+            }
+        }
+        let png = encode_rgba_png(&rgba)?;
+        return Ok((png, "image/png".to_string(), rgba.width(), rgba.height()));
+    }
+
+    let bpc = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .unwrap_or(8);
+    if bpc != 8 {
+        bail!(
+            "PDF image uses {bpc}-bit samples (only 8-bit Flate/raw and JPEG PDF images are currently supported)."
+        );
+    }
+
+    let raw = if filters.is_empty() {
+        stream.content.clone()
+    } else {
+        stream
+            .decompressed_content()
+            .context("decompressing PDF image stream")?
+    };
+
+    let (channels, is_cmyk, palette) = resolve_pdf_colorspace(doc, stream);
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let smask = extract_pdf_smask_bytes(doc, stream, width, height);
+
+    let mut rgba_buf = Vec::with_capacity(pixel_count * 4);
+    if let Some(pal) = palette {
+        if raw.len() < pixel_count {
+            bail!("Truncated indexed PDF image stream.");
+        }
+        for i in 0..pixel_count {
+            let idx = raw[i] as usize;
+            let (r, g, b) = if idx * 3 + 2 < pal.len() {
+                (pal[idx * 3], pal[idx * 3 + 1], pal[idx * 3 + 2])
+            } else {
+                (0, 0, 0)
+            };
+            let a = smask.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(255);
+            rgba_buf.extend_from_slice(&[r, g, b, a]);
+        }
+    } else {
+        let expected = pixel_count.saturating_mul(channels);
+        if raw.len() < expected {
+            bail!(
+                "Truncated PDF image stream (got {} bytes, expected at least {expected} for {width}x{height}x{channels}).",
+                raw.len()
+            );
+        }
+        match channels {
+            1 => {
+                for i in 0..pixel_count {
+                    let v = raw[i];
+                    let a = smask.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(255);
+                    rgba_buf.extend_from_slice(&[v, v, v, a]);
+                }
+            }
+            3 => {
+                for i in 0..pixel_count {
+                    let base = i * 3;
+                    let a = smask.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(255);
+                    rgba_buf.extend_from_slice(&[raw[base], raw[base + 1], raw[base + 2], a]);
+                }
+            }
+            4 if is_cmyk => {
+                for i in 0..pixel_count {
+                    let base = i * 4;
+                    let c = raw[base] as f32 / 255.0;
+                    let m = raw[base + 1] as f32 / 255.0;
+                    let y = raw[base + 2] as f32 / 255.0;
+                    let k = raw[base + 3] as f32 / 255.0;
+                    let r = ((1.0 - c) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let g = ((1.0 - m) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let b = ((1.0 - y) * (1.0 - k) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let a = smask.as_ref().and_then(|m| m.get(i).copied()).unwrap_or(255);
+                    rgba_buf.extend_from_slice(&[r, g, b, a]);
+                }
+            }
+            4 => {
+                rgba_buf.extend_from_slice(&raw[..pixel_count * 4]);
+            }
+            other => bail!("Unsupported PDF image channel count: {other}."),
+        }
+    }
+
+    let png_bytes = if smask.is_some() {
+        let img = image::RgbaImage::from_raw(width, height, rgba_buf)
+            .ok_or_else(|| anyhow::anyhow!("failed constructing RGBA image buffer"))?;
+        encode_rgba_png(&img)?
+    } else {
+        let mut rgb = Vec::with_capacity(pixel_count * 3);
+        for chunk in rgba_buf.chunks_exact(4) {
+            rgb.extend_from_slice(&chunk[0..3]);
+        }
+        let img = image::RgbImage::from_raw(width, height, rgb)
+            .ok_or_else(|| anyhow::anyhow!("failed constructing RGB image buffer"))?;
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .context("encoding extracted PDF image to PNG")?;
+        out
+    };
+
+    Ok((png_bytes, "image/png".to_string(), width, height))
+}
+
+fn encode_rgba_png(img: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img.clone())
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .context("encoding RGBA PNG")?;
+    Ok(out)
+}
+
+fn extract_pdf_smask_bytes(
+    doc: &PdfDocument,
+    stream: &PdfStream,
+    expected_w: u32,
+    expected_h: u32,
+) -> Option<Vec<u8>> {
+    let smask_id = stream.dict.get(b"SMask").ok()?.as_reference().ok()?;
+    let smask_stream = doc.get_object(smask_id).ok()?.as_stream().ok()?;
+    let sw = smask_stream.dict.get(b"Width").ok()?.as_i64().ok()? as u32;
+    let sh = smask_stream.dict.get(b"Height").ok()?.as_i64().ok()? as u32;
+    if sw != expected_w || sh != expected_h {
+        return None;
+    }
+    let filters = pdf_stream_filters(smask_stream);
+    let data = if filters.is_empty() {
+        smask_stream.content.clone()
+    } else {
+        smask_stream.decompressed_content().ok()?
+    };
+    let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
+    (data.len() >= expected).then_some(data)
+}
+
+fn resolve_pdf_colorspace(
+    doc: &PdfDocument,
+    stream: &PdfStream,
+) -> (usize, bool, Option<Vec<u8>>) {
+    let Ok(cs_obj) = stream.dict.get(b"ColorSpace") else {
+        return (3, false, None);
+    };
+    let cs_resolved = match cs_obj {
+        PdfObject::Reference(id) => doc.get_object(*id).ok().unwrap_or(cs_obj),
+        other => other,
+    };
+    match cs_resolved {
+        PdfObject::Name(n) => match n.as_slice() {
+            b"DeviceGray" | b"CalGray" => (1, false, None),
+            b"DeviceCMYK" => (4, true, None),
+            _ => (3, false, None),
+        },
+        PdfObject::Array(arr) if !arr.is_empty() => {
+            let tag = arr[0].as_name().ok();
+            match tag {
+                Some(b"ICCBased") if arr.len() >= 2 => {
+                    if let Ok(icc_id) = arr[1].as_reference()
+                        && let Ok(icc_stream) = doc.get_object(icc_id).and_then(PdfObject::as_stream)
+                        && let Ok(n) = icc_stream.dict.get(b"N").and_then(PdfObject::as_i64)
+                    {
+                        return match n {
+                            1 => (1, false, None),
+                            4 => (4, true, None),
+                            _ => (3, false, None),
+                        };
+                    }
+                    (3, false, None)
+                }
+                Some(b"Indexed") if arr.len() >= 4 => {
+                    let lookup = match &arr[3] {
+                        PdfObject::String(bytes, _) => Some(bytes.clone()),
+                        PdfObject::Reference(id) => doc
+                            .get_object(*id)
+                            .ok()
+                            .and_then(|o| match o {
+                                PdfObject::String(bytes, _) => Some(bytes.clone()),
+                                PdfObject::Stream(st) => st
+                                    .decompressed_content()
+                                    .ok()
+                                    .or_else(|| Some(st.content.clone())),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    (1, false, lookup)
+                }
+                Some(b"CalGray") => (1, false, None),
+                Some(b"DeviceCMYK") => (4, true, None),
+                _ => (3, false, None),
+            }
+        }
+        _ => (3, false, None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -307,8 +864,11 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         Some(xml) => extract_docx_footnotes(&xml)?,
         None => Vec::new(),
     };
+    let doc_rels = read_zip_entry_string(&mut archive, "word/_rels/document.xml.rels")?
+        .map(|xml| build_ooxml_image_rels_map("word/document.xml", &xml))
+        .unwrap_or_default();
 
-    let raw_pages = parse_docx_document_xml(&doc_xml)?;
+    let (raw_pages, page_img_refs) = parse_docx_document_xml_with_images(&doc_xml)?;
     let mut units = Vec::with_capacity(raw_pages.len().max(1));
     let total = raw_pages.len();
     for (idx, body) in raw_pages.into_iter().enumerate() {
@@ -321,6 +881,11 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             None
         };
         let char_count = text.chars().count();
+        let images = resolve_zip_image_refs(
+            &mut archive,
+            &doc_rels,
+            page_img_refs.get(idx).map(Vec::as_slice).unwrap_or(&[]),
+        );
         units.push(DocumentUnit {
             index: page_num,
             label: format!("Page {page_num}"),
@@ -329,6 +894,7 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text,
             notes,
             char_count,
+            images,
         });
     }
     if units.is_empty() {
@@ -340,15 +906,63 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text: String::new(),
             notes: None,
             char_count: 0,
+            images: Vec::new(),
         });
     }
     Ok(units)
 }
 
+fn extract_docx_image(
+    path: &Path,
+    page_num: usize,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    let file =
+        File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading DOCX zip archive {}", path.display()))?;
+
+    let doc_xml = read_zip_entry_string(&mut archive, "word/document.xml")?
+        .ok_or_else(|| anyhow::anyhow!("DOCX archive is missing word/document.xml"))?;
+    let doc_rels = read_zip_entry_string(&mut archive, "word/_rels/document.xml.rels")?
+        .map(|xml| build_ooxml_image_rels_map("word/document.xml", &xml))
+        .unwrap_or_default();
+
+    let (raw_pages, page_img_refs) = parse_docx_document_xml_with_images(&doc_xml)?;
+    let total_pages = raw_pages.len().max(1);
+    if page_num > total_pages {
+        bail!(
+            "Page {page_num} is out of range for {} (available pages: 1..={total_pages}).",
+            path.display()
+        );
+    }
+    let refs = page_img_refs
+        .get(page_num - 1)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    extract_zip_image_at(
+        &mut archive,
+        &doc_rels,
+        refs,
+        page_num,
+        format!("Page {page_num}"),
+        format!("p. {page_num}"),
+        image_index,
+    )
+}
+
+#[cfg(test)]
 fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
+    Ok(parse_docx_document_xml_with_images(xml)?.0)
+}
+
+fn parse_docx_document_xml_with_images(
+    xml: &str,
+) -> anyhow::Result<(Vec<String>, Vec<Vec<(String, Option<String>)>>)> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut pages: Vec<String> = vec![String::new()];
+    let mut page_images: Vec<Vec<(String, Option<String>)>> = vec![Vec::new()];
 
     let mut in_text = false;
     let mut table_depth = 0usize;
@@ -359,6 +973,7 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
     let mut cur_style: Option<String> = None;
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell = String::new();
+    let mut pending_alt: Option<String> = None;
 
     loop {
         let in_cell = cell_depth > 0;
@@ -367,6 +982,19 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                 let name = local_xml_name(e.name().as_ref());
                 match name.as_str() {
                     "t" => in_text = true,
+                    "docPr" | "cNvPr" => {
+                        if let Some(alt) = extract_ooxml_alt_attr(&e) {
+                            pending_alt = Some(alt);
+                        }
+                    }
+                    "blip" | "imagedata" => {
+                        if let Some(rid) = extract_ooxml_embed_rid(&e) {
+                            page_images
+                                .last_mut()
+                                .unwrap()
+                                .push((rid, pending_alt.take()));
+                        }
+                    }
                     "tbl" => {
                         table_depth += 1;
                     }
@@ -412,6 +1040,7 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                                 cur_para.clear();
                             }
                             pages.push(String::new());
+                            page_images.push(Vec::new());
                         } else if in_cell {
                             cur_cell.push(' ');
                         } else {
@@ -423,8 +1052,11 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                             push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
                             cur_para.clear();
                         }
-                        if !pages.last().unwrap().trim().is_empty() {
+                        if !pages.last().unwrap().trim().is_empty()
+                            || !page_images.last().unwrap().is_empty()
+                        {
                             pages.push(String::new());
+                            page_images.push(Vec::new());
                         }
                     }
                     "tab" => {
@@ -440,6 +1072,19 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
             Ok(Event::Empty(e)) => {
                 let name = local_xml_name(e.name().as_ref());
                 match name.as_str() {
+                    "docPr" | "cNvPr" => {
+                        if let Some(alt) = extract_ooxml_alt_attr(&e) {
+                            pending_alt = Some(alt);
+                        }
+                    }
+                    "blip" | "imagedata" => {
+                        if let Some(rid) = extract_ooxml_embed_rid(&e) {
+                            page_images
+                                .last_mut()
+                                .unwrap()
+                                .push((rid, pending_alt.take()));
+                        }
+                    }
                     "pStyle" => {
                         for attr in e.attributes().flatten() {
                             if local_xml_name(attr.key.as_ref()) == "val"
@@ -462,6 +1107,7 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                                 cur_para.clear();
                             }
                             pages.push(String::new());
+                            page_images.push(Vec::new());
                         } else if in_cell {
                             cur_cell.push(' ');
                         } else {
@@ -473,8 +1119,11 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
                             push_docx_paragraph(pages.last_mut().unwrap(), &cur_para, cur_style.as_deref());
                             cur_para.clear();
                         }
-                        if !pages.last().unwrap().trim().is_empty() {
+                        if !pages.last().unwrap().trim().is_empty()
+                            || !page_images.last().unwrap().is_empty()
+                        {
                             pages.push(String::new());
+                            page_images.push(Vec::new());
                         }
                     }
                     "tab" => {
@@ -568,11 +1217,15 @@ fn parse_docx_document_xml(xml: &str) -> anyhow::Result<Vec<String>> {
         buf.clear();
     }
 
-    // Remove trailing empty page if a trailing page break occurred.
-    while pages.len() > 1 && pages.last().is_some_and(|p| p.trim().is_empty()) {
+    // Remove trailing empty page if a trailing page break occurred (with no text or images).
+    while pages.len() > 1
+        && pages.last().is_some_and(|p| p.trim().is_empty())
+        && page_images.last().is_some_and(Vec::is_empty)
+    {
         pages.pop();
+        page_images.pop();
     }
-    Ok(pages)
+    Ok((pages, page_images))
 }
 
 fn push_docx_paragraph(out: &mut String, text: &str, style: Option<&str>) {
@@ -668,7 +1321,7 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
 
     let mut units = Vec::with_capacity(slide_plan.len());
-    for (idx, (entry_name, notes_name)) in slide_plan.into_iter().enumerate() {
+    for (idx, (entry_name, notes_name, slide_img_rels)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
         total_bytes = total_bytes.saturating_add(xml.len());
@@ -678,9 +1331,10 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
                 MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
             );
         }
-        let paragraphs = extract_drawingml_paragraphs(&xml)?;
+        let (paragraphs, slide_blips) = extract_drawingml_content(&xml)?;
         let title = paragraphs.first().cloned();
         let text = normalize_extracted_text(&paragraphs.join("\n"));
+        let images = resolve_zip_image_refs(&mut archive, &slide_img_rels, &slide_blips);
 
         let notes = match notes_name {
             Some(ref npath) => match read_zip_entry_string(&mut archive, npath)? {
@@ -710,19 +1364,52 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text,
             notes,
             char_count,
+            images,
         });
     }
     Ok(units)
 }
 
+fn extract_pptx_image(
+    path: &Path,
+    slide_num: usize,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    let file =
+        File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
+
+    let mut total_bytes = 0usize;
+    let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
+    let Some((entry_name, _, slide_img_rels)) = slide_plan.get(slide_num - 1) else {
+        bail!(
+            "Slide {slide_num} is out of range for {} (available slides: 1..={}).",
+            path.display(),
+            slide_plan.len()
+        );
+    };
+    let xml = read_zip_entry_string(&mut archive, entry_name)?.unwrap_or_default();
+    let (_, slide_blips) = extract_drawingml_content(&xml)?;
+    extract_zip_image_at(
+        &mut archive,
+        slide_img_rels,
+        &slide_blips,
+        slide_num,
+        format!("Slide {slide_num}"),
+        format!("slide {slide_num}"),
+        image_index,
+    )
+}
+
 /// Resolves PPTX slides in presentation order (`ppt/presentation.xml` +
 /// `ppt/_rels/presentation.xml.rels`) and pairs each slide with its linked speaker notes part
-/// (`ppt/slides/_rels/<slide>.rels`), falling back to numeric filename order only when OOXML
-/// relationship files are absent.
+/// (`ppt/slides/_rels/<slide>.rels`) and image relationships, falling back to numeric filename
+/// order only when OOXML relationship files are absent.
 fn resolve_pptx_slide_plan(
     archive: &mut zip::ZipArchive<File>,
     total_bytes: &mut usize,
-) -> anyhow::Result<Vec<(String, Option<String>)>> {
+) -> anyhow::Result<Vec<(String, Option<String>, HashMap<String, String>)>> {
     let mut ordered_slides: Vec<String> = Vec::new();
     let pres_xml = read_zip_entry_string(archive, "ppt/presentation.xml")?;
     if let Some(ref xml) = pres_xml {
@@ -781,7 +1468,7 @@ fn resolve_pptx_slide_plan(
     let mut plan = Vec::with_capacity(ordered_slides.len());
     for slide_path in ordered_slides {
         let rels_path = ooxml_rels_path_for(&slide_path);
-        let notes_path = match read_zip_entry_string(archive, &rels_path)? {
+        let (notes_path, img_rels) = match read_zip_entry_string(archive, &rels_path)? {
             Some(rels_xml) => {
                 *total_bytes = total_bytes.saturating_add(rels_xml.len());
                 if *total_bytes > MAX_ARCHIVE_TOTAL_BYTES {
@@ -790,18 +1477,23 @@ fn resolve_pptx_slide_plan(
                         MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
                     );
                 }
-                parse_ooxml_rels(&rels_xml)
+                let img_map = build_ooxml_image_rels_map(&slide_path, &rels_xml);
+                let notes = parse_ooxml_rels(&rels_xml)
                     .into_iter()
                     .find(|(_, rel_type, _)| rel_type.ends_with("/notesSlide"))
-                    .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target))
+                    .map(|(_, _, target)| resolve_ooxml_target(&slide_path, &target));
+                (notes, img_map)
             }
-            None => slide_path
-                .strip_prefix("ppt/slides/slide")
-                .and_then(|rest| rest.strip_suffix(".xml"))
-                .and_then(|num| num.parse::<usize>().ok())
-                .map(|num| format!("ppt/notesSlides/notesSlide{num}.xml")),
+            None => (
+                slide_path
+                    .strip_prefix("ppt/slides/slide")
+                    .and_then(|rest| rest.strip_suffix(".xml"))
+                    .and_then(|num| num.parse::<usize>().ok())
+                    .map(|num| format!("ppt/notesSlides/notesSlide{num}.xml")),
+                HashMap::new(),
+            ),
         };
-        plan.push((slide_path, notes_path));
+        plan.push((slide_path, notes_path, img_rels));
     }
     Ok(plan)
 }
@@ -922,12 +1614,20 @@ fn parse_pptx_slide_rids(xml: &str) -> Vec<String> {
 }
 
 fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
+    Ok(extract_drawingml_content(xml)?.0)
+}
+
+fn extract_drawingml_content(
+    xml: &str,
+) -> anyhow::Result<(Vec<String>, Vec<(String, Option<String>)>)> {
     let mut reader = XmlReader::from_str(xml);
     let mut buf = Vec::new();
     let mut out = Vec::new();
+    let mut blips: Vec<(String, Option<String>)> = Vec::new();
     let mut in_p = false;
     let mut in_t = false;
     let mut cur = String::new();
+    let mut pending_alt: Option<String> = None;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
@@ -939,11 +1639,28 @@ fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
                     in_t = true;
                 } else if name == "br" && in_p {
                     cur.push('\n');
+                } else if name == "cNvPr" || name == "docPr" {
+                    if let Some(alt) = extract_ooxml_alt_attr(&e) {
+                        pending_alt = Some(alt);
+                    }
+                } else if name == "blip"
+                    && let Some(rid) = extract_ooxml_embed_rid(&e)
+                {
+                    blips.push((rid, pending_alt.take()));
                 }
             }
             Ok(Event::Empty(e)) => {
-                if local_xml_name(e.name().as_ref()) == "br" && in_p {
+                let name = local_xml_name(e.name().as_ref());
+                if name == "br" && in_p {
                     cur.push('\n');
+                } else if name == "cNvPr" || name == "docPr" {
+                    if let Some(alt) = extract_ooxml_alt_attr(&e) {
+                        pending_alt = Some(alt);
+                    }
+                } else if name == "blip"
+                    && let Some(rid) = extract_ooxml_embed_rid(&e)
+                {
+                    blips.push((rid, pending_alt.take()));
                 }
             }
             Ok(Event::Text(e)) if in_p && in_t => {
@@ -977,7 +1694,7 @@ fn extract_drawingml_paragraphs(xml: &str) -> anyhow::Result<Vec<String>> {
         }
         buf.clear();
     }
-    Ok(out)
+    Ok((out, blips))
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1705,7 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("opening spreadsheet {}", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
+    let xlsx_sheet_images = collect_xlsx_sheet_image_refs(path);
     let mut units = Vec::with_capacity(sheet_names.len());
     const CHUNK_ROWS: usize = 200;
     const MAX_TOTAL_ROWS_PER_SHEET: usize = 50_000;
@@ -996,6 +1714,7 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
         let Ok(range) = wb.worksheet_range(&name) else {
             continue;
         };
+        let sheet_images = xlsx_sheet_images.get(&name).cloned().unwrap_or_default();
         let (total_rows, total_cols) = range.get_size();
         let row_offset = range.start().map(|(r, _)| r as usize).unwrap_or(0);
 
@@ -1028,6 +1747,7 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                 text: out,
                 notes: None,
                 char_count,
+                images: sheet_images,
             });
             continue;
         }
@@ -1079,6 +1799,11 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                     Some(name.clone()),
                 )
             };
+            let chunk_images = if c_idx == 0 {
+                sheet_images.clone()
+            } else {
+                Vec::new()
+            };
             units.push(DocumentUnit {
                 index: unit_index,
                 label,
@@ -1087,10 +1812,192 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                 text: out,
                 notes: None,
                 char_count,
+                images: chunk_images,
             });
         }
     }
     Ok(units)
+}
+
+fn collect_xlsx_sheet_media_entries(
+    archive: &mut zip::ZipArchive<File>,
+) -> HashMap<String, Vec<(String, Option<String>)>> {
+    let mut out: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
+    let Ok(Some(wb_xml)) = read_zip_entry_string(archive, "xl/workbook.xml") else {
+        return out;
+    };
+    let Ok(Some(wb_rels_xml)) = read_zip_entry_string(archive, "xl/_rels/workbook.xml.rels") else {
+        return out;
+    };
+    let wb_rels = parse_ooxml_rels(&wb_rels_xml);
+    let sheets = parse_xlsx_workbook_sheets(&wb_xml);
+
+    for (sheet_name, sheet_rid) in sheets {
+        let Some((_, _, target)) = wb_rels.iter().find(|(id, _, _)| id == &sheet_rid) else {
+            continue;
+        };
+        let sheet_path = resolve_ooxml_target("xl/workbook.xml", target);
+        let sheet_rels_path = ooxml_rels_path_for(&sheet_path);
+        let Ok(Some(sheet_rels_xml)) = read_zip_entry_string(archive, &sheet_rels_path) else {
+            continue;
+        };
+        let drawing_targets: Vec<String> = parse_ooxml_rels(&sheet_rels_xml)
+            .into_iter()
+            .filter(|(_, rel_type, _)| rel_type.ends_with("/drawing"))
+            .map(|(_, _, t)| resolve_ooxml_target(&sheet_path, &t))
+            .collect();
+
+        let mut entries = Vec::new();
+        for drawing_path in drawing_targets {
+            let draw_rels_path = ooxml_rels_path_for(&drawing_path);
+            let Ok(Some(draw_rels_xml)) = read_zip_entry_string(archive, &draw_rels_path) else {
+                continue;
+            };
+            let img_rels = build_ooxml_image_rels_map(&drawing_path, &draw_rels_xml);
+            let Ok(Some(draw_xml)) = read_zip_entry_string(archive, &drawing_path) else {
+                continue;
+            };
+            if let Ok((_, blips)) = extract_drawingml_content(&draw_xml) {
+                for (rid, alt) in blips {
+                    if let Some(media_path) = img_rels.get(&rid) {
+                        entries.push((media_path.clone(), alt));
+                    }
+                }
+            }
+        }
+        if !entries.is_empty() {
+            out.insert(sheet_name, entries);
+        }
+    }
+    out
+}
+
+fn parse_xlsx_workbook_sheets(xml: &str) -> Vec<(String, String)> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
+                if local_xml_name(e.name().as_ref()) == "sheet" =>
+            {
+                let mut name = None;
+                let mut rid = None;
+                for attr in e.attributes().flatten() {
+                    let key_local = local_xml_name(attr.key.as_ref());
+                    let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                        continue;
+                    };
+                    if key_local == "name" {
+                        name = Some(val.into_owned());
+                    } else if key_local == "id" && attr.key.as_ref() != b"id" {
+                        rid = Some(val.into_owned());
+                    }
+                }
+                if let (Some(n), Some(r)) = (name, rid) {
+                    out.push((n, r));
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn collect_xlsx_sheet_image_refs(path: &Path) -> HashMap<String, Vec<DocumentImageRef>> {
+    let is_xlsx = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+    if !is_xlsx {
+        return HashMap::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return HashMap::new();
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return HashMap::new();
+    };
+    let media_map = collect_xlsx_sheet_media_entries(&mut archive);
+    let mut out = HashMap::new();
+    for (sheet_name, media_list) in media_map {
+        let mut refs = Vec::new();
+        for (media_path, alt) in media_list {
+            if let Some(img_ref) = probe_zip_image_ref(&mut archive, refs.len() + 1, &media_path, alt)
+            {
+                refs.push(img_ref);
+            }
+        }
+        if !refs.is_empty() {
+            out.insert(sheet_name, refs);
+        }
+    }
+    out
+}
+
+fn extract_xlsx_image(
+    path: &Path,
+    unit_index: usize,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    let is_xlsx = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
+    if !is_xlsx {
+        bail!("Embedded image extraction for spreadsheets is currently supported for `.xlsx` files.");
+    }
+    let units = extract_spreadsheet_sheets(path)?;
+    let Some(unit) = units.iter().find(|u| u.index == unit_index) else {
+        bail!(
+            "Sheet unit {unit_index} is out of range for {} (available units: 1..={}).",
+            path.display(),
+            units.len()
+        );
+    };
+    let sheet_name = unit
+        .short_cite
+        .strip_prefix("sheet \"")
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("");
+    let file =
+        File::open(path).with_context(|| format!("opening XLSX file {}", path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading XLSX zip archive {}", path.display()))?;
+    let media_map = collect_xlsx_sheet_media_entries(&mut archive);
+    let entries = media_map
+        .get(sheet_name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut valid_entries = Vec::new();
+    for (media_path, alt) in entries {
+        if let Some(info) = probe_zip_image_ref(&mut archive, valid_entries.len() + 1, media_path, alt.clone())
+        {
+            valid_entries.push((media_path.clone(), info));
+        }
+    }
+    if valid_entries.is_empty() {
+        bail!("{} contains no embedded images.", unit.label);
+    }
+    let Some((media_path, info)) = valid_entries.get(image_index - 1) else {
+        bail!(
+            "Image {image_index} is out of range on {} (available images: 1..={}).",
+            unit.label,
+            valid_entries.len()
+        );
+    };
+    let bytes = read_zip_entry_bytes(&mut archive, media_path, MAX_IMAGE_ENTRY_BYTES)?
+        .ok_or_else(|| anyhow::anyhow!("XLSX image entry '{media_path}' was not found."))?;
+    Ok(ExtractedDocumentImage {
+        unit_index,
+        unit_label: unit.label.clone(),
+        unit_short_cite: unit.short_cite.clone(),
+        info: info.clone(),
+        bytes,
+    })
 }
 
 fn format_calamine_cell(cell: &Data) -> String {
@@ -1156,6 +2063,7 @@ fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text: String::new(),
             notes: None,
             char_count: 0,
+            images: Vec::new(),
         }]);
     }
 
@@ -1198,6 +2106,7 @@ fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             text: md,
             notes: None,
             char_count,
+            images: Vec::new(),
         });
     }
     Ok(units)
@@ -1271,6 +2180,174 @@ fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String)
     {
         out.push_str(resolved);
     }
+}
+
+fn read_zip_entry_bytes(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+    max_bytes: u64,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    match archive.by_name(name) {
+        Ok(entry) => {
+            let mut limited = entry.take(max_bytes + 1);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > max_bytes {
+                bail!(
+                    "Archive entry '{name}' exceeds safety decompression limit ({} MiB)",
+                    max_bytes / (1024 * 1024)
+                );
+            }
+            Ok(Some(bytes))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn build_ooxml_image_rels_map(base_part: &str, rels_xml: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (id, rel_type, target) in parse_ooxml_rels(rels_xml) {
+        if rel_type.ends_with("/image") || target.contains("media/") {
+            map.insert(id, resolve_ooxml_target(base_part, &target));
+        }
+    }
+    map
+}
+
+fn extract_ooxml_embed_rid(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let local = local_xml_name(attr.key.as_ref());
+        if (local == "embed" || local == "id")
+            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        {
+            let s = v.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_ooxml_alt_attr(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    let mut descr = None;
+    let mut title = None;
+    let mut name = None;
+    for attr in e.attributes().flatten() {
+        let local = local_xml_name(attr.key.as_ref());
+        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+            continue;
+        };
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match local.as_str() {
+            "descr" => descr = Some(trimmed.to_string()),
+            "title" => title = Some(trimmed.to_string()),
+            "name" => name = Some(trimmed.to_string()),
+            _ => {}
+        }
+    }
+    descr.or(title).or(name)
+}
+
+fn probe_zip_image_ref(
+    archive: &mut zip::ZipArchive<File>,
+    index: usize,
+    media_path: &str,
+    alt: Option<String>,
+) -> Option<DocumentImageRef> {
+    let bytes = read_zip_entry_bytes(archive, media_path, MAX_IMAGE_ENTRY_BYTES)
+        .ok()
+        .flatten()?;
+    let mime = detect_image_mime(&bytes)?;
+    let (width, height) = inspect_image_bytes(&bytes)
+        .ok()
+        .map(|m| {
+            (
+                (m.technical.width > 0).then_some(m.technical.width),
+                (m.technical.height > 0).then_some(m.technical.height),
+            )
+        })
+        .unwrap_or((None, None));
+    let name = media_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(media_path)
+        .to_string();
+    Some(DocumentImageRef {
+        index,
+        name,
+        mime_type: mime.to_string(),
+        width,
+        height,
+        size_bytes: Some(bytes.len()),
+        alt,
+    })
+}
+
+fn resolve_zip_image_refs(
+    archive: &mut zip::ZipArchive<File>,
+    rels_map: &HashMap<String, String>,
+    blips: &[(String, Option<String>)],
+) -> Vec<DocumentImageRef> {
+    let mut out = Vec::new();
+    for (rid, alt) in blips {
+        if out.len() >= 32 {
+            break;
+        }
+        let Some(media_path) = rels_map.get(rid) else {
+            continue;
+        };
+        if let Some(img_ref) = probe_zip_image_ref(archive, out.len() + 1, media_path, alt.clone()) {
+            out.push(img_ref);
+        }
+    }
+    out
+}
+
+fn extract_zip_image_at(
+    archive: &mut zip::ZipArchive<File>,
+    rels_map: &HashMap<String, String>,
+    blips: &[(String, Option<String>)],
+    unit_index: usize,
+    unit_label: String,
+    unit_short_cite: String,
+    image_index: usize,
+) -> anyhow::Result<ExtractedDocumentImage> {
+    let mut resolved: Vec<(String, DocumentImageRef)> = Vec::new();
+    for (rid, alt) in blips {
+        if resolved.len() >= 32 {
+            break;
+        }
+        let Some(media_path) = rels_map.get(rid) else {
+            continue;
+        };
+        if let Some(info) = probe_zip_image_ref(archive, resolved.len() + 1, media_path, alt.clone())
+        {
+            resolved.push((media_path.clone(), info));
+        }
+    }
+    if resolved.is_empty() {
+        bail!("{unit_label} contains no supported embedded raster images.");
+    }
+    let Some((media_path, info)) = resolved.get(image_index - 1) else {
+        bail!(
+            "Image {image_index} is out of range on {unit_label} (available images: 1..={}).",
+            resolved.len()
+        );
+    };
+    let bytes = read_zip_entry_bytes(archive, media_path, MAX_IMAGE_ENTRY_BYTES)?
+        .ok_or_else(|| anyhow::anyhow!("Archive image entry '{media_path}' was not found."))?;
+    Ok(ExtractedDocumentImage {
+        unit_index,
+        unit_label,
+        unit_short_cite,
+        info: info.clone(),
+        bytes,
+    })
 }
 
 fn read_zip_entry_string(
@@ -1932,6 +3009,327 @@ Line B</w:t></w:r></w:p></w:tc>
         let (_, hits) = search_document(&path, "NeedleAtRow310", 5).unwrap();
         assert_eq!(hits.len(), 1, "search must find rows beyond 250");
         assert!(hits[0].short_cite.contains("Ledger") && hits[0].short_cite.contains("rows 202"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_deck_images_to_pdf_and_extracts_them_back() {
+        use crate::deck::{DeckImage, DeckImageFit, validate_deck};
+        use crate::pdf_export::export_deck_to_pdf_with_base;
+
+        let dir = std::env::temp_dir().join(format!("superviser-docs-pdf-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        // Create a real RGBA PNG (with transparency so SMask is exercised) and a real RGB JPEG.
+        let png_path = assets.join("chart.png");
+        let rgba = image::RgbaImage::from_fn(40, 24, |x, y| {
+            image::Rgba([(x * 6) as u8, (y * 10) as u8, 200, if x < 20 { 128 } else { 255 }])
+        });
+        image::DynamicImage::ImageRgba8(rgba)
+            .save_with_format(&png_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let jpg_path = assets.join("hero.jpg");
+        let rgb = image::RgbImage::from_pixel(48, 32, image::Rgb([30, 140, 90]));
+        image::DynamicImage::ImageRgb8(rgb)
+            .save_with_format(&jpg_path, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let deck = PresentationDeck {
+            title: "Visual Showcase".to_string(),
+            subtitle: Some("With embedded images".to_string()),
+            author: Some("Team".to_string()),
+            date: Some("2026-12-13".to_string()),
+            theme: DeckTheme::Dark,
+            slides: vec![
+                SlideSpec {
+                    layout: SlideLayout::Image,
+                    title: "Architecture Diagram".to_string(),
+                    image: Some(DeckImage {
+                        path: "assets/chart.png".to_string(),
+                        alt: Some("System chart".to_string()),
+                        caption: Some("Figure 1: Architecture".to_string()),
+                        fit: DeckImageFit::Contain,
+                    }),
+                    ..Default::default()
+                },
+                SlideSpec {
+                    layout: SlideLayout::TwoColumn,
+                    title: "Field Photo".to_string(),
+                    left_bullets: vec!["Measured on site".to_string()],
+                    image: Some(DeckImage {
+                        path: "assets/hero.jpg".to_string(),
+                        alt: Some("Site photo".to_string()),
+                        caption: Some("Oslo site".to_string()),
+                        fit: DeckImageFit::Cover,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let pdf_path = dir.join("presentations").join("visual-showcase.pdf");
+        export_deck_to_pdf_with_base(&pdf_path, &deck, Some(&dir)).unwrap();
+        assert!(pdf_path.is_file());
+
+        let summary = inspect_document(&pdf_path).unwrap();
+        assert_eq!(summary.unit_count, 2);
+        assert_eq!(summary.total_images, 2);
+        assert_eq!(summary.outline[0].image_count, 1);
+        assert_eq!(summary.outline[1].image_count, 1);
+
+        // Extract Flate + SMask PNG image from Page 1
+        let img1 = extract_document_image(&pdf_path, 1, 1).unwrap();
+        assert_eq!(img1.info.mime_type, "image/png");
+        assert_eq!(img1.info.width, Some(40));
+        assert_eq!(img1.info.height, Some(24));
+        let meta1 = inspect_image_bytes(&img1.bytes).unwrap();
+        assert!(meta1.technical.has_alpha, "SMask alpha should round-trip to RGBA PNG");
+
+        // Extract DCTDecode JPEG image from Page 2
+        let img2 = extract_document_image(&pdf_path, 2, 1).unwrap();
+        assert_eq!(img2.info.mime_type, "image/jpeg");
+        assert_eq!(img2.info.width, Some(48));
+        assert_eq!(img2.info.height, Some(32));
+        let meta2 = inspect_image_bytes(&img2.bytes).unwrap();
+        assert_eq!(meta2.technical.format, "JPEG");
+
+        // Path traversal in DeckImage must be rejected by validate_deck
+        let mut bad_deck = deck;
+        bad_deck.slides[0].image.as_mut().unwrap().path = "../secret.png".to_string();
+        assert!(validate_deck(&bad_deck).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_embedded_images_from_docx_pptx_and_xlsx() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!("superviser-docs-ooxml-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 12, image::Rgb([10, 20, 30])))
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        // 1. DOCX with an embedded PNG on page 2
+        let docx_path = dir.join("with_img.docx");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&docx_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+                                xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+                                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                                xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <w:body>
+                    <w:p><w:r><w:t>Intro Page</w:t></w:r></w:p>
+                    <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+                    <w:p><w:r><w:t>Figure Page</w:t></w:r></w:p>
+                    <w:p><w:r><w:drawing><wp:inline><wp:docPr id="1" name="Fig1" descr="Revenue chart"/><a:blip r:embed="rId5"/></wp:inline></w:drawing></w:r></w:p>
+                  </w:body>
+                </w:document>"#,
+            )
+            .unwrap();
+            zw.start_file("word/_rels/document.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/fig1.png"/>
+                </Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("word/media/fig1.png", opts).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_summary = inspect_document(&docx_path).unwrap();
+        assert_eq!(docx_summary.unit_count, 2);
+        assert_eq!(docx_summary.total_images, 1);
+        assert_eq!(docx_summary.outline[0].image_count, 0);
+        assert_eq!(docx_summary.outline[1].image_count, 1);
+        let docx_img = extract_document_image(&docx_path, 2, 1).unwrap();
+        assert_eq!(docx_img.info.name, "fig1.png");
+        assert_eq!(docx_img.info.alt.as_deref(), Some("Revenue chart"));
+        assert_eq!(docx_img.info.width, Some(16));
+        assert_eq!(docx_img.info.height, Some(12));
+        assert_eq!(docx_img.bytes, png_bytes);
+
+        // 2. PPTX with an embedded PNG on Slide 1
+        let pptx_path = dir.join("deck_img.pptx");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&pptx_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("ppt/slides/slide1.xml", opts).unwrap();
+            zw.write_all(
+                br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                           xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                           xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <p:cSld><p:spTree>
+                    <p:sp><a:p><a:r><a:t>Visual Slide</a:t></a:r></a:p></p:sp>
+                    <p:pic><p:nvPicPr><p:cNvPr id="2" name="Picture 1" descr="Product mockup"/></p:nvPicPr><p:blipFill><a:blip r:embed="rId2"/></p:blipFill></p:pic>
+                  </p:spTree></p:cSld>
+                </p:sld>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/slides/_rels/slide1.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/mockup.png"/>
+                </Relationships>"#,
+            )
+            .unwrap();
+            zw.start_file("ppt/media/mockup.png", opts).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let pptx_summary = inspect_document(&pptx_path).unwrap();
+        assert_eq!(pptx_summary.total_images, 1);
+        let pptx_img = extract_document_image(&pptx_path, 1, 1).unwrap();
+        assert_eq!(pptx_img.info.name, "mockup.png");
+        assert_eq!(pptx_img.info.alt.as_deref(), Some("Product mockup"));
+        assert_eq!(pptx_img.bytes, png_bytes);
+
+        // 3. XLSX with an embedded drawing + PNG on Sheet 1
+        let xlsx_path = dir.join("sheet_img.xlsx");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&xlsx_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("[Content_Types].xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="png" ContentType="image/png"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#).unwrap();
+            zw.start_file("_rels/.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Overview" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#).unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>KPI</t></is></c></row></sheetData></worksheet>"#).unwrap();
+            zw.start_file("xl/worksheets/_rels/sheet1.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/drawings/drawing1.xml", opts).unwrap();
+            zw.write_all(br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Chart1" descr="Margin plot"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId1"/></xdr:blipFill></xdr:pic>
+            </xdr:wsDr>"#).unwrap();
+            zw.start_file("xl/drawings/_rels/drawing1.xml.rels", opts).unwrap();
+            zw.write_all(br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/margin.png"/>
+</Relationships>"#).unwrap();
+            zw.start_file("xl/media/margin.png", opts).unwrap();
+            zw.write_all(&png_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let xlsx_summary = inspect_document(&xlsx_path).unwrap();
+        assert_eq!(xlsx_summary.total_images, 1);
+        let xlsx_img = extract_document_image(&xlsx_path, 1, 1).unwrap();
+        assert_eq!(xlsx_img.info.name, "margin.png");
+        assert_eq!(xlsx_img.info.alt.as_deref(), Some("Margin plot"));
+        assert_eq!(xlsx_img.bytes, png_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trips_avif_and_jxl_slides_into_pdf_and_extracts_them_back() {
+        use crate::deck::{DeckImage, DeckImageFit};
+        use crate::pdf_export::export_deck_to_pdf_with_base;
+
+        const TINY_JXL: &[u8] = &[
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
+            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
+            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
+        ];
+
+        let dir =
+            std::env::temp_dir().join(format!("superviser-docs-avif-jxl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let avif_path = assets.join("render.avif");
+        let rgba = image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 180, 120, 255]));
+        image::DynamicImage::ImageRgba8(rgba)
+            .save_with_format(&avif_path, image::ImageFormat::Avif)
+            .unwrap();
+
+        let jxl_path = assets.join("tiny.jxl");
+        std::fs::write(&jxl_path, TINY_JXL).unwrap();
+
+        let deck = PresentationDeck {
+            title: "Next-Gen Codecs".to_string(),
+            subtitle: None,
+            author: None,
+            date: None,
+            theme: DeckTheme::Dark,
+            slides: vec![
+                SlideSpec {
+                    layout: SlideLayout::Image,
+                    title: "AVIF Slide".to_string(),
+                    image: Some(DeckImage {
+                        path: "assets/render.avif".to_string(),
+                        alt: Some("AVIF render".to_string()),
+                        caption: Some("Pure-Rust AVIF decode".to_string()),
+                        fit: DeckImageFit::Contain,
+                    }),
+                    ..Default::default()
+                },
+                SlideSpec {
+                    layout: SlideLayout::Image,
+                    title: "JPEG XL Slide".to_string(),
+                    image: Some(DeckImage {
+                        path: "assets/tiny.jxl".to_string(),
+                        alt: Some("JXL sample".to_string()),
+                        caption: Some("Pure-Rust JPEG XL decode".to_string()),
+                        fit: DeckImageFit::Contain,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let pdf_path = dir.join("presentations").join("codecs.pdf");
+        export_deck_to_pdf_with_base(&pdf_path, &deck, Some(&dir)).unwrap();
+        assert!(pdf_path.is_file());
+
+        let summary = inspect_document(&pdf_path).unwrap();
+        assert_eq!(summary.unit_count, 2);
+        assert_eq!(summary.total_images, 2);
+
+        let img1 = extract_document_image(&pdf_path, 1, 1).unwrap();
+        assert_eq!(img1.info.width, Some(32));
+        assert_eq!(img1.info.height, Some(24));
+
+        let img2 = extract_document_image(&pdf_path, 2, 1).unwrap();
+        assert!(img2.info.width.unwrap_or(0) > 0);
+        assert!(img2.info.height.unwrap_or(0) > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

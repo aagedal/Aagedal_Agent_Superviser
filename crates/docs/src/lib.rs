@@ -1,23 +1,31 @@
 //! Pure-Rust document reading (PDF, DOCX, PPTX, XLSX/ODS, CSV with exact page/slide/sheet
-//! citations), structured presentation decks, 16:9 vector PDF export, and DOCX export.
+//! citations and embedded image extraction), image metadata inspection (technical, EXIF, IPTC,
+//! XMP), structured presentation decks, 16:9 vector PDF export, and DOCX export.
 
 pub mod deck;
 pub mod docx_export;
+pub mod image_meta;
 pub mod pdf_export;
 pub mod reader;
 pub mod types;
 
 pub use deck::{
-    DeckChart, DeckChartKind, DeckDatum, DeckKpi, DeckTable, DeckTableCell, DeckTheme,
-    PresentationDeck, SlideLayout, SlideSpec, load_deck, save_deck, validate_deck,
+    DeckChart, DeckChartKind, DeckDatum, DeckImage, DeckImageFit, DeckKpi, DeckTable,
+    DeckTableCell, DeckTheme, PresentationDeck, SlideLayout, SlideSpec, load_deck, save_deck,
+    validate_deck,
 };
 pub use docx_export::export_markdown_to_docx;
-pub use pdf_export::export_deck_to_pdf;
+pub use image_meta::{
+    ImageMetadata, ImageTechnicalMetadata, SUPPORTED_IMAGE_EXTENSIONS, decode_image_to_dynamic,
+    detect_image_mime, format_image_metadata, inspect_image_bytes, inspect_image_file,
+    is_supported_image_file, transcode_image_to_png,
+};
+pub use pdf_export::{export_deck_to_pdf, export_deck_to_pdf_with_base};
 pub use reader::{
-    SUPPORTED_DOCUMENT_EXTENSIONS, detect_document_kind, inspect_document,
+    SUPPORTED_DOCUMENT_EXTENSIONS, detect_document_kind, extract_document_image, inspect_document,
     is_supported_document_file, read_document, search_document,
 };
 pub use types::{
-    DocumentKind, DocumentOutlineItem, DocumentReadResult, DocumentSearchHit, DocumentSummary,
-    DocumentUnit, UnitKind,
+    DocumentImageRef, DocumentKind, DocumentOutlineItem, DocumentReadResult, DocumentSearchHit,
+    DocumentSummary, DocumentUnit, ExtractedDocumentImage, UnitKind,
 };
