@@ -3,7 +3,9 @@
 //! Uses `symphonia` (MP3, M4A/AAC, WAV, FLAC, OGG/Vorbis, ALAC, CAF, MP4/MOV/MKV audio tracks)
 //! and `rubato` for high-quality sinc resampling across macOS, Linux, and Windows.
 
+use std::collections::VecDeque;
 use std::fs::File;
+use std::io::BufWriter;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -340,6 +342,198 @@ impl StreamingLinearResampler {
         self.phase -= len as f64;
         self.prev_sample = input[len - 1];
         out
+    }
+}
+
+/// Decoded 16 kHz dual-channel stereo PCM audio (Left = `You` / mic, Right = `Other` / system).
+#[derive(Debug, Clone)]
+pub struct DecodedStereoAudio {
+    pub left_16k: Vec<f32>,
+    pub right_16k: Vec<f32>,
+    pub duration_secs: f32,
+}
+
+/// Decodes a 2-channel WAV file into separate Left (`You`) and Right (`Other`) 16 kHz mono
+/// tracks so re-transcription preserves dual-channel speaker attribution. Returns `Ok(None)`
+/// for mono or non-WAV files.
+pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereoAudio>> {
+    let is_wav = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if !is_wav {
+        return Ok(None);
+    }
+    let Ok(mut reader) = hound::WavReader::open(path) else {
+        return Ok(None);
+    };
+    let spec = reader.spec();
+    if spec.channels != 2 {
+        return Ok(None);
+    }
+    let mut left_raw = Vec::new();
+    let mut right_raw = Vec::new();
+    match (spec.sample_format, spec.bits_per_sample) {
+        (hound::SampleFormat::Int, 16) => {
+            let mut is_left = true;
+            for sample in reader.samples::<i16>() {
+                let s = sample.context("reading stereo i16 WAV sample")? as f32 / 32768.0;
+                if is_left {
+                    left_raw.push(s);
+                } else {
+                    right_raw.push(s);
+                }
+                is_left = !is_left;
+            }
+        }
+        (hound::SampleFormat::Int, 24 | 32) => {
+            let denom = (1i64 << (spec.bits_per_sample - 1)) as f32;
+            let mut is_left = true;
+            for sample in reader.samples::<i32>() {
+                let s = sample.context("reading stereo i32 WAV sample")? as f32 / denom;
+                if is_left {
+                    left_raw.push(s);
+                } else {
+                    right_raw.push(s);
+                }
+                is_left = !is_left;
+            }
+        }
+        (hound::SampleFormat::Float, 32) => {
+            let mut is_left = true;
+            for sample in reader.samples::<f32>() {
+                let s = sample.context("reading stereo f32 WAV sample")?;
+                if is_left {
+                    left_raw.push(s);
+                } else {
+                    right_raw.push(s);
+                }
+                is_left = !is_left;
+            }
+        }
+        _ => return Ok(None),
+    }
+    if left_raw.is_empty() && right_raw.is_empty() {
+        return Ok(None);
+    }
+    let left_16k = resample_mono_f32(&left_raw, spec.sample_rate, TARGET_SAMPLE_RATE)?;
+    let right_16k = resample_mono_f32(&right_raw, spec.sample_rate, TARGET_SAMPLE_RATE)?;
+    let frames = left_16k.len().max(right_16k.len());
+    let duration_secs = frames as f32 / TARGET_SAMPLE_RATE as f32;
+    Ok(Some(DecodedStereoAudio {
+        left_16k,
+        right_16k,
+        duration_secs,
+    }))
+}
+
+/// Crash-safe incremental 16 kHz 16-bit PCM WAV writer supporting both mono (`channels = 1`)
+/// and dual-channel stereo (`channels = 2`, Left = `You` / mic, Right = `Other` / system audio).
+///
+/// Flushes audio incrementally to disk so long meetings keep bounded RAM and retain playable audio
+/// even if the app quits unexpectedly.
+pub struct StreamingWavWriter {
+    writer: hound::WavWriter<BufWriter<File>>,
+    stereo: bool,
+    left_queue: VecDeque<f32>,
+    right_queue: VecDeque<f32>,
+    frames_since_flush: usize,
+}
+
+impl StreamingWavWriter {
+    /// Creates a new incremental 16 kHz 16-bit WAV file at `path`.
+    pub fn create(path: &Path, stereo: bool) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let spec = hound::WavSpec {
+            channels: if stereo { 2 } else { 1 },
+            sample_rate: TARGET_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let writer = hound::WavWriter::create(path, spec)
+            .with_context(|| format!("creating streaming WAV {}", path.display()))?;
+        Ok(Self {
+            writer,
+            stereo,
+            left_queue: VecDeque::with_capacity(4096),
+            right_queue: VecDeque::with_capacity(4096),
+            frames_since_flush: 0,
+        })
+    }
+
+    /// Appends 16 kHz mono samples (`is_left = true` for Mic/`You`, `false` for System/`Other`).
+    pub fn push_channel(&mut self, is_left: bool, samples: &[f32]) -> anyhow::Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if !self.stereo {
+            for &s in samples {
+                let clamped = s.clamp(-1.0, 1.0);
+                self.writer.write_sample((clamped * i16::MAX as f32) as i16)?;
+            }
+            self.frames_since_flush += samples.len();
+            if self.frames_since_flush >= TARGET_SAMPLE_RATE as usize * 2 {
+                self.writer.flush()?;
+                self.frames_since_flush = 0;
+            }
+            return Ok(());
+        }
+
+        if is_left {
+            self.left_queue.extend(samples.iter().copied());
+        } else {
+            self.right_queue.extend(samples.iter().copied());
+        }
+
+        // Flush paired stereo frames whenever both channels have data.
+        let paired = self.left_queue.len().min(self.right_queue.len());
+        for _ in 0..paired {
+            let l = self.left_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+            let r = self.right_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+            self.writer.write_sample((l * i16::MAX as f32) as i16)?;
+            self.writer.write_sample((r * i16::MAX as f32) as i16)?;
+        }
+        self.frames_since_flush += paired;
+
+        // If one channel stalls (e.g. silent system tap), cap skew to 0.5s by zero-padding the
+        // missing channel so RAM stays bounded and timestamps stay aligned.
+        const MAX_SKEW_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 2;
+        while self.left_queue.len() > MAX_SKEW_SAMPLES && self.right_queue.is_empty() {
+            let l = self.left_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+            self.writer.write_sample((l * i16::MAX as f32) as i16)?;
+            self.writer.write_sample(0i16)?;
+            self.frames_since_flush += 1;
+        }
+        while self.right_queue.len() > MAX_SKEW_SAMPLES && self.left_queue.is_empty() {
+            let r = self.right_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+            self.writer.write_sample(0i16)?;
+            self.writer.write_sample((r * i16::MAX as f32) as i16)?;
+            self.frames_since_flush += 1;
+        }
+
+        if self.frames_since_flush >= TARGET_SAMPLE_RATE as usize * 2 {
+            self.writer.flush()?;
+            self.frames_since_flush = 0;
+        }
+        Ok(())
+    }
+
+    /// Flushes any trailing buffered samples and finalizes the WAV header cleanly.
+    pub fn finalize(mut self) -> anyhow::Result<()> {
+        if self.stereo {
+            let tail = self.left_queue.len().max(self.right_queue.len());
+            for _ in 0..tail {
+                let l = self.left_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                let r = self.right_queue.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                self.writer.write_sample((l * i16::MAX as f32) as i16)?;
+                self.writer.write_sample((r * i16::MAX as f32) as i16)?;
+            }
+        }
+        self.writer.finalize()?;
+        Ok(())
     }
 }
 

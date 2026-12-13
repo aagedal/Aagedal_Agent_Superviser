@@ -2,7 +2,7 @@
 //! playback with instant seeking (zero external binaries, macOS + Linux + Windows).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, bail};
@@ -19,6 +19,8 @@ pub struct PlaybackState {
     pub duration_secs: f32,
     /// Normalized playback progress in `0.0..=1.0`.
     pub progress: f32,
+    /// Playback speed multiplier (`0.5..=2.5`, default `1.0`).
+    pub rate: f32,
 }
 
 struct LoadedTrack {
@@ -36,6 +38,7 @@ enum WorkerCmd {
         samples_16k: Arc<Vec<f32>>,
         pos_ms: Arc<AtomicU64>,
         playing: Arc<AtomicBool>,
+        rate_bits: Arc<AtomicU32>,
         reply: mpsc::Sender<anyhow::Result<()>>,
     },
     Stop,
@@ -49,6 +52,7 @@ enum WorkerCmd {
 /// `Send + Sync` everywhere) and is only opened while audio is actively playing.
 pub struct AudioPlayer {
     track: Mutex<Option<LoadedTrack>>,
+    rate_bits: Arc<AtomicU32>,
     cmd_tx: mpsc::Sender<WorkerCmd>,
 }
 
@@ -67,8 +71,21 @@ impl AudioPlayer {
             .spawn(move || playback_worker(cmd_rx, worker_tx));
         Self {
             track: Mutex::new(None),
+            rate_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             cmd_tx,
         }
+    }
+
+    /// Current playback speed multiplier (`0.5..=2.5`, default `1.0`).
+    pub fn playback_rate(&self) -> f32 {
+        f32::from_bits(self.rate_bits.load(Ordering::Relaxed)).clamp(0.5, 2.5)
+    }
+
+    /// Updates playback speed multiplier (`0.5..=2.5`) live without restarting the audio stream.
+    pub fn set_playback_rate(&self, rate: f32) -> f32 {
+        let clamped = rate.clamp(0.5, 2.5);
+        self.rate_bits.store(clamped.to_bits(), Ordering::Relaxed);
+        clamped
     }
 
     /// Returns a lock-free snapshot of the currently loaded track (if any).
@@ -90,6 +107,7 @@ impl AudioPlayer {
             position_secs,
             duration_secs,
             progress,
+            rate: self.playback_rate(),
         })
     }
 
@@ -184,6 +202,7 @@ impl AudioPlayer {
                     samples_16k,
                     pos_ms: pos_ms.clone(),
                     playing: playing.clone(),
+                    rate_bits: self.rate_bits.clone(),
                     reply: reply_tx,
                 }) {
                     playing.store(false, Ordering::Relaxed);
@@ -219,6 +238,7 @@ impl AudioPlayer {
             } else {
                 0.0
             },
+            rate: self.playback_rate(),
         })
     }
 
@@ -307,6 +327,7 @@ fn playback_worker(rx: mpsc::Receiver<WorkerCmd>, self_tx: mpsc::Sender<WorkerCm
                 samples_16k,
                 pos_ms,
                 playing,
+                rate_bits,
                 reply,
             } => {
                 if let Some((_, alive, stream)) = active_stream.take() {
@@ -320,6 +341,7 @@ fn playback_worker(rx: mpsc::Receiver<WorkerCmd>, self_tx: mpsc::Sender<WorkerCm
                     samples_16k,
                     pos_ms,
                     playing,
+                    rate_bits,
                     alive.clone(),
                     stream_gen,
                     self_tx.clone(),
@@ -346,6 +368,7 @@ fn open_output_stream(
     samples_16k: Arc<Vec<f32>>,
     pos_ms: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
+    rate_bits: Arc<AtomicU32>,
     stream_alive: Arc<AtomicBool>,
     stream_gen: u64,
     eof_tx: mpsc::Sender<WorkerCmd>,
@@ -406,7 +429,8 @@ fn open_output_stream(
         let s1 = samples_16k.get(i0 + 1).copied().unwrap_or(s0);
         let sample = s0 + (s1 - s0) * frac;
 
-        frac_idx += step_per_out_frame;
+        let rate = f32::from_bits(rate_bits.load(Ordering::Relaxed)).clamp(0.5, 2.5) as f64;
+        frac_idx += step_per_out_frame * rate;
         let new_ms = ((frac_idx / TARGET_SAMPLE_RATE as f64) * 1000.0) as u64;
         if new_ms != last_written_ms
             && pos_ms
