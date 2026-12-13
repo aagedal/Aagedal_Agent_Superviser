@@ -18,7 +18,7 @@ use gpui_kit::{
 use superviser_backend::explain::{self, TokenKind};
 
 use crate::learn;
-use crate::main_window::{NavView, UNIFIED_TOOLBAR_HEIGHT, render_mode_switcher};
+use crate::main_window::UNIFIED_TOOLBAR_HEIGHT;
 use crate::theme::palette;
 use crate::windows::close_settings_overlay;
 use crate::{Dismiss, FocusSearch, SelectTab1, SelectTab2};
@@ -184,7 +184,7 @@ impl LearnView {
 }
 
 impl Render for LearnView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
 
@@ -243,24 +243,13 @@ impl Render for LearnView {
                     close_settings_overlay(cx);
                 }
             }))
-            // Left pane: full-height recessed sidebar with top mode switcher + concept stack
+            // Left pane: full-height recessed sidebar with concept stack (top mode switcher lives
+            // in MainWindow's full-width draggable TitleBar so labels never clip).
             .child(
                 v_flex()
                     .w(px(312.0))
                     .flex_shrink_0()
                     .h_full()
-                    // Top 44px drag strip aligned identically to Chat & Server modes
-                    .child(
-                        crate::design::window_drag_strip("learn-sidebar-titlebar", window, cx)
-                            .w_full()
-                            .h(px(UNIFIED_TOOLBAR_HEIGHT))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .pl(crate::design::traffic_light_left_padding(window))
-                            .pr_3()
-                            .child(render_mode_switcher(NavView::Learn, p)),
-                    )
                     // Left controls: section switcher + optional concept filter
                     .child(
                         v_flex()
@@ -633,19 +622,23 @@ impl Render for LearnView {
                     .min_w_0()
                     .min_h_0()
                     .bg(p.panel)
+                    .rounded_tl(crate::design::radius::MD)
+                    .border_t_1()
+                    .border_color(p.line.opacity(0.6))
                     .shadow(crate::design::shadow::plane(is_dark))
-                    // Single unified 44px draggable header strip
+                    // Concept header bar
                     .child(
-                        crate::design::window_drag_strip("learn-content-header", window, cx)
+                        h_flex()
+                            .id("learn-content-header")
                             .w_full()
                             .h(px(UNIFIED_TOOLBAR_HEIGHT))
                             .flex_shrink_0()
                             .px_6()
-                            .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
                             .bg(p.panel)
+                            .rounded_tl(crate::design::radius::MD)
                             .border_b_1()
                             .border_color(p.line.opacity(0.6))
                             .child(

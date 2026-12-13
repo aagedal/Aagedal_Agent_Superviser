@@ -145,6 +145,28 @@ impl ChatWindow {
         self.refresh_sessions(cx);
     }
 
+    pub fn open_thread_by_harness(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        harness: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = match harness.trim().to_ascii_lowercase().as_str() {
+            "antigravity" => ChatEngine::Subscription(SubscriptionProvider::Antigravity),
+            "claude" => ChatEngine::Subscription(SubscriptionProvider::Claude),
+            "codex" => ChatEngine::Subscription(SubscriptionProvider::Codex),
+            "opencode-go" | "opencode_go" => {
+                ChatEngine::Subscription(SubscriptionProvider::OpenCodeGo)
+            }
+            "opencode" => ChatEngine::OpenCode,
+            "entropy" => ChatEngine::EntropySidecar,
+            _ => ChatEngine::Builtin,
+        };
+        self.open_session(project_id, session_id, engine, window, cx);
+    }
+
     pub(super) fn open_session(
         &mut self,
         project_id: String,

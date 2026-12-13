@@ -27,6 +27,7 @@ pub struct Backend {
     pub app: Arc<App>,
     supervisor: tokio::task::AbortHandle,
     pr_poller: tokio::task::AbortHandle,
+    automation_scheduler: tokio::task::AbortHandle,
     shutdown_once: tokio::sync::OnceCell<()>,
 }
 
@@ -47,12 +48,14 @@ impl Backend {
             }
         });
 
-        // Start the background watchdog (crash detection + idle auto-unload) and PR watcher poller.
-        let (supervisor, pr_poller) = {
+        // Start the background watchdog (crash detection + idle auto-unload), PR watcher poller,
+        // and scheduled automations loop.
+        let (supervisor, pr_poller, automation_scheduler) = {
             let _enter = tokio.enter();
             (
                 app.start_supervisor().abort_handle(),
                 superviser_backend::PrWatcher::start_poller(app.clone()).abort_handle(),
+                superviser_backend::AutomationManager::start_scheduler(app.clone()).abort_handle(),
             )
         };
 
@@ -77,6 +80,7 @@ impl Backend {
             app,
             supervisor,
             pr_poller,
+            automation_scheduler,
             shutdown_once: tokio::sync::OnceCell::new(),
         }))
     }
@@ -96,6 +100,7 @@ impl Backend {
             .get_or_init(|| async {
                 self.supervisor.abort();
                 self.pr_poller.abort();
+                self.automation_scheduler.abort();
                 self.app.speech.stop_audio();
                 let _ = self.app.speech.stop_meeting().await;
                 self.app.shutdown_async().await;
@@ -651,6 +656,24 @@ impl Backend {
             let res = app
                 .speech
                 .stop_dictation_and_transcribe()
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Triggers an automation immediately on the Tokio runtime.
+    pub fn run_automation_now(
+        self: &Arc<Self>,
+        id: String,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<superviser_backend::AutomationRunRecord, String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = superviser_backend::AutomationManager::run_now(&app, &id)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);

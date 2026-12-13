@@ -181,7 +181,8 @@ impl ChatWindow {
             AppEvent::GuardCall(_)
             | AppEvent::ProxyStats
             | AppEvent::Download(_)
-            | AppEvent::Mode(_) => {}
+            | AppEvent::Mode(_)
+            | AppEvent::Automations => {}
         }
     }
 
