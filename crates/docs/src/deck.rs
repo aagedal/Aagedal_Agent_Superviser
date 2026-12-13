@@ -843,7 +843,7 @@ pub fn default_slot_rects(slide: &SlideSpec) -> (SlideLayoutOverrides, Option<Sl
                 MARGIN_X,
                 body_top + 16.0,
                 CONTENT_W,
-                (bottom_y - (body_top + 16.0)).min(250.0).max(140.0),
+                (bottom_y - (body_top + 16.0)).clamp(140.0, 250.0),
             ));
         }
         SlideLayout::Image => {

@@ -861,6 +861,7 @@ impl ChatWindow {
                             .as_ref()
                             .is_some_and(|p| p.path == deck_path)
                         {
+                            this.close_external_presentation_stage(cx);
                             this.active_presentation = None;
                         }
                         if this.selected_project == origin_project {

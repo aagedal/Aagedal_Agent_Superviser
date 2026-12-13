@@ -99,6 +99,7 @@ impl ChatWindow {
         self.desk_renaming_speaker = None;
         self.desk_editing_segment = None;
         self.desk_selected_meeting = None;
+        self.close_external_presentation_stage(cx);
         self.active_presentation = None;
         self.desk_inspected_doc = None;
         self.pause_desk_audio();

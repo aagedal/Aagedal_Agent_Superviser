@@ -12,11 +12,15 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::Selectable;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::{AnyElement, Point, canvas};
+use gpui_kit::{
+    AnyElement, AnyWindowHandle, DisplayId, FocusHandle, Focusable, KeyDownEvent,
+    PlatformDisplay, Point, Render, WeakEntity, WindowBounds, WindowOptions, canvas,
+};
 use superviser_backend::{attachments, export_project_presentation_pdf};
 use superviser_docs::{
     CANONICAL_STAGE_H, CANONICAL_STAGE_W, CanvasTextAlign, CanvasTextRole, DeckAccentMotif,
@@ -34,6 +38,172 @@ const MAX_UNDO_HISTORY: usize = 40;
 const MIN_BLOCK_W: f32 = 0.08;
 const MIN_BLOCK_H: f32 = 0.06;
 const SNAP_THRESHOLD: f32 = 0.012;
+const FULLSCREEN_HUD_IDLE_MS: u64 = 2200;
+const FULLSCREEN_HUD_LEAVE_MS: u64 = 1200;
+const FULLSCREEN_HUD_MOVE_PX: f32 = 3.0;
+
+/// Live handle to the dedicated fullscreen audience projection window on an external display.
+#[derive(Clone)]
+pub(super) struct ExternalStageHandle {
+    pub window: AnyWindowHandle,
+    pub entity: Entity<AudienceStageWindow>,
+    pub display_id: DisplayId,
+    pub started_at: Instant,
+    pub timer_gen: u64,
+}
+
+/// Chrome-free fullscreen audience projection window rendered on an external monitor while
+/// the laptop / primary window displays the Presenter Overview Console.
+pub(super) struct AudienceStageWindow {
+    deck: PresentationDeck,
+    slide_images: HashMap<String, Arc<Image>>,
+    slide_idx: usize,
+    parent: WeakEntity<ChatWindow>,
+    focus_handle: FocusHandle,
+}
+
+impl AudienceStageWindow {
+    fn new(
+        deck: PresentationDeck,
+        slide_images: HashMap<String, Arc<Image>>,
+        slide_idx: usize,
+        parent: WeakEntity<ChatWindow>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            deck,
+            slide_images,
+            slide_idx,
+            parent,
+            focus_handle: cx.focus_handle(),
+        }
+    }
+
+    fn sync(
+        &mut self,
+        deck: PresentationDeck,
+        slide_images: HashMap<String, Arc<Image>>,
+        slide_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.deck = deck;
+        self.slide_images = slide_images;
+        self.slide_idx = slide_idx;
+        cx.notify();
+    }
+}
+
+impl Focusable for AudienceStageWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for AudienceStageWindow {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let total = self.deck.slides.len();
+        let style = slide_visual_style(self.deck.theme);
+        let backdrop: Hsla = if style.is_dark {
+            rgb(0x000000).into()
+        } else {
+            rgb(0x090a0b).into()
+        };
+
+        if total == 0 {
+            return div()
+                .id("audience-stage-empty")
+                .size_full()
+                .bg(backdrop)
+                .into_any_element();
+        }
+
+        let idx = self.slide_idx.min(total - 1);
+        let fallback = SlideSpec::default();
+        let slide = self.deck.slides.get(idx).unwrap_or(&fallback);
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let card_w = vp_w.min(vp_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H)).max(320.0);
+        let card_h = card_w * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
+        let scale = (card_w / CANONICAL_STAGE_W).clamp(0.45, 4.0);
+
+        let stage_card = render_readonly_slide_card(
+            &self.deck,
+            slide,
+            idx,
+            total,
+            &self.slide_images,
+            style,
+            card_w,
+            card_h,
+            scale,
+            false,
+        );
+
+        let parent = self.parent.clone();
+        v_flex()
+            .id("audience-stage-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .bg(backdrop)
+            .items_center()
+            .justify_center()
+            .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+                let key = ev.keystroke.key.as_str();
+                let mods = &ev.keystroke.modifiers;
+                if mods.platform || mods.control || mods.alt {
+                    return;
+                }
+                let Some(parent_ent) = parent.upgrade() else {
+                    return;
+                };
+                match key {
+                    "right" | "down" | "space" | "pagedown" => {
+                        parent_ent.update(cx, |this, cx| this.presentation_step(1, cx));
+                    }
+                    "left" | "up" | "pageup" => {
+                        parent_ent.update(cx, |this, cx| this.presentation_step(-1, cx));
+                    }
+                    "escape" | "f" => {
+                        parent_ent.update(cx, |this, cx| this.stop_external_presentation(cx));
+                    }
+                    _ => {}
+                }
+            })
+            .child(stage_card)
+            .into_any_element()
+    }
+}
+
+/// Returns connected displays other than the one currently hosting `window`.
+fn external_displays_for(window: &Window, cx: &App) -> Vec<Rc<dyn PlatformDisplay>> {
+    let cur_id = window.display(cx).map(|d| d.id());
+    cx.displays()
+        .into_iter()
+        .filter(|d| Some(d.id()) != cur_id)
+        .collect()
+}
+
+fn format_elapsed_clock(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins >= 60 {
+        format!("{}:{:02}:{:02}", mins / 60, mins % 60, rem)
+    } else {
+        format!("{mins:02}:{rem:02}")
+    }
+}
+
+/// Pure helper deciding whether the single-display fullscreen presentation should hide chrome
+/// and use the cursor-activated floating HUD.
+fn should_use_fullscreen_auto_hud(
+    is_fullscreen: bool,
+    editing: bool,
+    show_grid: bool,
+    has_external_stage: bool,
+) -> bool {
+    is_fullscreen && !editing && !show_grid && !has_external_stage
+}
 
 /// Identifies a selectable/movable block on the active slide canvas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,12 +254,21 @@ pub(super) struct ActivePresentation {
     pub status_msg: Option<String>,
     pub stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub selected: Option<CanvasTarget>,
+    pub inline_editing: Option<CanvasTarget>,
     pub drag: Option<CanvasDragState>,
     pub snap_guides: (Option<f32>, Option<f32>),
     pub undo_stack: Vec<PresentationDeck>,
     pub redo_stack: Vec<PresentationDeck>,
     pub save_gen: u64,
     pub next_el_seq: u64,
+    pub hud_visible: bool,
+    pub hud_hovering: bool,
+    pub hud_gen: u64,
+    pub last_cursor_pos: Option<Point<Pixels>>,
+    pub external_stage: Option<ExternalStageHandle>,
+    pub hydrating_inputs: bool,
+    pub notes_dirty: bool,
+    pub notes_save_gen: u64,
 }
 
 /// Complete GPUI visual & typographic style resolved from [`DeckTheme`].
@@ -171,6 +350,101 @@ fn slide_visual_style(theme: DeckTheme) -> SlideVisualStyle {
         bullet_motif: spec.bullet_motif,
         header_divider: spec.header_divider,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresBtnKind {
+    Normal,
+    Selected,
+    Primary,
+    Ghost,
+}
+
+/// High-contrast Presentation Mode toolbar/nav button styled strictly from the active slide
+/// style's palette so controls (like `Esc`, `Grid`, `Edit`, `Notes`) stay crisp on bright styles
+/// even when the OS is in Dark Mode (and vice versa).
+#[allow(clippy::too_many_arguments)]
+fn pres_chrome_btn(
+    id: impl Into<SharedString>,
+    icon: Option<IconName>,
+    label: Option<&str>,
+    tooltip: Option<&'static str>,
+    kind: PresBtnKind,
+    disabled: bool,
+    style: SlideVisualStyle,
+) -> Stateful<Div> {
+    let sp = style.palette;
+    let (bg, border, fg, hover_bg, hover_border) = match kind {
+        PresBtnKind::Primary => (
+            sp.accent,
+            sp.accent,
+            if style.is_dark {
+                Hsla::from(rgb(0x090b0a))
+            } else {
+                Hsla::from(rgb(0xffffff))
+            },
+            sp.accent.opacity(0.88),
+            sp.accent,
+        ),
+        PresBtnKind::Selected => (
+            sp.accent.opacity(0.20),
+            sp.accent.opacity(0.75),
+            sp.accent,
+            sp.accent.opacity(0.28),
+            sp.accent,
+        ),
+        PresBtnKind::Normal => (
+            sp.surface_subtle,
+            sp.line,
+            sp.text,
+            sp.accent.opacity(0.14),
+            sp.accent.opacity(0.75),
+        ),
+        PresBtnKind::Ghost => (
+            sp.surface_subtle.opacity(0.72),
+            sp.line,
+            sp.text,
+            sp.accent.opacity(0.14),
+            sp.accent.opacity(0.75),
+        ),
+    };
+
+    let mut el = h_flex()
+        .id(id.into())
+        .px_2()
+        .py(px(3.5))
+        .gap_1()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .font_weight(if kind == PresBtnKind::Primary || kind == PresBtnKind::Selected {
+            gpui_kit::FontWeight::SEMIBOLD
+        } else {
+            gpui_kit::FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .flex_shrink_0();
+
+    if disabled {
+        el = el.opacity(0.42);
+    } else {
+        el = el
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover_bg).border_color(hover_border));
+    }
+    if let Some(tip) = tooltip {
+        el = el.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx));
+    }
+    if let Some(ic) = icon {
+        el = el.child(Icon::new(ic).size(px(12.0)).text_color(fg));
+    }
+    if let Some(lbl) = label {
+        el = el.child(lbl.to_string());
+    }
+    el
 }
 
 /// Compact top-bar trigger for the visual Style Picker Popover.
@@ -256,11 +530,14 @@ impl IntoElement for StylePickerTrigger {
     }
 }
 
+type LoadedSlideImage = (Arc<Image>, Option<(u32, u32)>);
+type LoadedDeckImages = (HashMap<String, Arc<Image>>, HashMap<String, (u32, u32)>);
+
 /// Decodes an image file strictly inside `canon_root` into a GPUI [`Image`] + natural `(w, h)`.
 fn load_single_slide_image(
     canon_root: &std::path::Path,
     rel_path: &str,
-) -> Option<(Arc<Image>, Option<(u32, u32)>)> {
+) -> Option<LoadedSlideImage> {
     use std::io::Read as _;
 
     let rel = std::path::Path::new(rel_path.trim());
@@ -320,7 +597,7 @@ fn load_single_slide_image(
 fn load_deck_slide_images(
     project_root: &std::path::Path,
     deck: &PresentationDeck,
-) -> (HashMap<String, Arc<Image>>, HashMap<String, (u32, u32)>) {
+) -> LoadedDeckImages {
     let mut out = HashMap::new();
     let mut dims_out = HashMap::new();
     let Ok(canon_root) = std::fs::canonicalize(project_root) else {
@@ -746,6 +1023,82 @@ fn current_target_rect(slide: &SlideSpec, target: &CanvasTarget) -> Option<Slide
     }
 }
 
+fn read_editable_target_text(slide: &SlideSpec, target: &CanvasTarget) -> Option<String> {
+    match target {
+        CanvasTarget::Slot(SlideSlot::Header) => Some(slide.title.clone()),
+        CanvasTarget::Slot(SlideSlot::Body) => match slide.layout {
+            SlideLayout::Quote => Some(
+                slide
+                    .quote
+                    .clone()
+                    .or_else(|| slide.subtitle.clone())
+                    .unwrap_or_else(|| slide.title.clone()),
+            ),
+            SlideLayout::TwoColumn if !slide.left_bullets.is_empty() => {
+                Some(slide.left_bullets.join("\n"))
+            }
+            _ => Some(slide.bullets.join("\n")),
+        },
+        CanvasTarget::Slot(SlideSlot::Right) => Some(slide.right_bullets.join("\n")),
+        CanvasTarget::Slot(SlideSlot::Callout) => Some(slide.callout.clone().unwrap_or_default()),
+        CanvasTarget::Element(id) => slide.elements.iter().find_map(|el| match el {
+            SlideCanvasElement::Text { id: eid, text, .. } if eid == id => Some(text.clone()),
+            _ => None,
+        }),
+        CanvasTarget::Slot(SlideSlot::Visual | SlideSlot::PrimaryImage) => None,
+    }
+}
+
+fn apply_editable_target_text(slide: &mut SlideSpec, target: &CanvasTarget, raw: &str) {
+    let lines = || -> Vec<String> {
+        raw.lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    match target {
+        CanvasTarget::Slot(SlideSlot::Header) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                slide.title = trimmed.to_string();
+            }
+        }
+        CanvasTarget::Slot(SlideSlot::Body) => match slide.layout {
+            SlideLayout::Quote => {
+                let trimmed = raw.trim();
+                slide.quote = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            SlideLayout::TwoColumn if !slide.left_bullets.is_empty() => {
+                slide.left_bullets = lines();
+            }
+            _ => {
+                slide.bullets = lines();
+            }
+        },
+        CanvasTarget::Slot(SlideSlot::Right) => {
+            slide.right_bullets = lines();
+        }
+        CanvasTarget::Slot(SlideSlot::Callout) => {
+            let trimmed = raw.trim();
+            slide.callout = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        CanvasTarget::Element(id) => {
+            if let Some(SlideCanvasElement::Text { text, .. }) =
+                slide.elements.iter_mut().find(|e| e.id() == id)
+            {
+                let trimmed = raw.trim();
+                *text = if trimmed.is_empty() {
+                    "Text".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+            }
+        }
+        CanvasTarget::Slot(SlideSlot::Visual | SlideSlot::PrimaryImage) => {}
+    }
+}
+
 fn set_target_rect(slide: &mut SlideSpec, target: &CanvasTarget, rect: SlideRect) {
     match target {
         CanvasTarget::Slot(SlideSlot::PrimaryImage) => {
@@ -807,6 +1160,7 @@ impl ChatWindow {
                 }
                 match result {
                     Ok((deck, slide_images, image_dims)) => {
+                        this.close_external_presentation_stage(cx);
                         this.active_presentation = Some(ActivePresentation {
                             path,
                             project_root,
@@ -821,13 +1175,23 @@ impl ChatWindow {
                             status_msg: None,
                             stage_bounds: Rc::new(Cell::new(None)),
                             selected: None,
+                            inline_editing: None,
                             drag: None,
                             snap_guides: (None, None),
                             undo_stack: Vec::new(),
                             redo_stack: Vec::new(),
                             save_gen: 0,
                             next_el_seq: 1,
+                            hud_visible: false,
+                            hud_hovering: false,
+                            hud_gen: 0,
+                            last_cursor_pos: None,
+                            external_stage: None,
+                            hydrating_inputs: false,
+                            notes_dirty: false,
+                            notes_save_gen: 0,
                         });
+                        this.hydrate_presentation_edit_inputs(window, cx);
                         this.desk_error = None;
                         this.focus_handle.focus(window, cx);
                     }
@@ -854,8 +1218,9 @@ impl ChatWindow {
     }
 
     /// Persists the active presentation deck to `.deck.json` off the UI thread with monotonic
-    /// generation tracking so rapid drags never race.
+    /// generation tracking so rapid drags never race, and keeps any external audience stage synced.
     fn persist_active_presentation_deck(&mut self, cx: &mut Context<Self>) {
+        self.sync_external_stage(cx);
         let Some((path, deck, save_seq)) = self.active_presentation.as_mut().map(|pres| {
             pres.save_gen = pres.save_gen.wrapping_add(1);
             (pres.path.clone(), pres.deck.clone(), pres.save_gen)
@@ -908,6 +1273,7 @@ impl ChatWindow {
         pres.drag = None;
         pres.snap_guides = (None, None);
         pres.selected = None;
+        pres.inline_editing = None;
         pres.status_msg = Some("Undid last change".into());
         self.hydrate_presentation_edit_inputs(window, cx);
         self.persist_active_presentation_deck(cx);
@@ -926,29 +1292,300 @@ impl ChatWindow {
         pres.drag = None;
         pres.snap_guides = (None, None);
         pres.selected = None;
+        pres.inline_editing = None;
         pres.status_msg = Some("Redid change".into());
         self.hydrate_presentation_edit_inputs(window, cx);
         self.persist_active_presentation_deck(cx);
         cx.notify();
     }
 
-    /// Toggles OS full-screen while Presentation Mode is open and tracks whether Presentation Mode
-    /// itself initiated full-screen so closing restores the user's prior window state.
+    /// Pushes the active deck, images, and slide index to any open external monitor stage window.
+    fn sync_external_stage(&self, cx: &mut Context<Self>) {
+        let Some(pres) = self.active_presentation.as_ref() else {
+            return;
+        };
+        let Some(stage) = pres.external_stage.as_ref() else {
+            return;
+        };
+        let deck = pres.deck.clone();
+        let images = pres.slide_images.clone();
+        let idx = pres.slide_idx;
+        let entity = stage.entity.clone();
+        entity.update(cx, |stage_win, cx| {
+            stage_win.sync(deck, images, idx, cx);
+        });
+    }
+
+    /// Closes any dedicated external-monitor audience stage window without touching local state.
+    pub(super) fn close_external_presentation_stage(&mut self, cx: &mut Context<Self>) {
+        let ext = self
+            .active_presentation
+            .as_mut()
+            .and_then(|p| p.external_stage.take());
+        if let Some(stage) = ext {
+            let _ = stage.window.update(cx, |_, win, _| win.remove_window());
+        }
+    }
+
+    /// Launches a chrome-free fullscreen audience stage on an external display while turning this
+    /// window into a Keynote-style Presenter Overview Console.
+    pub(super) fn start_external_presentation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let displays = external_displays_for(window, cx);
+        let Some(ext_display) = displays.into_iter().next() else {
+            self.toggle_local_presentation_fullscreen(window, cx);
+            return;
+        };
+        self.close_external_presentation_stage(cx);
+        if window.is_fullscreen()
+            && self
+                .active_presentation
+                .as_ref()
+                .is_some_and(|p| p.entered_fullscreen)
+        {
+            window.toggle_fullscreen();
+            if let Some(pres) = self.active_presentation.as_mut() {
+                pres.entered_fullscreen = false;
+            }
+        }
+        let Some((deck, images, slide_idx)) = self
+            .active_presentation
+            .as_ref()
+            .map(|p| (p.deck.clone(), p.slide_images.clone(), p.slide_idx))
+        else {
+            return;
+        };
+        let display_id = ext_display.id();
+        let bounds = ext_display.bounds();
+        let parent_weak = cx.entity().downgrade();
+        let options = WindowOptions {
+            display_id: Some(display_id),
+            window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+            titlebar: None,
+            focus: false,
+            show: true,
+            is_resizable: false,
+            ..Default::default()
+        };
+        let parent_for_close = parent_weak.clone();
+        match cx.open_window(options, |ext_window, cx| {
+            let closed_parent = parent_for_close.clone();
+            ext_window.on_window_should_close(cx, move |_, cx| {
+                if let Some(p) = closed_parent.upgrade() {
+                    p.update(cx, |this, cx| {
+                        if let Some(pres) = this.active_presentation.as_mut() {
+                            pres.external_stage = None;
+                            pres.status_msg = Some("External presentation ended".into());
+                        }
+                        cx.notify();
+                    });
+                }
+                true
+            });
+            cx.new(|cx| AudienceStageWindow::new(deck, images, slide_idx, parent_weak, cx))
+        }) {
+            Ok(win_handle) => {
+                let entity = win_handle.entity(cx).ok();
+                if let Some(entity) = entity {
+                    let any_handle: AnyWindowHandle = win_handle.into();
+                    let next_timer_gen = self
+                        .active_presentation
+                        .as_ref()
+                        .and_then(|p| p.external_stage.as_ref())
+                        .map(|s| s.timer_gen.wrapping_add(1))
+                        .unwrap_or(1);
+                    if let Some(pres) = self.active_presentation.as_mut() {
+                        pres.external_stage = Some(ExternalStageHandle {
+                            window: any_handle,
+                            entity,
+                            display_id,
+                            started_at: Instant::now(),
+                            timer_gen: next_timer_gen,
+                        });
+                        pres.show_grid = false;
+                        pres.hud_visible = false;
+                        pres.status_msg = Some("Presenting full screen on external display".into());
+                    }
+                    // Start 1-second presenter clock ticker while external stage is live.
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_secs(1))
+                                .await;
+                            let keep_going = this
+                                .update(cx, |this, cx| {
+                                    let active_display = this
+                                        .active_presentation
+                                        .as_ref()
+                                        .and_then(|p| p.external_stage.as_ref())
+                                        .filter(|s| s.timer_gen == next_timer_gen)
+                                        .map(|s| s.display_id);
+                                    let Some(ext_id) = active_display else {
+                                        return false;
+                                    };
+                                    let still_connected =
+                                        cx.displays().iter().any(|d| d.id() == ext_id);
+                                    if !still_connected {
+                                        this.close_external_presentation_stage(cx);
+                                        if let Some(pres) = this.active_presentation.as_mut() {
+                                            pres.status_msg =
+                                                Some("External display disconnected".into());
+                                        }
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
+            Err(e) => {
+                if let Some(pres) = self.active_presentation.as_mut() {
+                    pres.status_msg = Some(format!("Could not open external display: {e:#}"));
+                }
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn stop_external_presentation(&mut self, cx: &mut Context<Self>) {
+        self.close_external_presentation_stage(cx);
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.status_msg = Some("Stopped external display presentation".into());
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_external_presentation_timer(&mut self, cx: &mut Context<Self>) {
+        if let Some(stage) = self
+            .active_presentation
+            .as_mut()
+            .and_then(|p| p.external_stage.as_mut())
+        {
+            stage.started_at = Instant::now();
+            cx.notify();
+        }
+    }
+
+    /// Toggles OS full-screen on the local window (hiding all controls until cursor movement).
+    pub(super) fn toggle_local_presentation_fullscreen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_external_presentation_stage(cx);
+        let was_fullscreen = window.is_fullscreen();
+        window.toggle_fullscreen();
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.entered_fullscreen = !was_fullscreen;
+            pres.hud_visible = false;
+            pres.hud_hovering = false;
+            pres.last_cursor_pos = None;
+            pres.hud_gen = pres.hud_gen.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Smart fullscreen toggle (`F`):
+    /// - If presenting on an external display, stops the external presentation.
+    /// - Else if an external monitor is connected, presents full-screen on the external monitor
+    ///   with a Presenter Overview Console on this display.
+    /// - Else toggles distraction-free single-display fullscreen with an auto-hiding floating HUD.
     pub(super) fn toggle_presentation_fullscreen(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_fullscreen = window.is_fullscreen();
-        window.toggle_fullscreen();
-        if let Some(pres) = self.active_presentation.as_mut() {
-            pres.entered_fullscreen = !was_fullscreen;
+        if self
+            .active_presentation
+            .as_ref()
+            .is_some_and(|p| p.external_stage.is_some())
+        {
+            self.stop_external_presentation(cx);
+            return;
         }
-        cx.notify();
+        if !window.is_fullscreen() && !external_displays_for(window, cx).is_empty() {
+            self.start_external_presentation(window, cx);
+        } else {
+            self.toggle_local_presentation_fullscreen(window, cx);
+        }
     }
 
-    /// Exits Presentation Mode (only leaving OS full-screen if Presentation Mode entered it).
+    /// Reveals the floating HUD in single-display fullscreen when the cursor moves and schedules
+    /// an automatic idle hide.
+    fn reveal_fullscreen_hud(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pres) = self.active_presentation.as_mut() else {
+            return;
+        };
+        if let Some(prev) = pres.last_cursor_pos {
+            let dx = (pos.x - prev.x).as_f32().abs();
+            let dy = (pos.y - prev.y).as_f32().abs();
+            if dx < FULLSCREEN_HUD_MOVE_PX && dy < FULLSCREEN_HUD_MOVE_PX && pres.hud_visible {
+                return;
+            }
+        }
+        pres.last_cursor_pos = Some(pos);
+        let was_visible = pres.hud_visible;
+        pres.hud_visible = true;
+        pres.hud_gen = pres.hud_gen.wrapping_add(1);
+        let token = pres.hud_gen;
+        if !was_visible {
+            cx.notify();
+        }
+        self.schedule_fullscreen_hud_hide(token, FULLSCREEN_HUD_IDLE_MS, cx);
+    }
+
+    fn set_fullscreen_hud_hover(&mut self, hovering: bool, cx: &mut Context<Self>) {
+        let Some(pres) = self.active_presentation.as_mut() else {
+            return;
+        };
+        pres.hud_hovering = hovering;
+        if hovering {
+            pres.hud_visible = true;
+            pres.hud_gen = pres.hud_gen.wrapping_add(1);
+        } else {
+            pres.hud_gen = pres.hud_gen.wrapping_add(1);
+            let token = pres.hud_gen;
+            self.schedule_fullscreen_hud_hide(token, FULLSCREEN_HUD_LEAVE_MS, cx);
+        }
+    }
+
+    fn schedule_fullscreen_hud_hide(&self, token: u64, delay_ms: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(pres) = this.active_presentation.as_mut()
+                    && pres.hud_gen == token
+                    && !pres.hud_hovering
+                    && pres.hud_visible
+                {
+                    pres.hud_visible = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Exits Presentation Mode (closing any external audience window and only leaving OS
+    /// full-screen if Presentation Mode entered it).
     pub(super) fn close_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_notes_save(cx);
+        self.close_external_presentation_stage(cx);
         let should_exit_fullscreen = self
             .active_presentation
             .as_ref()
@@ -961,51 +1598,193 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Steps forward or backward by `delta` slides while Presentation Mode is open.
-    pub(super) fn presentation_step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(pres) = self.active_presentation.as_mut() else {
-            return;
+    /// Steps forward or backward by `delta` slides while Presentation Mode is open
+    /// (preserving Edit mode and auto-committing any active inline or speaker-notes edit).
+    pub(super) fn presentation_step_in(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_notes_save(cx);
+        let changed = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            let total = pres.deck.slides.len();
+            if total == 0 {
+                return;
+            }
+            let next = (pres.slide_idx as isize + delta).clamp(0, (total - 1) as isize) as usize;
+            if next != pres.slide_idx {
+                pres.slide_idx = next;
+                pres.selected = None;
+                pres.inline_editing = None;
+                pres.drag = None;
+                pres.snap_guides = (None, None);
+                pres.status_msg = None;
+                true
+            } else {
+                false
+            }
         };
-        let total = pres.deck.slides.len();
-        if total == 0 {
-            return;
-        }
-        let next = (pres.slide_idx as isize + delta).clamp(0, (total - 1) as isize) as usize;
-        if next != pres.slide_idx {
-            pres.slide_idx = next;
-            pres.editing = false;
-            pres.selected = None;
-            pres.drag = None;
-            pres.snap_guides = (None, None);
-            pres.status_msg = None;
+        if changed {
+            self.hydrate_presentation_edit_inputs(window, cx);
+            self.sync_external_stage(cx);
             cx.notify();
         }
     }
 
-    /// Jumps directly to 0-based slide `idx`.
-    pub(super) fn presentation_jump(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(pres) = self.active_presentation.as_mut() else {
-            return;
+    /// Steps slides when invoked without a primary `Window` (e.g. keyboard event on the external
+    /// audience display), preserving Edit mode.
+    pub(super) fn presentation_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.flush_presentation_notes_save(cx);
+        let changed = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            let total = pres.deck.slides.len();
+            if total == 0 {
+                return;
+            }
+            let next = (pres.slide_idx as isize + delta).clamp(0, (total - 1) as isize) as usize;
+            if next != pres.slide_idx {
+                pres.slide_idx = next;
+                pres.selected = None;
+                pres.inline_editing = None;
+                pres.drag = None;
+                pres.snap_guides = (None, None);
+                pres.status_msg = None;
+                true
+            } else {
+                false
+            }
         };
-        if idx < pres.deck.slides.len() {
-            pres.slide_idx = idx;
-            pres.show_grid = false;
-            pres.editing = false;
-            pres.selected = None;
-            pres.drag = None;
-            pres.snap_guides = (None, None);
-            pres.status_msg = None;
+        if changed {
+            self.sync_external_stage(cx);
             cx.notify();
+        }
+    }
+
+    /// Jumps directly to 0-based slide `idx`, preserving Edit mode and re-hydrating slide inputs.
+    pub(super) fn presentation_jump_in(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_notes_save(cx);
+        let changed = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            if idx < pres.deck.slides.len() {
+                pres.slide_idx = idx;
+                pres.show_grid = false;
+                pres.selected = None;
+                pres.inline_editing = None;
+                pres.drag = None;
+                pres.snap_guides = (None, None);
+                pres.status_msg = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.hydrate_presentation_edit_inputs(window, cx);
+            self.sync_external_stage(cx);
+            cx.notify();
+        }
+    }
+
+    /// Toggles the editable Speaker Notes bar (`N`) and hydrates the active slide's notes.
+    pub(super) fn toggle_presentation_notes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_presentation_notes_save(cx);
+        let opened = if let Some(p) = self.active_presentation.as_mut() {
+            p.show_notes = !p.show_notes;
+            p.show_notes
+        } else {
+            false
+        };
+        if opened {
+            self.hydrate_presentation_edit_inputs(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Live handler called when the user edits speaker notes directly in the notes bar, Presenter
+    /// Overview console, or Edit inspector; updates the slide in memory and debounces disk save.
+    pub(super) fn on_presentation_notes_changed(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_presentation
+            .as_ref()
+            .is_none_or(|p| p.hydrating_inputs)
+        {
+            return;
+        }
+        let val = self.pres_edit_notes_input.read(cx).value().to_string();
+        let trimmed = val.trim();
+        let next_notes = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        let token = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+            let Some(slide) = pres.deck.slides.get_mut(idx) else {
+                return;
+            };
+            if slide.speaker_notes == next_notes {
+                return;
+            }
+            slide.speaker_notes = next_notes;
+            pres.notes_dirty = true;
+            pres.notes_save_gen = pres.notes_save_gen.wrapping_add(1);
+            pres.notes_save_gen
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .active_presentation
+                    .as_ref()
+                    .is_some_and(|p| p.notes_dirty && p.notes_save_gen == token)
+                {
+                    this.flush_presentation_notes_save(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately persists pending live speaker-note edits to `.deck.json`.
+    pub(super) fn flush_presentation_notes_save(&mut self, cx: &mut Context<Self>) {
+        let dirty = self
+            .active_presentation
+            .as_mut()
+            .map(|p| std::mem::replace(&mut p.notes_dirty, false))
+            .unwrap_or(false);
+        if dirty {
+            self.persist_active_presentation_deck(cx);
         }
     }
 
     /// Toggles the Slide Overview Grid (`G`) inside Presentation Mode.
     pub(super) fn toggle_presentation_grid(&mut self, cx: &mut Context<Self>) {
+        self.flush_presentation_notes_save(cx);
         if let Some(pres) = self.active_presentation.as_mut() {
             pres.show_grid = !pres.show_grid;
             if pres.show_grid {
-                pres.editing = false;
                 pres.selected = None;
+                pres.inline_editing = None;
                 pres.drag = None;
             }
             cx.notify();
@@ -1024,6 +1803,9 @@ impl ChatWindow {
             return;
         };
 
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.hydrating_inputs = true;
+        }
         let title = slide.title.clone();
         let bullets =
             if slide.layout == SlideLayout::TwoColumn && !slide.left_bullets.is_empty() {
@@ -1070,6 +1852,9 @@ impl ChatWindow {
                 _ => {}
             }
         }
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.hydrating_inputs = false;
+        }
     }
 
     pub(super) fn clear_presentation_selection(
@@ -1077,6 +1862,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_canvas_edit(window, cx);
         if let Some(pres) = self.active_presentation.as_mut() {
             pres.selected = None;
             pres.drag = None;
@@ -1086,12 +1872,103 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Starts inline text editing directly inside a canvas text block or template text slot
+    /// (triggered by double-clicking the block on the slide canvas).
+    pub(super) fn begin_inline_canvas_edit(
+        &mut self,
+        target: CanvasTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_same = self
+            .active_presentation
+            .as_ref()
+            .and_then(|p| p.inline_editing.as_ref())
+            == Some(&target);
+        if already_same {
+            self.pres_edit_element_text_input
+                .update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
+        self.commit_inline_canvas_edit(window, cx);
+
+        let initial_text = {
+            let Some(pres) = self.active_presentation.as_mut() else {
+                return;
+            };
+            let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+            let Some(slide) = pres.deck.slides.get(idx) else {
+                return;
+            };
+            let Some(text) = read_editable_target_text(slide, &target) else {
+                return;
+            };
+            pres.editing = true;
+            pres.selected = Some(target.clone());
+            pres.inline_editing = Some(target);
+            pres.drag = None;
+            pres.snap_guides = (None, None);
+            pres.status_msg = Some("Editing inline · ⌘↵, Esc, or click outside to apply".into());
+            text
+        };
+
+        self.pres_edit_element_text_input.update(cx, |s, cx| {
+            s.set_value(initial_text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits any active inline canvas text edit back into the slide spec and persists `.deck.json`.
+    pub(super) fn commit_inline_canvas_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self
+            .active_presentation
+            .as_mut()
+            .and_then(|p| p.inline_editing.take())
+        else {
+            return false;
+        };
+        let raw = self.pres_edit_element_text_input.read(cx).value().to_string();
+        let changed = self
+            .active_presentation
+            .as_ref()
+            .and_then(|p| {
+                let idx = p.slide_idx.min(p.deck.slides.len().saturating_sub(1));
+                p.deck
+                    .slides
+                    .get(idx)
+                    .and_then(|s| read_editable_target_text(s, &target))
+            })
+            .is_some_and(|prev| prev != raw);
+
+        if changed {
+            self.push_presentation_undo();
+            if let Some(pres) = self.active_presentation.as_mut() {
+                let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+                if let Some(slide) = pres.deck.slides.get_mut(idx) {
+                    apply_editable_target_text(slide, &target, &raw);
+                }
+                pres.status_msg = Some("Saved text changes".into());
+            }
+            self.hydrate_presentation_edit_inputs(window, cx);
+            self.persist_active_presentation_deck(cx);
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
+    }
+
     /// Toggles inline Canvas & Quick Edit (`E`) for the current slide.
     pub(super) fn toggle_presentation_edit(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_canvas_edit(window, cx);
         let entering = {
             let Some(pres) = self.active_presentation.as_mut() else {
                 return;
@@ -1099,6 +1976,7 @@ impl ChatWindow {
             if pres.editing {
                 pres.editing = false;
                 pres.selected = None;
+                pres.inline_editing = None;
                 pres.drag = None;
                 pres.snap_guides = (None, None);
                 false
@@ -1123,6 +2001,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.commit_inline_canvas_edit(window, cx) {
+            return;
+        }
         let selected = self
             .active_presentation
             .as_ref()
@@ -1291,7 +2172,8 @@ impl ChatWindow {
             });
             pres.editing = true;
             pres.selected = Some(CanvasTarget::Element(id.clone()));
-            pres.status_msg = Some("Added text block — drag to move or resize corners".into());
+            pres.inline_editing = Some(CanvasTarget::Element(id.clone()));
+            pres.status_msg = Some("Added text block — type directly or drag to move".into());
             id
         };
         self.hydrate_presentation_edit_inputs(window, cx);
@@ -1547,6 +2429,7 @@ impl ChatWindow {
                         slide.elements.retain(|e| e.id() != id);
                     }
                     pres.selected = None;
+                    pres.inline_editing = None;
                     pres.status_msg = Some("Removed canvas element".into());
                 }
                 self.hydrate_presentation_edit_inputs(window, cx);
@@ -1602,6 +2485,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_canvas_edit(window, cx);
         let drag_state = {
             let Some(pres) = self.active_presentation.as_ref() else {
                 return;
@@ -1727,6 +2611,7 @@ impl ChatWindow {
         if let Some(d) = pres.drag.as_mut() {
             d.moved = true;
         }
+        self.sync_external_stage(cx);
         cx.notify();
     }
 
@@ -1874,7 +2759,23 @@ impl ChatWindow {
             .as_deref()
             .is_some_and(|n| !n.trim().is_empty());
 
-        let backdrop: Hsla = if is_dark {
+        let has_external_stage = pres.external_stage.is_some();
+        let has_external_display = !external_displays_for(window, cx).is_empty();
+        let pure_fullscreen =
+            should_use_fullscreen_auto_hud(is_fullscreen, pres.editing, pres.show_grid, has_external_stage);
+        let show_presenter_console = has_external_stage && !pres.editing && !pres.show_grid;
+        let elapsed_label = pres
+            .external_stage
+            .as_ref()
+            .map(|s| format_elapsed_clock(s.started_at.elapsed().as_secs()));
+
+        let backdrop: Hsla = if pure_fullscreen {
+            if is_dark {
+                rgb(0x000000).into()
+            } else {
+                rgb(0x0b0c0e).into()
+            }
+        } else if is_dark {
             rgb(0x08090a).into()
         } else {
             rgb(0xe3e6ec).into()
@@ -2032,24 +2933,42 @@ impl ChatWindow {
                     .child(grid)
             });
 
-        // Top control bar
-        let top_bar = h_flex()
-            .w_full()
-            .px_5()
-            .py_2()
+        // Top control bar (docked in windowed/console/edit/grid; floating auto-hide pill in single-display fullscreen)
+        let top_bar_left_pad = crate::design::traffic_light_left_padding(window);
+        let top_bar_inner = h_flex()
+            .when(!pure_fullscreen, |bar| {
+                bar.w_full()
+                    .min_h(px(42.0))
+                    .pl(top_bar_left_pad)
+                    .pr_5()
+                    .py_2()
+                    .bg(sp.panel.opacity(0.95))
+                    .border_b_1()
+                    .border_color(sp.line)
+            })
+            .when(pure_fullscreen, |bar| {
+                bar.max_w(px(1160.0))
+                    .px_4()
+                    .py_2()
+                    .rounded(px(12.0))
+                    .bg(sp.panel.opacity(0.92))
+                    .border_1()
+                    .border_color(sp.line)
+                    .shadow(crate::design::shadow::frame_lifted(is_dark))
+            })
             .flex_wrap()
             .justify_between()
             .items_center()
             .gap_x_3()
             .gap_y_1p5()
-            .bg(sp.panel.opacity(0.95))
-            .border_b_1()
-            .border_color(sp.line)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 h_flex()
                     .flex_1()
                     .min_w(px(180.0))
-                    .gap_2p5()
+                    .gap_2()
                     .items_center()
                     .child(
                         Icon::new(IconName::Presentation)
@@ -2057,6 +2976,50 @@ impl ChatWindow {
                             .flex_shrink_0()
                             .text_color(sp.accent),
                     )
+                    .when(has_external_stage, |row| {
+                        row.child(
+                            h_flex()
+                                .px_2()
+                                .py(px(2.0))
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .bg(sp.good.opacity(0.18))
+                                .border_1()
+                                .border_color(sp.good.opacity(0.55))
+                                .flex_shrink_0()
+                                .child(div().size(px(6.5)).rounded_full().bg(sp.good))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(sp.good)
+                                        .child("EXTERNAL LIVE"),
+                                ),
+                        )
+                    })
+                    .when_some(elapsed_label.clone(), |row, clock| {
+                        row.child(
+                            div()
+                                .id("pres-external-timer")
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(sp.surface_subtle)
+                                .border_1()
+                                .border_color(sp.line)
+                                .text_xs()
+                                .font_family(style.mono_font)
+                                .text_color(sp.text)
+                                .flex_shrink_0()
+                                .tooltip(|w, cx| Tooltip::new("Click to reset presentation timer").build(w, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_external_presentation_timer(cx);
+                                }))
+                                .child(clock),
+                        )
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -2097,74 +3060,140 @@ impl ChatWindow {
                     .justify_end()
                     .child(style_picker)
                     .child(
-                        Button::new("pres-toggle-grid")
-                            .xsmall()
-                            .selected(pres.show_grid)
-                            .icon(IconName::LayoutGrid)
-                            .label("Grid")
-                            .tooltip("Slide overview grid (G)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_presentation_grid(cx);
-                            })),
+                        pres_chrome_btn(
+                            "pres-toggle-grid",
+                            Some(IconName::LayoutGrid),
+                            Some("Grid"),
+                            Some("Slide overview grid (G)"),
+                            if pres.show_grid {
+                                PresBtnKind::Selected
+                            } else {
+                                PresBtnKind::Normal
+                            },
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_presentation_grid(cx);
+                        })),
                     )
                     .child(
-                        Button::new("pres-toggle-edit")
-                            .xsmall()
-                            .selected(pres.editing)
-                            .icon(IconName::Pencil)
-                            .label("Edit")
-                            .tooltip("Edit slide canvas & text (E)")
+                        pres_chrome_btn(
+                            "pres-toggle-edit",
+                            Some(IconName::Pencil),
+                            Some("Edit"),
+                            Some("Edit slide canvas & text (E)"),
+                            if pres.editing {
+                                PresBtnKind::Selected
+                            } else {
+                                PresBtnKind::Normal
+                            },
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_presentation_edit(window, cx);
+                        })),
+                    )
+                    .when(!show_presenter_console, |row| {
+                        row.child(
+                            pres_chrome_btn(
+                                "pres-toggle-notes",
+                                Some(IconName::BookOpen),
+                                Some(if has_notes { "Notes •" } else { "Notes" }),
+                                Some("Toggle editable speaker notes (N)"),
+                                if pres.show_notes {
+                                    PresBtnKind::Selected
+                                } else {
+                                    PresBtnKind::Normal
+                                },
+                                false,
+                                style,
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_presentation_edit(window, cx);
+                                this.toggle_presentation_notes(window, cx);
                             })),
+                        )
+                    })
+                    .child(
+                        pres_chrome_btn(
+                            "pres-export-pdf",
+                            Some(IconName::Download),
+                            Some("Export PDF"),
+                            Some("Export crisp 16:9 vector PDF and open"),
+                            PresBtnKind::Normal,
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_active_presentation_pdf(cx);
+                        })),
                     )
                     .child(
-                        Button::new("pres-toggle-notes")
-                            .xsmall()
-                            .selected(pres.show_notes)
-                            .icon(IconName::BookOpen)
-                            .label(if has_notes { "Notes •" } else { "Notes" })
-                            .tooltip("Toggle speaker notes (N)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = this.active_presentation.as_mut() {
-                                    p.show_notes = !p.show_notes;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("pres-export-pdf")
-                            .xsmall()
-                            .icon(IconName::Download)
-                            .label("Export PDF")
-                            .tooltip("Export crisp 16:9 vector PDF and open")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.export_active_presentation_pdf(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("pres-fullscreen")
-                            .xsmall()
-                            .icon(if is_fullscreen {
+                        pres_chrome_btn(
+                            "pres-fullscreen",
+                            Some(if has_external_stage || is_fullscreen {
                                 IconName::Minimize
                             } else {
                                 IconName::Maximize
-                            })
-                            .label(if is_fullscreen { "Windowed" } else { "Full screen" })
-                            .tooltip("Toggle full screen (F)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_presentation_fullscreen(window, cx);
-                            })),
+                            }),
+                            Some(if has_external_stage {
+                                "Stop external"
+                            } else if is_fullscreen {
+                                "Windowed"
+                            } else if has_external_display {
+                                "External screen"
+                            } else {
+                                "Full screen"
+                            }),
+                            Some(if has_external_stage {
+                                "End external display presentation (F)"
+                            } else if has_external_display {
+                                "Present full screen on external display with Presenter Overview here (F · ⇧F for this screen)"
+                            } else {
+                                "Toggle full screen with auto-hide controls (F)"
+                            }),
+                            if has_external_stage {
+                                PresBtnKind::Selected
+                            } else {
+                                PresBtnKind::Normal
+                            },
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_presentation_fullscreen(window, cx);
+                        })),
                     )
-                    .child(
-                        Button::new("pres-close")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Close)
-                            .label("Esc")
+                    .when(!has_external_stage && has_external_display && !is_fullscreen, |row| {
+                        row.child(
+                            pres_chrome_btn(
+                                "pres-local-fullscreen",
+                                Some(IconName::Maximize),
+                                Some("This screen"),
+                                Some("Full screen on this display with auto-hide controls (⇧F)"),
+                                PresBtnKind::Ghost,
+                                false,
+                                style,
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_presentation(window, cx);
+                                this.toggle_local_presentation_fullscreen(window, cx);
                             })),
+                        )
+                    })
+                    .child(
+                        pres_chrome_btn(
+                            "pres-close",
+                            Some(IconName::Close),
+                            Some("Esc"),
+                            Some("Exit Presentation Mode (Esc)"),
+                            PresBtnKind::Ghost,
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_presentation(window, cx);
+                        })),
                     ),
             );
 
@@ -2172,16 +3201,32 @@ impl ChatWindow {
         let vp = window.viewport_size();
         let vp_w: f32 = vp.width.into();
         let vp_h: f32 = vp.height.into();
-        let stage_px = if is_fullscreen { 24.0 } else { 28.0 };
-        let stage_py = if is_fullscreen { 14.0 } else { 20.0 };
-        let edit_reserve = if pres.editing { 344.0 } else { 0.0 };
-        let edit_bar_reserve = if pres.editing { 38.0 } else { 0.0 };
-        let notes_reserve = if pres.show_notes { 132.0 } else { 0.0 };
-        let avail_w = (vp_w - stage_px * 2.0 - edit_reserve).max(360.0);
-        let avail_h = (vp_h - 106.0 - stage_py * 2.0 - edit_bar_reserve - notes_reserve).max(220.0);
-        let card_w = avail_w.min(avail_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H));
-        let card_h = card_w * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
-        let scale = (card_w / CANONICAL_STAGE_W).clamp(0.45, 3.0);
+        let (stage_px, stage_py, card_w, card_h) = if pure_fullscreen {
+            let notes_h = if pres.show_notes { 132.0 } else { 0.0 };
+            let avail_w = vp_w.max(360.0);
+            let avail_h = (vp_h - notes_h).max(220.0);
+            let cw = avail_w.min(avail_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H));
+            let ch = cw * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
+            (0.0, 0.0, cw, ch)
+        } else if show_presenter_console {
+            let left_w = ((vp_w - 56.0) * 0.58).max(360.0);
+            let left_h = (vp_h - 246.0).max(200.0);
+            let cw = left_w.min(left_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H));
+            let ch = cw * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
+            (20.0, 14.0, cw, ch)
+        } else {
+            let spx = if is_fullscreen { 20.0 } else { 28.0 };
+            let spy = if is_fullscreen { 12.0 } else { 20.0 };
+            let edit_reserve = if pres.editing { 344.0 } else { 0.0 };
+            let edit_bar_reserve = if pres.editing { 38.0 } else { 0.0 };
+            let notes_reserve = if pres.show_notes { 132.0 } else { 0.0 };
+            let avail_w = (vp_w - spx * 2.0 - edit_reserve).max(360.0);
+            let avail_h = (vp_h - 106.0 - spy * 2.0 - edit_bar_reserve - notes_reserve).max(220.0);
+            let cw = avail_w.min(avail_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H));
+            let ch = cw * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
+            (spx, spy, cw, ch)
+        };
+        let scale = (card_w / CANONICAL_STAGE_W).clamp(0.45, 4.0);
 
         let slide_footer = self.render_slide_footer(pres, slide, idx, total, style, scale, cx);
         let stage_bounds_cell = pres.stage_bounds.clone();
@@ -2227,11 +3272,13 @@ impl ChatWindow {
             .w(px(card_w))
             .h(px(card_h))
             .flex_shrink_0()
-            .rounded(px((style.card_radius * scale).clamp(2.0, 20.0)))
             .bg(sp.bg)
-            .border_1()
-            .border_color(sp.line)
-            .shadow(crate::design::shadow::frame_lifted(is_dark))
+            .when(!pure_fullscreen, |c| {
+                c.rounded(px((style.card_radius * scale).clamp(2.0, 20.0)))
+                    .border_1()
+                    .border_color(sp.line)
+                    .shadow(crate::design::shadow::frame_lifted(is_dark))
+            })
             .overflow_hidden()
             .can_drop(|value, _, _| {
                 value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
@@ -2323,7 +3370,7 @@ impl ChatWindow {
                 )
             });
 
-        // Bottom navigation bar
+        // Slide progress dots (used in docked nav bar or floating fullscreen HUD)
         let mut dots = h_flex().gap_1p5().items_center().flex_wrap().justify_center();
         for (i, s) in pres.deck.slides.iter().enumerate() {
             let active = i == idx;
@@ -2342,47 +3389,18 @@ impl ChatWindow {
                     .bg(if active { sp.accent } else { sp.line })
                     .hover(move |d| d.bg(sp.accent.opacity(0.75)))
                     .tooltip(move |w, cx| Tooltip::new(dot_tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.presentation_jump(i, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.presentation_jump_in(i, window, cx);
                     })),
             );
         }
 
-        let nav_bar = h_flex()
-            .w_full()
-            .px_6()
-            .py_3()
-            .justify_between()
-            .items_center()
-            .gap_4()
-            .bg(sp.panel.opacity(0.95))
-            .border_t_1()
-            .border_color(sp.line)
-            .child(
-                Button::new("pres-prev")
-                    .small()
-                    .disabled(idx == 0)
-                    .icon(IconName::ChevronLeft)
-                    .label("Previous")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.presentation_step(-1, cx);
-                    })),
-            )
-            .child(dots)
-            .child(
-                Button::new("pres-next")
-                    .small()
-                    .primary()
-                    .disabled(idx + 1 >= total)
-                    .icon(IconName::ChevronRight)
-                    .label("Next")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.presentation_step(1, cx);
-                    })),
-            );
-
         let stage_content: Div = if pres.show_grid {
             self.render_slide_grid(pres, idx, style, cx)
+        } else if show_presenter_console {
+            self.render_presenter_overview_console(
+                pres, slide, idx, total, style, slide_card, vp_w, vp_h, cx,
+            )
         } else if pres.editing {
             let canvas_toolbar = h_flex()
                 .w(px(card_w))
@@ -2394,36 +3412,48 @@ impl ChatWindow {
                         .gap_1p5()
                         .items_center()
                         .child(
-                            Button::new("pres-add-text")
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .label("Text")
-                                .tooltip("Add movable text block onto slide")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_presentation_text_block(window, cx);
-                                })),
+                            pres_chrome_btn(
+                                "pres-add-text",
+                                Some(IconName::Plus),
+                                Some("Text"),
+                                Some("Add movable text block onto slide"),
+                                PresBtnKind::Normal,
+                                false,
+                                style,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_presentation_text_block(window, cx);
+                            })),
                         )
                         .child(
-                            Button::new("pres-add-image")
-                                .xsmall()
-                                .icon(IconName::Upload)
-                                .label("Image")
-                                .tooltip("Pick image (or drag & drop from Finder onto slide)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose_presentation_slide_image(window, cx);
-                                })),
+                            pres_chrome_btn(
+                                "pres-add-image",
+                                Some(IconName::Upload),
+                                Some("Image"),
+                                Some("Pick image (or drag & drop from Finder onto slide)"),
+                                PresBtnKind::Normal,
+                                false,
+                                style,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_presentation_slide_image(window, cx);
+                            })),
                         )
                         .child(
-                            Button::new("pres-reset-layout")
-                                .xsmall()
-                                .ghost()
-                                .disabled(!slide.has_custom_slot_layout())
-                                .icon(IconName::RotateCcw)
-                                .label("Reset layout")
-                                .tooltip("Restore automatic template positioning for this slide")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            pres_chrome_btn(
+                                "pres-reset-layout",
+                                Some(IconName::RotateCcw),
+                                Some("Reset layout"),
+                                Some("Restore automatic template positioning for this slide"),
+                                PresBtnKind::Ghost,
+                                !slide.has_custom_slot_layout(),
+                                style,
+                            )
+                            .when(slide.has_custom_slot_layout(), |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_active_slide_layout(cx);
-                                })),
+                                }))
+                            }),
                         ),
                 )
                 .child(
@@ -2434,33 +3464,51 @@ impl ChatWindow {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(sp.muted)
-                                .child("Drag blocks to move · corners to resize · drop images onto slide"),
+                                .child("Drag blocks · double-click text · drop images onto slide"),
                         )
                         .child(
-                            Button::new("pres-undo")
-                                .xsmall()
-                                .ghost()
-                                .disabled(pres.undo_stack.is_empty())
-                                .icon(IconName::Undo2)
-                                .tooltip("Undo (⌘Z)")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            pres_chrome_btn(
+                                "pres-undo",
+                                Some(IconName::Undo2),
+                                None,
+                                Some("Undo (⌘Z)"),
+                                PresBtnKind::Ghost,
+                                pres.undo_stack.is_empty(),
+                                style,
+                            )
+                            .when(!pres.undo_stack.is_empty(), |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
                                     this.undo_presentation_edit(window, cx);
-                                })),
+                                }))
+                            }),
                         )
                         .child(
-                            Button::new("pres-redo")
-                                .xsmall()
-                                .ghost()
-                                .disabled(pres.redo_stack.is_empty())
-                                .icon(IconName::Redo2)
-                                .tooltip("Redo (⇧⌘Z)")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            pres_chrome_btn(
+                                "pres-redo",
+                                Some(IconName::Redo2),
+                                None,
+                                Some("Redo (⇧⌘Z)"),
+                                PresBtnKind::Ghost,
+                                pres.redo_stack.is_empty(),
+                                style,
+                            )
+                            .when(!pres.redo_stack.is_empty(), |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
                                     this.redo_presentation_edit(window, cx);
-                                })),
+                                }))
+                            }),
                         ),
                 );
 
-            let edit_panel = self.render_edit_inspector(pres, slide, idx, card_h + 34.0, sp, cx);
+            let edit_panel = self.render_edit_inspector(
+                pres,
+                slide,
+                idx,
+                card_h + 34.0,
+                style,
+                !pres.show_notes && !show_presenter_console,
+                cx,
+            );
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -2491,8 +3539,19 @@ impl ChatWindow {
             .w_full()
             .h_full()
             .bg(backdrop)
-            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
                 this.handle_canvas_mouse_move(ev, cx);
+                let is_pure = this.active_presentation.as_ref().is_some_and(|p| {
+                    should_use_fullscreen_auto_hud(
+                        window.is_fullscreen(),
+                        p.editing,
+                        p.show_grid,
+                        p.external_stage.is_some(),
+                    )
+                });
+                if is_pure {
+                    this.reveal_fullscreen_hud(ev.position, cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2514,43 +3573,493 @@ impl ChatWindow {
                     }
                     cx.stop_propagation();
                 }),
-            )
-            .child(top_bar)
-            .child(stage_content);
+            );
 
-        if pres.show_notes {
-            let notes_text = slide
-                .speaker_notes
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("No speaker notes on this slide.");
+        let mut top_bar_slot = Some(top_bar_inner);
+        let mut dots_slot = Some(dots);
+
+        if !pure_fullscreen
+            && let Some(bar) = top_bar_slot.take()
+        {
+            overlay = overlay.child(bar);
+        }
+        overlay = overlay.child(stage_content);
+
+        if pres.show_notes && !show_presenter_console {
             overlay = overlay.child(
                 v_flex()
                     .w_full()
-                    .px_8()
-                    .py_3()
-                    .gap_1()
+                    .h(px(136.0))
+                    .flex_shrink_0()
+                    .px_6()
+                    .py_2p5()
+                    .gap_1p5()
                     .bg(sp.surface_subtle)
                     .border_t_1()
                     .border_color(sp.line)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(sp.accent)
-                            .child("SPEAKER NOTES"),
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(sp.accent)
+                                    .child(format!("SPEAKER NOTES · SLIDE {}", idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(sp.muted)
+                                    .child("Editable · auto-saves to .deck.json (Esc to return to slides)"),
+                            ),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(sp.text.opacity(0.92))
-                            .child(notes_text.to_string()),
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(
+                                Textarea::new(&self.pres_edit_notes_input)
+                                    .h_full()
+                                    .w_full(),
+                            ),
                     ),
             );
         }
 
-        overlay.child(nav_bar)
+        if !pure_fullscreen && !show_presenter_console {
+            let nav_bar = h_flex()
+                .w_full()
+                .px_6()
+                .py_2p5()
+                .justify_between()
+                .items_center()
+                .gap_4()
+                .bg(sp.panel.opacity(0.95))
+                .border_t_1()
+                .border_color(sp.line)
+                .child(
+                    pres_chrome_btn(
+                        "pres-prev",
+                        Some(IconName::ChevronLeft),
+                        Some("Previous"),
+                        None,
+                        PresBtnKind::Normal,
+                        idx == 0,
+                        style,
+                    )
+                    .when(idx > 0, |b| {
+                        b.on_click(cx.listener(|this, _, window, cx| {
+                            this.presentation_step_in(-1, window, cx);
+                        }))
+                    }),
+                )
+                .when_some(dots_slot.take(), |row, d| row.child(d))
+                .child(
+                    pres_chrome_btn(
+                        "pres-next",
+                        Some(IconName::ChevronRight),
+                        Some("Next"),
+                        None,
+                        PresBtnKind::Primary,
+                        idx + 1 >= total,
+                        style,
+                    )
+                    .when(idx + 1 < total, |b| {
+                        b.on_click(cx.listener(|this, _, window, cx| {
+                            this.presentation_step_in(1, window, cx);
+                        }))
+                    }),
+                );
+            overlay = overlay.child(nav_bar);
+        } else if pure_fullscreen && pres.hud_visible {
+            // Sleek floating top bar + floating bottom nav pill shown on cursor movement in fullscreen
+            let floating_top = h_flex()
+                .id("pres-floating-top-hud")
+                .absolute()
+                .top(px(14.0))
+                .left_0()
+                .right_0()
+                .px_5()
+                .justify_center()
+                .on_hover(cx.listener(|this, &hovered, _, cx| {
+                    this.set_fullscreen_hud_hover(hovered, cx);
+                }))
+                .when_some(top_bar_slot.take(), |row, bar| row.child(bar));
+
+            let floating_nav = h_flex()
+                .id("pres-floating-bottom-hud")
+                .absolute()
+                .bottom(px(if pres.show_notes { 146.0 } else { 18.0 }))
+                .left_0()
+                .right_0()
+                .justify_center()
+                .on_hover(cx.listener(|this, &hovered, _, cx| {
+                    this.set_fullscreen_hud_hover(hovered, cx);
+                }))
+                .child(
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_3()
+                        .items_center()
+                        .rounded_full()
+                        .bg(sp.panel.opacity(0.92))
+                        .border_1()
+                        .border_color(sp.line)
+                        .shadow(crate::design::shadow::frame_lifted(is_dark))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            pres_chrome_btn(
+                                "pres-hud-prev",
+                                Some(IconName::ChevronLeft),
+                                Some("Prev"),
+                                None,
+                                PresBtnKind::Ghost,
+                                idx == 0,
+                                style,
+                            )
+                            .when(idx > 0, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.presentation_step_in(-1, window, cx);
+                                }))
+                            }),
+                        )
+                        .when_some(dots_slot.take(), |row, d| row.child(d))
+                        .child(
+                            pres_chrome_btn(
+                                "pres-hud-next",
+                                Some(IconName::ChevronRight),
+                                Some("Next"),
+                                None,
+                                PresBtnKind::Primary,
+                                idx + 1 >= total,
+                                style,
+                            )
+                            .when(idx + 1 < total, |b| {
+                                b.on_click(cx.listener(|this, _, window, cx| {
+                                    this.presentation_step_in(1, window, cx);
+                                }))
+                            }),
+                        ),
+                );
+
+            overlay = overlay.child(floating_top).child(floating_nav);
+        }
+
+        overlay
+    }
+
+    /// Keynote-style Presenter Overview Console rendered on the laptop display while the
+    /// external monitor projects the clean fullscreen audience stage.
+    #[allow(clippy::too_many_arguments)]
+    fn render_presenter_overview_console(
+        &self,
+        pres: &ActivePresentation,
+        slide: &SlideSpec,
+        idx: usize,
+        total: usize,
+        style: SlideVisualStyle,
+        current_slide_card: Stateful<Div>,
+        vp_w: f32,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sp = style.palette;
+        let next_slide = pres.deck.slides.get(idx + 1);
+        let right_w = ((vp_w - 64.0) * 0.39).clamp(260.0, 520.0);
+        let next_max_h = ((vp_h - 260.0) * 0.46).clamp(130.0, 260.0);
+        let next_card_w = (right_w - 24.0)
+            .min(next_max_h * (CANONICAL_STAGE_W / CANONICAL_STAGE_H))
+            .max(180.0);
+        let next_card_h = next_card_w * (CANONICAL_STAGE_H / CANONICAL_STAGE_W);
+        let next_scale = (next_card_w / CANONICAL_STAGE_W).clamp(0.22, 1.5);
+
+        let next_preview_box: Stateful<Div> = if let Some(ns) = next_slide {
+            div()
+                .id(("pres-console-next-card", idx + 1))
+                .cursor_pointer()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(sp.line)
+                .hover(move |d| d.border_color(sp.accent))
+                .tooltip(|w, cx| Tooltip::new("Click to advance to next slide").build(w, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.presentation_step_in(1, window, cx);
+                }))
+                .child(render_readonly_slide_card(
+                    &pres.deck,
+                    ns,
+                    idx + 1,
+                    total,
+                    &pres.slide_images,
+                    style,
+                    next_card_w,
+                    next_card_h,
+                    next_scale,
+                    true,
+                ))
+        } else {
+            v_flex()
+                .id("pres-console-end-card")
+                .w(px(next_card_w))
+                .h(px(next_card_h))
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .bg(sp.surface_subtle)
+                .border_1()
+                .border_color(sp.line)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(sp.muted)
+                        .child("End of presentation"),
+                )
+        };
+
+        let _ = slide;
+        let mut filmstrip = h_flex().gap_2().items_center();
+        for (si, s) in pres.deck.slides.iter().enumerate() {
+            let is_cur = si == idx;
+            let title_preview = if s.title.trim().is_empty() {
+                format!("Slide {}", si + 1)
+            } else {
+                s.title.trim().to_string()
+            };
+            filmstrip = filmstrip.child(
+                v_flex()
+                    .id(("pres-strip-card", si))
+                    .w(px(136.0))
+                    .h(px(76.0))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .p_2()
+                    .justify_between()
+                    .rounded(px(7.0))
+                    .bg(sp.bg)
+                    .border_2()
+                    .border_color(if is_cur { sp.accent } else { sp.line })
+                    .hover(move |d| d.border_color(sp.accent.opacity(0.85)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.presentation_jump_in(si, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_family(style.mono_font)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(if is_cur { sp.accent } else { sp.muted })
+                            .child(format!("Slide {}", si + 1)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_family(style.heading_font)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(sp.text)
+                            .truncate()
+                            .child(title_preview),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(2.5))
+                            .rounded_full()
+                            .bg(if is_cur {
+                                sp.accent
+                            } else {
+                                sp.line.opacity(0.5)
+                            }),
+                    ),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_5()
+                    .py_3p5()
+                    .gap_5()
+                    .items_stretch()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(sp.accent)
+                                            .child(format!("CURRENT SLIDE · {} OF {}", idx + 1, total)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(sp.muted)
+                                            .child("Mirrored live on external display"),
+                                    ),
+                            )
+                            .child(current_slide_card),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(right_w))
+                            .flex_shrink_0()
+                            .min_h_0()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.0))
+                                    .bg(sp.panel)
+                                    .border_1()
+                                    .border_color(sp.line)
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(sp.muted)
+                                                    .child("NEXT SLIDE"),
+                                            )
+                                            .when_some(next_slide, |row, ns| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(sp.muted)
+                                                        .truncate()
+                                                        .child(ns.title.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(next_preview_box),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .p_3p5()
+                                    .gap_2()
+                                    .rounded(px(10.0))
+                                    .bg(sp.panel)
+                                    .border_1()
+                                    .border_color(sp.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(sp.accent)
+                                                    .child("SPEAKER NOTES"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .text_color(sp.muted)
+                                                    .child("Editable · auto-saves"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                Textarea::new(&self.pres_edit_notes_input)
+                                                    .h_full()
+                                                    .w_full(),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_5()
+                    .py_2p5()
+                    .gap_3()
+                    .items_center()
+                    .bg(sp.panel.opacity(0.95))
+                    .border_t_1()
+                    .border_color(sp.line)
+                    .child(
+                        pres_chrome_btn(
+                            "pres-console-prev",
+                            Some(IconName::ChevronLeft),
+                            Some("Prev"),
+                            None,
+                            PresBtnKind::Normal,
+                            idx == 0,
+                            style,
+                        )
+                        .when(idx > 0, |b| {
+                            b.on_click(cx.listener(|this, _, window, cx| {
+                                this.presentation_step_in(-1, window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("pres-console-filmstrip-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scrollbar()
+                            .child(filmstrip),
+                    )
+                    .child(
+                        pres_chrome_btn(
+                            "pres-console-next",
+                            Some(IconName::ChevronRight),
+                            Some("Next"),
+                            None,
+                            PresBtnKind::Primary,
+                            idx + 1 >= total,
+                            style,
+                        )
+                        .when(idx + 1 < total, |b| {
+                            b.on_click(cx.listener(|this, _, window, cx| {
+                                this.presentation_step_in(1, window, cx);
+                            }))
+                        }),
+                    ),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2895,12 +4404,37 @@ impl ChatWindow {
         let sp = style.palette;
         let is_editing = pres.editing;
         let is_selected = is_editing && pres.selected.as_ref() == Some(&target);
+        let is_inline_editing = is_editing && pres.inline_editing.as_ref() == Some(&target);
+        let active_idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+        let can_inline_edit = pres
+            .deck
+            .slides
+            .get(active_idx)
+            .is_some_and(|s| read_editable_target_text(s, &target).is_some());
         let id_str = match &target {
             CanvasTarget::Slot(slot) => format!("pres-slot-{slot:?}"),
             CanvasTarget::Element(id) => format!("pres-el-{id}"),
         };
 
         let target_move = target.clone();
+        let inner_body = if is_inline_editing {
+            div()
+                .w_full()
+                .h_full()
+                .p_1()
+                .bg(sp.bg.opacity(0.96))
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    Textarea::new(&self.pres_edit_element_text_input)
+                        .h_full()
+                        .w_full(),
+                )
+        } else {
+            div().w_full().h_full().overflow_hidden().child(content)
+        };
         let mut wrapper = div()
             .id(SharedString::from(id_str.clone()))
             .absolute()
@@ -2908,11 +4442,11 @@ impl ChatWindow {
             .top(px(rect.y * card_h))
             .w(px(rect.w * card_w))
             .h(px(rect.h * card_h))
-            .child(div().w_full().h_full().overflow_hidden().child(content));
+            .child(inner_body);
 
         if is_editing {
             wrapper = wrapper
-                .cursor_pointer()
+                .when(!is_inline_editing, |d| d.cursor_pointer())
                 .rounded(px(4.0))
                 .border_1()
                 .border_color(if is_selected {
@@ -2927,24 +4461,39 @@ impl ChatWindow {
                         sp.accent.opacity(0.5)
                     })
                 })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
-                        this.start_canvas_drag(
-                            target_move.clone(),
-                            CanvasDragMode::Move,
-                            ev.position,
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }),
-                );
+                .when(!is_inline_editing, |el| {
+                    el.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 && can_inline_edit {
+                                this.begin_inline_canvas_edit(target_move.clone(), window, cx);
+                            } else {
+                                this.start_canvas_drag(
+                                    target_move.clone(),
+                                    CanvasDragMode::Move,
+                                    ev.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                });
 
             if is_selected {
-                let badge_label = match &target {
-                    CanvasTarget::Slot(s) => s.label().to_string(),
-                    CanvasTarget::Element(_) => "Canvas Item".to_string(),
+                let badge_label = if is_inline_editing {
+                    "Editing · ⌘↵ / Esc / click outside".to_string()
+                } else if can_inline_edit {
+                    match &target {
+                        CanvasTarget::Slot(s) => format!("{} · Double-click to edit", s.label()),
+                        CanvasTarget::Element(_) => "Text · Double-click to edit".to_string(),
+                    }
+                } else {
+                    match &target {
+                        CanvasTarget::Slot(s) => s.label().to_string(),
+                        CanvasTarget::Element(_) => "Canvas Item".to_string(),
+                    }
                 };
                 wrapper = wrapper.child(
                     div()
@@ -3004,15 +4553,18 @@ impl ChatWindow {
         wrapper
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_edit_inspector(
         &self,
         pres: &ActivePresentation,
         slide: &SlideSpec,
         idx: usize,
         panel_h: f32,
-        sp: Palette,
+        style: SlideVisualStyle,
+        show_inline_notes_field: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let sp = style.palette;
         let selected_el = match pres.selected.as_ref() {
             Some(CanvasTarget::Element(id)) => slide.elements.iter().find(|e| e.id() == id),
             _ => None,
@@ -3041,23 +4593,32 @@ impl ChatWindow {
             ] {
                 let active = r == cur_role;
                 role_row = role_row.child(
-                    Button::new(SharedString::from(format!("pres-txt-role-{r:?}")))
-                        .xsmall()
-                        .selected(active)
-                        .label(r.label())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_selected_element_style(
-                                |s, target| {
-                                    if let CanvasTarget::Element(id) = target
-                                        && let Some(SlideCanvasElement::Text { role, .. }) =
-                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                    {
-                                        *role = r;
-                                    }
-                                },
-                                cx,
-                            );
-                        })),
+                    pres_chrome_btn(
+                        SharedString::from(format!("pres-txt-role-{r:?}")),
+                        None,
+                        Some(r.label()),
+                        None,
+                        if active {
+                            PresBtnKind::Selected
+                        } else {
+                            PresBtnKind::Normal
+                        },
+                        false,
+                        style,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_selected_element_style(
+                            |s, target| {
+                                if let CanvasTarget::Element(id) = target
+                                    && let Some(SlideCanvasElement::Text { role, .. }) =
+                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                {
+                                    *role = r;
+                                }
+                            },
+                            cx,
+                        );
+                    })),
                 );
             }
             let mut align_row = h_flex().gap_1();
@@ -3067,23 +4628,32 @@ impl ChatWindow {
                 (CanvasTextAlign::Right, "Right"),
             ] {
                 align_row = align_row.child(
-                    Button::new(SharedString::from(format!("pres-txt-align-{al:?}")))
-                        .xsmall()
-                        .selected(al == cur_align)
-                        .label(lbl)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_selected_element_style(
-                                |s, target| {
-                                    if let CanvasTarget::Element(id) = target
-                                        && let Some(SlideCanvasElement::Text { align, .. }) =
-                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                    {
-                                        *align = al;
-                                    }
-                                },
-                                cx,
-                            );
-                        })),
+                    pres_chrome_btn(
+                        SharedString::from(format!("pres-txt-align-{al:?}")),
+                        None,
+                        Some(lbl),
+                        None,
+                        if al == cur_align {
+                            PresBtnKind::Selected
+                        } else {
+                            PresBtnKind::Normal
+                        },
+                        false,
+                        style,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_selected_element_style(
+                            |s, target| {
+                                if let CanvasTarget::Element(id) = target
+                                    && let Some(SlideCanvasElement::Text { align, .. }) =
+                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                {
+                                    *align = al;
+                                }
+                            },
+                            cx,
+                        );
+                    })),
                 );
             }
 
@@ -3091,7 +4661,28 @@ impl ChatWindow {
                 .flex_1()
                 .min_h_0()
                 .gap_3()
-                .child(
+                .child(if pres.inline_editing.is_some() {
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .rounded(px(8.0))
+                        .bg(sp.accent.opacity(0.10))
+                        .border_1()
+                        .border_color(sp.accent.opacity(0.4))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(sp.accent)
+                                .child("Editing directly on slide"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(sp.muted)
+                                .child("Press ⌘↵, Esc, or click outside the box to save your text."),
+                        )
+                } else {
                     v_flex()
                         .flex_1()
                         .min_h(px(110.0))
@@ -3100,10 +4691,14 @@ impl ChatWindow {
                         .child(
                             div()
                                 .flex_1()
-                                .min_h(px(90.0))
-                                .child(Textarea::new(&self.pres_edit_element_text_input)),
-                        ),
-                )
+                                .min_h(px(110.0))
+                                .child(
+                                    Textarea::new(&self.pres_edit_element_text_input)
+                                        .h_full()
+                                        .w_full(),
+                                )
+                        )
+                })
                 .child(
                     v_flex()
                         .gap_1()
@@ -3130,50 +4725,62 @@ impl ChatWindow {
                             h_flex()
                                 .gap_1()
                                 .child(
-                                    Button::new("pres-txt-smaller")
-                                        .xsmall()
-                                        .label("A−")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.update_selected_element_style(
-                                                |s, target| {
-                                                    if let CanvasTarget::Element(id) = target
-                                                        && let Some(SlideCanvasElement::Text {
-                                                            font_scale,
-                                                            ..
-                                                        }) =
-                                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                                    {
-                                                        let v = (font_scale.unwrap_or(1.0) - 0.15)
-                                                            .clamp(0.6, 2.5);
-                                                        *font_scale = Some(v);
-                                                    }
-                                                },
-                                                cx,
-                                            );
-                                        })),
+                                    pres_chrome_btn(
+                                        "pres-txt-smaller",
+                                        None,
+                                        Some("A−"),
+                                        None,
+                                        PresBtnKind::Normal,
+                                        false,
+                                        style,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_selected_element_style(
+                                            |s, target| {
+                                                if let CanvasTarget::Element(id) = target
+                                                    && let Some(SlideCanvasElement::Text {
+                                                        font_scale,
+                                                        ..
+                                                    }) =
+                                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                                {
+                                                    let v = (font_scale.unwrap_or(1.0) - 0.15)
+                                                        .clamp(0.6, 2.5);
+                                                    *font_scale = Some(v);
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    })),
                                 )
                                 .child(
-                                    Button::new("pres-txt-larger")
-                                        .xsmall()
-                                        .label("A+")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.update_selected_element_style(
-                                                |s, target| {
-                                                    if let CanvasTarget::Element(id) = target
-                                                        && let Some(SlideCanvasElement::Text {
-                                                            font_scale,
-                                                            ..
-                                                        }) =
-                                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                                    {
-                                                        let v = (font_scale.unwrap_or(1.0) + 0.15)
-                                                            .clamp(0.6, 2.5);
-                                                        *font_scale = Some(v);
-                                                    }
-                                                },
-                                                cx,
-                                            );
-                                        })),
+                                    pres_chrome_btn(
+                                        "pres-txt-larger",
+                                        None,
+                                        Some("A+"),
+                                        None,
+                                        PresBtnKind::Normal,
+                                        false,
+                                        style,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_selected_element_style(
+                                            |s, target| {
+                                                if let CanvasTarget::Element(id) = target
+                                                    && let Some(SlideCanvasElement::Text {
+                                                        font_scale,
+                                                        ..
+                                                    }) =
+                                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                                {
+                                                    let v = (font_scale.unwrap_or(1.0) + 0.15)
+                                                        .clamp(0.6, 2.5);
+                                                    *font_scale = Some(v);
+                                                }
+                                            },
+                                            cx,
+                                        );
+                                    })),
                                 ),
                         ),
                 )
@@ -3181,35 +4788,43 @@ impl ChatWindow {
                     h_flex()
                         .gap_1p5()
                         .child(
-                            Button::new("pres-el-front")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Layers)
-                                .label("Front")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_selected_element_style(
-                                        |s, target| {
-                                            if let CanvasTarget::Element(id) = target
-                                                && let Some(pos) =
-                                                    s.elements.iter().position(|e| e.id() == id)
-                                            {
-                                                let item = s.elements.remove(pos);
-                                                s.elements.push(item);
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                })),
+                            pres_chrome_btn(
+                                "pres-el-front",
+                                Some(IconName::Layers),
+                                Some("Front"),
+                                None,
+                                PresBtnKind::Ghost,
+                                false,
+                                style,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_selected_element_style(
+                                    |s, target| {
+                                        if let CanvasTarget::Element(id) = target
+                                            && let Some(pos) =
+                                                s.elements.iter().position(|e| e.id() == id)
+                                        {
+                                            let item = s.elements.remove(pos);
+                                            s.elements.push(item);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })),
                         )
                         .child(
-                            Button::new("pres-el-delete")
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Trash)
-                                .label("Delete")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.delete_selected_canvas_item(window, cx);
-                                })),
+                            pres_chrome_btn(
+                                "pres-el-delete",
+                                Some(IconName::Trash),
+                                Some("Delete"),
+                                None,
+                                PresBtnKind::Ghost,
+                                false,
+                                style,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.delete_selected_canvas_item(window, cx);
+                            })),
                         ),
                 )
                 .into_any_element()
@@ -3255,62 +4870,80 @@ impl ChatWindow {
                             h_flex()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("pres-img-contain")
-                                        .xsmall()
-                                        .selected(cur_fit == DeckImageFit::Contain)
-                                        .label("Contain")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.update_selected_element_style(
-                                                |s, target| match target {
-                                                    CanvasTarget::Slot(SlideSlot::PrimaryImage) => {
-                                                        if let Some(im) = s.image.as_mut() {
-                                                            im.fit = DeckImageFit::Contain;
-                                                        }
+                                    pres_chrome_btn(
+                                        "pres-img-contain",
+                                        None,
+                                        Some("Contain"),
+                                        None,
+                                        if cur_fit == DeckImageFit::Contain {
+                                            PresBtnKind::Selected
+                                        } else {
+                                            PresBtnKind::Normal
+                                        },
+                                        false,
+                                        style,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_selected_element_style(
+                                            |s, target| match target {
+                                                CanvasTarget::Slot(SlideSlot::PrimaryImage) => {
+                                                    if let Some(im) = s.image.as_mut() {
+                                                        im.fit = DeckImageFit::Contain;
                                                     }
-                                                    CanvasTarget::Element(id) => {
-                                                        if let Some(SlideCanvasElement::Image {
-                                                            image,
-                                                            ..
-                                                        }) =
-                                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                                        {
-                                                            image.fit = DeckImageFit::Contain;
-                                                        }
+                                                }
+                                                CanvasTarget::Element(id) => {
+                                                    if let Some(SlideCanvasElement::Image {
+                                                        image,
+                                                        ..
+                                                    }) =
+                                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                                    {
+                                                        image.fit = DeckImageFit::Contain;
                                                     }
-                                                    _ => {}
-                                                },
-                                                cx,
-                                            );
-                                        })),
+                                                }
+                                                _ => {}
+                                            },
+                                            cx,
+                                        );
+                                    })),
                                 )
                                 .child(
-                                    Button::new("pres-img-cover")
-                                        .xsmall()
-                                        .selected(cur_fit == DeckImageFit::Cover)
-                                        .label("Cover")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.update_selected_element_style(
-                                                |s, target| match target {
-                                                    CanvasTarget::Slot(SlideSlot::PrimaryImage) => {
-                                                        if let Some(im) = s.image.as_mut() {
-                                                            im.fit = DeckImageFit::Cover;
-                                                        }
+                                    pres_chrome_btn(
+                                        "pres-img-cover",
+                                        None,
+                                        Some("Cover"),
+                                        None,
+                                        if cur_fit == DeckImageFit::Cover {
+                                            PresBtnKind::Selected
+                                        } else {
+                                            PresBtnKind::Normal
+                                        },
+                                        false,
+                                        style,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_selected_element_style(
+                                            |s, target| match target {
+                                                CanvasTarget::Slot(SlideSlot::PrimaryImage) => {
+                                                    if let Some(im) = s.image.as_mut() {
+                                                        im.fit = DeckImageFit::Cover;
                                                     }
-                                                    CanvasTarget::Element(id) => {
-                                                        if let Some(SlideCanvasElement::Image {
-                                                            image,
-                                                            ..
-                                                        }) =
-                                                            s.elements.iter_mut().find(|e| e.id() == id)
-                                                        {
-                                                            image.fit = DeckImageFit::Cover;
-                                                        }
+                                                }
+                                                CanvasTarget::Element(id) => {
+                                                    if let Some(SlideCanvasElement::Image {
+                                                        image,
+                                                        ..
+                                                    }) =
+                                                        s.elements.iter_mut().find(|e| e.id() == id)
+                                                    {
+                                                        image.fit = DeckImageFit::Cover;
                                                     }
-                                                    _ => {}
-                                                },
-                                                cx,
-                                            );
-                                        })),
+                                                }
+                                                _ => {}
+                                            },
+                                            cx,
+                                        );
+                                    })),
                                 ),
                         ),
                 )
@@ -3328,14 +4961,18 @@ impl ChatWindow {
                 )
                 .child(
                     h_flex().gap_1p5().child(
-                        Button::new("pres-img-delete")
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .label("Remove image")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.delete_selected_canvas_item(window, cx);
-                            })),
+                        pres_chrome_btn(
+                            "pres-img-delete",
+                            Some(IconName::Trash),
+                            Some("Remove image"),
+                            None,
+                            PresBtnKind::Ghost,
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.delete_selected_canvas_item(window, cx);
+                        })),
                     ),
                 )
                 .into_any_element()
@@ -3370,16 +5007,31 @@ impl ChatWindow {
                                 .child(Textarea::new(&self.pres_edit_bullets_input)),
                         ),
                 )
-                .child(
+                .child(if show_inline_notes_field {
                     v_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(sp.muted).child("Speaker notes"))
                         .child(
                             div()
                                 .h(px(88.0))
-                                .child(Textarea::new(&self.pres_edit_notes_input)),
-                        ),
-                )
+                                .child(
+                                    Textarea::new(&self.pres_edit_notes_input)
+                                        .h_full()
+                                        .w_full(),
+                                ),
+                        )
+                } else {
+                    div()
+                        .px_2p5()
+                        .py_2()
+                        .rounded(px(6.0))
+                        .bg(sp.surface_subtle)
+                        .border_1()
+                        .border_color(sp.line)
+                        .text_xs()
+                        .text_color(sp.muted)
+                        .child("Speaker notes are editable directly in the notes panel below.")
+                })
                 .into_any_element()
         };
 
@@ -3429,23 +5081,32 @@ impl ChatWindow {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("pres-edit-cancel")
-                            .small()
-                            .ghost()
-                            .label("Done")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_presentation_edit(window, cx);
-                            })),
+                        pres_chrome_btn(
+                            "pres-edit-cancel",
+                            None,
+                            Some("Done"),
+                            Some("Exit edit mode (E)"),
+                            PresBtnKind::Ghost,
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_presentation_edit(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("pres-edit-save")
-                            .small()
-                            .primary()
-                            .icon(IconName::Check)
-                            .label("Apply text")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.save_presentation_slide_edit(window, cx);
-                            })),
+                        pres_chrome_btn(
+                            "pres-edit-save",
+                            Some(IconName::Check),
+                            Some("Apply text"),
+                            Some("Save text changes (⌘S)"),
+                            PresBtnKind::Primary,
+                            false,
+                            style,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_presentation_slide_edit(window, cx);
+                        })),
                     ),
             )
     }
@@ -3497,8 +5158,8 @@ impl ChatWindow {
                     .border_2()
                     .border_color(if is_cur { sp.accent } else { sp.line })
                     .hover(move |d| d.border_color(sp.accent.opacity(0.8)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.presentation_jump(si, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.presentation_jump_in(si, window, cx);
                     }))
                     .child(
                         v_flex()
@@ -3574,6 +5235,219 @@ impl ChatWindow {
 // ---------------------------------------------------------------------------
 // 1:1 Scaled GPUI Slide Rendering Helpers (Canonical 960 × 540 * scale)
 // ---------------------------------------------------------------------------
+
+/// Renders a clean, chrome-free 16:9 slide card for the external-monitor audience stage and the
+/// Presenter Console's "Next Slide" preview (handles both auto-layout and custom positioned slots
+/// plus freeform overlay elements at exact `scale = card_w / 960.0`).
+#[allow(clippy::too_many_arguments)]
+fn render_readonly_slide_card(
+    deck: &PresentationDeck,
+    slide: &SlideSpec,
+    idx: usize,
+    total: usize,
+    slide_images: &HashMap<String, Arc<Image>>,
+    style: SlideVisualStyle,
+    card_w: f32,
+    card_h: f32,
+    scale: f32,
+    rounded: bool,
+) -> Div {
+    let sp = style.palette;
+    let body_layer: Div = if slide.has_custom_slot_layout() {
+        let (defaults, def_img) = default_slot_rects(slide);
+        let ov = slide.layout_overrides.as_ref();
+        let mut stage = div().relative().w_full().h_full().overflow_hidden();
+
+        let place = |r: SlideRect, inner: Div| {
+            div()
+                .absolute()
+                .left(px(r.x * card_w))
+                .top(px(r.y * card_h))
+                .w(px(r.w * card_w))
+                .h(px(r.h * card_h))
+                .overflow_hidden()
+                .child(inner)
+        };
+
+        if let Some(rect) = ov.and_then(|o| o.header).or(defaults.header) {
+            let content = match slide.layout {
+                SlideLayout::Title => render_title_hero_gpui(deck, slide, style, scale),
+                SlideLayout::Section => render_section_hero_gpui(slide, style, scale),
+                _ => render_slide_header_gpui(slide, style, scale),
+            };
+            stage = stage.child(place(rect, content));
+        }
+        if let Some(rect) = ov.and_then(|o| o.visual).or(defaults.visual) {
+            let vspec = if slide.layout == SlideLayout::Bullets {
+                visuals::VisualSpec {
+                    title: None,
+                    subtitle: None,
+                    kpis: convert_kpis(&slide.kpis),
+                    charts: Vec::new(),
+                    tables: Vec::new(),
+                }
+            } else {
+                slide_to_visual_spec(slide)
+            };
+            stage = stage.child(place(
+                rect,
+                div()
+                    .w_full()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(visuals::render_visual_card(
+                        95_000 + idx as u64,
+                        String::new(),
+                        &vspec,
+                        sp,
+                        style.is_dark,
+                    )),
+            ));
+        }
+        if let Some(rect) = ov.and_then(|o| o.body).or(defaults.body) {
+            let content = match slide.layout {
+                SlideLayout::Quote => render_quote_card_gpui(slide, style, scale),
+                SlideLayout::TwoColumn => render_two_col_left_gpui(slide, style, scale),
+                SlideLayout::Image => v_flex()
+                    .w_full()
+                    .h_full()
+                    .p(px(18.0 * scale))
+                    .rounded(px(style.card_radius * scale))
+                    .bg(sp.surface_subtle)
+                    .border_1()
+                    .border_color(sp.line)
+                    .overflow_hidden()
+                    .child(render_slide_bullets_gpui(&slide.bullets, 14.0, style, scale)),
+                _ => {
+                    let sz = if slide.image.is_some() { 15.0 } else { 16.0 };
+                    div()
+                        .w_full()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(render_slide_bullets_gpui(&slide.bullets, sz, style, scale))
+                }
+            };
+            stage = stage.child(place(rect, content));
+        }
+        if slide.layout == SlideLayout::TwoColumn
+            && let Some(rect) = ov.and_then(|o| o.right).or(defaults.right)
+        {
+            stage = stage.child(place(rect, render_two_col_right_gpui(slide, style, scale)));
+        }
+        if let Some(img_spec) = &slide.image
+            && let Some(rect) = img_spec.rect.or(def_img)
+        {
+            stage = stage.child(place(
+                rect,
+                render_slide_image_card_gpui(
+                    img_spec,
+                    slide_images,
+                    (rect.h * card_h).max(40.0),
+                    style,
+                    scale,
+                    true,
+                ),
+            ));
+        }
+        if let Some(callout) = &slide.callout
+            && let Some(rect) = ov.and_then(|o| o.callout).or(defaults.callout)
+        {
+            stage = stage.child(place(rect, render_slide_callout_gpui(callout, style, scale)));
+        }
+        for el in &slide.elements {
+            stage = stage.child(render_readonly_canvas_element(
+                el,
+                slide_images,
+                style,
+                card_w,
+                card_h,
+                scale,
+            ));
+        }
+        stage
+    } else {
+        let mut layer = div()
+            .relative()
+            .w_full()
+            .h_full()
+            .overflow_hidden()
+            .child(render_auto_slide_body(
+                deck,
+                slide,
+                idx,
+                slide_images,
+                style,
+                scale,
+            ));
+        for el in &slide.elements {
+            layer = layer.child(render_readonly_canvas_element(
+                el,
+                slide_images,
+                style,
+                card_w,
+                card_h,
+                scale,
+            ));
+        }
+        layer
+    };
+
+    let footer_h = 34.0 * scale;
+    let margin_x = 54.0 * scale;
+    let text_px = (9.5 * scale).max(6.0);
+    let counter_px = (10.0 * scale).max(6.5);
+    let footer_left = if !slide.citations.is_empty() {
+        format!("Sources: {}", slide.citations.join("  ·  "))
+    } else if slide.layout != SlideLayout::Title {
+        deck.title.clone()
+    } else {
+        String::new()
+    };
+    let footer = h_flex()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(footer_h))
+        .px(px(margin_x))
+        .justify_between()
+        .items_center()
+        .gap(px(12.0 * scale))
+        .border_t_1()
+        .border_color(sp.line.opacity(0.45))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(text_px))
+                .font_family(style.body_font)
+                .text_color(sp.muted)
+                .truncate()
+                .child(footer_left),
+        )
+        .child(
+            div()
+                .text_size(px(counter_px))
+                .font_family(style.mono_font)
+                .text_color(sp.muted)
+                .flex_shrink_0()
+                .child(format!("{} / {}", idx + 1, total)),
+        );
+
+    div()
+        .relative()
+        .w(px(card_w))
+        .h(px(card_h))
+        .flex_shrink_0()
+        .bg(sp.bg)
+        .when(rounded, |c| {
+            c.rounded(px((style.card_radius * scale).clamp(2.0, 12.0)))
+        })
+        .overflow_hidden()
+        .child(render_stage_motif_gpui(style, scale))
+        .child(body_layer)
+        .child(footer)
+}
 
 fn render_mini_motif_preview(motif: DeckAccentMotif, accent: Hsla, border: Hsla) -> Div {
     let base = div().absolute().inset_0();
@@ -4785,5 +6659,63 @@ mod tests {
         let dropped = compute_dropped_image_rect((0.5, 0.5), Some((1920, 1080)), 0);
         assert!(dropped.is_valid());
         assert!((dropped.w - dropped.h).abs() < 0.05);
+    }
+
+    #[test]
+    fn fullscreen_auto_hud_only_activates_for_single_display_viewing() {
+        assert!(should_use_fullscreen_auto_hud(true, false, false, false));
+        assert!(!should_use_fullscreen_auto_hud(false, false, false, false));
+        assert!(!should_use_fullscreen_auto_hud(true, true, false, false));
+        assert!(!should_use_fullscreen_auto_hud(true, false, true, false));
+        assert!(!should_use_fullscreen_auto_hud(true, false, false, true));
+
+        assert_eq!(format_elapsed_clock(0), "00:00");
+        assert_eq!(format_elapsed_clock(65), "01:05");
+        assert_eq!(format_elapsed_clock(3661), "1:01:01");
+    }
+
+    #[test]
+    fn inline_text_read_and_apply_roundtrips_slots_and_canvas_text() {
+        let mut slide = SlideSpec {
+            layout: SlideLayout::Bullets,
+            title: "Original Title".into(),
+            bullets: vec!["First".into(), "Second".into()],
+            callout: Some("Key takeaway".into()),
+            elements: vec![SlideCanvasElement::Text {
+                id: "txt-1".into(),
+                text: "Note".into(),
+                role: CanvasTextRole::Body,
+                align: CanvasTextAlign::Left,
+                font_scale: Some(1.0),
+                rect: SlideRect::new(0.2, 0.2, 0.3, 0.15),
+            }],
+            ..SlideSpec::default()
+        };
+
+        assert_eq!(
+            read_editable_target_text(&slide, &CanvasTarget::Slot(SlideSlot::Header)).as_deref(),
+            Some("Original Title")
+        );
+        apply_editable_target_text(&mut slide, &CanvasTarget::Slot(SlideSlot::Header), "New Title");
+        assert_eq!(slide.title, "New Title");
+
+        apply_editable_target_text(
+            &mut slide,
+            &CanvasTarget::Slot(SlideSlot::Body),
+            "Alpha\n\nBeta",
+        );
+        assert_eq!(slide.bullets, vec!["Alpha", "Beta"]);
+
+        apply_editable_target_text(
+            &mut slide,
+            &CanvasTarget::Element("txt-1".into()),
+            "Updated note",
+        );
+        assert_eq!(
+            read_editable_target_text(&slide, &CanvasTarget::Element("txt-1".into())).as_deref(),
+            Some("Updated note")
+        );
+
+        assert!(read_editable_target_text(&slide, &CanvasTarget::Slot(SlideSlot::PrimaryImage)).is_none());
     }
 }
