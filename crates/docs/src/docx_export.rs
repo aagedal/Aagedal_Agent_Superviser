@@ -25,27 +25,58 @@ pub fn export_markdown_to_docx(
     }
 
     let document_xml = build_document_xml(title, markdown);
-    let file = File::create(output_path)
-        .with_context(|| format!("creating DOCX file {}", output_path.display()))?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.docx");
+    let tmp_path = parent.join(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
 
-    zip.start_file("[Content_Types].xml", opts)?;
-    zip.write_all(CONTENT_TYPES_XML.as_bytes())?;
+    let write_res = (|| -> anyhow::Result<()> {
+        let file = File::create(&tmp_path)
+            .with_context(|| format!("creating temp DOCX file {}", tmp_path.display()))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    zip.start_file("_rels/.rels", opts)?;
-    zip.write_all(ROOT_RELS_XML.as_bytes())?;
+        zip.start_file("[Content_Types].xml", opts)?;
+        zip.write_all(CONTENT_TYPES_XML.as_bytes())?;
 
-    zip.start_file("word/_rels/document.xml.rels", opts)?;
-    zip.write_all(DOCUMENT_RELS_XML.as_bytes())?;
+        zip.start_file("_rels/.rels", opts)?;
+        zip.write_all(ROOT_RELS_XML.as_bytes())?;
 
-    zip.start_file("word/styles.xml", opts)?;
-    zip.write_all(STYLES_XML.as_bytes())?;
+        zip.start_file("word/_rels/document.xml.rels", opts)?;
+        zip.write_all(DOCUMENT_RELS_XML.as_bytes())?;
 
-    zip.start_file("word/document.xml", opts)?;
-    zip.write_all(document_xml.as_bytes())?;
+        zip.start_file("word/styles.xml", opts)?;
+        zip.write_all(STYLES_XML.as_bytes())?;
 
-    zip.finish()?;
+        zip.start_file("word/document.xml", opts)?;
+        zip.write_all(document_xml.as_bytes())?;
+
+        let mut file = zip.finish()?;
+        file.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(target_os = "windows")]
+    if output_path.exists() {
+        let _ = std::fs::remove_file(output_path);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("committing DOCX file {}", output_path.display()));
+    }
     Ok(())
 }
 
@@ -203,7 +234,16 @@ fn append_code_paragraph(out: &mut String, line: &str) {
 }
 
 fn append_inline_runs(out: &mut String, text: &str, italic_default: bool) {
-    // Simple tokenizer for **bold**, `code`, and plain runs.
+    append_inline_runs_styled(out, text, false, italic_default);
+}
+
+fn append_inline_runs_styled(
+    out: &mut String,
+    text: &str,
+    bold_default: bool,
+    italic_default: bool,
+) {
+    // Simple tokenizer for **bold**, *italic*, `code`, and plain runs.
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
     let mut buf = String::new();
@@ -238,7 +278,7 @@ fn append_inline_runs(out: &mut String, text: &str, italic_default: bool) {
             && chars[i + 1] == '*'
             && let Some(end) = find_double_star(&chars, i + 2)
         {
-            flush(out, &mut buf, false, italic_default, false);
+            flush(out, &mut buf, bold_default, italic_default, false);
             let inner: String = chars[i + 2..end].iter().collect();
             buf.push_str(&inner);
             flush(out, &mut buf, true, italic_default, false);
@@ -251,28 +291,28 @@ fn append_inline_runs(out: &mut String, text: &str, italic_default: bool) {
             && !chars[i + 1].is_whitespace()
             && let Some(end) = find_single_star(&chars, i + 1)
         {
-            flush(out, &mut buf, false, italic_default, false);
+            flush(out, &mut buf, bold_default, italic_default, false);
             let inner: String = chars[i + 1..end].iter().collect();
             buf.push_str(&inner);
-            flush(out, &mut buf, false, true, false);
+            flush(out, &mut buf, bold_default, true, false);
             i = end + 1;
             continue;
         }
         if chars[i] == '`'
             && let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '`')
         {
-            flush(out, &mut buf, false, italic_default, false);
+            flush(out, &mut buf, bold_default, italic_default, false);
             let end = i + 1 + rel_end;
             let inner: String = chars[i + 1..end].iter().collect();
             buf.push_str(&inner);
-            flush(out, &mut buf, false, false, true);
+            flush(out, &mut buf, bold_default, false, true);
             i = end + 1;
             continue;
         }
         buf.push(chars[i]);
         i += 1;
     }
-    flush(out, &mut buf, false, italic_default, false);
+    flush(out, &mut buf, bold_default, italic_default, false);
 }
 
 fn find_double_star(chars: &[char], start: usize) -> Option<usize> {
@@ -356,9 +396,9 @@ fn append_table(out: &mut String, header: &[String], rows: &[Vec<String>]) {
     out.push_str("<w:tr>");
     for c_idx in 0..col_count {
         let cell = header.get(c_idx).map(String::as_str).unwrap_or("");
-        out.push_str(r#"<w:tc><w:tcPr><w:shd w:val="clear" w:fill="F3F4F6"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">"#);
-        out.push_str(&xml_escape(cell));
-        out.push_str("</w:t></w:r></w:p></w:tc>");
+        out.push_str(r#"<w:tc><w:tcPr><w:shd w:val="clear" w:fill="F3F4F6"/></w:tcPr><w:p>"#);
+        append_inline_runs_styled(out, cell, true, false);
+        out.push_str("</w:p></w:tc>");
     }
     out.push_str("</w:tr>\n");
     for row in rows {
@@ -432,5 +472,13 @@ mod tests {
         let mut out = String::new();
         append_inline_runs(&mut out, "**Note: check value", false);
         assert!(out.contains("**Note: check value"), "got: {out}");
+    }
+
+    #[test]
+    fn table_headers_render_inline_markdown_without_raw_delimiters() {
+        let xml = build_document_xml(None, "| **Metric** | `status` |\n| --- | --- |\n| Revenue | ok |\n");
+        assert!(xml.contains(">Metric<"), "expected Metric header text: {xml}");
+        assert!(!xml.contains("**Metric**"), "raw ** delimiters leaked into header: {xml}");
+        assert!(xml.contains("Courier New") && xml.contains(">status<"), "expected inline code formatting in header: {xml}");
     }
 }
