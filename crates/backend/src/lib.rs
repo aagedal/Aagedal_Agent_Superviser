@@ -13,6 +13,7 @@ pub mod explain;
 pub mod files;
 pub mod git;
 pub mod knowledge;
+pub mod mcp_rpc;
 pub mod notify;
 pub mod pr_watch;
 pub mod skills;
@@ -30,7 +31,7 @@ pub use docs::{
     delete_project_presentation, export_project_presentation_pdf, list_project_documents,
     list_project_presentations,
 };
-pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus};
+pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask};
 pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
     TurnCitations,

@@ -3366,7 +3366,7 @@ mod tests {
             call: "call-1".into(),
             chunk: "line 1\n".into(),
         });
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| (*e).clone()) {
             Ok(AppEvent::Chat(ChatEvent::ToolOutput { chat, call, chunk })) => {
                 assert_eq!(chat, "chat-1");
                 assert_eq!(call, "call-1");
@@ -3472,7 +3472,7 @@ mod tests {
             cache_write: 200,
             estimated: false,
         });
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| (*e).clone()) {
             Ok(AppEvent::Chat(ChatEvent::Usage {
                 chat,
                 used,
@@ -3621,7 +3621,7 @@ mod tests {
             chat: "chat-metrics".into(),
             metrics: metrics.clone(),
         });
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| (*e).clone()) {
             Ok(AppEvent::Chat(ChatEvent::Metrics { chat, metrics: got })) => {
                 assert_eq!(chat, "chat-metrics");
                 assert_eq!(got, metrics);
@@ -3814,7 +3814,7 @@ mod tests {
         }
         assert!(!app.chats.active_turns.lock().unwrap().contains_key("chat-panic"));
         let ev = rx.try_recv().expect("expected busy=false state event on unexpected drop");
-        match ev {
+        match ev.as_ref() {
             AppEvent::Chat(ChatEvent::State { chat, busy, error }) => {
                 assert_eq!(chat, "chat-panic");
                 assert!(!busy);
@@ -4076,7 +4076,7 @@ background = false
             chat: "chat-tasks".into(),
             tasks: items.clone(),
         });
-        match rx.try_recv() {
+        match rx.try_recv().map(|e| (*e).clone()) {
             Ok(AppEvent::Chat(ChatEvent::Tasks { chat, tasks })) => {
                 assert_eq!(chat, "chat-tasks");
                 assert_eq!(tasks, items);

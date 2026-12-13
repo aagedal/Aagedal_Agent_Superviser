@@ -508,26 +508,31 @@ impl Engines {
         project: &str,
         session_id: Option<&str>,
     ) -> Option<Arc<Engine>> {
-        let state = self.state.lock().unwrap();
+        // Resolve & canonicalize any session worktree path *before* taking `self.state`
+        // so we never hold the engine registry mutex across a filesystem syscall or
+        // nest `App::chat_worktrees` inside `Engines::state`.
+        let worktree_canonical = session_id
+            .and_then(|sid| app.chat_worktree(project, sid))
+            .map(|wt| std::fs::canonicalize(&wt.path).unwrap_or(wt.path));
+
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sid) = session_id {
             if let Some((_, eng)) = state.running.iter().find(|((b, p, _), e)| {
                 *b == backend
                     && p == project
                     && e.alive.load(Ordering::SeqCst)
-                    && (e.busy.lock().unwrap().contains_key(sid)
-                        || e.open.lock().unwrap().contains(sid))
+                    && (e.busy.lock().unwrap_or_else(|e| e.into_inner()).contains_key(sid)
+                        || e.open.lock().unwrap_or_else(|e| e.into_inner()).contains(sid))
             }) {
                 return Some(eng.clone());
             }
-            if let Some(wt) = app.chat_worktree(project, sid) {
-                let canonical = std::fs::canonicalize(&wt.path).unwrap_or(wt.path);
-                if let Some(eng) = state
+            if let Some(canonical) = worktree_canonical
+                && let Some(eng) = state
                     .running
                     .get(&(backend, project.to_string(), Some(canonical)))
                     .filter(|e| e.alive.load(Ordering::SeqCst))
-                {
-                    return Some(eng.clone());
-                }
+            {
+                return Some(eng.clone());
             }
         }
         state
@@ -4672,7 +4677,7 @@ mod tests {
                 }),
             )
             .await;
-        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Update { session, .. })) if session == "s1"));
+        assert!(matches!(rx.try_recv().as_deref(), Ok(AppEvent::Acp(AcpEvent::Update { session, .. })) if session == "s1"));
 
         // 3. Permission request records ask and emits `AcpEvent::Permission`.
         engine
@@ -4687,7 +4692,7 @@ mod tests {
             )
             .await;
         assert!(engine.asks.lock().unwrap().contains_key("proj1-42-9"));
-        assert!(matches!(rx.try_recv(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-42-9"));
+        assert!(matches!(rx.try_recv().as_deref(), Ok(AppEvent::Acp(AcpEvent::Permission { request, .. })) if request == "proj1-42-9"));
 
         let _ = child.kill().await;
     }

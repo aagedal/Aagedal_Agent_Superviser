@@ -23,7 +23,7 @@ mod tray;
 mod windows;
 
 use gpui_kit::{ActivationPolicy, KeyBinding, Menu, MenuItem, QuitMode};
-use superviser_backend::{AppEvent, AppMode};
+use superviser_backend::{AppEvent, AppMode, EventMask};
 use superviser_guard::Verdict;
 
 use crate::backend::Backend;
@@ -357,7 +357,19 @@ fn main() {
             .detach();
 
             // Refresh the macOS tray menu whenever backend state changes (coalescing rapid ProxyStats).
-            let mut event_rx = backend.app.bus.subscribe();
+            let mut event_rx = backend.app.bus.subscribe_filtered(
+                EventMask::STATUS
+                    | EventMask::DISCOVERY
+                    | EventMask::PROJECTS
+                    | EventMask::JUDGE
+                    | EventMask::KNOWLEDGE
+                    | EventMask::SPEECH
+                    | EventMask::MODE
+                    | EventMask::GUARD
+                    | EventMask::DOWNLOAD
+                    | EventMask::PROXY_STATS
+                    | EventMask::PR_WATCH,
+            );
             let tray_app = backend.app.clone();
             let tray_tokio = backend.tokio.handle().clone();
             cx.spawn(async move |cx| {
@@ -366,14 +378,14 @@ fn main() {
                     .unwrap_or_else(std::time::Instant::now);
                 let mut stats_refresh_pending = false;
                 while let Some(event) = event_rx.recv().await {
-                    if let AppEvent::Mode(mode) = event {
+                    if let AppEvent::Mode(mode) = *event {
                         cx.update(|cx| {
                             apply_app_menus(mode, cx);
                             cx.global::<AppGlobals>().refresh_tray();
                         });
                         continue;
                     }
-                    let refresh = match &event {
+                    let refresh = match event.as_ref() {
                         AppEvent::Status(_)
                         | AppEvent::Discovery
                         | AppEvent::Projects

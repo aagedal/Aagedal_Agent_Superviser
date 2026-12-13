@@ -816,7 +816,8 @@ impl ChatWindow {
             while let Some(event) = rx.recv().await {
                 if this
                     .update_in(cx, |this, window, cx| {
-                        this.handle_app_event(event, window, cx);
+                        let owned = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
+                        this.handle_app_event(owned, window, cx);
                     })
                     .is_err()
                 {

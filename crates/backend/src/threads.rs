@@ -1498,67 +1498,45 @@ pub async fn handle_threads_mcp_jsonrpc(
     presented_token: Option<&str>,
     body: &[u8],
 ) -> (u16, Option<Value>) {
-    let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) else {
-        return (
-            401,
-            Some(json!({
-                "error": {
-                    "message": "Thread MCP requires a project-scoped capability endpoint (/projects/<id>/threads/mcp).",
-                    "type": "guard_error"
-                }
-            })),
-        );
-    };
-    let Some(cap) = presented_token
-        .and_then(|tok| app.mcp_caps.verify(tok, McpEndpointKind::Threads, pid))
-    else {
-        return (
-            401,
-            Some(json!({
-                "error": {
-                    "message": "missing or invalid MCP capability token for /threads/mcp",
-                    "type": "guard_error"
-                }
-            })),
-        );
+    use crate::mcp_rpc::{
+        McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, negotiate_protocol_version,
+        parse_mcp_request, resolve_capability_session_id, verify_project_capability,
     };
 
-    let req: Value = match serde_json::from_slice(body) {
+    let (pid, cap) = match verify_project_capability(
+        app,
+        McpEndpointKind::Threads,
+        "/threads/mcp",
+        project_id,
+        presented_token,
+    ) {
         Ok(v) => v,
-        Err(e) => {
-            return (
-                400,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })),
-            );
-        }
+        Err(resp) => return resp,
     };
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req["method"].as_str().unwrap_or("");
-    if id.is_null() && method.starts_with("notifications/") {
-        return (202, None);
-    }
 
-    match method {
-        "initialize" => (
-            200,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": entropy::MCP_STATELESS_PROTOCOL_VERSION,
+    let req = match parse_mcp_request(body, false) {
+        McpParseOutcome::Request(r) => r,
+        McpParseOutcome::Response(resp) => return resp,
+    };
+    let id = &req.id;
+
+    match req.method.as_str() {
+        "initialize" => {
+            let protocol_version =
+                negotiate_protocol_version(&req.params, entropy::MCP_STATELESS_PROTOCOL_VERSION);
+            mcp_ok(
+                id,
+                json!({
+                    "protocolVersion": protocol_version,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
                         "name": "superviser-threads",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
-                }
-            })),
-        ),
-        "ping" => (200, Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))),
+                }),
+            )
+        }
+        "ping" => mcp_ok(id, json!({})),
         "tools/list" => {
             let tools: Vec<Value> = thread_tool_schemas()
                 .into_iter()
@@ -1570,35 +1548,16 @@ pub async fn handle_threads_mcp_jsonrpc(
                     })
                 })
                 .collect();
-            (
-                200,
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "tools": tools }
-                })),
-            )
+            mcp_ok(id, json!({ "tools": tools }))
         }
         "tools/call" => {
-            let params = &req["params"];
-            let tool_name = params["name"].as_str().unwrap_or("");
-            let args = params
+            let tool_name = req.params["name"].as_str().unwrap_or("");
+            let args = req
+                .params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            // Derive caller identity strictly from the host-verified capability token (never from
-            // untrusted query parameters like `?backend=claude` or `?session=...`).
-            let session_id = cap
-                .session_id
-                .clone()
-                .or_else(|| {
-                    app.engines
-                        .busy_for(cap.backend, &cap.project_id)
-                        .into_iter()
-                        .max_by_key(|(_, started)| *started)
-                        .map(|(sid, _)| sid)
-                })
-                .unwrap_or_default();
+            let session_id = resolve_capability_session_id(app, &cap, &pid);
             let ctx = ThreadToolContext {
                 project_id: cap.project_id.clone(),
                 session_id: session_id.clone(),
@@ -1611,38 +1570,11 @@ pub async fn handle_threads_mcp_jsonrpc(
                 read_only: false,
             };
             match execute_thread_tool(app, &ctx, tool_name, &args).await {
-                Ok(text) => (
-                    200,
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }
-                    })),
-                ),
-                Err(e) => (
-                    200,
-                    Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": format!("{e:#}") }],
-                            "isError": true
-                        }
-                    })),
-                ),
+                Ok(text) => mcp_tool_text(id, text, false),
+                Err(e) => mcp_tool_text(id, format!("{e:#}"), true),
             }
         }
-        other => (
-            200,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {other}") }
-            })),
-        ),
+        other => mcp_err(id, -32601, format!("Method not found: {other}")),
     }
 }
 

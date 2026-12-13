@@ -18,7 +18,7 @@ use gpui_kit::{
     ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
     hsla, px,
 };
-use superviser_backend::{AppEvent, AppMode, LoadState, ReasoningLevel};
+use superviser_backend::{AppEvent, AppMode, EventMask, LoadState, ReasoningLevel};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
@@ -277,7 +277,20 @@ impl MainWindow {
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
         // Uses trailing-edge coalescing so fast (<100ms) ProxyStats / LoadProgress completions
         // are never dropped.
-        let mut rx = backend.app.bus.subscribe();
+        let mut rx = backend.app.bus.subscribe_filtered(
+            EventMask::STATUS
+                | EventMask::LOAD_PROGRESS
+                | EventMask::PROXY_STATS
+                | EventMask::DOWNLOAD
+                | EventMask::GUARD
+                | EventMask::DISCOVERY
+                | EventMask::PROJECTS
+                | EventMask::JUDGE
+                | EventMask::REASONING
+                | EventMask::KNOWLEDGE
+                | EventMask::SPEECH
+                | EventMask::MODE,
+        );
         let tokio_handle = backend.tokio.handle().clone();
         cx.spawn(async move |this, cx| {
             let mut last_progress = std::time::Instant::now()
@@ -288,7 +301,7 @@ impl MainWindow {
                 if this.upgrade().is_none() {
                     break;
                 }
-                let notify = match &event {
+                let notify = match event.as_ref() {
                     AppEvent::LoadProgress { .. } | AppEvent::ProxyStats => {
                         if last_progress.elapsed().as_millis() >= 100 {
                             last_progress = std::time::Instant::now();
@@ -335,7 +348,7 @@ impl MainWindow {
                     trailing_pending = false;
                     let alive = this
                         .update(cx, |this, cx| {
-                            if let AppEvent::Mode(mode) = event {
+                            if let AppEvent::Mode(mode) = *event {
                                 if mode == AppMode::Server {
                                     this.secondary_nav = None;
                                     this.settings.update(cx, |view, cx| {

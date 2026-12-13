@@ -131,10 +131,95 @@ pub enum AppEvent {
     Thread(crate::threads::ThreadEvent),
 }
 
+/// Bitmask of [`AppEvent`] categories for filtered [`EventBus`] subscriptions.
+///
+/// Prevents non-chat subscribers (tray, Settings, Setup, model-load waiters) from waking
+/// on high-frequency streaming `ChatEvent::Delta` / `AcpEvent::Update` traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventMask(u32);
+
+impl EventMask {
+    pub const STATUS: Self = Self(1 << 0);
+    pub const LOAD_PROGRESS: Self = Self(1 << 1);
+    pub const GUARD: Self = Self(1 << 2);
+    pub const PROXY_STATS: Self = Self(1 << 3);
+    pub const DISCOVERY: Self = Self(1 << 4);
+    pub const PROJECTS: Self = Self(1 << 5);
+    pub const PROVIDERS: Self = Self(1 << 6);
+    pub const JUDGE: Self = Self(1 << 7);
+    pub const REASONING: Self = Self(1 << 8);
+    pub const KNOWLEDGE: Self = Self(1 << 9);
+    pub const SPEECH: Self = Self(1 << 10);
+    pub const DOCS: Self = Self(1 << 11);
+    pub const MODE: Self = Self(1 << 12);
+    pub const DOWNLOAD: Self = Self(1 << 13);
+    pub const ACP: Self = Self(1 << 14);
+    pub const CHAT: Self = Self(1 << 15);
+    pub const SUBAGENT: Self = Self(1 << 16);
+    pub const PR_WATCH: Self = Self(1 << 17);
+    pub const THREAD: Self = Self(1 << 18);
+    pub const ALL: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl std::ops::BitOr for EventMask {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl AppEvent {
+    /// Returns the single-bit [`EventMask`] category for this event.
+    #[inline]
+    pub const fn mask(&self) -> EventMask {
+        match self {
+            Self::Status(_) => EventMask::STATUS,
+            Self::LoadProgress { .. } => EventMask::LOAD_PROGRESS,
+            Self::GuardCall(_) => EventMask::GUARD,
+            Self::ProxyStats => EventMask::PROXY_STATS,
+            Self::Discovery => EventMask::DISCOVERY,
+            Self::Projects => EventMask::PROJECTS,
+            Self::Providers => EventMask::PROVIDERS,
+            Self::Judge => EventMask::JUDGE,
+            Self::Reasoning => EventMask::REASONING,
+            Self::Knowledge => EventMask::KNOWLEDGE,
+            Self::Speech => EventMask::SPEECH,
+            Self::Docs => EventMask::DOCS,
+            Self::Mode(_) => EventMask::MODE,
+            Self::Download(_) => EventMask::DOWNLOAD,
+            Self::Acp(_) => EventMask::ACP,
+            Self::Chat(_) => EventMask::CHAT,
+            Self::Subagent(_) => EventMask::SUBAGENT,
+            Self::PrWatch(_) => EventMask::PR_WATCH,
+            Self::Thread(_) => EventMask::THREAD,
+        }
+    }
+}
+
 /// Lossless fan-out event bus backed by per-subscriber unbounded mpsc channels.
+///
+/// Events are wrapped once in [`Arc`] so fan-out across windows and background tasks
+/// avoids deep-cloning high-frequency streaming payloads.
 #[derive(Clone, Default)]
 pub struct EventBus {
-    subscribers: Arc<Mutex<Vec<mpsc::UnboundedSender<AppEvent>>>>,
+    subscribers: Arc<Mutex<Vec<(EventMask, mpsc::UnboundedSender<Arc<AppEvent>>)>>>,
 }
 
 impl EventBus {
@@ -143,16 +228,35 @@ impl EventBus {
     }
 
     /// Returns a receiver for all future events. Dropping the receiver unsubscribes it automatically.
-    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<AppEvent> {
+    pub fn subscribe(&self) -> mpsc::UnboundedReceiver<Arc<AppEvent>> {
+        self.subscribe_filtered(EventMask::ALL)
+    }
+
+    /// Returns a receiver for future events matching `mask`. Dropping the receiver unsubscribes automatically.
+    pub fn subscribe_filtered(&self, mask: EventMask) -> mpsc::UnboundedReceiver<Arc<AppEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.subscribers.lock().unwrap().push(tx);
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((mask, tx));
         rx
     }
 
-    /// Delivers `event` to every live subscriber, pruning dropped ones.
+    /// Delivers `event` to every live subscriber whose mask matches, pruning dropped ones.
     pub fn emit(&self, event: AppEvent) {
-        let mut subs = self.subscribers.lock().unwrap();
-        subs.retain(|tx| tx.send(event.clone()).is_ok());
+        let mask = event.mask();
+        let shared = Arc::new(event);
+        let mut subs = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        subs.retain(|(sub_mask, tx)| {
+            if tx.is_closed() {
+                return false;
+            }
+            if sub_mask.intersects(mask) {
+                tx.send(Arc::clone(&shared)).is_ok()
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -170,8 +274,30 @@ mod tests {
         bus.emit(AppEvent::Discovery);
         bus.emit(AppEvent::Projects);
 
-        assert!(matches!(rx1.try_recv(), Ok(AppEvent::Discovery)));
-        assert!(matches!(rx1.try_recv(), Ok(AppEvent::Projects)));
-        assert_eq!(bus.subscribers.lock().unwrap().len(), 1);
+        assert!(matches!(rx1.try_recv().as_deref(), Ok(AppEvent::Discovery)));
+        assert!(matches!(rx1.try_recv().as_deref(), Ok(AppEvent::Projects)));
+        assert_eq!(bus.subscribers.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    }
+
+    #[test]
+    fn bus_filters_events_by_mask_without_dropping_subscriber() {
+        let bus = EventBus::new();
+        let mut status_rx = bus.subscribe_filtered(EventMask::DISCOVERY | EventMask::PROJECTS);
+        let mut all_rx = bus.subscribe();
+
+        bus.emit(AppEvent::ProxyStats);
+        bus.emit(AppEvent::Discovery);
+        bus.emit(AppEvent::Docs);
+        bus.emit(AppEvent::Projects);
+
+        assert!(matches!(status_rx.try_recv().as_deref(), Ok(AppEvent::Discovery)));
+        assert!(matches!(status_rx.try_recv().as_deref(), Ok(AppEvent::Projects)));
+        assert!(status_rx.try_recv().is_err());
+
+        assert!(matches!(all_rx.try_recv().as_deref(), Ok(AppEvent::ProxyStats)));
+        assert!(matches!(all_rx.try_recv().as_deref(), Ok(AppEvent::Discovery)));
+        assert!(matches!(all_rx.try_recv().as_deref(), Ok(AppEvent::Docs)));
+        assert!(matches!(all_rx.try_recv().as_deref(), Ok(AppEvent::Projects)));
+        assert_eq!(bus.subscribers.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
     }
 }

@@ -969,6 +969,8 @@ pub struct App {
     archived_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
+    /// Custom user-assigned chat thread titles, keyed by `project/chat`.
+    chat_titles: Mutex<HashMap<String, String>>,
     /// Each model's last conversation, on disk.
     pub conversations: Conversations,
     /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
@@ -1322,6 +1324,7 @@ impl App {
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
+            chat_titles: Mutex::new(load_json_or_backup(&paths.chat_titles(), "chat_titles.json")),
             paths,
         })
     }
@@ -2319,8 +2322,10 @@ impl App {
     }
 
     pub fn save_settings(&self) -> anyhow::Result<()> {
-        let settings = self.settings.lock().unwrap();
-        let text = serde_json::to_string_pretty(&*settings)?;
+        let text = {
+            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            serde_json::to_string_pretty(&*settings)?
+        };
         superviser_core::paths::write_private(&self.paths.settings(), text.as_bytes())?;
         Ok(())
     }
@@ -5804,7 +5809,8 @@ impl App {
         }
 
         // Wait for an external/UI-initiated load already in `LoadState::Loading`.
-        let mut rx = self.bus.subscribe();
+        // Filter strictly to STATUS transitions so unrelated chat streaming tokens never wake us.
+        let mut rx = self.bus.subscribe_filtered(crate::events::EventMask::STATUS);
         let deadline = Instant::now() + LOAD_TIMEOUT;
         loop {
             if let Some(target) = self.running_target_for(&target_model.id).await {
@@ -5931,13 +5937,16 @@ impl App {
 
     /// Sets (or with `None` forgets) the model a chat uses.
     pub fn set_chat_model(&self, project: &str, chat: &str, model: Option<String>) -> anyhow::Result<()> {
-        let mut models = self.chat_models.lock().unwrap();
-        let key = format!("{project}/{chat}");
-        match model {
-            Some(model) => models.insert(key, model),
-            None => models.remove(&key),
+        let payload = {
+            let mut models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
+            let key = format!("{project}/{chat}");
+            match model {
+                Some(model) => models.insert(key, model),
+                None => models.remove(&key),
+            };
+            serde_json::to_string(&*models)?
         };
-        superviser_core::paths::write_private(&self.paths.chat_models(), serde_json::to_string(&*models)?.as_bytes())?;
+        superviser_core::paths::write_private(&self.paths.chat_models(), payload.as_bytes())?;
         Ok(())
     }
 
@@ -5946,7 +5955,7 @@ impl App {
         let prefix = format!("{project}/");
         self.archived_chats
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
             .collect()
@@ -5954,15 +5963,45 @@ impl App {
 
     /// Archives a chat, or puts it back in the list.
     pub fn set_chat_archived(&self, project: &str, chat: &str, archived: bool) -> anyhow::Result<()> {
-        let mut chats = self.archived_chats.lock().unwrap();
-        let key = format!("{project}/{chat}");
-        let changed = if archived { chats.insert(key) } else { chats.remove(&key) };
-        if changed {
+        let payload = {
+            let mut chats = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
+            let key = format!("{project}/{chat}");
+            let changed = if archived { chats.insert(key) } else { chats.remove(&key) };
+            changed.then(|| serde_json::to_string(&*chats)).transpose()?
+        };
+        if let Some(payload) = payload {
             superviser_core::paths::write_private(
                 &self.paths.archived_chats(),
-                serde_json::to_string(&*chats)?.as_bytes(),
+                payload.as_bytes(),
             )?;
         }
+        Ok(())
+    }
+
+    /// Returns the custom user-assigned title for a chat thread, if any.
+    pub fn chat_title(&self, project: &str, chat: &str) -> Option<String> {
+        self.chat_titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{project}/{chat}"))
+            .cloned()
+    }
+
+    /// Sets (or clears when empty/`None`) a custom user-assigned title for a chat thread.
+    pub fn set_chat_title(&self, project: &str, chat: &str, title: Option<String>) -> anyhow::Result<()> {
+        let cleaned = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let payload = {
+            let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
+            let key = format!("{project}/{chat}");
+            match cleaned {
+                Some(t) => titles.insert(key, t),
+                None => titles.remove(&key),
+            };
+            serde_json::to_string(&*titles)?
+        };
+        superviser_core::paths::write_private(&self.paths.chat_titles(), payload.as_bytes())?;
         Ok(())
     }
 
@@ -6009,15 +6048,18 @@ impl App {
         chat: &str,
         worktree: Option<ChatWorktree>,
     ) -> anyhow::Result<()> {
-        let mut map = self.chat_worktrees.lock().unwrap();
-        let key = format!("{project}/{chat}");
-        match worktree {
-            Some(wt) => map.insert(key, wt),
-            None => map.remove(&key),
+        let payload = {
+            let mut map = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
+            let key = format!("{project}/{chat}");
+            match worktree {
+                Some(wt) => map.insert(key, wt),
+                None => map.remove(&key),
+            };
+            serde_json::to_string(&*map)?
         };
         superviser_core::paths::write_private(
             &self.paths.chat_worktrees(),
-            serde_json::to_string(&*map)?.as_bytes(),
+            payload.as_bytes(),
         )?;
         Ok(())
     }
@@ -6323,6 +6365,22 @@ impl App {
                 )?;
             }
         }
+        {
+            let payload = {
+                let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
+                let before = titles.len();
+                titles.retain(|key, _| !key.starts_with(&format!("{id}/")));
+                (titles.len() != before)
+                    .then(|| serde_json::to_string(&*titles))
+                    .transpose()?
+            };
+            if let Some(payload) = payload {
+                superviser_core::paths::write_private(
+                    &self.paths.chat_titles(),
+                    payload.as_bytes(),
+                )?;
+            }
+        }
         let removed_worktrees: Vec<std::path::PathBuf> = {
             let mut wts = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
             let prefix = format!("{id}/");
@@ -6509,11 +6567,22 @@ impl App {
         // observe `!still_active()` immediately and never spawn fallback retries during shutdown.
         self.models.lock().unwrap().clear();
         // Stop any model server processes still mid-load before waiting on locks.
-        for (_, pid) in self.loading_pids.lock().unwrap().drain() {
-            let _ = std::process::Command::new("/bin/kill")
+        let pids: Vec<u32> = self
+            .loading_pids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, pid)| pid)
+            .collect();
+        for pid in pids {
+            let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-TERM", &format!("-{pid}")])
-                .status();
-            let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+                .status()
+                .await;
+            let _ = tokio::process::Command::new("/bin/kill")
+                .arg(pid.to_string())
+                .status()
+                .await;
         }
         if let Ok(mut running) = tokio::time::timeout(Duration::from_secs(5), self.running.lock()).await {
             for (id, mut running) in running.drain() {

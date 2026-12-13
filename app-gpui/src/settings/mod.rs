@@ -500,13 +500,28 @@ impl SettingsWindow {
             downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
         }
 
-        // Live updates from shared backend EventBus.
-        let mut rx = backend.app.bus.subscribe();
+        // Live updates from shared backend EventBus (filtered to exclude chat/ACP streaming).
+        let mut rx = backend.app.bus.subscribe_filtered(
+            superviser_backend::EventMask::DOWNLOAD
+                | superviser_backend::EventMask::LOAD_PROGRESS
+                | superviser_backend::EventMask::PROXY_STATS
+                | superviser_backend::EventMask::MODE
+                | superviser_backend::EventMask::STATUS
+                | superviser_backend::EventMask::DISCOVERY
+                | superviser_backend::EventMask::PROJECTS
+                | superviser_backend::EventMask::GUARD
+                | superviser_backend::EventMask::PROVIDERS
+                | superviser_backend::EventMask::JUDGE
+                | superviser_backend::EventMask::REASONING
+                | superviser_backend::EventMask::KNOWLEDGE
+                | superviser_backend::EventMask::SPEECH,
+        );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 if this
-                    .update_in(cx, |this, window, cx| match event {
+                    .update_in(cx, |this, window, cx| match event.as_ref() {
                     AppEvent::Download(dl) => {
+                        let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
                             this.downloads.remove(&dl.id);
@@ -537,7 +552,7 @@ impl SettingsWindow {
                         this.schedule_progress_notify(cx);
                     }
                     AppEvent::Mode(mode) => {
-                        this.on_mode_changed(mode, cx);
+                        this.on_mode_changed(*mode, cx);
                     }
                     AppEvent::Status(_) | AppEvent::Discovery => {
                         if this.initial_probes_started {

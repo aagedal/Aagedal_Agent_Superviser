@@ -69,7 +69,9 @@ fn heal_message(choice: &mut Value, tools: &Tools) -> bool {
     if !calls.is_array() {
         *calls = json!([]);
     }
-    let calls = calls.as_array_mut().unwrap();
+    let Some(calls) = calls.as_array_mut() else {
+        return false;
+    };
     calls.extend(healed.into_iter().map(|c| json!({"id": call_id(), "type": "function", "function": {"name": c.name, "arguments": c.arguments}})));
     swap_reason(choice, "finish_reason", "stop", "tool_calls");
     true
@@ -124,16 +126,18 @@ pub async fn guard_response(response: &mut Value, guard: &mut Guard) -> bool {
             } else {
                 Vec::new()
             };
-            let message = choice["message"].as_object_mut().unwrap();
-            if blocked_any && kept.is_empty() {
-                message.remove("tool_calls");
-                swap_reason(choice, "finish_reason", "tool_calls", "stop");
-            } else {
-                message.insert("tool_calls".into(), kept.into());
+            if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
+                if blocked_any && kept.is_empty() {
+                    message.remove("tool_calls");
+                    swap_reason(choice, "finish_reason", "tool_calls", "stop");
+                } else {
+                    message.insert("tool_calls".into(), kept.into());
+                }
             }
-            let message = choice["message"].as_object_mut().unwrap();
-            for notice in notices {
-                append_content(message, &notice);
+            if let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) {
+                for notice in notices {
+                    append_content(message, &notice);
+                }
             }
         }
     }
@@ -145,7 +149,11 @@ pub async fn guard_response(response: &mut Value, guard: &mut Guard) -> bool {
                 continue;
             };
             if !guard.allow(&name, &args).await && block {
-                let notice = guard.flagged.last().unwrap().notice();
+                let notice = guard
+                    .flagged
+                    .last()
+                    .map(|b| b.notice())
+                    .unwrap_or_else(|| format!("[guard] blocked call to `{name}`"));
                 *item = json!({
                     "type": "message",
                     "role": "assistant",
@@ -170,7 +178,12 @@ pub async fn guard_response(response: &mut Value, guard: &mut Guard) -> bool {
             if guard.allow(&name, &args).await {
                 kept_tool = true;
             } else if block {
-                *item = json!({"type": "text", "text": guard.flagged.last().unwrap().notice()});
+                let notice = guard
+                    .flagged
+                    .last()
+                    .map(|b| b.notice())
+                    .unwrap_or_else(|| format!("[guard] blocked call to `{name}`"));
+                *item = json!({"type": "text", "text": notice});
             }
         }
         if block && guard.flagged.len() > before && !kept_tool {
@@ -649,7 +662,13 @@ impl StreamGuard {
                         if self.allow(&name, &args).await {
                             self.kept_tool = true;
                         } else if block {
-                            *item = json!({"type": "text", "text": self.guard.flagged.last().unwrap().notice()});
+                            let notice = self
+                                .guard
+                                .flagged
+                                .last()
+                                .map(|b| b.notice())
+                                .unwrap_or_else(|| format!("[guard] blocked call to `{name}`"));
+                            *item = json!({"type": "text", "text": notice});
                             changed = true;
                         }
                     }
@@ -673,8 +692,10 @@ impl StreamGuard {
                 && block.get("type").and_then(Value::as_str).is_some_and(|t| TOOL_BLOCKS.contains(&t))
             {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                let start_input = block.get("input");
-                let start_input = if truthy(start_input) { Some(compact_json(start_input.unwrap())) } else { None };
+                let start_input = block
+                    .get("input")
+                    .filter(|v| truthy(Some(*v)))
+                    .map(compact_json);
                 let start_len = start_input.as_ref().map_or(0, String::len);
                 let mut out = Vec::new();
                 if let Some(pos) = self.held.iter().position(|h| h.index == index) {
@@ -1164,7 +1185,12 @@ impl StreamGuard {
                         });
                         None
                     } else {
-                        let notice = self.guard.flagged.last().unwrap().notice();
+                        let notice = self
+                            .guard
+                            .flagged
+                            .last()
+                            .map(|b| b.notice())
+                            .unwrap_or_else(|| format!("[guard] blocked call to `{name}`"));
                         self.push_reviewed_response(ReviewedResponseCall {
                             output_index: idx_val,
                             item_id: id.map(str::to_string),
@@ -1272,7 +1298,12 @@ impl StreamGuard {
             return held.raw.into_iter().map(Item::Raw).collect();
         }
         self.guard.calls.truncate(calls_before);
-        let notice = self.guard.flagged.last().unwrap().notice();
+        let notice = self
+            .guard
+            .flagged
+            .last()
+            .map(|b| b.notice())
+            .unwrap_or_else(|| format!("[guard] blocked call to `{}`", held.name));
         self.push_reviewed_response(ReviewedResponseCall {
             output_index: held.output_index.clone(),
             item_id: held.item_id,
@@ -1325,7 +1356,12 @@ impl StreamGuard {
         self.guard.calls.truncate(calls_before);
         // Keep the block index so numbering stays intact. The notice goes in a delta:
         // clients such as Claude Code build text only from deltas.
-        let notice = self.guard.flagged.last().unwrap().notice();
+        let notice = self
+            .guard
+            .flagged
+            .last()
+            .map(|b| b.notice())
+            .unwrap_or_else(|| format!("[guard] blocked call to `{}`", held.name));
         vec![
             Item::Event(json!({"type": "content_block_start", "index": held.index, "content_block": {"type": "text", "text": ""}})),
             Item::Event(json!({"type": "content_block_delta", "index": held.index, "delta": {"type": "text_delta", "text": notice}})),
@@ -1338,7 +1374,10 @@ impl StreamGuard {
         let mut changed = false;
         let mut finished = false;
         let mut out = Vec::new();
-        for choice in event["choices"].as_array_mut().unwrap() {
+        let Some(choices) = event.get_mut("choices").and_then(Value::as_array_mut) else {
+            return None;
+        };
+        for choice in choices {
             if !choice.is_object() {
                 continue;
             }
@@ -1395,10 +1434,12 @@ impl StreamGuard {
         if !finished {
             return changed.then(|| vec![Item::Event(event)]);
         }
-        for choice in event["choices"].as_array_mut().unwrap() {
-            let choice_index = choice.get("index").and_then(Value::as_i64).unwrap_or(0);
-            if self.should_swap_choice_reason(choice_index) {
-                swap_reason(choice, "finish_reason", "tool_calls", "stop");
+        if let Some(choices) = event.get_mut("choices").and_then(Value::as_array_mut) {
+            for choice in choices {
+                let choice_index = choice.get("index").and_then(Value::as_i64).unwrap_or(0);
+                if self.should_swap_choice_reason(choice_index) {
+                    swap_reason(choice, "finish_reason", "tool_calls", "stop");
+                }
             }
         }
         out.push(Item::Event(event));
@@ -1560,7 +1601,13 @@ impl StreamGuard {
                 if !self.flagged_choices.contains(&choice_index) {
                     self.flagged_choices.push(choice_index);
                 }
-                notices.push(self.guard.flagged.last().unwrap().notice());
+                notices.push(
+                    self.guard
+                        .flagged
+                        .last()
+                        .map(|b| b.notice())
+                        .unwrap_or_else(|| format!("[guard] blocked call to `{}`", call.name)),
+                );
             }
         }
         if had_dropped_excess || needs_oversized_notice {
