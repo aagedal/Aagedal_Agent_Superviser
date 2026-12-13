@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
 use gpui_kit::component::{Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +55,7 @@ pub struct AboutWindow {
     app_icon: Arc<Image>,
     runtimes: RuntimeProbe,
     copied_info: bool,
+    copied_info_gen: u64,
 }
 
 impl Focusable for AboutWindow {
@@ -145,6 +147,7 @@ impl AboutWindow {
             app_icon,
             runtimes: RuntimeProbe::default(),
             copied_info: false,
+            copied_info_gen: 0,
         }
     }
 
@@ -173,6 +176,9 @@ impl AboutWindow {
         ];
         if let Some(mlx) = &self.runtimes.mlx {
             lines.push(format!("MLX: {mlx}"));
+        }
+        if let Some(splash) = &self.runtimes.splash {
+            lines.push(format!("Splash: {splash}"));
         }
         lines.push(format!("Entropy: {}", self.runtimes.entropy));
         lines.push(format!("kiwix-serve: {}", self.runtimes.kiwix));
@@ -208,12 +214,14 @@ impl Render for AboutWindow {
 
         let info_row = |label: &'static str, value: String| {
             h_flex()
+                .w_full()
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .child(div().text_xs().text_color(p.muted).child(label))
+                .child(div().flex_shrink_0().text_xs().text_color(p.muted).child(label))
                 .child(
                     div()
+                        .min_w_0()
                         .text_xs()
                         .font_family("Menlo")
                         .text_color(p.text)
@@ -222,12 +230,8 @@ impl Render for AboutWindow {
                 )
         };
 
-        v_flex()
+        div()
             .size_full()
-            .p_6()
-            .gap_4()
-            .items_center()
-            .justify_between()
             .bg(p.bg)
             .text_color(p.text)
             .track_focus(&self.focus_handle)
@@ -235,6 +239,19 @@ impl Render for AboutWindow {
             .on_action(cx.listener(|_, _: &Dismiss, window, _| {
                 window.remove_window();
             }))
+            .child(
+                div()
+                    .id("about-body")
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_h_full()
+                            .p_6()
+                            .gap_4()
+                            .items_center()
+                            .justify_between()
             // Identity hero
             .child(
                 v_flex()
@@ -320,7 +337,7 @@ impl Render for AboutWindow {
                             .child(
                                 div()
                                     .text_size(px(11.0))
-                                    .text_color(p.muted.opacity(0.85))
+                                    .text_color(p.muted)
                                     .child(format!("Licensed under {}.", env!("CARGO_PKG_LICENSE"))),
                             ),
                     )
@@ -342,13 +359,18 @@ impl Render for AboutWindow {
                                         let info = this.system_info_text();
                                         cx.write_to_clipboard(ClipboardItem::new_string(info));
                                         this.copied_info = true;
+                                        this.copied_info_gen =
+                                            this.copied_info_gen.wrapping_add(1);
+                                        let copy_gen = this.copied_info_gen;
                                         cx.notify();
                                         cx.spawn(async move |this, cx| {
                                             cx.background_executor()
                                                 .timer(std::time::Duration::from_secs(2))
                                                 .await;
                                             let _ = this.update(cx, |this, cx| {
-                                                if this.copied_info {
+                                                if this.copied_info
+                                                    && this.copied_info_gen == copy_gen
+                                                {
                                                     this.copied_info = false;
                                                     cx.notify();
                                                 }
@@ -376,6 +398,8 @@ impl Render for AboutWindow {
                                         let _ = files::open_url(REPO_URL);
                                     }),
                             ),
+                    ),
+            ),
                     ),
             )
     }

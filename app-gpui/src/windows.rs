@@ -494,7 +494,19 @@ pub fn open_learn(cx: &mut App) {
             });
             if ok.is_ok() {
                 activate_regular(cx);
+                return;
             }
+        }
+        let backend = cx.global::<AppGlobals>().backend.clone();
+        let default_tab = if backend.app.mode() == AppMode::Server {
+            default_server_tab(&backend)
+        } else {
+            SettingsTab::Models
+        };
+        if let Some((handle, entity)) = spawn_main_window(None, false, default_tab, cx) {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_learn_view(window, cx));
+            });
         }
     });
 }
@@ -726,7 +738,7 @@ pub fn open_about(cx: &mut App) {
         }
 
         let backend = cx.global::<AppGlobals>().backend.clone();
-        let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
+        let bounds = Bounds::centered(None, size(px(450.0), px(500.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui_kit::TitlebarOptions {
@@ -734,7 +746,7 @@ pub fn open_about(cx: &mut App) {
                 ..Default::default()
             }),
             window_min_size: Some(size(px(380.0), px(380.0))),
-            is_resizable: false,
+            is_resizable: true,
             focus: true,
             show: true,
             ..Default::default()
@@ -878,7 +890,15 @@ pub fn choose_project_folder(prompt_text: &'static str, open_in_chat: bool, cx: 
                         open_chat(Some(project.id), cx);
                     }
                 }
-                Err(e) => tracing::warn!("could not create project for {}: {e:#}", folder.display()),
+                Err(e) => {
+                    tracing::warn!("could not create project for {}: {e:#}", folder.display());
+                    open_settings_with_notice(
+                        SettingsTab::Projects,
+                        format!("Could not add project folder {}: {e:#}", folder.display()),
+                        true,
+                        cx,
+                    );
+                }
             }
         },
         cx,

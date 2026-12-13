@@ -22,12 +22,20 @@ pub fn modal_backdrop(
         .id(id)
         .absolute()
         .inset_0()
+        .occlude()
         .bg(scrim)
         .flex()
         .items_center()
         .justify_center()
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, cx| {
             window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
         .on_click(move |_, window, cx| {

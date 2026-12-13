@@ -177,6 +177,7 @@ impl IntoElement for ServerModelTrigger {
         let tip = self.tooltip;
         div()
             .id("toolbar-server-model-trigger")
+            .min_w_0()
             .h(px(28.0))
             .px_2p5()
             .flex()
@@ -198,6 +199,8 @@ impl IntoElement for ServerModelTrigger {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .max_w(px(200.0))
                     .text_xs()
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -217,6 +220,7 @@ impl IntoElement for ServerModelTrigger {
             .child(
                 Icon::new(IconName::ChevronDown)
                     .size(px(12.0))
+                    .flex_shrink_0()
                     .text_color(self.muted_color),
             )
     }
@@ -230,6 +234,7 @@ pub struct MainWindow {
     secondary_nav: Option<SecondaryNav>,
     show_server_model_popover: bool,
     copied_url: bool,
+    copied_url_gen: u64,
 }
 
 impl MainWindow {
@@ -361,6 +366,7 @@ impl MainWindow {
                                     });
                                 }
                                 this.copied_url = false;
+                                this.copied_url_gen = this.copied_url_gen.wrapping_add(1);
                             }
                             cx.notify();
                         })
@@ -381,6 +387,7 @@ impl MainWindow {
             secondary_nav,
             show_server_model_popover: false,
             copied_url: false,
+            copied_url_gen: 0,
         }
     }
 
@@ -534,6 +541,7 @@ impl MainWindow {
         self.secondary_nav = None;
         self.show_server_model_popover = false;
         self.copied_url = false;
+        self.copied_url_gen = self.copied_url_gen.wrapping_add(1);
         self.settings.update(cx, |view, cx| {
             view.on_mode_changed(mode, cx);
             if mode == AppMode::Server {
@@ -667,6 +675,7 @@ impl MainWindow {
         let backend = self.backend.clone();
 
         Popover::new("toolbar-server-model-popover")
+            .min_w_0()
             .anchor(Anchor::TopRight)
             .arrow(true)
             .open(self.show_server_model_popover)
@@ -821,11 +830,19 @@ impl MainWindow {
                                                             Err(e) => {
                                                                 let msg = format!("{e:#}");
                                                                 tracing::warn!("cannot load {id_load}: {msg}");
+                                                                if let Some(pop) = pop_row.upgrade() {
+                                                                    pop.update(cx, |s, cx| {
+                                                                        s.dismiss(window, cx)
+                                                                    });
+                                                                }
                                                                 if let Some(v) = view_row.upgrade() {
                                                                     v.update(cx, |this, cx| {
+                                                                        this.show_server_model_popover =
+                                                                            false;
                                                                         this.settings.update(cx, |s, cx| {
                                                                             s.show_notice(msg.clone(), true, cx);
                                                                         });
+                                                                        cx.notify();
                                                                     });
                                                                 }
                                                                 return;
@@ -962,6 +979,7 @@ impl MainWindow {
                                             let mid = active_id.clone();
                                             let b = backend_think.clone();
                                             let v = view_think.clone();
+                                            let pop_t = pop_state.clone();
                                             let label = match lvl {
                                                 ReasoningLevel::Default => "Auto",
                                                 ReasoningLevel::Off => "Off",
@@ -976,15 +994,34 @@ impl MainWindow {
                                                 .when(is_cur, |btn| btn.primary())
                                                 .when(!is_cur, |btn| btn.ghost())
                                                 .label(label)
-                                                .on_click(move |_, _, cx| {
+                                                .on_click(move |_, window, cx| {
                                                     if let Err(e) =
                                                         b.app.set_model_reasoning(&mid, lvl)
                                                     {
-                                                        tracing::warn!(
-                                                            "setting reasoning level: {e:#}"
+                                                        let msg = format!(
+                                                            "Could not update thinking level: {e:#}"
                                                         );
-                                                    }
-                                                    if let Some(view) = v.upgrade() {
+                                                        tracing::warn!("{msg}");
+                                                        if let Some(pop) = pop_t.upgrade() {
+                                                            pop.update(cx, |s, cx| {
+                                                                s.dismiss(window, cx)
+                                                            });
+                                                        }
+                                                        if let Some(view) = v.upgrade() {
+                                                            view.update(cx, |this, cx| {
+                                                                this.show_server_model_popover =
+                                                                    false;
+                                                                this.settings.update(cx, |s, cx| {
+                                                                    s.show_notice(
+                                                                        msg.clone(),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    } else if let Some(view) = v.upgrade() {
                                                         view.update(cx, |_, cx| cx.notify());
                                                     }
                                                 })
@@ -1042,7 +1079,7 @@ impl MainWindow {
         let copied_url = self.copied_url;
 
         h_flex()
-            .flex_shrink_0()
+            .min_w_0()
             .gap_2()
             .items_center()
             .child(self.render_server_model_popover(cx))
@@ -1078,6 +1115,7 @@ impl MainWindow {
                 row.child(
                     h_flex()
                         .id("toolbar-traffic-badge")
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .gap_1p5()
                         .items_center()
@@ -1091,6 +1129,9 @@ impl MainWindow {
                         .tooltip(|w, cx| {
                             Tooltip::new("Open live server status & statistics").build(w, cx)
                         })
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
                         .on_click(cx.listener(|_, _, _, cx| {
                             open_settings(Some(SettingsTab::Status), cx);
                         }))
@@ -1102,6 +1143,7 @@ impl MainWindow {
                 row.child(
                     h_flex()
                         .id("toolbar-server-stopped")
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .gap_1p5()
                         .items_center()
@@ -1114,6 +1156,9 @@ impl MainWindow {
                         .text_color(p.warn)
                         .tooltip(|w, cx| {
                             Tooltip::new("Server is stopped — open Status to start it").build(w, cx)
+                        })
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
                         })
                         .on_click(cx.listener(|_, _, _, cx| {
                             open_settings(Some(SettingsTab::Status), cx);
@@ -1128,6 +1173,7 @@ impl MainWindow {
                     .strip_prefix("http://")
                     .unwrap_or(&url)
                     .to_string();
+                let stable_min_w = px((short_url.len().max(6) as f32) * 7.25 + 35.0);
                 let tip = if copied_url {
                     format!("Copied {url}")
                 } else {
@@ -1136,6 +1182,9 @@ impl MainWindow {
                 row.child(
                     h_flex()
                         .id("toolbar-copy-api-url")
+                        .flex_shrink_0()
+                        .min_w(stable_min_w)
+                        .justify_center()
                         .cursor_pointer()
                         .gap_1p5()
                         .items_center()
@@ -1157,16 +1206,21 @@ impl MainWindow {
                         })
                         .hover(|s| s.bg(p.chip))
                         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                             this.copied_url = true;
+                            this.copied_url_gen = this.copied_url_gen.wrapping_add(1);
+                            let copy_gen = this.copied_url_gen;
                             cx.notify();
                             cx.spawn(async move |this, cx| {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_secs(2))
                                     .await;
                                 let _ = this.update(cx, |this, cx| {
-                                    if this.copied_url {
+                                    if this.copied_url && this.copied_url_gen == copy_gen {
                                         this.copied_url = false;
                                         cx.notify();
                                     }
@@ -1181,6 +1235,7 @@ impl MainWindow {
                                 IconName::Copy
                             })
                             .size(px(11.0))
+                            .flex_shrink_0()
                             .text_color(if copied_url { p.good } else { p.muted }),
                         )
                         .child(
@@ -1200,6 +1255,7 @@ impl MainWindow {
                 row.child(
                     div()
                         .id("toolbar-blocked-badge")
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .px_2()
                         .py_0p5()
@@ -1210,6 +1266,9 @@ impl MainWindow {
                         .text_color(p.warn)
                         .tooltip(|w, cx| {
                             Tooltip::new("Open Safety & Guard call log").build(w, cx)
+                        })
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default();
                         })
                         .on_click(cx.listener(|_, _, _, cx| {
                             open_settings(Some(SettingsTab::Safety), cx);

@@ -88,6 +88,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "quit" => Some(TrayAction::Quit),
         "chat" => Some(TrayAction::OpenChat(None)),
         "settings" => Some(TrayAction::OpenSettings(None)),
+        "projects" => Some(TrayAction::OpenSettings(Some(SettingsTab::Projects))),
         "server-status" => Some(TrayAction::OpenSettings(Some(SettingsTab::Status))),
         "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
         "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
@@ -124,7 +125,13 @@ fn status_line(status: &ServerStatus) -> String {
             )
         }
         ServerStatus::Failed { error, .. } => {
-            format!("Failed: {}", error.chars().take(60).collect::<String>())
+            let mut chars = error.chars();
+            let prefix: String = chars.by_ref().take(60).collect();
+            if chars.next().is_some() {
+                format!("Failed: {prefix}…")
+            } else {
+                format!("Failed: {prefix}")
+            }
         }
     }
 }
@@ -137,9 +144,11 @@ fn build_menu(app: &App) -> Result<Menu> {
         .iter()
         .filter(|m| matches!(m.state, LoadState::Running { .. }))
         .count();
-    let any_active = loaded
+    let active_count = loaded
         .iter()
-        .any(|m| !matches!(m.state, LoadState::Failed { .. }));
+        .filter(|m| matches!(m.state, LoadState::Running { .. } | LoadState::Loading { .. }))
+        .count();
+    let any_active = active_count > 0;
     let blocked = app
         .events
         .lock_or_recover()
@@ -173,7 +182,7 @@ fn build_menu(app: &App) -> Result<Menu> {
     let model_items: Vec<CheckMenuItem> = installed
         .iter()
         .map(|m| {
-            let label = match m.source {
+            let mut label = match m.source {
                 Source::App => format!("{} · {}", m.model.name, m.model.quant.label),
                 other => format!(
                     "{} · {} ({})",
@@ -183,9 +192,17 @@ fn build_menu(app: &App) -> Result<Menu> {
                 ),
             };
             let fits = app.fit(&m.model).is_some();
-            let on = loaded
+            let loaded_entry = loaded
                 .iter()
-                .any(|l| l.id == m.id && !matches!(l.state, LoadState::Failed { .. }));
+                .find(|l| l.id == m.id && !matches!(l.state, LoadState::Failed { .. }));
+            let on = loaded_entry.is_some();
+            let is_loading = loaded_entry
+                .is_some_and(|l| matches!(l.state, LoadState::Loading { .. }));
+            if is_loading {
+                label.push_str(" (loading…)");
+            } else if !fits {
+                label.push_str(" (too large)");
+            }
             CheckMenuItem::with_id(format!("load:{}", m.id), label, fits || on, on, None)
         })
         .collect();
@@ -204,7 +221,7 @@ fn build_menu(app: &App) -> Result<Menu> {
         model_items.iter().map(|i| i as &dyn IsMenuItem).collect()
     };
     let models_sub = Submenu::with_id_and_items("models", "Load Model", true, &model_refs)?;
-    let stop_label = if running_count > 1 {
+    let stop_label = if active_count > 1 {
         "Unload All Models"
     } else {
         "Unload Model"
@@ -245,6 +262,17 @@ fn build_menu(app: &App) -> Result<Menu> {
         &PredefinedMenuItem::separator(),
     ])?;
 
+    if let Some(live) = &recording_active {
+        let rec_label = format!("● Recording: {}", live.title);
+        let rec_status = MenuItem::with_id("rec-status", rec_label, false, None);
+        let stop_rec = MenuItem::with_id("stop-meeting", "Stop Meeting Recording", true, None);
+        menu.append_items(&[
+            &rec_status,
+            &stop_rec,
+            &PredefinedMenuItem::separator(),
+        ])?;
+    }
+
     match mode {
         AppMode::Chat => {
             let projects = app.settings.lock_or_recover().projects.clone();
@@ -253,6 +281,14 @@ fn build_menu(app: &App) -> Result<Menu> {
                 .take(MAX_TRAY_PROJECTS)
                 .map(|p| MenuItem::with_id(format!("chat:{}", p.id), &p.name, true, None))
                 .collect();
+            let more_projects_item = (projects.len() > MAX_TRAY_PROJECTS).then(|| {
+                MenuItem::with_id(
+                    "projects",
+                    format!("More projects… ({} total)", projects.len()),
+                    true,
+                    None,
+                )
+            });
             let sep_proj = PredefinedMenuItem::separator();
             let choose_item =
                 MenuItem::with_id("choose-project", "New Project from Folder…", true, None);
@@ -260,6 +296,9 @@ fn build_menu(app: &App) -> Result<Menu> {
                 .iter()
                 .map(|i| i as &dyn IsMenuItem)
                 .collect();
+            if let Some(more) = &more_projects_item {
+                proj_refs.push(more);
+            }
             if !proj_refs.is_empty() {
                 proj_refs.push(&sep_proj);
             }
@@ -272,17 +311,6 @@ fn build_menu(app: &App) -> Result<Menu> {
             )?;
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
             let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
-            if let Some(live) = &recording_active {
-                let rec_label = format!("● Recording: {}", live.title);
-                let rec_status = MenuItem::with_id("rec-status", rec_label, false, None);
-                let stop_rec =
-                    MenuItem::with_id("stop-meeting", "Stop Meeting Recording", true, None);
-                menu.append_items(&[
-                    &rec_status,
-                    &stop_rec,
-                    &PredefinedMenuItem::separator(),
-                ])?;
-            }
             menu.append_items(&[&code_sub, &chat_item, &settings_item])?;
         }
         AppMode::Server => {
