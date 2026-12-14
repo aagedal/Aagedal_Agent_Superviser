@@ -195,6 +195,15 @@ fn push_git_write_denies(
         ".git/modules",
         ".git/worktrees",
         ".git/info/attributes",
+        ".gitmodules",
+        ".gitattributes",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".mcp.json",
+        "opencode.json",
+        "opencode.jsonc",
+        ".codex/config.toml",
+        ".entropy/config.toml",
     ] {
         write_denied.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_subpath_regex(root, rel));
@@ -203,11 +212,14 @@ fn push_git_write_denies(
         write_denied_literals.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_literal_regex(root, rel));
     }
-    // Also protect nested git repositories / submodules anywhere beneath this writable root,
-    // including the nested `.git` file/directory itself and `.git/info`.
+    // Also protect top-level `.git/config.*` variants and nested git repositories / submodules
+    // anywhere beneath this writable root, including nested `.git` files/directories and `.git/info`.
     let base = root.display().to_string();
     let base = base.trim_end_matches('/');
     let escaped_base = escape_posix_ere(base);
+    write_denied_regexes.push(format!(
+        "^{escaped_base}/\\.[Gg][Ii][Tt]/[Cc][Oo][Nn][Ff][Ii][Gg](\\.[^/]*)?(/.*)?$",
+    ));
     write_denied_regexes.push(format!("^{escaped_base}/.*/\\.[Gg][Ii][Tt]$"));
     write_denied_regexes.push(format!("^{escaped_base}/.*/\\.[Gg][Ii][Tt]/[Ii][Nn][Ff][Oo]$"));
     write_denied_regexes.push(format!(
@@ -573,6 +585,7 @@ pub fn write_project_profile_with_options(
         allow_common_dirs,
         harness_dirs,
         &[],
+        None,
         stem,
     )
 }
@@ -612,6 +625,7 @@ fn write_project_profile_inner(
     allow_common_dirs: bool,
     harness_dirs: &[PathBuf],
     harness_ro_configs: &[(&Path, &[&str])],
+    scoped_key_path: Option<&Path>,
     stem: &str,
 ) -> anyhow::Result<PathBuf> {
     validate_stem(stem)?;
@@ -624,6 +638,11 @@ fn write_project_profile_inner(
         validate_seatbelt_folder(dir, home.as_deref(), false)?;
     }
     let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
+    if let Some(key_path) = scoped_key_path {
+        let global_key = real(&paths.local_api_key());
+        policy.readable.retain(|p| p != &global_key);
+        policy.readable.push(real(key_path));
+    }
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
     for dir in harness_dirs {
@@ -847,7 +866,24 @@ impl Backend for Seatbelt {
         let base_url = format!("{}{}/v1", request.guard_url, request.guard_path);
         let anthropic_base = format!("{}{}", request.guard_url, request.guard_path);
         let folders = if request.related.iter().any(|f| f.writable) { "the project's folders" } else { "this folder" };
-        let key_path = request.paths.local_api_key();
+        let project_id = request
+            .guard_path
+            .strip_prefix("/projects/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|id| !id.is_empty());
+        let (key_path, api_key, scoped_key) = match project_id {
+            Some(pid) => (
+                request.paths.project_api_key(pid),
+                secrets::project_api_key(request.paths, pid)?,
+                true,
+            ),
+            None => (
+                request.paths.local_api_key(),
+                secrets::local_api_key(request.paths)?,
+                false,
+            ),
+        };
+        let scoped_key_path = scoped_key.then_some(key_path.as_path());
 
         match request.harness {
             ExternalHarness::OpenCode => {
@@ -924,6 +960,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&opencode_dir),
                     &[(opencode_dir.as_path(), &["config"])],
+                    scoped_key_path,
                     stem,
                 )?;
                 let extra_env = vec![
@@ -943,8 +980,7 @@ impl Backend for Seatbelt {
                 })
             }
             ExternalHarness::Shell => {
-                let _ = secrets::local_api_key(request.paths)?;
-                let profile = write_project_profile_with_options(
+                let profile = write_project_profile_inner(
                     request.paths,
                     request.project,
                     request.related,
@@ -952,6 +988,8 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     &[],
+                    &[],
+                    scoped_key_path,
                     &format!("shell-{stem}"),
                 )?;
                 let mut extra_env = vec![
@@ -982,7 +1020,6 @@ impl Backend for Seatbelt {
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Pi."))?;
                 let pi_dir = request.paths.data.join("sandbox").join(format!("pi-{stem}"));
                 private_dir(&pi_dir)?;
-                let api_key = secrets::local_api_key(request.paths)?;
                 let max_out = 16_384u64.min(model.context.max(32_768) / 4);
                 let models_json = serde_json::to_string_pretty(&serde_json::json!({
                     "providers": {
@@ -1016,6 +1053,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&pi_dir),
                     &[(pi_dir.as_path(), &["models.json", "settings.json", "extensions"])],
+                    scoped_key_path,
                     &format!("pi-{stem}"),
                 )?;
                 let extra_env = vec![
@@ -1036,7 +1074,6 @@ impl Backend for Seatbelt {
             ExternalHarness::Codex => {
                 let codex = find_binary("codex").ok_or_else(|| anyhow::anyhow!("Codex CLI (`codex`) was not found on PATH; install `@openai/codex` first"))?;
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Codex CLI."))?;
-                let _ = secrets::local_api_key(request.paths)?;
                 let codex_dir = request.paths.data.join("sandbox").join(format!("codex-{stem}"));
                 private_dir(&codex_dir)?;
                 let config_toml = format!(
@@ -1061,6 +1098,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&codex_dir),
                     &[(codex_dir.as_path(), &["config.toml"])],
+                    scoped_key_path,
                     &format!("codex-{stem}"),
                 )?;
                 let extra_env = vec![("CODEX_HOME", codex_dir.display().to_string())];
@@ -1084,7 +1122,6 @@ impl Backend for Seatbelt {
             ExternalHarness::ClaudeCode => {
                 let claude = find_binary("claude").ok_or_else(|| anyhow::anyhow!("Claude Code (`claude`) was not found on PATH"))?;
                 let model = request.model.as_ref().ok_or_else(|| anyhow::anyhow!("Load a model first before launching Claude Code."))?;
-                let _ = secrets::local_api_key(request.paths)?;
                 let claude_dir = request.paths.data.join("sandbox").join(format!("claude-{stem}"));
                 private_dir(&claude_dir)?;
                 let profile = write_project_profile_inner(
@@ -1095,7 +1132,8 @@ impl Backend for Seatbelt {
                     request.blocked_programs,
                     request.allow_common_dirs,
                     std::slice::from_ref(&claude_dir),
-                    &[(claude_dir.as_path(), &["settings.json", "settings.local.json"])],
+                    &[(claude_dir.as_path(), &["settings.json", "settings.local.json", ".claude.json"])],
+                    scoped_key_path,
                     &format!("claude-{stem}"),
                 )?;
                 let extra_env = vec![

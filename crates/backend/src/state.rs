@@ -2534,27 +2534,41 @@ impl App {
         self.bus.emit(AppEvent::Status(self.status()));
     }
 
-    /// Gives the guard every project's rules.
+    /// Gives the guard every project's rules and per-project scoped API keys.
     pub fn sync_projects(&self) {
-        let rules = self
-            .settings
-            .lock()
-            .unwrap()
-            .projects
-            .iter()
-            .map(|p| {
-                let rules = ProjectRules {
-                    name: p.name.clone(),
-                    allowed_hosts: p.allowed_hosts.clone(),
-                    blocked_tools: p.blocked_tools(),
-                    blocked_programs: p.blocked_programs.clone(),
-                    judge: p.judge.as_override(),
-                };
-                (p.id.clone(), rules)
-            })
-            .collect();
-        if let Some(guard) = self.guard.lock().unwrap().as_ref() {
+        let (rules, project_ids): (HashMap<String, ProjectRules>, Vec<String>) = {
+            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rules = HashMap::with_capacity(settings.projects.len());
+            let mut ids = Vec::with_capacity(settings.projects.len());
+            for p in &settings.projects {
+                rules.insert(
+                    p.id.clone(),
+                    ProjectRules {
+                        name: p.name.clone(),
+                        allowed_hosts: p.allowed_hosts.clone(),
+                        blocked_tools: p.blocked_tools(),
+                        blocked_programs: p.blocked_programs.clone(),
+                        judge: p.judge.as_override(),
+                    },
+                );
+                ids.push(p.id.clone());
+            }
+            (rules, ids)
+        };
+        let mut project_keys = HashMap::with_capacity(project_ids.len());
+        for pid in project_ids {
+            match secrets::project_api_key(&self.paths, &pid) {
+                Ok(key) => {
+                    project_keys.insert(pid, key);
+                }
+                Err(e) => {
+                    tracing::warn!("could not create project guard key for {pid}: {e:#}");
+                }
+            }
+        }
+        if let Some(guard) = self.guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             guard.set_projects(rules);
+            guard.set_project_keys(project_keys);
         }
     }
 
@@ -6454,6 +6468,7 @@ impl App {
                 });
             }
         }
+        secrets::remove_project_api_key(&self.paths, id);
         self.save_settings()?;
         self.sync_projects();
         self.bus.emit(AppEvent::Projects);

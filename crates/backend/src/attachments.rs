@@ -295,6 +295,78 @@ fn sanitize_asset_stem(raw: &str) -> String {
     }
 }
 
+/// Safely resolves `<project_root>/assets`, rejecting any symlinked `assets/` directory or path
+/// escaping `project_root`.
+fn resolve_safe_assets_dir(project_root: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    let assets_dir = canon_root.join("assets");
+    if let Ok(a_meta) = std::fs::symlink_metadata(&assets_dir)
+        && a_meta.file_type().is_symlink()
+    {
+        bail!("Refusing to copy image into symlinked assets/ folder.");
+    }
+    std::fs::create_dir_all(&assets_dir)
+        .with_context(|| format!("could not create {}", assets_dir.display()))?;
+    let canon_assets = std::fs::canonicalize(&assets_dir)
+        .with_context(|| format!("resolving {}", assets_dir.display()))?;
+    if !canon_assets.starts_with(&canon_root) {
+        bail!("Refusing to copy image outside project workspace.");
+    }
+    Ok((canon_root, canon_assets))
+}
+
+/// Atomically creates a non-existing file inside `canon_assets` using `O_CREAT | O_EXCL` so a
+/// concurrent symlink or file race cannot overwrite or redirect writes.
+fn create_unique_asset_file(
+    canon_assets: &Path,
+    stem: &str,
+    ext: &str,
+) -> anyhow::Result<(PathBuf, std::fs::File)> {
+    let mut suffix = 1u32;
+    loop {
+        let filename = if suffix == 1 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{suffix}.{ext}")
+        };
+        let dest = canon_assets.join(filename);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(file) => return Ok((dest, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("too many colliding asset files for {stem}.{ext}"))?;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("could not create {}", dest.display()));
+            }
+        }
+    }
+}
+
+fn validated_image_extension(path: &Path, detected_mime: &str) -> String {
+    let candidate = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| {
+            matches!(
+                e.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "avif" | "jxl"
+            )
+        });
+    candidate.unwrap_or_else(|| match detected_mime {
+        "image/avif" => "avif".to_string(),
+        "image/jxl" => "jxl".to_string(),
+        other => extension_for_mime(other).to_string(),
+    })
+}
+
 /// Collision-safely copies an attached image (from `source_path` on disk or its base64 bytes for
 /// clipboard pastes) into `<project_root>/assets/` so sandboxed agents and slide decks can access it.
 /// If the image is already inside `project_root`, returns the existing path without duplicating it.
@@ -302,62 +374,54 @@ pub fn copy_image_into_project(
     attachment: &ImageAttachment,
     project_root: &Path,
 ) -> anyhow::Result<(PathBuf, String)> {
-    if let Some(src_raw) = attachment.source_path.as_deref()
-        && let Some(rel) = project_relative_image_path(src_raw, project_root)
-    {
-        let existing = std::fs::canonicalize(src_raw).unwrap_or_else(|_| PathBuf::from(src_raw));
-        return Ok((existing, rel));
-    }
+    use std::io::Write as _;
 
-    let assets_dir = project_root.join("assets");
-    std::fs::create_dir_all(&assets_dir)
-        .with_context(|| format!("could not create {}", assets_dir.display()))?;
-
-    let src_path = attachment
+    if let Some(src_raw) = attachment
         .source_path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file());
+    {
+        let src_path = Path::new(src_raw);
+        if src_path.is_file() {
+            return copy_image_path_into_project(src_path, project_root);
+        }
+    }
 
-    let name_path = src_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new(&attachment.name));
+    let bytes = BASE64
+        .decode(attachment.data_base64.trim())
+        .with_context(|| format!("{} has invalid image data", attachment.name))?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        bail!(
+            "{} exceeds the {} MiB image size limit (or is empty).",
+            attachment.name,
+            MAX_IMAGE_BYTES / (1024 * 1024)
+        );
+    }
+    let detected_mime = superviser_docs::detect_image_mime(&bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} does not have a recognized image file signature.",
+            attachment.name
+        )
+    })?;
+
+    let (canon_root, canon_assets) = resolve_safe_assets_dir(project_root)?;
+    let name_path = Path::new(&attachment.name);
     let stem = sanitize_asset_stem(
         name_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("image"),
     );
-    let ext = name_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| extension_for_mime(&attachment.mime_type).to_string());
-
-    let mut dest = assets_dir.join(format!("{stem}.{ext}"));
-    let mut suffix = 2u32;
-    while dest.exists() {
-        dest = assets_dir.join(format!("{stem}-{suffix}.{ext}"));
-        suffix += 1;
-    }
-
-    if let Some(src) = src_path {
-        std::fs::copy(&src, &dest).with_context(|| {
-            format!("could not copy {} into {}", src.display(), dest.display())
-        })?;
-    } else {
-        let bytes = BASE64
-            .decode(attachment.data_base64.trim())
-            .with_context(|| format!("{} has invalid image data", attachment.name))?;
-        std::fs::write(&dest, bytes)
-            .with_context(|| format!("could not write {}", dest.display()))?;
+    let ext = validated_image_extension(name_path, detected_mime);
+    let (dest, mut out_file) = create_unique_asset_file(&canon_assets, &stem, &ext)?;
+    if let Err(e) = out_file.write_all(&bytes) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e).with_context(|| format!("could not write {}", dest.display()));
     }
 
     let rel = dest
-        .strip_prefix(project_root)
+        .strip_prefix(&canon_root)
         .unwrap_or(&dest)
         .to_string_lossy()
         .replace('\\', "/");
@@ -422,51 +486,27 @@ pub fn copy_image_path_into_project(
         }
     }
 
-    let assets_dir = canon_root.join("assets");
-    if let Ok(a_meta) = std::fs::symlink_metadata(&assets_dir)
-        && a_meta.file_type().is_symlink()
-    {
-        bail!("Refusing to copy image into symlinked assets/ folder.");
-    }
-    std::fs::create_dir_all(&assets_dir)
-        .with_context(|| format!("could not create {}", assets_dir.display()))?;
-    let canon_assets = std::fs::canonicalize(&assets_dir)
-        .with_context(|| format!("resolving {}", assets_dir.display()))?;
-    if !canon_assets.starts_with(&canon_root) {
-        bail!("Refusing to copy image outside project workspace.");
-    }
-
+    let (canon_root, canon_assets) = resolve_safe_assets_dir(project_root)?;
     let stem = sanitize_asset_stem(
         source_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("image"),
     );
-    let ext = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.trim().to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or_else(|| match detected_mime {
-            "image/avif" => "avif".to_string(),
-            "image/jxl" => "jxl".to_string(),
-            other => extension_for_mime(other).to_string(),
+    let ext = validated_image_extension(source_path, detected_mime);
+    let (dest, mut out_file) = create_unique_asset_file(&canon_assets, &stem, &ext)?;
+    let mut src_file = std::fs::File::open(source_path)
+        .with_context(|| format!("reading image {}", source_path.display()))?;
+    if let Err(e) = std::io::copy(&mut src_file, &mut out_file) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e).with_context(|| {
+            format!(
+                "could not copy {} into {}",
+                source_path.display(),
+                dest.display()
+            )
         });
-
-    let mut dest = canon_assets.join(format!("{stem}.{ext}"));
-    let mut suffix = 2u32;
-    while dest.exists() {
-        dest = canon_assets.join(format!("{stem}-{suffix}.{ext}"));
-        suffix += 1;
     }
-
-    std::fs::copy(source_path, &dest).with_context(|| {
-        format!(
-            "could not copy {} into {}",
-            source_path.display(),
-            dest.display()
-        )
-    })?;
 
     let rel = dest
         .strip_prefix(&canon_root)
@@ -965,5 +1005,43 @@ mod tests {
             source_path: None,
         };
         assert!(non_canonical.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_image_into_project_rejects_symlink_assets_and_non_image_extensions() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-attachments-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("assets")).unwrap();
+
+        let png = [
+            0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        let att = ImageAttachment {
+            name: "evil.sh".into(),
+            mime_type: "image/png".into(),
+            data_base64: BASE64.encode(png),
+            size_bytes: png.len(),
+            source_path: None,
+        };
+        assert!(copy_image_into_project(&att, &project).is_err());
+
+        // Replace symlink with real assets dir; `.sh` extension must be coerced to `.png`.
+        std::fs::remove_file(project.join("assets")).unwrap();
+        let (dest, rel) = copy_image_into_project(&att, &project).unwrap();
+        assert!(rel.ends_with(".png"), "unexpected rel: {rel}");
+        assert!(dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
