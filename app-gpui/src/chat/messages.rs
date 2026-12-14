@@ -1760,7 +1760,7 @@ impl ChatWindow {
                                                     } else if is_first_always {
                                                         Some("Allow matching requests for this session (⌘⇧↵)")
                                                     } else if is_first_reject {
-                                                        Some("Deny this request (⌘⌫)")
+                                                        Some("Deny this request (⌘⇧⌫)")
                                                     } else {
                                                         None
                                                     };
@@ -2473,20 +2473,7 @@ impl ChatWindow {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
-                                            this.copied_block = Some(block_id);
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_secs(2))
-                                                    .await;
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if this.copied_block == Some(block_id) {
-                                                        this.copied_block = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
+                                            this.mark_block_copied(block_id, cx);
                                         }))
                                         .child(
                                             Icon::new(if copied {
@@ -2907,7 +2894,7 @@ impl ChatWindow {
         let sid_key = s.id.clone();
         let sid_arch = s.id.clone();
         let sid_del = s.id.clone();
-        let title_del = s.title.clone();
+        let title_del = self.display_session_title(s);
         let engine_open = s.engine;
         let engine_key = s.engine;
         let engine_del = s.engine;
@@ -3028,9 +3015,11 @@ impl ChatWindow {
             .flex_1()
             .min_w_0()
             .cursor_pointer()
-            .on_drag(drag_ref, |drag, _, _, cx| {
-                cx.new(|_| DraggedThreadChip {
-                    thread: drag.clone(),
+            .when(!is_renaming, |card| {
+                card.on_drag(drag_ref, |drag, _, _, cx| {
+                    cx.new(|_| DraggedThreadChip {
+                        thread: drag.clone(),
+                    })
                 })
             })
             .px_2p5()
@@ -3051,6 +3040,9 @@ impl ChatWindow {
                 this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                if this.renaming_session.is_some() {
+                    return;
+                }
                 let mods = &ev.keystroke.modifiers;
                 if mods.platform || mods.control || mods.alt {
                     return;
@@ -3207,6 +3199,7 @@ impl ChatWindow {
                         .id(("rename-flat", idx))
                         .w_full()
                         .on_click(|_, _, cx| cx.stop_propagation())
+                        .on_key_down(|_, _, cx| cx.stop_propagation())
                         .child(Input::new(&self.rename_session_input).small())
                         .into_any_element()
                 } else {
@@ -3287,6 +3280,7 @@ impl ChatWindow {
                                 .flex_1()
                                 .min_w_0()
                                 .on_click(|_, _, cx| cx.stop_propagation())
+                                .on_key_down(|_, _, cx| cx.stop_propagation())
                                 .child(Input::new(&self.rename_session_input).small())
                                 .into_any_element()
                         } else {

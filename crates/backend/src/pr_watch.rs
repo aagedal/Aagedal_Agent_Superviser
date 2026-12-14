@@ -691,7 +691,9 @@ impl PrWatcher {
                 existing.last_snapshot = Some(req.snapshot);
                 existing.last_checked_at = now;
                 existing.last_error = None;
-                if !existing.status.is_active() || policy_changed {
+                if !existing.status.is_active()
+                    || (policy_changed && existing.status != PrWatchStatus::Fixing)
+                {
                     existing.status = PrWatchStatus::Watching;
                     existing.last_acted_fingerprint = None;
                 }
@@ -2513,11 +2515,15 @@ pub async fn execute_pr_tool(
                     // OpenCode ACP) have no host-side interactive approval check on this endpoint:
                     // only allow pushing when an active watch for the checked-out PR branch has
                     // explicitly opted into `auto_push_fixes`.
-                    let allowed_by_watch = matching_watch.as_ref().is_some_and(|w| {
-                        w.policy.auto_push_fixes
-                            && !current_branch.is_empty()
-                            && current_branch != w.base_ref
-                    });
+                    let allowed_by_watch = !ctx.session_id.is_empty()
+                        && matching_watch.as_ref().is_some_and(|w| {
+                            let owned_by_session = w.session_id == ctx.session_id
+                                || w.last_fix_thread_id.as_deref() == Some(ctx.session_id.as_str());
+                            owned_by_session
+                                && w.policy.auto_push_fixes
+                                && !current_branch.is_empty()
+                                && current_branch != w.base_ref
+                        });
                     let allowed_by_user = app.mcp_caps.consume_approval(
                         &ctx.project_id,
                         &ctx.session_id,
@@ -2610,11 +2616,15 @@ pub async fn execute_pr_tool(
                 project.approvals == superviser_core::project::Approvals::Never;
             if !approvals_never {
                 if ctx.from_mcp {
-                    let allowed_by_watch = watch.as_ref().is_some_and(|w| {
-                        w.status.is_active()
-                            && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
-                            && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
-                    });
+                    let allowed_by_watch = !ctx.session_id.is_empty()
+                        && watch.as_ref().is_some_and(|w| {
+                            let owned_by_session = w.session_id == ctx.session_id
+                                || w.last_fix_thread_id.as_deref() == Some(ctx.session_id.as_str());
+                            owned_by_session
+                                && w.status.is_active()
+                                && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
+                                && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
+                        });
                     let allowed_by_user = app.mcp_caps.consume_approval(
                         &ctx.project_id,
                         &ctx.session_id,

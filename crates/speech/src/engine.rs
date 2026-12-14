@@ -534,6 +534,7 @@ impl LoadedSpeechModel {
             emitted_segments: 0,
             emitted_text_chunks: Vec::new(),
             processed_samples: 0,
+            last_emitted_end_secs: 0.0,
         }
     }
 
@@ -558,6 +559,9 @@ impl LoadedSpeechModel {
         for res in completed {
             if res.segments.is_some() {
                 let segs = convert_segments(&res, stream.speaker);
+                if let Some(last) = segs.last() {
+                    stream.last_emitted_end_secs = stream.last_emitted_end_secs.max(last.end_secs);
+                }
                 stream.emitted_segments += segs.len();
                 out.extend(segs);
             } else {
@@ -570,13 +574,15 @@ impl LoadedSpeechModel {
                 }
                 let text = clean_transcript_text(&res.text);
                 if !text.is_empty() {
+                    let start_secs = stream.last_emitted_end_secs.min(chunk_start_secs);
                     out.push(TranscriptSegment {
-                        start_secs: chunk_start_secs,
+                        start_secs,
                         end_secs: chunk_end_secs,
                         speaker: stream.speaker,
                         text,
                     });
                 }
+                stream.last_emitted_end_secs = chunk_end_secs;
             }
         }
         Ok(out)
@@ -613,6 +619,7 @@ pub struct LiveChannelStream {
     emitted_segments: usize,
     emitted_text_chunks: Vec<String>,
     processed_samples: u64,
+    last_emitted_end_secs: f32,
 }
 
 fn extract_unemitted_live_tail(

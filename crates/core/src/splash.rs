@@ -556,7 +556,16 @@ async fn download_and_activate_splash(
             .error_for_status()
             .with_context(|| format!("download failed for {}", latest.url))?;
 
+        const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
         let total_len = resp.content_length();
+        if let Some(len) = total_len
+            && len > MAX_ARCHIVE_BYTES
+        {
+            bail!(
+                "Splash archive {} is too large ({len} bytes > {MAX_ARCHIVE_BYTES} bytes)",
+                latest.name
+            );
+        }
         let mut downloaded: u64 = 0;
         let mut hasher = Sha256::new();
         let mut file = tokio::fs::File::create(&archive_path)
@@ -566,11 +575,17 @@ async fn download_and_activate_splash(
         let mut last_reported = Instant::now();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading Splash archive chunk")?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_ARCHIVE_BYTES {
+                bail!(
+                    "Splash archive {} exceeded maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
+                    latest.name
+                );
+            }
             hasher.update(&chunk);
             tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                 .await
                 .context("writing Splash archive")?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
             if last_reported.elapsed() >= Duration::from_millis(120) {
                 last_reported = Instant::now();
                 let frac = match total_len {
@@ -670,11 +685,20 @@ async fn download_and_activate_splash(
         .context("staging Splash task panicked")??;
 
         on_progress(0.90, "Verifying Splash binary…");
-        let check = tokio::process::Command::new(&staged_bin)
+        let mut check_cmd = tokio::process::Command::new(&staged_bin);
+        check_cmd
             .args(["serve", "--help"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("PYTHONDONTWRITEBYTECODE", "1")
-            .kill_on_drop(true)
-            .output();
+            .kill_on_drop(true);
+        if let Ok(home) = std::env::var("HOME") {
+            check_cmd.env("HOME", home);
+        }
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            check_cmd.env("TMPDIR", tmpdir);
+        }
+        let check = check_cmd.output();
         let out = match tokio::time::timeout(Duration::from_secs(15), check).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(e).context("failed executing downloaded splash serve --help"),
@@ -1099,6 +1123,9 @@ impl SplashServer {
             if let Some(status) = self.child.try_wait()? {
                 self.stopped = true;
                 self.pgid = None;
+                if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
+                    bail!("Splash exited while loading ({status}):\n{snippet}");
+                }
                 bail!("Splash exited while loading ({status})");
             }
             if port_owned_by_child(self.port, self.child.id(), self.pgid).await
@@ -1124,6 +1151,12 @@ impl SplashServer {
                 }
             }
             if start.elapsed() > timeout {
+                if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
+                    bail!(
+                        "Splash did not finish loading within {}s:\n{snippet}",
+                        timeout.as_secs()
+                    );
+                }
                 bail!(
                     "Splash did not finish loading within {}s",
                     timeout.as_secs()

@@ -198,6 +198,7 @@ impl IntoElement for ServerModelTrigger {
             .gap_1p5()
             .rounded(px(6.0))
             .cursor_pointer()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| window.prevent_default())
             .bg(if self.selected { hover_bg } else { self.bg_color })
             .border_1()
             .border_color(self.border_color)
@@ -411,6 +412,13 @@ impl MainWindow {
         self.settings
             .update(cx, |view, cx| view.show_notice(message, is_error, cx));
         cx.notify();
+    }
+
+    pub fn open_settings_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_view(Some(SettingsTab::Models), window, cx);
+        self.settings.update(cx, |view, cx| {
+            view.focus_models_search(window, cx);
+        });
     }
 
     pub fn open_automations_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {

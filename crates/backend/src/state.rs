@@ -1183,6 +1183,9 @@ impl McpCapabilities {
         target_project_id: Option<&str>,
         explicit_user: bool,
     ) {
+        if project_id.is_empty() || session_id.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.approvals.retain(|g| g.expires_at > now);
@@ -1207,6 +1210,9 @@ impl McpCapabilities {
         target_project_id: Option<&str>,
         require_explicit_user: bool,
     ) -> bool {
+        if project_id.is_empty() || session_id.is_empty() {
+            return false;
+        }
         let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.approvals.retain(|g| g.expires_at > now);
@@ -1214,7 +1220,7 @@ impl McpCapabilities {
             g.project_id == project_id
                 && g.tool_name == tool_name
                 && (!require_explicit_user || g.explicit_user)
-                && (g.session_id.is_empty() || g.session_id == session_id)
+                && g.session_id == session_id
                 && match (&g.target_project_id, target_project_id) {
                     (Some(gt), Some(rt)) => gt == rt,
                     (Some(_), None) => false,
@@ -3864,15 +3870,15 @@ impl App {
             for id in dead_ids {
                 if let Some(dead) = running.remove(&id) {
                     self.remember_pid(&Self::model_file_key(&id), None);
-                    self.last_activity.lock().unwrap().remove(&id);
-                    self.active_calls.lock().unwrap().remove(&id);
+                    self.last_activity.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
                     crashed.push((id, dead.model.name, dead.model.format));
                 }
             }
-        }
-        if !crashed.is_empty() {
-            {
-                let mut models = self.models.lock().unwrap();
+            // Update `self.models` before dropping `running` (canonical `running -> models` order)
+            // so concurrent `load_model`/`ensure_model_loaded` never observes `Running` for a dead server.
+            if !crashed.is_empty() {
+                let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
                 for (id, name, format) in &crashed {
                     tracing::warn!("watchdog: model server for {name} ({id}) exited unexpectedly");
                     let prefix = match format {
@@ -3894,6 +3900,8 @@ impl App {
                     }
                 }
             }
+        }
+        if !crashed.is_empty() {
             self.sync_upstreams().await;
             self.sync_judge().await;
             self.emit_status();
@@ -6399,34 +6407,42 @@ impl App {
             let mut chat_models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
             let before = chat_models.len();
             chat_models.retain(|key, _| !key.starts_with(&format!("{id}/")));
-            if chat_models.len() != before {
-                superviser_core::paths::write_private(
+            if chat_models.len() != before
+                && let Ok(payload) = serde_json::to_string(&*chat_models)
+                && let Err(e) = superviser_core::paths::write_private(
                     &self.paths.chat_models(),
-                    serde_json::to_string(&*chat_models)?.as_bytes(),
-                )?;
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed cleaning chat_models during project delete: {e}");
             }
         }
         {
             let mut archived = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
             let before = archived.len();
             archived.retain(|key| !key.starts_with(&format!("{id}/")));
-            if archived.len() != before {
-                superviser_core::paths::write_private(
+            if archived.len() != before
+                && let Ok(payload) = serde_json::to_string(&*archived)
+                && let Err(e) = superviser_core::paths::write_private(
                     &self.paths.archived_chats(),
-                    serde_json::to_string(&*archived)?.as_bytes(),
-                )?;
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed cleaning archived_chats during project delete: {e}");
             }
         }
         {
             let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
             let before = titles.len();
             titles.retain(|key, _| !key.starts_with(&format!("{id}/")));
-            if titles.len() != before {
-                let payload = serde_json::to_string(&*titles)?;
-                superviser_core::paths::write_private(
+            if titles.len() != before
+                && let Ok(payload) = serde_json::to_string(&*titles)
+                && let Err(e) = superviser_core::paths::write_private(
                     &self.paths.chat_titles(),
                     payload.as_bytes(),
-                )?;
+                )
+            {
+                tracing::warn!("failed cleaning chat_titles during project delete: {e}");
             }
         }
         let removed_worktrees: Vec<std::path::PathBuf> = {
@@ -6439,11 +6455,14 @@ impl App {
                 .collect();
             let before = wts.len();
             wts.retain(|key, _| !key.starts_with(&prefix));
-            if wts.len() != before {
-                superviser_core::paths::write_private(
+            if wts.len() != before
+                && let Ok(payload) = serde_json::to_string(&*wts)
+                && let Err(e) = superviser_core::paths::write_private(
                     &self.paths.chat_worktrees(),
-                    serde_json::to_string(&*wts)?.as_bytes(),
-                )?;
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed cleaning chat_worktrees during project delete: {e}");
             }
             removed
         };
@@ -6603,13 +6622,16 @@ impl App {
         let launched = sandbox::launch(&self.paths, &launch)?;
         // Most recently opened first.
         {
-            let mut settings = self.settings.lock().unwrap();
-            if let Some(index) = settings.projects.iter().position(|p| p.id == id) {
-                let project = settings.projects.remove(index);
-                settings.projects.insert(0, project);
+            let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(index) = settings.projects.iter().position(|p| p.id == id) {
+                    let project = settings.projects.remove(index);
+                    settings.projects.insert(0, project);
+                }
             }
+            self.save_settings()?;
         }
-        self.save_settings()?;
         self.bus.emit(AppEvent::Projects);
         Ok(launched)
     }

@@ -238,36 +238,49 @@ impl SettingsWindow {
                         )
                     })
                     .child(
-                        Checkbox::new("judge-enabled")
-                            .checked(judge_on)
-                            .disabled(!judge_fits || !judge_installed || self.judge_saving)
-                            .label("Check WARN calls with the decision judge")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                let enable = *checked;
-                                this.judge_saving = true;
-                                cx.notify();
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                let app = this.backend.app.clone();
-                                this.backend.tokio.spawn(async move {
-                                    let res = app
-                                        .update_judge(Some(enable), None)
-                                        .await
-                                        .map_err(|e| format!("{e:#}"));
-                                    let _ = tx.send(res);
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let res = rx.await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.judge_saving = false;
-                                        if let Ok(Err(e)) = res {
-                                            this.set_notice(e, true, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                                .detach();
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("judge-enabled")
+                                    .checked(judge_on)
+                                    .disabled(!judge_fits || !judge_installed || self.judge_saving)
+                                    .label("Check WARN calls with the decision judge")
+                                    .on_click(cx.listener(move |this, checked, _, cx| {
+                                        let enable = *checked;
+                                        this.judge_saving = true;
+                                        cx.notify();
+                                        let (tx, rx) = tokio::sync::oneshot::channel();
+                                        let app = this.backend.app.clone();
+                                        this.backend.tokio.spawn(async move {
+                                            let res = app
+                                                .update_judge(Some(enable), None)
+                                                .await
+                                                .map_err(|e| format!("{e:#}"));
+                                            let _ = tx.send(res);
+                                        });
+                                        cx.spawn(async move |this, cx| {
+                                            let res = rx.await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.judge_saving = false;
+                                                if let Ok(Err(e)) = res {
+                                                    this.set_notice(e, true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                            .when(self.judge_saving, |row| {
+                                row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Saving…"),
+                                )
+                            }),
                     )
                     .child(
                         Checkbox::new("judge-fail-closed")

@@ -307,6 +307,9 @@ static int read_fd_path(int fd, char *buf, size_t cap) {
     if (n < 0) {
         return -errno;
     }
+    if ((size_t)n >= cap - 1) {
+        return -ENAMETOOLONG;
+    }
     buf[n] = '\0';
     return 0;
 }
@@ -696,7 +699,7 @@ static void handle_open_common(
 
     /* Double-check the opened fd's real path via /proc/self/fd before truncating or injecting. */
     char final_path[PATH_MAX];
-    if (read_fd_path(opened_fd, final_path, sizeof(final_path)) == 0 &&
+    if (read_fd_path(opened_fd, final_path, sizeof(final_path)) < 0 ||
         is_protected_git_path(final_path)) {
         close(opened_fd);
         reply_notif(id, 0, -EACCES, 0);
@@ -1229,12 +1232,42 @@ static void dispatch_notif(const struct seccomp_notif *req) {
             if (rc < 0) { reply_notif(id, 0, rc, 0); break; }
             if ((how.flags & WRITE_OPEN_MASK) == 0) {
                 /* Read-only `openat2`: execute directly in supervisor with copied `how` so
-                 * read-only `.git` reads work with zero TOCTOU on tracee's `open_how`. */
+                 * read-only `.git` reads work with zero TOCTOU on tracee's `open_how`.
+                 * Rewrite tracee-relative `/proc/self`, `/proc/thread-self`, and `/dev/fd|std*`
+                 * paths to `/proc/<pid>/...` and block any indirect access to the supervisor's
+                 * own `/proc/<supervisor_pid>` namespace. */
                 char raw_path[PATH_MAX];
                 rc = read_tracee_path(pid, id, a[1], raw_path, sizeof(raw_path));
                 if (rc < 0) { reply_notif(id, 0, rc, 0); break; }
+                char rewritten_path[PATH_MAX];
+                const char *open_path = raw_path;
+                if (strcmp(raw_path, "/proc/self") == 0 ||
+                    strncmp(raw_path, "/proc/self/", 11) == 0) {
+                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d%s", pid, raw_path + 10);
+                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
+                    open_path = rewritten_path;
+                } else if (strcmp(raw_path, "/proc/thread-self") == 0 ||
+                           strncmp(raw_path, "/proc/thread-self/", 18) == 0) {
+                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d%s", pid, raw_path + 17);
+                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
+                    open_path = rewritten_path;
+                } else if (strcmp(raw_path, "/dev/fd") == 0 ||
+                           strncmp(raw_path, "/dev/fd/", 8) == 0) {
+                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd%s", pid, raw_path + 7);
+                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
+                    open_path = rewritten_path;
+                } else if (strcmp(raw_path, "/dev/stdin") == 0) {
+                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/0", pid);
+                    open_path = rewritten_path;
+                } else if (strcmp(raw_path, "/dev/stdout") == 0) {
+                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/1", pid);
+                    open_path = rewritten_path;
+                } else if (strcmp(raw_path, "/dev/stderr") == 0) {
+                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/2", pid);
+                    open_path = rewritten_path;
+                }
                 int base_fd = -1;
-                if (raw_path[0] == '/') {
+                if (open_path[0] == '/') {
                     base_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
                     if (base_fd < 0) { reply_notif(id, 0, -errno, 0); break; }
                 } else {
@@ -1243,10 +1276,21 @@ static void dispatch_notif(const struct seccomp_notif *req) {
                 }
                 struct open_how ro_how = how;
                 ro_how.flags = (ro_how.flags & ~(uint64_t)O_CLOEXEC) | O_CLOEXEC;
-                int opened_fd = (int)syscall(SYS_openat2, base_fd, raw_path, &ro_how, sizeof(ro_how));
+                int opened_fd = (int)syscall(SYS_openat2, base_fd, open_path, &ro_how, sizeof(ro_how));
                 int saved_e = errno;
                 close(base_fd);
                 if (opened_fd < 0) { reply_notif(id, 0, -saved_e, 0); break; }
+                char ro_final[PATH_MAX];
+                if (read_fd_path(opened_fd, ro_final, sizeof(ro_final)) == 0) {
+                    char sup_prefix[64];
+                    int sp_len = snprintf(sup_prefix, sizeof(sup_prefix), "/proc/%d", (int)getpid());
+                    if (sp_len > 0 && strncmp(ro_final, sup_prefix, (size_t)sp_len) == 0 &&
+                        (ro_final[sp_len] == '\0' || ro_final[sp_len] == '/')) {
+                        close(opened_fd);
+                        reply_notif(id, 0, -EACCES, 0);
+                        break;
+                    }
+                }
                 struct seccomp_notif_addfd addfd;
                 memset(&addfd, 0, sizeof(addfd));
                 addfd.id = id;

@@ -1003,8 +1003,12 @@ impl ChatWindow {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut hasher);
-        let key = (pid.to_string(), block_id, text.len(), hasher.finish());
-        if let Some(hit) = self.mentioned_files_cache.borrow().get(&key) {
+        let hash = hasher.finish();
+        let key = (pid.to_string(), block_id);
+        if let Some((cached_len, cached_hash, hit)) = self.mentioned_files_cache.borrow().get(&key)
+            && *cached_len == text.len()
+            && *cached_hash == hash
+        {
             return hit.clone();
         }
         let found = files::extract_project_files_for_chat(
@@ -1015,10 +1019,10 @@ impl ChatWindow {
             6,
         );
         let mut cache = self.mentioned_files_cache.borrow_mut();
-        if cache.len() >= 256 {
+        if cache.len() >= 256 && !cache.contains_key(&key) {
             cache.clear();
         }
-        cache.insert(key, found.clone());
+        cache.insert(key, (text.len(), hash, found.clone()));
         found
     }
 

@@ -1703,12 +1703,16 @@ impl ChatWindow {
             return;
         }
 
-        // Resolve slash-activated or pill-activated skill.
-        let (display_text, prompt_text) = if let Some(after_slash) = text.strip_prefix('/') {
+        // Resolve slash-activated or pill-activated skill. Ignore absolute filesystem paths
+        // (e.g. `/Users/me/file.txt` or `/etc/hosts`) whose first token contains another `/`.
+        let slash_cmd_candidate = text.strip_prefix('/').and_then(|after_slash| {
             let (cmd_raw, rest) = match after_slash.split_once(char::is_whitespace) {
                 Some((c, r)) => (c.trim(), r.trim()),
                 None => (after_slash.trim(), ""),
             };
+            (!cmd_raw.is_empty() && !cmd_raw.contains('/')).then_some((cmd_raw, rest))
+        });
+        let (display_text, prompt_text) = if let Some((cmd_raw, rest)) = slash_cmd_candidate {
             let slug = skills::slugify(cmd_raw);
             let matched = self
                 .skills
@@ -1730,6 +1734,7 @@ impl ChatWindow {
                     ),
                     is_error: false,
                 });
+                self.scroll_if_following();
                 cx.notify();
                 return;
             };
@@ -1765,6 +1770,9 @@ impl ChatWindow {
                 .unwrap_or_default()
         } else {
             let Some(mid) = self.selected_model.clone() else {
+                self.show_model_popover = true;
+                self.show_toast("Select or load a local model first.".into(), None, cx);
+                cx.notify();
                 return;
             };
             mid

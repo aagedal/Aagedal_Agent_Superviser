@@ -635,10 +635,13 @@ fn decode_pdf_image_xobject(
     // If DCTDecode + SMask, decode JPEG via bounded image decoder and composite SMask into RGBA PNG.
     if filters.last().is_some_and(|f| f == "DCTDecode") {
         let jpeg_bytes = if filters.len() == 1 {
+            if stream.content.len() as u64 > MAX_IMAGE_ENTRY_BYTES {
+                bail!("PDF JPEG image exceeds 20 MiB safety limit.");
+            }
             stream.content.clone()
         } else {
             decompress_pdf_stream_bounded(stream, MAX_IMAGE_ENTRY_BYTES as usize)
-                .unwrap_or_else(|_| stream.content.clone())
+                .context("decompressing DCTDecode PDF image stream")?
         };
         let dyn_img = crate::image_meta::decode_image_to_dynamic(&jpeg_bytes)
             .context("decoding DCTDecode PDF image stream")?;
@@ -774,17 +777,21 @@ fn extract_pdf_smask_bytes(
 ) -> Option<Vec<u8>> {
     let smask_id = stream.dict.get(b"SMask").ok()?.as_reference().ok()?;
     let smask_stream = doc.get_object(smask_id).ok()?.as_stream().ok()?;
-    let sw = smask_stream.dict.get(b"Width").ok()?.as_i64().ok()? as u32;
-    let sh = smask_stream.dict.get(b"Height").ok()?.as_i64().ok()? as u32;
+    let sw = u32::try_from(smask_stream.dict.get(b"Width").ok()?.as_i64().ok()?).ok()?;
+    let sh = u32::try_from(smask_stream.dict.get(b"Height").ok()?.as_i64().ok()?).ok()?;
     if sw != expected_w || sh != expected_h {
         return None;
     }
     let filters = pdf_stream_filters(smask_stream);
     let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
+    let max_smask_bytes = expected.max(MAX_PDF_IMAGE_PIXELS as usize);
     let data = if filters.is_empty() {
+        if smask_stream.content.len() > max_smask_bytes {
+            return None;
+        }
         smask_stream.content.clone()
     } else {
-        decompress_pdf_stream_bounded(smask_stream, expected.max(MAX_PDF_IMAGE_PIXELS as usize))
+        decompress_pdf_stream_bounded(smask_stream, max_smask_bytes)
             .ok()?
     };
     (data.len() >= expected).then_some(data)
@@ -793,23 +800,47 @@ fn extract_pdf_smask_bytes(
 fn decompress_pdf_stream_bounded(stream: &PdfStream, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
     let filters = pdf_stream_filters(stream);
     let has_decode_parms = stream.dict.get(b"DecodeParms").is_ok();
-    if filters.len() == 1 && filters[0] == "FlateDecode" && !has_decode_parms {
+    if filters.len() == 1 && filters[0] == "FlateDecode" {
+        // Always bound raw zlib expansion first, even when `/DecodeParms` (such as PNG/TIFF
+        // predictors) is present, so a crafted Flate stream cannot OOM `lopdf::decompressed_content`.
+        let preflight_cap = if has_decode_parms {
+            max_bytes.saturating_mul(2)
+        } else {
+            max_bytes
+        };
         let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
         let mut out = Vec::new();
         decoder
             .by_ref()
-            .take(max_bytes as u64 + 1)
+            .take(preflight_cap as u64 + 1)
             .read_to_end(&mut out)?;
-        if out.len() > max_bytes {
+        if out.len() > preflight_cap {
             bail!("PDF FlateDecode stream exceeded safety decompression limit ({max_bytes} bytes)");
+        }
+        if !has_decode_parms {
+            return Ok(out);
+        }
+        let decoded = stream.decompressed_content()?;
+        if decoded.len() > max_bytes {
+            bail!("PDF stream exceeded safety decompression limit ({max_bytes} bytes)");
+        }
+        return Ok(decoded);
+    }
+    if filters.iter().all(|f| matches!(f.as_str(), "ASCIIHexDecode" | "ASCII85Decode")) {
+        // ASCII hex/base85 decoding only shrinks payloads; bounding input size bounds output size.
+        if stream.content.len() > max_bytes.saturating_mul(2) {
+            bail!("PDF ASCII-encoded stream exceeded safety size limit ({max_bytes} bytes)");
+        }
+        let out = stream.decompressed_content()?;
+        if out.len() > max_bytes {
+            bail!("PDF stream exceeded safety decompression limit ({max_bytes} bytes)");
         }
         return Ok(out);
     }
-    let out = stream.decompressed_content()?;
-    if out.len() > max_bytes {
-        bail!("PDF stream exceeded safety decompression limit ({max_bytes} bytes)");
-    }
-    Ok(out)
+    bail!(
+        "PDF image stream uses unsupported filter chain ({}) for bounded decompression",
+        filters.join(", ")
+    );
 }
 
 fn resolve_pdf_colorspace(
@@ -1994,10 +2025,16 @@ fn extract_xlsx_image(
             units.len()
         );
     };
+    if unit.images.is_empty() {
+        bail!("{} contains no embedded images.", unit.label);
+    }
     let sheet_name = unit
         .short_cite
         .strip_prefix("sheet \"")
-        .and_then(|rest| rest.split('"').next())
+        .map(|rest| match rest.rsplit_once("\" rows ") {
+            Some((name, _)) => name,
+            None => rest.strip_suffix('"').unwrap_or(rest),
+        })
         .unwrap_or("");
     let file =
         File::open(path).with_context(|| format!("opening XLSX file {}", path.display()))?;
@@ -2065,17 +2102,21 @@ fn format_calamine_cell(cell: &Data) -> String {
 // ---------------------------------------------------------------------------
 
 fn extract_csv_sections(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("inspecting CSV file {}", path.display()))?;
-    if meta.len() > MAX_CSV_FILE_BYTES {
+    let file =
+        File::open(path).with_context(|| format!("opening CSV file {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CSV_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading CSV file {}", path.display()))?;
+    if bytes.len() as u64 > MAX_CSV_FILE_BYTES {
         bail!(
             "CSV file {} exceeds safety limit ({} MiB)",
             path.display(),
             MAX_CSV_FILE_BYTES / (1024 * 1024)
         );
     }
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("reading CSV file {}", path.display()))?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("decoding CSV file {} as UTF-8", path.display()))?;
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let delim = if path
         .extension()
@@ -3397,5 +3438,30 @@ Line B</w:t></w:r></w:p></w:tc>
         assert!(img2.info.height.unwrap_or(0) > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompress_pdf_stream_bounded_caps_flate_even_with_decode_parms() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write as _;
+
+        // Compress 64 KiB of zeros (tiny compressed payload) and attach an empty `/DecodeParms`
+        // dictionary to verify pre-flight zlib bounding still blocks decompression bombs.
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 64 * 1024]).unwrap();
+        let compressed = enc.finish().unwrap();
+
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Filter", PdfObject::Name(b"FlateDecode".to_vec()));
+        dict.set("DecodeParms", PdfObject::Dictionary(lopdf::Dictionary::new()));
+        let stream = PdfStream::new(dict, compressed);
+
+        let err = decompress_pdf_stream_bounded(&stream, 4096)
+            .expect_err("oversized FlateDecode + DecodeParms stream must be rejected");
+        assert!(
+            err.to_string().contains("safety decompression limit"),
+            "{err:#}"
+        );
     }
 }

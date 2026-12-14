@@ -1219,8 +1219,16 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                     && key == "allow"
                     && !matches!(val.as_str(), "never" | "user"))
                 || (section_base == "remote"
-                    && matches!(key.as_str(), "uploadpack" | "receivepack"))
-                || (section_base == "core" && matches!(key.as_str(), "editor" | "worktree"))
+                    && matches!(
+                        key.as_str(),
+                        "uploadpack" | "receivepack" | "push" | "pushurl"
+                    ))
+                || (section_base == "url" && key == "pushinsteadof")
+                || (section_base == "push" && key == "default")
+                || (section_base == "http"
+                    && matches!(key.as_str(), "proxy" | "extraheader" | "sslverify"))
+                || (section_base == "core"
+                    && matches!(key.as_str(), "editor" | "worktree" | "attributesfile"))
                 || (section_base == "core" && key == "bare" && !matches!(val.as_str(), "false" | "no" | "off" | "0"))
                 || (section_base == "sequence" && key == "editor")
                 || (section_base == "diff"
@@ -1325,7 +1333,8 @@ pub(crate) fn hardened_git_config_env(root: &Path, isolate_global: bool) -> Vec<
         pairs.push((format!("filter.{name}.process"), String::new()));
         pairs.push((format!("filter.{name}.required"), "false".into()));
     }
-    let mut env = Vec::with_capacity(pairs.len() * 2 + 3);
+    let mut env = Vec::with_capacity(pairs.len() * 2 + 4);
+    env.push(("GIT_LITERAL_PATHSPECS".into(), "1".into()));
     if isolate_global {
         env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
         env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
@@ -2075,7 +2084,7 @@ pub async fn pull_ff(root: &Path) -> anyhow::Result<String> {
 /// untracked file strictly inside `root` without traversing symlinks or touching `.git`).
 pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
     let rel_trimmed = rel_path.trim();
-    if rel_trimmed.is_empty() {
+    if rel_trimmed.is_empty() || rel_trimmed.starts_with(':') {
         bail!("Refusing invalid file path `{rel_trimmed}`.");
     }
     let is_git_metadata_component = |os: &std::ffi::OsStr| -> bool {
@@ -2228,6 +2237,10 @@ pub async fn commit_selected(
     add_args.push("add");
     add_args.push("--");
     for p in paths {
+        let trimmed = p.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            bail!("Refusing invalid file path `{trimmed}`.");
+        }
         add_args.push(p.as_str());
     }
     let add = run_output("git", &add_args, root, GIT_TIMEOUT).await?;
@@ -3256,12 +3269,16 @@ pub async fn push(root: &Path) -> anyhow::Result<PushResult> {
         .context("Could not determine the current Git branch.")?;
 
     if let Some(upstream) = &st.upstream {
-        let out = run_output("git", &["push"], root, GIT_TIMEOUT).await?;
+        let (remote, remote_branch) = upstream
+            .split_once('/')
+            .map(|(r, b)| (r.to_string(), b.to_string()))
+            .unwrap_or_else(|| ("origin".to_string(), branch.clone()));
+        let refspec = format!("HEAD:refs/heads/{remote_branch}");
+        let out = run_output("git", &["push", "--", &remote, &refspec], root, GIT_TIMEOUT).await?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             bail!("git push failed: {stderr}");
         }
-        let remote = upstream.split('/').next().unwrap_or("origin").to_string();
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),

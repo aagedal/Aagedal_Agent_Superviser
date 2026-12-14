@@ -933,7 +933,7 @@ fn render_chart_card(
     }
 
     let body: AnyElement = match chart.kind {
-        ChartKind::HBar => render_hbar_body(chart, p, is_dark).into_any_element(),
+        ChartKind::HBar => render_hbar_body(chart_id, chart, p, is_dark).into_any_element(),
         ChartKind::Bar => render_vertical_bar_body(chart_id, chart, p, is_dark).into_any_element(),
         ChartKind::Line => render_line_body(chart_id, chart, p, is_dark).into_any_element(),
         ChartKind::Area => render_area_body(chart_id, chart, p, is_dark).into_any_element(),
@@ -965,7 +965,7 @@ fn contrast_fg_for(bg: Hsla) -> Hsla {
 /// Horizontal comparison bar rows matching the crisp T3 Code dashboard aesthetic:
 /// colored dot + label on left, proportional rounded bar with optional inline pill badge,
 /// and right-aligned monospace value.
-fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoElement {
+fn render_hbar_body(chart_id: usize, chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoElement {
     let max_val = chart
         .items
         .iter()
@@ -997,7 +997,7 @@ fn render_hbar_body(chart: &ChartSpec, p: Palette, is_dark: bool) -> impl IntoEl
                 // Dot + label
                 .child(
                     h_flex()
-                        .id(("hbar-label", i))
+                        .id(("hbar-label", chart_id.saturating_mul(256).saturating_add(i)))
                         .w(px(96.0))
                         .flex_shrink_0()
                         .items_center()

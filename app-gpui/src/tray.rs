@@ -343,6 +343,7 @@ fn build_menu(app: &App) -> Result<Menu> {
             let connect_item =
                 MenuItem::with_id("connect", "Connect External Harness…", true, None);
             let safety_item = MenuItem::with_id("safety", "Safety & Guard…", true, None);
+            let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
             menu.append_items(&[
                 &toggle_server_item,
                 &copy_url_item,
@@ -351,6 +352,7 @@ fn build_menu(app: &App) -> Result<Menu> {
                 &models_win_item,
                 &connect_item,
                 &safety_item,
+                &settings_item,
             ])?;
         }
     }

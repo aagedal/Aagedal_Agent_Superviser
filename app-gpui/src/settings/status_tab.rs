@@ -585,18 +585,45 @@ impl SettingsWindow {
                                         this.test_guard_connection(cx);
                                     })),
                             )
-                            .child(
+                            .child(if self.confirm_reset_stats {
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("status-reset-stats-confirm")
+                                            .danger()
+                                            .small()
+                                            .label("Confirm reset")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_stats = false;
+                                                this.backend.app.reset_proxy_stats();
+                                                this.connection_probe = None;
+                                                this.set_notice("Session stats reset.", false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("status-reset-stats-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label("Cancel")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_reset_stats = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 Button::new("status-reset-stats")
                                     .ghost()
                                     .small()
                                     .disabled(!has_any_stats)
                                     .label("Reset stats")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backend.app.reset_proxy_stats();
-                                        this.connection_probe = None;
+                                        this.confirm_reset_stats = true;
                                         cx.notify();
-                                    })),
-                            ),
+                                    }))
+                                    .into_any_element()
+                            }),
                     ),
             )
             // Inline live connection probe banner

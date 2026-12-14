@@ -3660,9 +3660,11 @@ impl ChatWindow {
             .id("presentation-mode-overlay")
             .absolute()
             .inset_0()
+            .occlude()
             .w_full()
             .h_full()
             .bg(backdrop)
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
                 this.handle_canvas_mouse_move(ev, cx);
                 let is_pure = this.active_presentation.as_ref().is_some_and(|p| {

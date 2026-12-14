@@ -395,13 +395,16 @@ pub fn export_deck_to_pdf_with_base(
     }
 
     let pdf_bytes = assemble_pdf(&deck.title, &pages, &image_store.images);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         output_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("presentation"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = output_path.with_file_name(tmp_name);
     if let Err(err) = std::fs::write(&tmp_path, pdf_bytes) {

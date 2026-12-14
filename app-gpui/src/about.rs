@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
-use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, Context, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement,
@@ -54,6 +54,7 @@ pub struct AboutWindow {
     focus_handle: FocusHandle,
     app_icon: Arc<Image>,
     runtimes: RuntimeProbe,
+    probing: bool,
     copied_info: bool,
     copied_info_gen: u64,
 }
@@ -132,12 +133,14 @@ impl AboutWindow {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(probe) = rx.await {
-                let _ = this.update(cx, |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.probing = false;
+                if let Ok(probe) = res {
                     this.runtimes = probe;
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
 
@@ -146,6 +149,7 @@ impl AboutWindow {
             focus_handle,
             app_icon,
             runtimes: RuntimeProbe::default(),
+            probing: true,
             copied_info: false,
             copied_info_gen: 0,
         }
@@ -348,12 +352,19 @@ impl Render for AboutWindow {
                             .child(
                                 Button::new("about-copy-info")
                                     .small()
+                                    .disabled(self.probing)
                                     .icon(if copied {
                                         IconName::Check
                                     } else {
                                         IconName::Copy
                                     })
-                                    .label(if copied { "Copied" } else { "Copy info" })
+                                    .label(if self.probing {
+                                        "Checking…"
+                                    } else if copied {
+                                        "Copied"
+                                    } else {
+                                        "Copy info"
+                                    })
                                     .tooltip("Copy app version and runtime diagnostics to clipboard")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let info = this.system_info_text();
@@ -395,7 +406,9 @@ impl Render for AboutWindow {
                                     .small()
                                     .label("GitHub ↗")
                                     .on_click(|_, _, _| {
-                                        let _ = files::open_url(REPO_URL);
+                                        if let Err(e) = files::open_url(REPO_URL) {
+                                            tracing::warn!("opening repository URL failed: {e:#}");
+                                        }
                                     }),
                             ),
                     ),

@@ -332,13 +332,6 @@ fn main() {
             apply_app_menus(backend.app.mode(), cx);
 
             let startup = launch_action(tray_only, backend.app.needs_setup(), backend.app.mode());
-            // Start as menu-bar accessory when launching tray-only (explicit `--tray-only` or
-            // sequential launches in Server mode); otherwise stay Regular so the Dock tile
-            // isn't torn down and recreated.
-            if startup == LaunchAction::TrayOnly {
-                cx.set_activation_policy(ActivationPolicy::Accessory);
-            }
-
             let (tray, mut tray_rx) = match TrayController::new(&backend) {
                 Ok((tray, rx)) => (Some(tray), Some(rx)),
                 Err(e) => {
@@ -346,6 +339,13 @@ fn main() {
                     (None, None)
                 }
             };
+            let has_tray = tray.is_some();
+
+            // Start as menu-bar accessory only when launching tray-only AND a tray icon actually
+            // exists; otherwise stay Regular and open a window so the app is never stranded headless.
+            if startup == LaunchAction::TrayOnly && has_tray {
+                cx.set_activation_policy(ActivationPolicy::Accessory);
+            }
 
             cx.set_global(AppGlobals {
                 backend: backend.clone(),
@@ -610,7 +610,15 @@ fn main() {
             match startup {
                 LaunchAction::Setup => open_setup(cx),
                 LaunchAction::Chat => open_chat_now(None, cx),
-                LaunchAction::TrayOnly => {}
+                LaunchAction::TrayOnly => {
+                    if !has_tray {
+                        if backend.app.mode() == AppMode::Server {
+                            open_settings(None, cx);
+                        } else {
+                            open_chat_now(None, cx);
+                        }
+                    }
+                }
             }
         });
 }

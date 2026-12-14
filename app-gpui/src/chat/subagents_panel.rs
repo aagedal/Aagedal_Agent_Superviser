@@ -199,6 +199,7 @@ impl ChatWindow {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
             self.show_desk_drawer = false;
+            self.show_info_panel = false;
             self.subagent_followup_error = None;
             self.ensure_inspected_patch_loaded(cx);
         }
@@ -223,6 +224,7 @@ impl ChatWindow {
             self.inspected_subagent = Some(id);
             self.show_diff_drawer = false;
             self.show_desk_drawer = false;
+            self.show_info_panel = false;
             self.subagent_followup_error = None;
             self.ensure_inspected_patch_loaded(cx);
             cx.notify();
@@ -245,6 +247,7 @@ impl ChatWindow {
         self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
         self.show_diff_drawer = false;
         self.show_desk_drawer = false;
+        self.show_info_panel = false;
         self.subagent_followup_error = None;
         self.ensure_inspected_patch_loaded(cx);
         cx.notify();
@@ -508,7 +511,7 @@ impl ChatWindow {
             .active_session
             .as_deref()
             .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-            .map(|s| s.title.clone())
+            .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "Parent chat".into());
         let is_opencode_child = self.engine == ChatEngine::OpenCode
             && child_sid

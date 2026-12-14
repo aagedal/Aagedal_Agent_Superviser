@@ -3020,11 +3020,13 @@ async fn exec_transcribe(
         .transcribe_audio_file_with_context(&resolved, language, save_root, None, false, Some(cancel_flag))
         .await?;
 
+    let canon_root = std::fs::canonicalize(project.main()).unwrap_or_else(|_| project.main().to_path_buf());
     let mut out = String::new();
     out.push_str(&format!(
         "Transcribed `{}` ({}, model: {}, language: {}, VAD: {})\n",
         resolved
-            .strip_prefix(project.main())
+            .strip_prefix(&canon_root)
+            .or_else(|_| resolved.strip_prefix(project.main()))
             .unwrap_or(&resolved)
             .display(),
         format_timestamp(result.duration_secs),
@@ -3033,7 +3035,10 @@ async fn exec_transcribe(
         result.vad_used,
     ));
     if let Some(saved) = saved_path {
-        let rel = saved.strip_prefix(project.main()).unwrap_or(&saved);
+        let rel = saved
+            .strip_prefix(&canon_root)
+            .or_else(|_| saved.strip_prefix(project.main()))
+            .unwrap_or(&saved);
         out.push_str(&format!("Saved transcript: `{}`\n", rel.display()));
     }
     out.push('\n');

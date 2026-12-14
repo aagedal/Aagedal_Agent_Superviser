@@ -3,17 +3,17 @@
 //! shell command & flag explainer.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
-use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, hsla, point, px,
+    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, hsla, point, px,
 };
 use superviser_backend::explain::{self, TokenKind};
 
@@ -143,8 +143,29 @@ impl LearnView {
         let filter_sub = cx.subscribe_in(
             &filter_input,
             window,
-            |_this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let q = this.filter_input.read(cx).value().trim().to_ascii_lowercase();
+                    if !q.is_empty() {
+                        let matches_concept = |c: &learn::ConceptGuide| {
+                            c.short_name.to_ascii_lowercase().contains(&q)
+                                || c.title.to_ascii_lowercase().contains(&q)
+                                || c.summary.to_ascii_lowercase().contains(&q)
+                        };
+                        let cur_visible = learn::find_concept(this.concept_id)
+                            .is_some_and(matches_concept);
+                        if !cur_visible
+                            && let Some(first_id) = MAP_LAYERS
+                                .iter()
+                                .flat_map(|(_, _, ids)| ids.iter())
+                                .filter_map(|id| learn::find_concept(id))
+                                .find(|c| matches_concept(c))
+                                .map(|c| c.id)
+                        {
+                            this.concept_id = first_id;
+                            this.right_scroll.set_offset(point(px(0.0), px(0.0)));
+                        }
+                    }
                     cx.notify();
                 }
             },
@@ -242,8 +263,10 @@ impl Render for LearnView {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.focus_handle.focus(window, cx);
                     cx.notify();
-                } else if this.section == LearnSection::Commands
-                    && this.cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                } else if (this.section == LearnSection::Concepts
+                    && this.filter_input.read(cx).focus_handle(cx).is_focused(window))
+                    || (this.section == LearnSection::Commands
+                        && this.cmd_input.read(cx).focus_handle(cx).is_focused(window))
                 {
                     this.focus_handle.focus(window, cx);
                     cx.notify();
@@ -809,7 +832,47 @@ impl Render for LearnView {
                                                             "Paste any terminal command or pick an example on the left to break down its commands, nested subcommands, bundled flags, and shell operators. You can also click any shell token directly inside Chat.",
                                                         ),
                                                     )
-                                                    .child(Input::new(&self.cmd_input))
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .items_center()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .child(Input::new(&self.cmd_input)),
+                                                            )
+                                                            .child(
+                                                                Button::new("learn-cmd-copy")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(IconName::Copy)
+                                                                    .disabled(cmd_text.trim().is_empty())
+                                                                    .tooltip("Copy command")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        let text = this.cmd_input.read(cx).value().to_string();
+                                                                        if !text.trim().is_empty() {
+                                                                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                                                        }
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                Button::new("learn-cmd-clear")
+                                                                    .ghost()
+                                                                    .small()
+                                                                    .icon(IconName::Close)
+                                                                    .disabled(cmd_text.is_empty())
+                                                                    .tooltip("Clear command")
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        this.cmd_input.update(cx, |s, cx| {
+                                                                            s.set_value("", window, cx);
+                                                                            s.focus(window, cx);
+                                                                        });
+                                                                        cx.notify();
+                                                                    })),
+                                                            ),
+                                                    )
                                                     .when(!explained_tokens.is_empty(), |col| {
                                                         col.child(
                                                             h_flex()

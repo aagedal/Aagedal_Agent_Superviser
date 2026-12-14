@@ -17,8 +17,8 @@ use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, point, px,
 };
 use superviser_backend::{AppEvent, AppMode, DownloadEvent, JUDGE_DOWNLOAD};
 use superviser_core::catalog::Role;
@@ -99,7 +99,9 @@ pub struct SetupWindow {
     backend: Arc<Backend>,
     focus_handle: FocusHandle,
     step_focus_handles: [FocusHandle; 4],
+    body_scroll: ScrollHandle,
     step: usize,
+    judge_saving: bool,
     chosen_model: Option<String>,
     chosen_project: Option<String>,
     project_name_input: Entity<InputState>,
@@ -252,7 +254,9 @@ impl SetupWindow {
             backend,
             focus_handle,
             step_focus_handles,
+            body_scroll: ScrollHandle::new(),
             step: initial_step,
+            judge_saving: false,
             chosen_model: None,
             chosen_project: None,
             project_name_input,
@@ -456,6 +460,7 @@ impl SetupWindow {
     fn go_to_step(&mut self, step: usize, cx: &mut Context<Self>) {
         let max = self.steps().len().saturating_sub(1);
         self.step = step.min(max);
+        self.body_scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
     }
 
@@ -1012,11 +1017,13 @@ impl Render for SetupWindow {
                 .text_color(p.text)
                 .track_focus(&self.focus_handle)
                 .key_context("SetupWindow")
-                .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+                .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                     if this.pending_core_folder_warning.take().is_some()
                         || this.error.take().is_some()
                     {
                         cx.notify();
+                    } else if this.backend.app.settings.lock_or_recover().setup_done {
+                        window.remove_window();
                     }
                 }))
                 .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -1582,11 +1589,13 @@ impl Render for SetupWindow {
                 let max = this.steps().len().saturating_sub(1);
                 this.go_to_step((this.step + 1).min(max), cx);
             }))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.pending_core_folder_warning.take().is_some()
                     || this.error.take().is_some()
                 {
                     cx.notify();
+                } else if this.backend.app.settings.lock_or_recover().setup_done {
+                    window.remove_window();
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -1596,6 +1605,7 @@ impl Render for SetupWindow {
                 div().flex_1().min_h_0().w_full().child(
                     div()
                         .id("setup-body")
+                        .track_scroll(&self.body_scroll)
                         .size_full()
                         .overflow_y_scrollbar()
                         .child(
@@ -2182,25 +2192,17 @@ impl Render for SetupWindow {
                                         } else {
                                             ChecklistStatus::Pending
                                         };
-                                        let model_jump = (model_status == ChecklistStatus::Pending)
-                                            .then(|| {
-                                                steps
-                                                    .iter()
-                                                    .position(|&s| s == SetupStep::Model)
-                                            })
-                                            .flatten();
+                                        let model_jump = steps
+                                            .iter()
+                                            .position(|&s| s == SetupStep::Model);
                                         let folder_status = if project.is_some() {
                                             ChecklistStatus::Done
                                         } else {
                                             ChecklistStatus::Pending
                                         };
-                                        let folder_jump = (folder_status == ChecklistStatus::Pending)
-                                            .then(|| {
-                                                steps
-                                                    .iter()
-                                                    .position(|&s| s == SetupStep::Folder)
-                                            })
-                                            .flatten();
+                                        let folder_jump = steps
+                                            .iter()
+                                            .position(|&s| s == SetupStep::Folder);
                                         v_flex()
                                             .gap_3()
                                             .child(
@@ -2274,12 +2276,16 @@ impl Render for SetupWindow {
                                                         .child(
                                                             Checkbox::new("setup-judge")
                                                                 .checked(judge_on)
+                                                                .disabled(self.judge_saving)
                                                                 .label(format!(
                                                                     "Also run the safety check model (d3-mini, ~{}) on suspicious calls",
                                                                     gib(judge_mem)
                                                                 ))
                                                                 .on_click(cx.listener(
                                                                     move |this, checked, _, cx| {
+                                                                        if this.judge_saving {
+                                                                            return;
+                                                                        }
                                                                         let enable = *checked;
                                                                         let backend = this.backend.clone();
                                                                         if enable
@@ -2291,6 +2297,8 @@ impl Render for SetupWindow {
                                                                             cx.notify();
                                                                             return;
                                                                         }
+                                                                        this.judge_saving = true;
+                                                                        cx.notify();
                                                                         let (tx, rx) = tokio::sync::oneshot::channel();
                                                                         let app = backend.app.clone();
                                                                         backend.tokio.spawn(async move {
@@ -2301,12 +2309,14 @@ impl Render for SetupWindow {
                                                                             let _ = tx.send(res);
                                                                         });
                                                                         cx.spawn(async move |this, cx| {
-                                                                            if let Ok(Err(e)) = rx.await {
-                                                                                let _ = this.update(cx, |this, cx| {
+                                                                            let res = rx.await;
+                                                                            let _ = this.update(cx, |this, cx| {
+                                                                                this.judge_saving = false;
+                                                                                if let Ok(Err(e)) = res {
                                                                                     this.error = Some(e);
-                                                                                    cx.notify();
-                                                                                });
-                                                                            }
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
                                                                         })
                                                                         .detach();
                                                                     },

@@ -1068,7 +1068,10 @@ impl KnowledgeManager {
         project_allows_knowledge: bool,
         body: &[u8],
     ) -> (u16, Option<Value>) {
-        use crate::mcp_rpc::{McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, parse_mcp_request};
+        use crate::mcp_rpc::{
+            McpParseOutcome, mcp_err, mcp_ok, mcp_tool_text, negotiate_protocol_version,
+            parse_mcp_request,
+        };
 
         let req = match parse_mcp_request(body, true) {
             McpParseOutcome::Request(r) => r,
@@ -1078,10 +1081,10 @@ impl KnowledgeManager {
 
         match req.method.as_str() {
             "initialize" => {
-                let protocol_version = req.params["protocolVersion"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("2025-03-26");
+                let protocol_version = negotiate_protocol_version(
+                    &req.params,
+                    entropy::MCP_STATELESS_PROTOCOL_VERSION,
+                );
                 let lines = self.active_library_prompt_lines();
                 let instructions = if project_allows_knowledge && !lines.is_empty() {
                     format!(
