@@ -1833,15 +1833,27 @@ impl ChatWindow {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                let hay = match b {
-                    ChatBlock::User { text, .. } => text.as_str(),
-                    ChatBlock::Assistant { text, .. } => text.as_str(),
-                    ChatBlock::Thinking { text, .. } => text.as_str(),
-                    ChatBlock::ToolCall(tc) => tc.subject.as_str(),
-                    ChatBlock::Compaction { summary, .. } => summary.as_str(),
-                    ChatBlock::StatusNote { text, .. } => text.as_str(),
+                let matched = match b {
+                    ChatBlock::User { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::Assistant { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::Thinking { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::ToolCall(tc) => {
+                        tc.subject.to_ascii_lowercase().contains(&q)
+                            || tc
+                                .output
+                                .as_deref()
+                                .is_some_and(|o| o.to_ascii_lowercase().contains(&q))
+                            || tc
+                                .diff
+                                .iter()
+                                .any(|l| l.text.to_ascii_lowercase().contains(&q))
+                    }
+                    ChatBlock::Compaction { summary, .. } => {
+                        summary.to_ascii_lowercase().contains(&q)
+                    }
+                    ChatBlock::StatusNote { text, .. } => text.to_ascii_lowercase().contains(&q),
                 };
-                hay.to_ascii_lowercase().contains(&q).then_some(i)
+                matched.then_some(i)
             })
             .collect()
     }
@@ -1882,9 +1894,10 @@ impl ChatWindow {
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if max_y > 0.0 && !self.blocks.is_empty() {
             let ratio = (block_idx as f32) / (self.blocks.len() as f32);
+            let target_y = px(-(ratio * max_y));
             self.auto_scroll = false;
-            self.scroll_handle
-                .set_offset(point(px(0.0), px(-(ratio * max_y))));
+            self.scroll_handle.set_offset(point(px(0.0), target_y));
+            self.last_offset_y = target_y;
         }
         cx.notify();
     }

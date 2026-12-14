@@ -5870,9 +5870,7 @@ impl ChatWindow {
                         .text_size(px(10.5))
                         .font_family("Menlo")
                         .text_color(if can_seek { p.accent } else { p.muted })
-                        .when(can_seek, |d| {
-                            let ap = audio_for_seek.clone().unwrap();
-                            let secs = start_secs.unwrap();
+                        .when_some(audio_for_seek.clone().zip(start_secs), |d, (ap, secs)| {
                             d.cursor_pointer()
                                 .hover(move |h| h.bg(p.accent.opacity(0.24)))
                                 .on_click(cx.listener(move |this, _, _, cx| {

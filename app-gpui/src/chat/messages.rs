@@ -2131,10 +2131,18 @@ impl ChatWindow {
                     .when(has_text, |col| {
                         let chat_entity = cx.entity().clone();
                         let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
-                        let parts = self.cached_visual_parts(block_id, text);
-                        let has_visual = parts
-                            .iter()
-                            .any(|part| matches!(part, visuals::MarkdownPart::Visual { .. }));
+                        // Fast-path during live streaming: skip hashing/splitting visual fences
+                        // when the partial reply contains no code fences yet.
+                        let may_have_visual = text.contains("```");
+                        let parts = if may_have_visual {
+                            Some(self.cached_visual_parts(block_id, text))
+                        } else {
+                            None
+                        };
+                        let has_visual = parts.as_ref().is_some_and(|ps| {
+                            ps.iter()
+                                .any(|part| matches!(part, visuals::MarkdownPart::Visual { .. }))
+                        });
                         if !has_visual {
                             col.child(
                                 div()
@@ -2153,6 +2161,7 @@ impl ChatWindow {
                                     ),
                             )
                         } else {
+                            let parts = parts.expect("has_visual implies parts is Some");
                             col.child(
                                 v_flex()
                                     .w_full()

@@ -505,9 +505,12 @@ impl ChatWindow {
                     output_tokens += est_str_tokens(raw_text);
                 }
                 ChatBlock::ToolCall(tc) => {
-                    let args_str = tc.raw["rawInput"].to_string();
-                    if args_str != "null" && args_str != "{}" {
-                        output_tokens += est_str_tokens(&args_str);
+                    let raw_in = &tc.raw["rawInput"];
+                    if !raw_in.is_null() {
+                        let est_bytes = estimate_json_bytes(raw_in);
+                        if est_bytes > 2 {
+                            output_tokens += (est_bytes as u64).div_ceil(4);
+                        }
                     }
                     if let Some(out) = &tc.output {
                         input_tokens += est_str_tokens(out);
@@ -3008,4 +3011,23 @@ impl ChatWindow {
         self.last_offset_y = self.scroll_handle.offset().y;
     }
 
+}
+
+/// Allocation-free byte length estimate of a JSON value for token-budget breakdown,
+/// avoiding `Value::to_string()` heap allocations across every tool call during 30fps streaming.
+fn estimate_json_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null => 4,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(_) => 8,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => items
+            .iter()
+            .fold(2usize, |acc, item| acc.saturating_add(estimate_json_bytes(item)).saturating_add(1)),
+        Value::Object(map) => map.iter().fold(2usize, |acc, (k, val)| {
+            acc.saturating_add(k.len())
+                .saturating_add(4)
+                .saturating_add(estimate_json_bytes(val))
+        }),
+    }
 }

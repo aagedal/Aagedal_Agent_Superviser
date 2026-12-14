@@ -691,11 +691,10 @@ impl ChatWindow {
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
+        self.pending_restore_scroll_y = restored.scroll_offset_y;
         if let Some(saved_y) = restored.scroll_offset_y {
             self.auto_scroll = false;
             self.last_offset_y = saved_y;
-            let cur = self.scroll_handle.offset();
-            self.scroll_handle.set_offset(point(cur.x, saved_y));
         } else {
             self.auto_scroll = true;
         }
@@ -1083,12 +1082,28 @@ impl ChatWindow {
                             this.handle_app_event(ev, window, cx);
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
-                        if this.auto_scroll {
+                        let restore_y = this.pending_restore_scroll_y.take();
+                        let should_jump = restore_y.is_none() && this.auto_scroll;
+                        if should_jump {
                             this.jump_to_bottom();
-                        } else {
-                            let cur = this.scroll_handle.offset();
-                            this.scroll_handle.set_offset(point(cur.x, this.last_offset_y));
+                        } else if let Some(saved_y) = restore_y {
+                            this.auto_scroll = false;
+                            this.last_offset_y = saved_y;
                         }
+                        let ent_scroll = cx.entity().downgrade();
+                        window.defer(cx, move |_, cx| {
+                            if let Some(v) = ent_scroll.upgrade() {
+                                v.update(cx, |this, _| {
+                                    if should_jump {
+                                        this.jump_to_bottom();
+                                    } else if let Some(saved_y) = restore_y {
+                                        let cur = this.scroll_handle.offset();
+                                        this.scroll_handle.set_offset(point(cur.x, saved_y));
+                                        this.last_offset_y = this.scroll_handle.offset().y;
+                                    }
+                                });
+                            }
+                        });
                     }
                     Err(err) => {
                         if let Some(provider) = this.engine.subscription()
@@ -1578,6 +1593,7 @@ impl ChatWindow {
                                     cx,
                                 );
                             }
+                            this.image_rel_cache.borrow_mut().clear();
                             this.refresh_workspace_files(cx);
                             this.show_toast(
                                 if insert_ref_if_sent && !updated_pending {
@@ -1674,6 +1690,11 @@ impl ChatWindow {
             && !self.creating_session
             && !self.sending_pre_turn;
         if self.busy && !is_steer {
+            // On Cloud/ACP engines where mid-turn steering isn't available, pressing Enter while
+            // busy queues the follow-up (matching the primary "Queue" button).
+            if self.active_session.is_some() && !self.creating_session && !self.sending_pre_turn {
+                self.queue_followup_current(window, cx);
+            }
             return;
         }
 
@@ -2506,6 +2527,7 @@ impl ChatWindow {
                         this.draft_worktree_mode = WorktreeMode::Auto;
                         if use_worktree || auto_wt_eligible {
                             this.refresh_git(true, cx);
+                            this.image_rel_cache.borrow_mut().clear();
                             this.refresh_workspace_files(cx);
                         }
                         this.subagents = this

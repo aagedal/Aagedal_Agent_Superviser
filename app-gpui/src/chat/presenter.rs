@@ -4253,8 +4253,7 @@ impl ChatWindow {
                             .font_family(style.body_font)
                             .text_color(if clickable { sp.accent } else { sp.muted })
                             .truncate()
-                            .when(clickable, |el| {
-                                let (path_open, page_open) = target.unwrap();
+                            .when_some(target, |el, (path_open, page_open)| {
                                 el.cursor_pointer()
                                     .hover(move |d| d.bg(sp.accent.opacity(0.14)))
                                     .tooltip(|w, cx| {

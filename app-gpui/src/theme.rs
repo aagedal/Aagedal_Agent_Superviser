@@ -33,6 +33,7 @@ pub struct Palette {
     pub warn_text: Hsla,
     pub bad: Hsla,
     pub bad_text: Hsla,
+    pub info: Hsla,
     pub green_1: Hsla,
     pub on_green_1: Hsla,
     pub green_2: Hsla,
@@ -64,6 +65,7 @@ pub fn palette(is_dark: bool) -> Palette {
             warn_text: rgb(0x1c1202).into(),
             bad: rgb(0xf07167).into(),
             bad_text: rgb(0x1f0706).into(),
+            info: rgb(0x60a5fa).into(),
             green_1: rgb(0x24402e).into(),
             on_green_1: rgb(0xc9f0d6).into(),
             green_2: rgb(0x2f7a4b).into(),
@@ -93,6 +95,7 @@ pub fn palette(is_dark: bool) -> Palette {
             warn_text: rgb(0xffffff).into(),
             bad: rgb(0xb3261e).into(),
             bad_text: rgb(0xffffff).into(),
+            info: rgb(0x2563eb).into(),
             green_1: rgb(0xd4f0dd).into(),
             on_green_1: rgb(0x14532d).into(),
             green_2: rgb(0x8fd5a6).into(),
@@ -153,6 +156,7 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     theme.danger_foreground = p.bad_text;
     theme.danger_hover = p.bad.opacity(0.88);
     theme.danger_active = p.bad.opacity(0.78);
+    theme.info = p.info;
     theme.info_foreground = if is_dark {
         rgb(0x041a1f).into()
     } else {

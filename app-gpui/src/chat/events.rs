@@ -647,7 +647,6 @@ impl ChatWindow {
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
                 {
-                    cx.notify();
                     return;
                 }
                 let msg_idx = self.builtin_msg_count;
@@ -714,7 +713,9 @@ impl ChatWindow {
                 if !content.is_empty() {
                     self.upsert_assistant("live-text", &content, true);
                 }
-                self.scroll_if_following();
+                if self.auto_scroll {
+                    self.scroll_handle.scroll_to_bottom();
+                }
                 self.schedule_stream_notify(cx);
             }
             ChatEvent::ToolOutput { chat, call, chunk } => {
@@ -725,7 +726,9 @@ impl ChatWindow {
                     return;
                 }
                 self.append_tool_output(&call, &chunk);
-                self.scroll_if_following();
+                if self.auto_scroll {
+                    self.scroll_handle.scroll_to_bottom();
+                }
                 self.schedule_stream_notify(cx);
             }
             ChatEvent::Approval {
@@ -742,7 +745,6 @@ impl ChatWindow {
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
                 {
-                    cx.notify();
                     return;
                 }
                 self.reapply_pending_approvals(&chat);
@@ -922,8 +924,27 @@ impl ChatWindow {
     pub(super) fn clear_file_caches(&self) {
         self.mentioned_files_cache.borrow_mut().clear();
         self.project_file_cache.borrow_mut().clear();
+        self.image_rel_cache.borrow_mut().clear();
         self.visual_parts_cache.borrow_mut().clear();
         *self.context_breakdown_cache.borrow_mut() = None;
+    }
+
+    pub(super) fn cached_project_relative_image_path(
+        &self,
+        raw: &str,
+        project_root: &std::path::Path,
+    ) -> Option<String> {
+        let key = (raw.to_string(), project_root.to_path_buf());
+        if let Some(hit) = self.image_rel_cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let resolved = attachments::project_relative_image_path(raw, project_root);
+        let mut cache = self.image_rel_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, resolved.clone());
+        resolved
     }
 
     pub(super) fn cached_visual_parts(
@@ -934,16 +955,21 @@ impl ChatWindow {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut hasher);
-        let key = (block_id, text.len(), hasher.finish());
-        if let Some(hit) = self.visual_parts_cache.borrow().get(&key) {
+        let hash = hasher.finish();
+        if let Some((cached_len, cached_hash, hit)) = self.visual_parts_cache.borrow().get(&block_id)
+            && *cached_len == text.len()
+            && *cached_hash == hash
+        {
             return hit.clone();
         }
         let parsed = std::sync::Arc::new(visuals::split_markdown_visuals(text));
         let mut cache = self.visual_parts_cache.borrow_mut();
-        if cache.len() >= 128 {
+        if cache.len() >= 256 && !cache.contains_key(&block_id) {
             cache.clear();
         }
-        cache.insert(key, parsed.clone());
+        // Key by `block_id` so a live streaming block updates its own slot instead of evicting
+        // all historical blocks' parsed visuals every ~4 seconds.
+        cache.insert(block_id, (text.len(), hash, parsed.clone()));
         parsed
     }
 
@@ -1043,6 +1069,19 @@ impl ChatWindow {
             self.refresh_desk_files(cx);
         }
         self.scroll_if_following();
+        if self.auto_scroll {
+            let ent = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                if let Some(v) = ent.upgrade() {
+                    v.update(cx, |this, _| {
+                        if this.auto_scroll {
+                            this.scroll_handle.scroll_to_bottom();
+                            this.last_offset_y = this.scroll_handle.offset().y;
+                        }
+                    });
+                }
+            });
+        }
 
         // Auto-dispatch the next queued follow-up when the turn finished cleanly and queue isn't paused.
         if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
