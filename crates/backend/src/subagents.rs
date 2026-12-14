@@ -126,7 +126,20 @@ type SubagentKey = (String, String, String);
 struct TrackerState {
     order: Vec<SubagentKey>,
     records: HashMap<SubagentKey, SubagentRecord>,
+    /// Secondary O(1) index mapping `(project, child_session)` -> `SubagentKey`.
+    child_sessions: HashMap<(String, String), SubagentKey>,
+    /// Per-subagent last transient `live_text` emit time so streaming deltas coalesce to ~30 Hz.
+    last_transient_emit: HashMap<SubagentKey, std::time::Instant>,
     hydrated: HashSet<(String, String)>,
+}
+
+impl TrackerState {
+    fn index_child_session(&mut self, key: &SubagentKey, child_session: Option<&str>) {
+        if let Some(child) = child_session.filter(|s| !s.is_empty()) {
+            self.child_sessions
+                .insert((key.0.clone(), child.to_string()), key.clone());
+        }
+    }
 }
 
 /// Registry of active and recent sub-agents across all projects and sessions, with optional
@@ -216,7 +229,9 @@ impl SubagentTracker {
                 rec.patch_status = None;
             }
             st.order.push(rec_key.clone());
-            st.records.insert(rec_key, rec);
+            let child_sid = rec.child_session.clone();
+            st.records.insert(rec_key.clone(), rec);
+            st.index_child_session(&rec_key, child_sid.as_deref());
         }
     }
 
@@ -256,6 +271,8 @@ impl SubagentTracker {
             if !removed_keys.is_empty() {
                 let drop_set: HashSet<&SubagentKey> = removed_keys.iter().collect();
                 st.order.retain(|key| !drop_set.contains(key));
+                st.child_sessions.retain(|_, key| !drop_set.contains(key));
+                st.last_transient_emit.retain(|key, _| !drop_set.contains(key));
             }
         }
         if !removed_keys.is_empty() {
@@ -288,6 +305,8 @@ impl SubagentTracker {
             if !removed_keys.is_empty() {
                 let drop_set: HashSet<&SubagentKey> = removed_keys.iter().collect();
                 st.order.retain(|key| !drop_set.contains(key));
+                st.child_sessions.retain(|_, key| !drop_set.contains(key));
+                st.last_transient_emit.retain(|key, _| !drop_set.contains(key));
             }
         }
         if !removed_keys.is_empty() {
@@ -313,7 +332,8 @@ impl SubagentTracker {
             if !st.records.contains_key(&key) {
                 st.order.push(key.clone());
             }
-            st.records.insert(key, record.clone());
+            st.records.insert(key.clone(), record.clone());
+            st.index_child_session(&key, record.child_session.as_deref());
         }
         self.persist_session(&project, &parent_session);
         bus.emit(AppEvent::Subagent(Box::new(record)));
@@ -333,7 +353,9 @@ impl SubagentTracker {
             let mut st = self.state.lock().unwrap();
             let rec = st.records.get_mut(&key)?;
             mutate(rec);
-            rec.clone()
+            let out = rec.clone();
+            st.index_child_session(&key, out.child_session.as_deref());
+            out
         };
         self.persist_session(&updated.project, &updated.parent_session);
         bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
@@ -441,15 +463,31 @@ impl SubagentTracker {
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
+        const TRANSIENT_COALESCE: std::time::Duration = std::time::Duration::from_millis(33);
         let key = (project.to_string(), parent_session.to_string(), id.to_string());
-        let updated = {
+        let (updated, should_emit) = {
             let mut st = self.state.lock().unwrap();
-            let rec = st.records.get_mut(&key)?;
-            mutate(rec);
-            rec.clone()
+            {
+                let rec = st.records.get_mut(&key)?;
+                mutate(rec);
+            }
+            let now = std::time::Instant::now();
+            let emit = st
+                .last_transient_emit
+                .get(&key)
+                .is_none_or(|prev| now.duration_since(*prev) >= TRANSIENT_COALESCE);
+            if emit {
+                st.last_transient_emit.insert(key.clone(), now);
+                (st.records.get(&key).cloned(), true)
+            } else {
+                (None, false)
+            }
         };
-        bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
-        Some(updated)
+        if should_emit && let Some(rec) = updated {
+            bus.emit(AppEvent::Subagent(Box::new(rec.clone())));
+            return Some(rec);
+        }
+        None
     }
 
     /// Active (running) sub-agent counts keyed by `(project, parent_session)` for sidebar badges.
@@ -544,15 +582,15 @@ impl SubagentTracker {
         self.state.lock().unwrap().records.get(&key).cloned()
     }
 
-    /// Finds a tracked sub-agent whose `child_session` matches `session`.
+    /// Finds a tracked sub-agent whose `child_session` matches `session` in O(1).
     fn find_key_by_child_session(&self, project: &str, child_session: &str) -> Option<SubagentKey> {
-        self.state
-            .lock()
-            .unwrap()
-            .records
-            .iter()
-            .find(|(_, r)| r.project == project && r.child_session.as_deref() == Some(child_session))
-            .map(|(k, _)| k.clone())
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.child_sessions.is_empty() {
+            return None;
+        }
+        st.child_sessions
+            .get(&(project.to_string(), child_session.to_string()))
+            .cloned()
     }
 
     /// Returns the parent session id that spawned `child_session`, if tracked.
@@ -598,7 +636,7 @@ impl SubagentTracker {
             if !already_tracked {
                 st.order.push(key.clone());
             }
-            let rec = st.records.entry(key).or_insert_with(|| SubagentRecord {
+            let rec = st.records.entry(key.clone()).or_insert_with(|| SubagentRecord {
                 id: call_id.to_string(),
                 project: project.to_string(),
                 parent_session: session.to_string(),
@@ -702,7 +740,9 @@ impl SubagentTracker {
                 _ => {}
             }
 
-            rec.clone()
+            let out = rec.clone();
+            st.index_child_session(&key, out.child_session.as_deref());
+            out
         };
 
         self.persist_session(&updated.project, &updated.parent_session);

@@ -102,14 +102,17 @@ pub struct ModelInfo {
 
 fn download_lock(dest: &Path) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static LOCKS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    use std::sync::{Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<std::path::PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
-    guard
-        .entry(dest.to_path_buf())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = guard.get(dest).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(dest.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 impl Hub {
@@ -433,66 +436,112 @@ impl Hub {
                     .await?;
             }
         } else if file.size == 0 || have < file.size {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("download cancelled");
-            }
+            const MAX_DOWNLOAD_ATTEMPTS: usize = 4;
             let url = self.file_url(repo, revision, &file.path);
-            let mut request = self.get(&url);
-            if have > 0 {
-                request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
-            }
-            let mut response = request.send().await?;
-            // Recover from HTTP 416 Range Not Satisfiable by discarding the stale `.part` and restarting from byte 0.
-            if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
-                let _ = tokio::fs::remove_file(&part).await;
-                have = 0;
-                progress(0);
-                response = self.get(&url).send().await?;
-            }
-            let response = response.error_for_status()?;
-            let content_range = response
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok());
-            have = validate_download_response(have, response.status(), content_range)?;
-            let mut out = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(have > 0)
-                .truncate(have == 0)
-                .open(&part)
-                .await?;
-            let mut stream = response.bytes_stream();
-            let mut last_chunk = tokio::time::Instant::now();
+            let mut attempt = 0usize;
             loop {
+                attempt += 1;
                 if cancel.load(Ordering::Relaxed) {
-                    out.flush().await?;
                     bail!("download cancelled");
                 }
-                let next = match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
-                    Ok(item) => item,
-                    Err(_) => {
-                        if last_chunk.elapsed() >= std::time::Duration::from_secs(60) {
-                            out.flush().await?;
-                            bail!("{} stalled for 60s", file.path);
-                        }
+                let mut request = self.get(&url);
+                if have > 0 {
+                    request = request.header(reqwest::header::RANGE, format!("bytes={have}-"));
+                }
+                let response = match request.send().await {
+                    Ok(r) => r,
+                    Err(e) if attempt < MAX_DOWNLOAD_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_body()) => {
+                        let backoff = std::time::Duration::from_secs(1u64 << (attempt - 1));
+                        tracing::warn!("download {} transient error (attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS}): {e}; retrying in {}s", file.path, backoff.as_secs());
+                        tokio::time::sleep(backoff).await;
                         continue;
                     }
+                    Err(e) => return Err(e.into()),
                 };
-                let Some(chunk) = next else { break };
-                last_chunk = tokio::time::Instant::now();
-                let chunk = chunk?;
-                let next_have = have.saturating_add(chunk.len() as u64);
-                if next_have > file.size {
-                    out.flush().await?;
-                    tokio::fs::remove_file(&part).await.ok();
-                    bail!("{} exceeded expected size ({} bytes)", file.path, file.size);
+                // Recover from HTTP 416 Range Not Satisfiable by discarding the stale `.part` and restarting from byte 0.
+                let response = if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    have = 0;
+                    progress(0);
+                    self.get(&url).send().await?
+                } else {
+                    response
+                };
+                if response.status().is_server_error() && attempt < MAX_DOWNLOAD_ATTEMPTS {
+                    let backoff = std::time::Duration::from_secs(1u64 << (attempt - 1));
+                    tracing::warn!("download {} HTTP {} (attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS}); retrying in {}s", file.path, response.status(), backoff.as_secs());
+                    tokio::time::sleep(backoff).await;
+                    continue;
                 }
-                out.write_all(&chunk).await?;
-                have = next_have;
-                progress(have);
+                let response = response.error_for_status()?;
+                let content_range = response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok());
+                let prev_have = have;
+                have = validate_download_response(have, response.status(), content_range)?;
+                if have == 0 && prev_have > 0 {
+                    progress(0);
+                }
+                let mut out = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(have > 0)
+                    .truncate(have == 0)
+                    .open(&part)
+                    .await?;
+                let mut stream = response.bytes_stream();
+                let mut last_chunk = tokio::time::Instant::now();
+                let mut retry_reason: Option<String> = None;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        out.flush().await?;
+                        bail!("download cancelled");
+                    }
+                    let next = match tokio::time::timeout(std::time::Duration::from_millis(500), stream.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            if last_chunk.elapsed() >= std::time::Duration::from_secs(60) {
+                                out.flush().await?;
+                                if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                                    retry_reason = Some(format!("{} stalled for 60s", file.path));
+                                    break;
+                                }
+                                bail!("{} stalled for 60s", file.path);
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(chunk) = next else { break };
+                    last_chunk = tokio::time::Instant::now();
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(e) if attempt < MAX_DOWNLOAD_ATTEMPTS => {
+                            out.flush().await?;
+                            retry_reason = Some(format!("stream reset: {e}"));
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let next_have = have.saturating_add(chunk.len() as u64);
+                    if next_have > file.size {
+                        out.flush().await?;
+                        tokio::fs::remove_file(&part).await.ok();
+                        bail!("{} exceeded expected size ({} bytes)", file.path, file.size);
+                    }
+                    out.write_all(&chunk).await?;
+                    have = next_have;
+                    progress(have);
+                }
+                out.flush().await?;
+                if let Some(reason) = retry_reason {
+                    let backoff = std::time::Duration::from_secs(1u64 << (attempt - 1));
+                    tracing::warn!("download {} {reason} (attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS}); resuming from byte {have} in {}s", file.path, backoff.as_secs());
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                break;
             }
-            out.flush().await?;
         }
 
         // Verify final on-disk size and SHA-256 directly from `.part` before renaming to eliminate

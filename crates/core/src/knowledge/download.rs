@@ -13,16 +13,21 @@ use super::opds::{self, Metalink};
 use crate::hub;
 use crate::installed;
 
+const SPARE_DISK_BYTES: u64 = 512 * 1024 * 1024;
+
 fn download_lock(dest: &Path) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    use std::sync::{Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap();
-    guard
-        .entry(dest.to_path_buf())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = guard.get(dest).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(dest.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Progress snapshot emitted while downloading a ZIM file.
@@ -90,13 +95,16 @@ async fn download_zim_inner(
     }
 
     if check_disk_space && metalink.size_bytes > 0 {
-        let needed = metalink.size_bytes.saturating_sub(have);
+        let needed = metalink
+            .size_bytes
+            .saturating_sub(have)
+            .saturating_add(SPARE_DISK_BYTES);
         if let Some(parent) = dest.parent()
             && let Some(free) = installed::available_space(parent)
             && needed > free
         {
             bail!(
-                "not enough free disk space for {} (need {} bytes, {} bytes available)",
+                "not enough free disk space for {} (need {} bytes including safety margin, {} bytes available)",
                 metalink.filename,
                 needed,
                 free
@@ -299,13 +307,15 @@ async fn download_from_mirror(
     };
 
     if check_disk_space && expected_size == 0 && total > 0 {
-        let needed = total.saturating_sub(effective_have);
+        let needed = total
+            .saturating_sub(effective_have)
+            .saturating_add(SPARE_DISK_BYTES);
         if let Some(parent) = part.parent()
             && let Some(free) = installed::available_space(parent)
             && needed > free
         {
             bail!(
-                "not enough free disk space for {label} (need {needed} bytes, {free} bytes available)"
+                "not enough free disk space for {label} (need {needed} bytes including safety margin, {free} bytes available)"
             );
         }
     }

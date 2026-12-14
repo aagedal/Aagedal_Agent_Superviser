@@ -178,17 +178,95 @@ pub fn scan(locations: &Locations) -> Discovery {
         }
     }
 
-    for candidate in candidates {
-        let (source, name, path) = (candidate.source, candidate.name.clone(), candidate.dir.join(&candidate.files[0]));
-        match evaluate(candidate) {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(2);
+    let gguf_results: Vec<_> =
+        if candidates.len() <= 1 || workers == 1 {
+            candidates
+                .into_iter()
+                .map(|c| {
+                    let (source, name, path) = (c.source, c.name.clone(), c.dir.join(&c.files[0]));
+                    (source, name, path, evaluate(c))
+                })
+                .collect()
+        } else {
+            let chunk_size = candidates.len().div_ceil(workers);
+            let mut results = Vec::with_capacity(candidates.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut iter = candidates.into_iter();
+                loop {
+                    let batch: Vec<Candidate> = iter.by_ref().take(chunk_size).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    handles.push(s.spawn(move || {
+                        batch
+                            .into_iter()
+                            .map(|c| {
+                                let (source, name, path) = (c.source, c.name.clone(), c.dir.join(&c.files[0]));
+                                (source, name, path, evaluate(c))
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    if let Ok(mut part) = h.join() {
+                        results.append(&mut part);
+                    }
+                }
+            });
+            results
+        };
+    for (source, name, path, res) in gguf_results {
+        match res {
             Ok(model) if !discovery.models.iter().any(|m| m.id == model.id) => discovery.models.push(model),
             Ok(_) => {}
             Err(reason) => discovery.skipped.push(Skipped { source, name, path, reason }),
         }
     }
     let mlx_candidates = discovery.mlx.clone();
-    for mlx_candidate in mlx_candidates {
-        match evaluate_mlx(&mlx_candidate) {
+    let mlx_results: Vec<_> =
+        if mlx_candidates.len() <= 1 || workers == 1 {
+            mlx_candidates
+                .into_iter()
+                .map(|m| {
+                    let res = evaluate_mlx(&m);
+                    (m, res)
+                })
+                .collect()
+        } else {
+            let chunk_size = mlx_candidates.len().div_ceil(workers);
+            let mut results = Vec::with_capacity(mlx_candidates.len());
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut iter = mlx_candidates.into_iter();
+                loop {
+                    let batch: Vec<MlxModel> = iter.by_ref().take(chunk_size).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    handles.push(s.spawn(move || {
+                        batch
+                            .into_iter()
+                            .map(|m| {
+                                let res = evaluate_mlx(&m);
+                                (m, res)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                for h in handles {
+                    if let Ok(mut part) = h.join() {
+                        results.append(&mut part);
+                    }
+                }
+            });
+            results
+        };
+    for (mlx_candidate, res) in mlx_results {
+        match res {
             Ok(model) if !discovery.models.iter().any(|m| m.id == model.id) => discovery.models.push(model),
             Ok(_) => {}
             Err(reason) => discovery.skipped.push(Skipped {

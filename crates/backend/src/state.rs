@@ -2332,10 +2332,8 @@ impl App {
     }
 
     pub fn save_settings(&self) -> anyhow::Result<()> {
-        let text = {
-            let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            serde_json::to_string_pretty(&*settings)?
-        };
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let text = serde_json::to_string_pretty(&*settings)?;
         superviser_core::paths::write_private(&self.paths.settings(), text.as_bytes())?;
         Ok(())
     }
@@ -5993,15 +5991,13 @@ impl App {
 
     /// Sets (or with `None` forgets) the model a chat uses.
     pub fn set_chat_model(&self, project: &str, chat: &str, model: Option<String>) -> anyhow::Result<()> {
-        let payload = {
-            let mut models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
-            let key = format!("{project}/{chat}");
-            match model {
-                Some(model) => models.insert(key, model),
-                None => models.remove(&key),
-            };
-            serde_json::to_string(&*models)?
+        let mut models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        match model {
+            Some(model) => models.insert(key, model),
+            None => models.remove(&key),
         };
+        let payload = serde_json::to_string(&*models)?;
         superviser_core::paths::write_private(&self.paths.chat_models(), payload.as_bytes())?;
         Ok(())
     }
@@ -6019,13 +6015,11 @@ impl App {
 
     /// Archives a chat, or puts it back in the list.
     pub fn set_chat_archived(&self, project: &str, chat: &str, archived: bool) -> anyhow::Result<()> {
-        let payload = {
-            let mut chats = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
-            let key = format!("{project}/{chat}");
-            let changed = if archived { chats.insert(key) } else { chats.remove(&key) };
-            changed.then(|| serde_json::to_string(&*chats)).transpose()?
-        };
-        if let Some(payload) = payload {
+        let mut chats = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        let changed = if archived { chats.insert(key) } else { chats.remove(&key) };
+        if changed {
+            let payload = serde_json::to_string(&*chats)?;
             superviser_core::paths::write_private(
                 &self.paths.archived_chats(),
                 payload.as_bytes(),
@@ -6048,15 +6042,13 @@ impl App {
         let cleaned = title
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
-        let payload = {
-            let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
-            let key = format!("{project}/{chat}");
-            match cleaned {
-                Some(t) => titles.insert(key, t),
-                None => titles.remove(&key),
-            };
-            serde_json::to_string(&*titles)?
+        let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        match cleaned {
+            Some(t) => titles.insert(key, t),
+            None => titles.remove(&key),
         };
+        let payload = serde_json::to_string(&*titles)?;
         superviser_core::paths::write_private(&self.paths.chat_titles(), payload.as_bytes())?;
         Ok(())
     }
@@ -6104,15 +6096,13 @@ impl App {
         chat: &str,
         worktree: Option<ChatWorktree>,
     ) -> anyhow::Result<()> {
-        let payload = {
-            let mut map = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
-            let key = format!("{project}/{chat}");
-            match worktree {
-                Some(wt) => map.insert(key, wt),
-                None => map.remove(&key),
-            };
-            serde_json::to_string(&*map)?
+        let mut map = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        match worktree {
+            Some(wt) => map.insert(key, wt),
+            None => map.remove(&key),
         };
+        let payload = serde_json::to_string(&*map)?;
         superviser_core::paths::write_private(
             &self.paths.chat_worktrees(),
             payload.as_bytes(),
@@ -6157,12 +6147,16 @@ impl App {
     /// Forgets what the app keeps about a deleted chat (including checkpoints, citations, worktree
     /// metadata, and sub-agent logs).
     pub fn forget_chat(&self, project: &str, chat: &str) -> anyhow::Result<()> {
+        let wt_root = self.chat_worktree(project, chat).map(|wt| wt.path);
         let project_root = self.effective_chat_root(project, Some(chat));
         self.checkpoints
             .delete_chat(project_root.as_deref(), project, chat);
         self.knowledge.citations.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.threads.forget_thread(project, chat);
+        if let Some(wt_path) = wt_root {
+            self.chats.drop_workspace_managers(project, &wt_path);
+        }
         let safe_proj = !project.is_empty()
             && project.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
         let safe_chat = !chat.is_empty()
@@ -6173,6 +6167,7 @@ impl App {
             );
         }
         self.set_chat_model(project, chat, None)?;
+        self.set_chat_title(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
         self.set_chat_archived(project, chat, false)
     }
@@ -6423,15 +6418,11 @@ impl App {
             }
         }
         {
-            let payload = {
-                let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
-                let before = titles.len();
-                titles.retain(|key, _| !key.starts_with(&format!("{id}/")));
-                (titles.len() != before)
-                    .then(|| serde_json::to_string(&*titles))
-                    .transpose()?
-            };
-            if let Some(payload) = payload {
+            let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
+            let before = titles.len();
+            titles.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            if titles.len() != before {
+                let payload = serde_json::to_string(&*titles)?;
                 superviser_core::paths::write_private(
                     &self.paths.chat_titles(),
                     payload.as_bytes(),
@@ -6464,6 +6455,16 @@ impl App {
                 handle.spawn(async move {
                     for wt_path in removed_worktrees {
                         let _ = crate::git::remove_worktree(&root, &worktrees_dir, &wt_path, true).await;
+                    }
+                });
+            } else {
+                std::thread::spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                        rt.block_on(async move {
+                            for wt_path in removed_worktrees {
+                                let _ = crate::git::remove_worktree(&root, &worktrees_dir, &wt_path, true).await;
+                            }
+                        });
                     }
                 });
             }

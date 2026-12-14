@@ -122,7 +122,7 @@ pub fn editors() -> Vec<&'static str> {
     type EditorsCache = Mutex<Option<(Instant, Vec<&'static str>)>>;
     static CACHE: OnceLock<EditorsCache> = OnceLock::new();
     let cell = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap();
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, list)) = guard.as_ref()
         && at.elapsed() < Duration::from_secs(60)
     {
@@ -164,6 +164,10 @@ pub fn extract_project_files_for_chat(
     text: &str,
     max: usize,
 ) -> Vec<(String, FileInfo)> {
+    // Resolve project & effective chat root once instead of re-locking App::settings per backtick token.
+    let Some(project) = project_with_chat_root(app, project_id, chat_id) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
     let mut rest = text;
@@ -194,13 +198,19 @@ pub fn extract_project_files_for_chat(
         if candidate.is_empty() {
             continue;
         }
-        if let Some(info) = project_file_for_chat(app, project_id, chat_id, candidate)
-            && !info.is_dir
-            && seen_paths.insert(info.path.clone())
-        {
-            out.push((candidate.to_string(), info));
-            if out.len() >= max {
-                break;
+        if let Some(found) = project.find(candidate) {
+            let is_dir = found.is_dir();
+            let path_str = found.display().to_string();
+            if !is_dir && seen_paths.insert(path_str.clone()) {
+                let info = FileInfo {
+                    runs_code: runs_code(&found),
+                    is_dir,
+                    path: path_str,
+                };
+                out.push((candidate.to_string(), info));
+                if out.len() >= max {
+                    break;
+                }
             }
         }
     }

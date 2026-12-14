@@ -224,7 +224,11 @@ impl SpeechModel for TranscribeCppAdapter {
         if let Some(lang) = &options.language {
             opts.language = Some(lang.clone());
         }
-        let hint = self.context_hint.lock().unwrap().clone();
+        let hint = self
+            .context_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(raw_hint) = hint
             && let Some(compact) = compact_context_prompt(&raw_hint)
         {

@@ -689,16 +689,26 @@ impl Engines {
                 return Vec::new();
             };
             if backend == AcpBackend::OpenCodeGo {
-                // OpenCode filters `session/list` by `cwd` natively; query main + persisted worktrees.
-                let mut results = Vec::with_capacity(projects.len());
-                for proj in projects {
-                    let cwds = collect_project_session_cwds(app, proj);
-                    let res = query_sessions_across_cwds(&eng, &cwds, || {
-                        self.stop_backend(backend);
+                // OpenCode filters `session/list` by `cwd` natively; query main + persisted worktrees concurrently.
+                use futures_util::stream::{self, StreamExt};
+                let queries: Vec<(String, Vec<String>)> = projects
+                    .iter()
+                    .map(|proj| (proj.id.clone(), collect_project_session_cwds(app, proj)))
+                    .collect();
+                let results = stream::iter(queries)
+                    .map(|(proj_id, cwds)| {
+                        let eng = eng.clone();
+                        async move {
+                            let res = query_sessions_across_cwds(&eng, &cwds, || {
+                                self.stop_backend(backend);
+                            })
+                            .await;
+                            (proj_id, res)
+                        }
                     })
+                    .buffer_unordered(8)
+                    .collect::<Vec<_>>()
                     .await;
-                    results.push((proj.id.clone(), res));
-                }
                 return results;
             }
             // Subscription ACP harnesses (Antigravity, Claude, Codex): query once and route each
@@ -779,46 +789,55 @@ impl Engines {
             }
         }
 
-        let mut results = Vec::with_capacity(projects.len());
+        use futures_util::stream::{self, StreamExt};
+        let mut macos_queries: Vec<(Project, Vec<String>)> = Vec::new();
+        let mut vm_projects: Vec<&Project> = Vec::new();
         for proj in projects {
             match proj.isolation {
                 Isolation::MacosSandbox => {
-                    let cwds = collect_project_session_cwds(app, proj);
-                    let res = if let Some(eng) = &shared_macos {
-                        match query_sessions_across_cwds(eng, &cwds, || {}).await {
-                            Ok(val) => Ok(val),
-                            Err(_) => match self.get_for(app, proj, backend).await {
-                                Ok(own) => query_sessions_across_cwds(&own, &cwds, || {}).await,
-                                Err(e) => Err(format!("{e:#}")),
-                            },
-                        }
-                    } else {
-                        match self.get_for(app, proj, backend).await {
-                            Ok(own) => {
-                                shared_macos = Some(own.clone());
-                                query_sessions_across_cwds(&own, &cwds, || {}).await
-                            }
-                            Err(e) => Err(format!("{e:#}")),
-                        }
-                    };
-                    results.push((proj.id.clone(), res));
+                    macos_queries.push((proj.clone(), collect_project_session_cwds(app, proj)));
                 }
                 Isolation::LinuxVm => {
-                    if backend == AcpBackend::Entropy {
-                        continue;
-                    }
-                    let is_active = active_project == Some(proj.id.as_str());
-                    if let Some(eng) = self.running_for(backend, &proj.id).await {
-                        let res = eng.sessions().await.map_err(|e| format!("{e:#}"));
-                        results.push((proj.id.clone(), res));
-                    } else if is_active {
-                        let res = match self.get_for(app, proj, backend).await {
-                            Ok(eng) => eng.sessions().await.map_err(|e| format!("{e:#}")),
-                            Err(e) => Err(format!("{e:#}")),
-                        };
-                        results.push((proj.id.clone(), res));
+                    if backend != AcpBackend::Entropy {
+                        vm_projects.push(proj);
                     }
                 }
+            }
+        }
+        let shared_ref = &shared_macos;
+        let mut results: Vec<(String, Result<Value, String>)> = stream::iter(macos_queries)
+            .map(|(proj, cwds)| async move {
+                let res = if let Some(eng) = shared_ref {
+                    match query_sessions_across_cwds(eng, &cwds, || {}).await {
+                        Ok(val) => Ok(val),
+                        Err(_) => match self.get_for(app, &proj, backend).await {
+                            Ok(own) => query_sessions_across_cwds(&own, &cwds, || {}).await,
+                            Err(e) => Err(format!("{e:#}")),
+                        },
+                    }
+                } else {
+                    match self.get_for(app, &proj, backend).await {
+                        Ok(own) => query_sessions_across_cwds(&own, &cwds, || {}).await,
+                        Err(e) => Err(format!("{e:#}")),
+                    }
+                };
+                (proj.id, res)
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+
+        for proj in vm_projects {
+            let is_active = active_project == Some(proj.id.as_str());
+            if let Some(eng) = self.running_for(backend, &proj.id).await {
+                let res = eng.sessions().await.map_err(|e| format!("{e:#}"));
+                results.push((proj.id.clone(), res));
+            } else if is_active {
+                let res = match self.get_for(app, proj, backend).await {
+                    Ok(eng) => eng.sessions().await.map_err(|e| format!("{e:#}")),
+                    Err(e) => Err(format!("{e:#}")),
+                };
+                results.push((proj.id.clone(), res));
             }
         }
         results
@@ -1813,6 +1832,7 @@ impl Engine {
         }
     }
 
+    #[allow(dead_code)]
     async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
         self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params })).await
     }
@@ -1840,6 +1860,11 @@ impl Engine {
                 if update["sessionUpdate"].as_str() == Some("config_option_update") {
                     self.record_models(Some(bus), update);
                 }
+                // Drop quiet replay chunks before updating the transcript mirror or UI so
+                // `ensure_open` replays never duplicate prior assistant turns.
+                if self.quiet.lock().unwrap_or_else(|e| e.into_inner()).contains(session) {
+                    return;
+                }
                 if update["sessionUpdate"].as_str() == Some("agent_message_chunk")
                     && let Some(chunk) = update["content"]["text"].as_str()
                     && !chunk.is_empty()
@@ -1852,9 +1877,6 @@ impl Engine {
                         "assistant",
                         chunk,
                     );
-                }
-                if self.quiet.lock().unwrap().contains(session) {
-                    return;
                 }
                 let default_model = self.session_models.lock().unwrap().get(session).cloned();
                 self.subagents.ingest_acp_update(
@@ -2497,10 +2519,18 @@ impl Engine {
             quiet: &self.quiet,
             session: session.to_string(),
         };
-        let (mcp_servers, _) = self.builtin_mcp_servers(Some(session));
+        let (mcp_servers, issued_tokens) = self.builtin_mcp_servers(Some(session));
         let cwd = self.effective_cwd_for_session(Some(session));
         let params = json!({ "sessionId": session, "cwd": cwd, "mcpServers": mcp_servers });
-        let result = self.request("session/load", params, Some(REQUEST_TIMEOUT)).await?;
+        let result = match self.request("session/load", params, Some(REQUEST_TIMEOUT)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                    app.mcp_caps.revoke_tokens(&issued_tokens);
+                }
+                return Err(err);
+            }
+        };
         drop(_quiet_guard);
         let bus = self.app.as_ref().and_then(Weak::upgrade).map(|a| a.bus.clone());
         self.record_models(bus.as_ref(), &result);
@@ -2675,15 +2705,28 @@ impl Engine {
             struct BusyGuard {
                 engine: Arc<Engine>,
                 session: String,
+                bus: EventBus,
+                finished: bool,
             }
             impl Drop for BusyGuard {
                 fn drop(&mut self) {
                     self.engine.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.session);
+                    if !self.finished {
+                        self.bus.emit(AppEvent::Acp(AcpEvent::State {
+                            project: self.engine.project.clone(),
+                            session: self.session.clone(),
+                            busy: false,
+                            stop_reason: None,
+                            error: Some("turn terminated unexpectedly".into()),
+                        }));
+                    }
                 }
             }
-            let busy_guard = BusyGuard {
+            let mut busy_guard = BusyGuard {
                 engine: engine.clone(),
                 session: session.clone(),
+                bus: bus.clone(),
+                finished: false,
             };
             let result: anyhow::Result<Value> = async {
                 engine.ensure_open(&session).await?;
@@ -2761,6 +2804,7 @@ impl Engine {
                 }
             }
             .await;
+            busy_guard.finished = true;
             drop(busy_guard);
             let event = match result {
                 Ok(result) => {
@@ -2798,13 +2842,15 @@ impl Engine {
 
     /// Asks the ACP server to stop the session's prompt; it ends with stop reason `cancelled`.
     pub async fn cancel(&self, session: &str) -> anyhow::Result<()> {
+        let label = self.backend.label();
+        // Hold `stdin` while bumping `session_gens` and writing cancellation messages so an
+        // in-flight `request_if_turn_current("session/prompt", ...)` can never slip past `cancel`.
+        let mut stdin = self.stdin.lock().await;
         let open: Vec<Value> = {
-            // Hold `session_gens -> asks` together so `prompt_user_permission_checked` cannot
-            // slip a new ask into `self.asks` after `cancel` drains it.
-            let mut gens = self.session_gens.lock().unwrap();
+            let mut gens = self.session_gens.lock().unwrap_or_else(|e| e.into_inner());
             let entry = gens.entry(session.to_string()).or_insert(0);
             *entry = entry.wrapping_add(1);
-            let mut asks = self.asks.lock().unwrap();
+            let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<String> = asks
                 .iter()
                 .filter(|(_, ask)| ask.session == session)
@@ -2812,11 +2858,36 @@ impl Engine {
                 .collect();
             keys.into_iter().filter_map(|k| asks.remove(&k)).map(|ask| ask.id).collect()
         };
+        let mut first_err: Option<anyhow::Error> = None;
         for id in open {
-            self.send(json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } }))
-                .await?;
+            let msg = json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": { "outcome": "cancelled" } } });
+            if let Err(e) = stdin
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .with_context(|| format!("{label} stopped"))
+            {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        self.notify("session/cancel", json!({ "sessionId": session })).await
+        let cancel_msg = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } });
+        let cancel_res = async {
+            stdin
+                .write_all(format!("{cancel_msg}\n").as_bytes())
+                .await
+                .with_context(|| format!("{label} stopped"))?;
+            stdin.flush().await?;
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        if let Err(e) = cancel_res {
+            return Err(e);
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Answers a permission request with one of its options, or `None` to cancel it.

@@ -662,6 +662,24 @@ impl Chats {
         self.mcp_managers.lock().unwrap().bump_project(project_id);
     }
 
+    /// Drops warm LSP and MCP managers scoped to a specific `(project_id, root)` workspace
+    /// (for example when a chat's linked Git worktree is deleted).
+    pub(crate) fn drop_workspace_managers(&self, project_id: &str, root: &Path) {
+        let key = (project_id.to_string(), root.to_path_buf());
+        self.lsp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bump_root(project_id, root);
+        self.mcp_connect_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
     /// Returns (or lazily initializes) a warm [`LspManager`] for `(project_id, root)` when either
     /// `auto_detect` (`post_edit_check = "lsp"`) or an explicit `[lsp.*]` entry is active.
     pub(crate) fn lsp_manager_for(
@@ -1074,6 +1092,14 @@ pub fn send_with_options(
             tracing::debug!("checkpoint capture skipped: {e:#}");
         }
         if *stopped.borrow() || session.is_deleted(&chat.id) {
+            if !session.is_deleted(&chat.id) {
+                // The user message was already persisted on disk before checkpoint capture;
+                // emit it so the live UI stays consistent with disk when stopped early.
+                app.bus.emit(AppEvent::Chat(ChatEvent::Message {
+                    chat: chat.id.clone(),
+                    message,
+                }));
+            }
             turn_guard.finished = true;
             drop(turn_guard);
             app.bus.emit(AppEvent::Chat(ChatEvent::State {

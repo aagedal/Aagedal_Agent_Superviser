@@ -390,13 +390,24 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
             .error_for_status()
             .with_context(|| format!("download failed for {}", latest.url))?;
 
+        const MAX_LLAMA_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+        if let Some(len) = resp.content_length()
+            && len > MAX_LLAMA_ARCHIVE_BYTES
+        {
+            bail!("llama.cpp release archive is unexpectedly large ({len} bytes)");
+        }
         let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
         let mut file = tokio::fs::File::create(&archive_path)
             .await
             .context("creating llama.cpp download file")?;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("reading llama.cpp archive chunk")?;
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_LLAMA_ARCHIVE_BYTES {
+                bail!("llama.cpp release archive exceeded 512 MiB safety cap");
+            }
             hasher.update(&chunk);
             tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                 .await

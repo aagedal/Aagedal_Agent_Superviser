@@ -213,6 +213,30 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn extract_message_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(parts) = content.as_array() {
+        let mut out = String::new();
+        for part in parts {
+            if let Some(t) = part
+                .get("text")
+                .and_then(Value::as_str)
+                .or_else(|| part.as_str())
+                && !t.is_empty()
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()
@@ -304,10 +328,10 @@ impl ThreadCoordinator {
         role: &str,
         text: &str,
     ) {
-        let trimmed = text.trim();
-        if project_id.is_empty() || session_id.is_empty() || trimmed.is_empty() {
+        if project_id.is_empty() || session_id.is_empty() || text.is_empty() {
             return;
         }
+        let trimmed = text.trim();
         let mut map = self.acp_mirror.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map
             .entry((project_id.to_string(), session_id.to_string()))
@@ -315,13 +339,14 @@ impl ThreadCoordinator {
         if entry.harness.is_empty() {
             entry.harness = harness.to_string();
         }
-        if entry.title.is_none() && role == "user" {
+        if entry.title.is_none() && role == "user" && !trimmed.is_empty() {
             let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
             if !first_line.is_empty() {
                 entry.title = Some(truncate_chars(first_line, 80));
             }
         }
-        // Coalesce consecutive streaming assistant chunks into the latest assistant turn.
+        // Coalesce consecutive streaming assistant chunks into the latest assistant turn
+        // (preserving whitespace-only tokens like `" "` or `"\n"`).
         if role == "assistant"
             && let Some(last) = entry.turns.back_mut()
             && last.role == "assistant"
@@ -333,6 +358,10 @@ impl ThreadCoordinator {
                 }
             }
             last.ts_secs = now_unix_secs();
+            return;
+        }
+        // Never start a brand-new turn with only whitespace.
+        if trimmed.is_empty() {
             return;
         }
         entry.turns.push_back(MirroredTurn {
@@ -747,7 +776,8 @@ fn exec_thread_read(app: &Arc<App>, ctx: &ThreadToolContext, args: &Value) -> an
             if role.is_empty() || matches!(role, "system") {
                 continue;
             }
-            let content = msg["content"].as_str().unwrap_or("").trim();
+            let content_owned = extract_message_text(&msg["content"]);
+            let content = content_owned.trim();
             if content.is_empty() {
                 continue;
             }
