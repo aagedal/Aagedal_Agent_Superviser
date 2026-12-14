@@ -34,7 +34,8 @@ pub use automations::{
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use docs::{
     DocsToolProvider, ProjectDocumentSummary, ProjectPresentationSummary,
-    delete_project_presentation, export_project_presentation_pdf, list_project_documents,
+    delete_project_presentation, export_project_presentation_pdf,
+    export_project_presentation_pdf_from_deck, list_project_documents,
     list_project_presentations,
 };
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask};

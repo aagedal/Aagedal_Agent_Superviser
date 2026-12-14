@@ -1429,7 +1429,9 @@ impl App {
         })
         .await;
         if outcome.entropy_updated.is_some() {
-            self.engines.stop_backend(crate::acp::AcpBackend::Entropy);
+            // Only stop idle Entropy sidecar engines so active turns finish cleanly on the
+            // retained previous version; the next idle launch picks up the updated binary.
+            self.engines.stop_idle_backend(crate::acp::AcpBackend::Entropy);
         }
         if outcome.updated_any() {
             self.bus.emit(AppEvent::Discovery);

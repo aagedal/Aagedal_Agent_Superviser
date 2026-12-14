@@ -21,7 +21,7 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, DisplayId, FocusHandle, Focusable, KeyDownEvent,
     PlatformDisplay, Point, Render, WeakEntity, WindowBounds, WindowOptions, canvas,
 };
-use superviser_backend::{attachments, export_project_presentation_pdf};
+use superviser_backend::{attachments, export_project_presentation_pdf_from_deck};
 use superviser_docs::{
     CANONICAL_STAGE_H, CANONICAL_STAGE_W, CanvasTextAlign, CanvasTextRole, DeckAccentMotif,
     DeckBulletMotif, DeckChartKind, DeckFontRole, DeckHeaderDivider, DeckImage, DeckImageFit,
@@ -246,6 +246,8 @@ pub(super) struct ActivePresentation {
     pub deck: PresentationDeck,
     pub slide_images: HashMap<String, Arc<Image>>,
     pub image_dims: HashMap<String, (u32, u32)>,
+    /// Pre-resolved citation click targets (computed off the UI thread when opening the deck).
+    pub resolved_citations: HashMap<String, Option<(PathBuf, Option<usize>)>>,
     pub slide_idx: usize,
     pub show_notes: bool,
     pub show_grid: bool,
@@ -266,7 +268,9 @@ pub(super) struct ActivePresentation {
     pub hud_gen: u64,
     pub last_cursor_pos: Option<Point<Pixels>>,
     pub external_stage: Option<ExternalStageHandle>,
+    pub external_timer_gen: u64,
     pub hydrating_inputs: bool,
+    pub needs_edit_hydration: bool,
     pub notes_dirty: bool,
     pub notes_save_gen: u64,
 }
@@ -895,6 +899,39 @@ fn collect_snap_candidates(slide: &SlideSpec, exclude: &CanvasTarget) -> (Vec<f3
     (xs, ys)
 }
 
+fn initial_next_el_seq(deck: &PresentationDeck) -> u64 {
+    let mut max_seq = 0u64;
+    for slide in &deck.slides {
+        for el in &slide.elements {
+            if let Some(n) = el
+                .id()
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                max_seq = max_seq.max(n);
+            }
+        }
+    }
+    max_seq.saturating_add(1)
+}
+
+fn alloc_canvas_element_id(
+    next_seq: &mut u64,
+    existing: &[SlideCanvasElement],
+    prefix: &str,
+    slide_num: usize,
+) -> String {
+    loop {
+        let seq = (*next_seq).max(1);
+        *next_seq = seq.saturating_add(1);
+        let id = format!("{prefix}-{slide_num}-{seq}");
+        if !existing.iter().any(|e| e.id() == id) {
+            return id;
+        }
+    }
+}
+
 fn snap_moved_rect(
     mut rect: SlideRect,
     snap_xs: &[f32],
@@ -904,29 +941,39 @@ fn snap_moved_rect(
     if !enable_snap {
         return (rect.clamped(MIN_BLOCK_W, MIN_BLOCK_H), None, None);
     }
+    let orig_x = rect.x;
+    let orig_y = rect.y;
     let mut guide_x = None;
     let mut best_dx = SNAP_THRESHOLD;
+    let mut best_offset_x = 0.0f32;
     for &tx in snap_xs {
-        for anchor in [rect.x, rect.x + rect.w * 0.5, rect.x + rect.w] {
+        for anchor in [orig_x, orig_x + rect.w * 0.5, orig_x + rect.w] {
             let diff = tx - anchor;
             if diff.abs() < best_dx {
                 best_dx = diff.abs();
-                rect.x += diff;
+                best_offset_x = diff;
                 guide_x = Some(tx);
             }
         }
     }
+    if guide_x.is_some() {
+        rect.x = orig_x + best_offset_x;
+    }
     let mut guide_y = None;
     let mut best_dy = SNAP_THRESHOLD;
+    let mut best_offset_y = 0.0f32;
     for &ty in snap_ys {
-        for anchor in [rect.y, rect.y + rect.h * 0.5, rect.y + rect.h] {
+        for anchor in [orig_y, orig_y + rect.h * 0.5, orig_y + rect.h] {
             let diff = ty - anchor;
             if diff.abs() < best_dy {
                 best_dy = diff.abs();
-                rect.y += diff;
+                best_offset_y = diff;
                 guide_y = Some(ty);
             }
         }
+    }
+    if guide_y.is_some() {
+        rect.y = orig_y + best_offset_y;
     }
     (rect.clamped(MIN_BLOCK_W, MIN_BLOCK_H), guide_x, guide_y)
 }
@@ -1145,7 +1192,15 @@ impl ChatWindow {
             let res = load_deck(&path_bg)
                 .map(|deck| {
                     let (images, dims) = load_deck_slide_images(&root_bg, &deck);
-                    (deck, images, dims)
+                    let mut resolved_citations = HashMap::new();
+                    for slide in &deck.slides {
+                        for cite in &slide.citations {
+                            resolved_citations
+                                .entry(cite.clone())
+                                .or_insert_with(|| resolve_slide_citation_target(&root_bg, cite));
+                        }
+                    }
+                    (deck, images, dims, resolved_citations)
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -1159,14 +1214,16 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok((deck, slide_images, image_dims)) => {
+                    Ok((deck, slide_images, image_dims, resolved_citations)) => {
                         this.close_external_presentation_stage(cx);
+                        let next_el_seq = initial_next_el_seq(&deck);
                         this.active_presentation = Some(ActivePresentation {
                             path,
                             project_root,
                             deck,
                             slide_images,
                             image_dims,
+                            resolved_citations,
                             slide_idx: 0,
                             show_notes: false,
                             show_grid: false,
@@ -1181,13 +1238,15 @@ impl ChatWindow {
                             undo_stack: Vec::new(),
                             redo_stack: Vec::new(),
                             save_gen: 0,
-                            next_el_seq: 1,
+                            next_el_seq,
                             hud_visible: false,
                             hud_hovering: false,
                             hud_gen: 0,
                             last_cursor_pos: None,
                             external_stage: None,
+                            external_timer_gen: 0,
                             hydrating_inputs: false,
+                            needs_edit_hydration: false,
                             notes_dirty: false,
                             notes_save_gen: 0,
                         });
@@ -1393,9 +1452,11 @@ impl ChatWindow {
                     let any_handle: AnyWindowHandle = win_handle.into();
                     let next_timer_gen = self
                         .active_presentation
-                        .as_ref()
-                        .and_then(|p| p.external_stage.as_ref())
-                        .map(|s| s.timer_gen.wrapping_add(1))
+                        .as_mut()
+                        .map(|p| {
+                            p.external_timer_gen = p.external_timer_gen.wrapping_add(1).max(1);
+                            p.external_timer_gen
+                        })
                         .unwrap_or(1);
                     if let Some(pres) = self.active_presentation.as_mut() {
                         pres.external_stage = Some(ExternalStageHandle {
@@ -1639,6 +1700,7 @@ impl ChatWindow {
     /// Steps slides when invoked without a primary `Window` (e.g. keyboard event on the external
     /// audience display), preserving Edit mode.
     pub(super) fn presentation_step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.commit_inline_canvas_edit_in_memory(cx);
         self.flush_presentation_notes_save(cx);
         let changed = {
             let Some(pres) = self.active_presentation.as_mut() else {
@@ -1656,6 +1718,7 @@ impl ChatWindow {
                 pres.drag = None;
                 pres.snap_guides = (None, None);
                 pres.status_msg = None;
+                pres.needs_edit_hydration = true;
                 true
             } else {
                 false
@@ -1725,7 +1788,7 @@ impl ChatWindow {
         if self
             .active_presentation
             .as_ref()
-            .is_none_or(|p| p.hydrating_inputs)
+            .is_none_or(|p| p.hydrating_inputs || p.needs_edit_hydration)
         {
             return;
         }
@@ -1779,6 +1842,7 @@ impl ChatWindow {
 
     /// Toggles the Slide Overview Grid (`G`) inside Presentation Mode.
     pub(super) fn toggle_presentation_grid(&mut self, cx: &mut Context<Self>) {
+        self.commit_inline_canvas_edit_in_memory(cx);
         self.flush_presentation_notes_save(cx);
         if let Some(pres) = self.active_presentation.as_mut() {
             pres.show_grid = !pres.show_grid;
@@ -1854,6 +1918,7 @@ impl ChatWindow {
         }
         if let Some(pres) = self.active_presentation.as_mut() {
             pres.hydrating_inputs = false;
+            pres.needs_edit_hydration = false;
         }
     }
 
@@ -1920,11 +1985,9 @@ impl ChatWindow {
     }
 
     /// Commits any active inline canvas text edit back into the slide spec and persists `.deck.json`.
-    pub(super) fn commit_inline_canvas_edit(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// Commits any active inline canvas edit into `pres.deck` and schedules disk persistence
+    /// without requiring a `&mut Window` handle.
+    fn commit_inline_canvas_edit_in_memory(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(target) = self
             .active_presentation
             .as_mut()
@@ -1953,9 +2016,28 @@ impl ChatWindow {
                     apply_editable_target_text(slide, &target, &raw);
                 }
                 pres.status_msg = Some("Saved text changes".into());
+                pres.needs_edit_hydration = true;
             }
-            self.hydrate_presentation_edit_inputs(window, cx);
             self.persist_active_presentation_deck(cx);
+        }
+        true
+    }
+
+    pub(super) fn commit_inline_canvas_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let had_edit = self.commit_inline_canvas_edit_in_memory(cx);
+        if !had_edit {
+            return false;
+        }
+        if self
+            .active_presentation
+            .as_ref()
+            .is_some_and(|p| p.needs_edit_hydration)
+        {
+            self.hydrate_presentation_edit_inputs(window, cx);
         }
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -2143,6 +2225,21 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.commit_inline_canvas_edit(window, cx);
+        let at_limit = self.active_presentation.as_ref().is_some_and(|pres| {
+            let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+            pres.deck
+                .slides
+                .get(idx)
+                .is_some_and(|s| s.elements.len() >= superviser_docs::MAX_SLIDE_CANVAS_ELEMENTS)
+        });
+        if at_limit {
+            if let Some(pres) = self.active_presentation.as_mut() {
+                pres.status_msg = Some("Slide reached the 32-element canvas limit.".into());
+            }
+            cx.notify();
+            return;
+        }
         self.push_presentation_undo();
         let new_id = {
             let Some(pres) = self.active_presentation.as_mut() else {
@@ -2152,14 +2249,7 @@ impl ChatWindow {
             let Some(slide) = pres.deck.slides.get_mut(idx) else {
                 return;
             };
-            if slide.elements.len() >= superviser_docs::MAX_SLIDE_CANVAS_ELEMENTS {
-                pres.status_msg = Some("Slide reached the 32-element canvas limit.".into());
-                cx.notify();
-                return;
-            }
-            let seq = pres.next_el_seq;
-            pres.next_el_seq = pres.next_el_seq.wrapping_add(1);
-            let id = format!("txt-{}-{seq}", idx + 1);
+            let id = alloc_canvas_element_id(&mut pres.next_el_seq, &slide.elements, "txt", idx + 1);
             let offset = (slide.elements.len() % 5) as f32 * 0.025;
             slide.elements.push(SlideCanvasElement::Text {
                 id: id.clone(),
@@ -2295,6 +2385,7 @@ impl ChatWindow {
                         {
                             return;
                         }
+                        this.commit_inline_canvas_edit(window, cx);
                         this.push_presentation_undo();
                         let count = imported.len();
                         let mut first_rel = String::new();
@@ -2311,7 +2402,17 @@ impl ChatWindow {
                                 }
                                 let rect = compute_dropped_image_rect(center, dims, i);
                                 if let Some(slide) = pres.deck.slides.get_mut(idx) {
-                                    if slide.image.is_none() && count == 1 {
+                                    let prefer_primary_slot = slide.image.is_none()
+                                        && count == 1
+                                        && !matches!(
+                                            slide.layout,
+                                            SlideLayout::Section | SlideLayout::Quote
+                                        )
+                                        && !(slide.layout == SlideLayout::TwoColumn
+                                            && (!slide.right_bullets.is_empty()
+                                                || !slide.charts.is_empty()
+                                                || slide.table.is_some()));
+                                    if prefer_primary_slot {
                                         slide.image = Some(DeckImage {
                                             path: rel,
                                             alt: None,
@@ -2323,9 +2424,12 @@ impl ChatWindow {
                                     } else if slide.elements.len()
                                         < superviser_docs::MAX_SLIDE_CANVAS_ELEMENTS
                                     {
-                                        let seq = pres.next_el_seq;
-                                        pres.next_el_seq = pres.next_el_seq.wrapping_add(1);
-                                        let id = format!("img-{}-{seq}", idx + 1);
+                                        let id = alloc_canvas_element_id(
+                                            &mut pres.next_el_seq,
+                                            &slide.elements,
+                                            "img",
+                                            idx + 1,
+                                        );
                                         slide.elements.push(SlideCanvasElement::Image {
                                             id: id.clone(),
                                             image: DeckImage {
@@ -2343,7 +2447,9 @@ impl ChatWindow {
                             }
                             pres.editing = true;
                             pres.show_grid = false;
-                            pres.selected = last_target;
+                            if pres.slide_idx == idx {
+                                pres.selected = last_target;
+                            }
                             pres.status_msg = Some(if count == 1 {
                                 format!("Placed {first_rel} on slide — drag to move or resize")
                             } else {
@@ -2652,10 +2758,12 @@ impl ChatWindow {
 
     /// Exports the active presentation to a 16:9 vector PDF off the UI thread and opens it in the OS PDF viewer.
     pub(super) fn export_active_presentation_pdf(&mut self, cx: &mut Context<Self>) {
-        let Some((root, deck_path)) = self
+        self.commit_inline_canvas_edit_in_memory(cx);
+        self.flush_presentation_notes_save(cx);
+        let Some((root, deck_path, deck_snapshot)) = self
             .active_presentation
             .as_ref()
-            .map(|p| (p.project_root.clone(), p.path.clone()))
+            .map(|p| (p.project_root.clone(), p.path.clone(), p.deck.clone()))
         else {
             return;
         };
@@ -2667,8 +2775,8 @@ impl ChatWindow {
         let target_path = deck_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res =
-                export_project_presentation_pdf(&root, &deck_path).map_err(|e| format!("{e:#}"));
+            let res = export_project_presentation_pdf_from_deck(&root, &deck_path, &deck_snapshot)
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -2715,6 +2823,22 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if pres.needs_edit_hydration {
+            let entity = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                if let Some(view) = entity.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this
+                            .active_presentation
+                            .as_ref()
+                            .is_some_and(|p| p.needs_edit_hydration)
+                        {
+                            this.hydrate_presentation_edit_inputs(window, cx);
+                        }
+                    });
+                }
+            });
+        }
         let total = pres.deck.slides.len();
         if total == 0 {
             return v_flex()
@@ -4107,7 +4231,10 @@ impl ChatWindow {
                             .child("Sources:"),
                     );
                 for (ci, cite_str) in slide.citations.iter().enumerate() {
-                    let target = resolve_slide_citation_target(&pres.project_root, cite_str);
+                    let target = pres
+                        .resolved_citations
+                        .get(cite_str)
+                        .and_then(|v| v.clone());
                     let clickable = target.is_some();
                     cite_row = cite_row.child(
                         div()
@@ -5732,6 +5859,18 @@ fn render_auto_slide_body(
                         ),
                     ));
                 }
+            } else if !slide.bullets.is_empty() {
+                wrap = wrap.child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .p(px(18.0 * scale))
+                        .rounded(px(style.card_radius * scale))
+                        .bg(sp.surface_subtle)
+                        .border_1()
+                        .border_color(sp.line)
+                        .child(render_slide_bullets_gpui(&slide.bullets, 15.0, style, scale)),
+                );
             }
             wrap = wrap.when_some(slide.callout.clone(), |col, callout| {
                 col.child(render_slide_callout_gpui(&callout, style, scale))
@@ -6717,5 +6856,38 @@ mod tests {
         );
 
         assert!(read_editable_target_text(&slide, &CanvasTarget::Slot(SlideSlot::PrimaryImage)).is_none());
+    }
+
+    #[test]
+    fn canvas_element_ids_never_collide_and_snap_does_not_ratchet() {
+        let slide = SlideSpec {
+            elements: vec![SlideCanvasElement::Text {
+                id: "txt-1-7".into(),
+                text: "Existing".into(),
+                role: CanvasTextRole::Body,
+                align: CanvasTextAlign::Left,
+                font_scale: Some(1.0),
+                rect: SlideRect::new(0.2, 0.2, 0.3, 0.15),
+            }],
+            ..SlideSpec::default()
+        };
+        let deck = PresentationDeck {
+            title: "Test".into(),
+            subtitle: None,
+            author: None,
+            date: None,
+            theme: DeckTheme::Editorial,
+            slides: vec![slide.clone()],
+        };
+        let mut seq = initial_next_el_seq(&deck);
+        assert_eq!(seq, 8);
+        let id = alloc_canvas_element_id(&mut seq, &slide.elements, "txt", 1);
+        assert_eq!(id, "txt-1-8");
+
+        // Nearby snap lines must measure against the original rect position, never ratcheting.
+        let orig = SlideRect::new(0.50, 0.40, 0.20, 0.10);
+        let (snapped, gx, _) = snap_moved_rect(orig, &[0.508, 0.514], &[], true);
+        assert_eq!(gx, Some(0.508));
+        assert!((snapped.x - 0.508).abs() < 1e-4, "got {}", snapped.x);
     }
 }

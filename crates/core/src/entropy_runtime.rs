@@ -26,7 +26,7 @@ use crate::paths::{self, Paths};
 /// Version of the `entropy` crate compiled directly into Agent Superviser.
 ///
 /// Kept in sync with `[workspace.dependencies].entropy` in root `Cargo.toml`.
-pub const EMBEDDED_VERSION: &str = "0.10.0";
+pub const EMBEDDED_VERSION: &str = "0.11.1";
 
 /// Optional environment override pointing directly at an `entropy` binary (for local dev/testing).
 pub const BINARY_ENV: &str = "SUPERVISER_ENTROPY_BIN";
@@ -500,7 +500,11 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
 
     let extract_dir = tmp_root.join("extracted");
     tokio::fs::create_dir_all(&extract_dir).await?;
-    let tar_bin = paths::find_program("tar").unwrap_or_else(|| PathBuf::from("/usr/bin/tar"));
+    let tar_bin = if cfg!(target_os = "macos") {
+        PathBuf::from("/usr/bin/tar")
+    } else {
+        paths::find_program("tar").unwrap_or_else(|| PathBuf::from("/usr/bin/tar"))
+    };
     let tar = tokio::process::Command::new(&tar_bin)
         .args(["-xzf"])
         .arg(&archive_path)
@@ -517,12 +521,19 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         );
     }
 
+    if ENTROPY_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
+        return Ok(None);
+    }
+
     let staging_dir = staged_root.join(format!(".staging-{nonce_hex}"));
     let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
     let extract_for_copy = extract_dir.clone();
     let staging_for_copy = staging_dir.clone();
     let tag_for_copy = latest.tag.clone();
-    let staged_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+    let staged_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
+        if ENTROPY_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
+            return Ok(None);
+        }
         let canon_extract = std::fs::canonicalize(&extract_for_copy)?;
         let extracted_bin = find_extracted_entropy_binary(&extract_for_copy)
             .context("downloaded Entropy archive did not contain entropy binary")?;
@@ -549,16 +560,23 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             staging_for_copy.join("VERSION"),
             format!("{}\n", tag_for_copy.trim_start_matches('v')),
         )?;
-        Ok(staged_bin)
+        Ok(Some(staged_bin))
     })
     .await
     .context("staging Entropy task panicked")??;
+    let Some(staged_bin) = staged_bin else {
+        return Ok(None);
+    };
 
     // Smoke-test the downloaded binary before flipping `current`.
-    let check = tokio::process::Command::new(&staged_bin)
-        .arg("--version")
-        .kill_on_drop(true)
-        .output();
+    let mut check_cmd = tokio::process::Command::new(&staged_bin);
+    check_cmd.arg("--version").env_clear().kill_on_drop(true);
+    for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT"] {
+        if let Some(v) = std::env::var_os(key) {
+            check_cmd.env(key, v);
+        }
+    }
+    let check = check_cmd.output();
     let out = match tokio::time::timeout(Duration::from_secs(10), check).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => return Err(e).context("failed executing downloaded entropy --version"),
@@ -569,6 +587,19 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             "downloaded entropy --version exited with {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let combined_ver = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reported_ver = parse_stable_semver(&combined_ver);
+    if reported_ver != Some(latest.semver) {
+        bail!(
+            "downloaded entropy --version reported {:?}, expected {}",
+            reported_ver,
+            latest.tag
         );
     }
 
@@ -597,14 +628,19 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             return Err(err)
                 .with_context(|| format!("moving Entropy build into {}", dest_dir.display()));
         }
+        if let Err(err) = paths::write_private(
+            &managed_root.join("current"),
+            format!("{tag_for_swap}\n").as_bytes(),
+        ) {
+            let _ = std::fs::remove_dir_all(&dest_dir);
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &dest_dir);
+            }
+            return Err(err).context("updating managed Entropy current pointer");
+        }
         if had_existing {
             let _ = std::fs::remove_dir_all(&backup_dir);
         }
-        paths::write_private(
-            &managed_root.join("current"),
-            format!("{tag_for_swap}\n").as_bytes(),
-        )
-        .context("updating managed Entropy current pointer")?;
         prune_old_entropy_versions(&managed_root, &tag_for_swap);
         Ok(true)
     })

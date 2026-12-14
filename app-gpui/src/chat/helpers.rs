@@ -1395,6 +1395,17 @@ mod work_group_tests {
             ids,
             vec!["allow", "allow_tool:subagent:worktree", "allow_session", "deny"]
         );
+
+        let sub_apply = builtin_pending_approval(
+            "c4b".into(),
+            "subagent",
+            r#"{"mode":"verify","apply_patch":"/tmp/entropy-out-wt-1.txt"}"#,
+        );
+        let ids: Vec<&str> = sub_apply.options.iter().map(|o| o.option_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["allow", "allow_tool:subagent:apply_patch", "allow_session", "deny"]
+        );
     }
 
     #[test]

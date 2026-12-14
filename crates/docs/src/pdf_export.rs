@@ -251,18 +251,31 @@ fn build_pdf_embedded_image(resource_name: String, raw: &[u8]) -> Option<PdfEmbe
         .and_then(|c| c.to_digit(10))
         .unwrap_or(1);
 
-    // Direct JPEG pass-through when unrotated, non-CMYK, and within reasonable pixel bounds.
+    // Direct JPEG `/DCTDecode` pass-through only for 8-bit, unrotated, Huffman-coded DCT YCbCr or
+    // Grayscale JPEGs within pixel bounds. Lossless/arithmetic JPEGs, non-8-bit JPEGs, and raw RGB
+    // JPEGs (which lack `/DecodeParms << /ColorTransform 0 >>`) decode via `decode_image_to_dynamic`
+    // + Flate instead so PDF viewers never reject the stream or misapply YCbCr->RGB conversion.
+    let is_huffman_dct = meta
+        .as_ref()
+        .and_then(|m| m.technical.encoding.as_deref())
+        .is_some_and(|enc| {
+            matches!(
+                enc,
+                "Baseline DCT (Huffman)"
+                    | "Extended Sequential DCT (Huffman)"
+                    | "Progressive DCT (Huffman)"
+            )
+        });
     if mime == "image/jpeg"
         && orientation == 1
+        && is_huffman_dct
         && let Some(ref m) = meta
+        && m.technical.bit_depth_per_channel == Some(8)
         && m.technical.width > 0
         && m.technical.height > 0
         && m.technical.width <= MAX_PDF_EMBED_EDGE
         && m.technical.height <= MAX_PDF_EMBED_EDGE
-        && matches!(
-            m.technical.color_model.as_str(),
-            "YCbCr" | "RGB" | "Grayscale"
-        )
+        && matches!(m.technical.color_model.as_str(), "YCbCr" | "Grayscale")
     {
         let cs = if m.technical.color_model == "Grayscale" {
             "/DeviceGray"
