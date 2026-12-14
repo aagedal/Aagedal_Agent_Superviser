@@ -561,7 +561,7 @@ impl PrWatcher {
         }
     }
 
-    fn persist_bytes(&self, _bytes: Option<Vec<u8>>) {
+    fn persist_latest(&self) {
         let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let latest = {
             let map = self.watches.lock().unwrap_or_else(|e| e.into_inner());
@@ -729,9 +729,8 @@ impl PrWatcher {
                 rec
             }
         };
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(
             record.clone(),
         ))));
@@ -756,9 +755,8 @@ impl PrWatcher {
         }
         rec.updated_at = now;
         let out = rec.clone();
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         if rearm {
@@ -781,9 +779,8 @@ impl PrWatcher {
         }
         rec.updated_at = now;
         let out = rec.clone();
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         self.clear_error_notified(watch_id);
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
@@ -795,9 +792,8 @@ impl PrWatcher {
     pub fn unwatch(&self, watch_id: &str) -> Option<PrWatchRecord> {
         let mut map = self.watches.lock().unwrap_or_else(|e| e.into_inner());
         let removed = map.remove(watch_id)?;
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         self.clear_error_notified(watch_id);
         self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
             watch_id: removed.id.clone(),
@@ -823,9 +819,8 @@ impl PrWatcher {
             return;
         }
         map.retain(|_, w| w.project_id != project_id);
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         for rec in removed {
             self.clear_error_notified(&rec.id);
             self.bus.emit(AppEvent::PrWatch(PrWatchEvent::Removed {
@@ -845,9 +840,8 @@ impl PrWatcher {
         f(rec);
         rec.updated_at = now_unix_secs();
         let out = rec.clone();
-        let bytes = Self::snapshot_for_persist(&map);
         drop(map);
-        self.persist_bytes(bytes);
+        self.persist_latest();
         self.bus
             .emit(AppEvent::PrWatch(PrWatchEvent::Updated(Box::new(out.clone()))));
         Some(out)

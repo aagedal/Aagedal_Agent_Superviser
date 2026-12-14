@@ -632,16 +632,15 @@ fn decode_pdf_image_xobject(
         }
     }
 
-    // If DCTDecode + SMask, decode JPEG via `image` crate and composite SMask into RGBA PNG.
+    // If DCTDecode + SMask, decode JPEG via bounded image decoder and composite SMask into RGBA PNG.
     if filters.last().is_some_and(|f| f == "DCTDecode") {
         let jpeg_bytes = if filters.len() == 1 {
             stream.content.clone()
         } else {
-            stream
-                .decompressed_content()
+            decompress_pdf_stream_bounded(stream, MAX_IMAGE_ENTRY_BYTES as usize)
                 .unwrap_or_else(|_| stream.content.clone())
         };
-        let dyn_img = image::load_from_memory(&jpeg_bytes)
+        let dyn_img = crate::image_meta::decode_image_to_dynamic(&jpeg_bytes)
             .context("decoding DCTDecode PDF image stream")?;
         let mut rgba = dyn_img.to_rgba8();
         if let Some(alpha) = extract_pdf_smask_bytes(doc, stream, width, height) {
@@ -665,11 +664,14 @@ fn decode_pdf_image_xobject(
         );
     }
 
+    let max_raw_bytes = (MAX_PDF_IMAGE_PIXELS as usize).saturating_mul(4);
     let raw = if filters.is_empty() {
+        if stream.content.len() > max_raw_bytes {
+            bail!("PDF image stream exceeds safety size limit.");
+        }
         stream.content.clone()
     } else {
-        stream
-            .decompressed_content()
+        decompress_pdf_stream_bounded(stream, max_raw_bytes)
             .context("decompressing PDF image stream")?
     };
 
@@ -778,13 +780,36 @@ fn extract_pdf_smask_bytes(
         return None;
     }
     let filters = pdf_stream_filters(smask_stream);
+    let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
     let data = if filters.is_empty() {
         smask_stream.content.clone()
     } else {
-        smask_stream.decompressed_content().ok()?
+        decompress_pdf_stream_bounded(smask_stream, expected.max(MAX_PDF_IMAGE_PIXELS as usize))
+            .ok()?
     };
-    let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
     (data.len() >= expected).then_some(data)
+}
+
+fn decompress_pdf_stream_bounded(stream: &PdfStream, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let filters = pdf_stream_filters(stream);
+    let has_decode_parms = stream.dict.get(b"DecodeParms").is_ok();
+    if filters.len() == 1 && filters[0] == "FlateDecode" && !has_decode_parms {
+        let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+        let mut out = Vec::new();
+        decoder
+            .by_ref()
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut out)?;
+        if out.len() > max_bytes {
+            bail!("PDF FlateDecode stream exceeded safety decompression limit ({max_bytes} bytes)");
+        }
+        return Ok(out);
+    }
+    let out = stream.decompressed_content()?;
+    if out.len() > max_bytes {
+        bail!("PDF stream exceeded safety decompression limit ({max_bytes} bytes)");
+    }
+    Ok(out)
 }
 
 fn resolve_pdf_colorspace(
@@ -828,10 +853,14 @@ fn resolve_pdf_colorspace(
                             .ok()
                             .and_then(|o| match o {
                                 PdfObject::String(bytes, _) => Some(bytes.clone()),
-                                PdfObject::Stream(st) => st
-                                    .decompressed_content()
-                                    .ok()
-                                    .or_else(|| Some(st.content.clone())),
+                                PdfObject::Stream(st) => {
+                                    decompress_pdf_stream_bounded(st, 64 * 1024)
+                                        .ok()
+                                        .or_else(|| {
+                                            (st.content.len() <= 64 * 1024)
+                                                .then(|| st.content.clone())
+                                        })
+                                }
                                 _ => None,
                             }),
                         _ => None,
@@ -869,6 +898,7 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
 
     let (raw_pages, page_img_refs) = parse_docx_document_xml_with_images(&doc_xml)?;
     let mut units = Vec::with_capacity(raw_pages.len().max(1));
+    let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
     let total = raw_pages.len();
     for (idx, body) in raw_pages.into_iter().enumerate() {
         let page_num = idx + 1;
@@ -884,6 +914,7 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             &mut archive,
             &doc_rels,
             page_img_refs.get(idx).map(Vec::as_slice).unwrap_or(&[]),
+            &mut img_cache,
         );
         units.push(DocumentUnit {
             index: page_num,
@@ -1323,6 +1354,7 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
 
     let mut units = Vec::with_capacity(slide_plan.len());
+    let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
     for (idx, (entry_name, notes_name, slide_img_rels)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
@@ -1336,7 +1368,8 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         let (paragraphs, slide_blips) = extract_drawingml_content(&xml)?;
         let title = paragraphs.first().cloned();
         let text = normalize_extracted_text(&paragraphs.join("\n"));
-        let images = resolve_zip_image_refs(&mut archive, &slide_img_rels, &slide_blips);
+        let images =
+            resolve_zip_image_refs(&mut archive, &slide_img_rels, &slide_blips, &mut img_cache);
 
         let notes = match notes_name {
             Some(ref npath) => match read_zip_entry_string(&mut archive, npath)? {
@@ -1923,11 +1956,13 @@ fn collect_xlsx_sheet_image_refs(path: &Path) -> HashMap<String, Vec<DocumentIma
         return HashMap::new();
     };
     let media_map = collect_xlsx_sheet_media_entries(&mut archive);
+    let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
     let mut out = HashMap::new();
     for (sheet_name, media_list) in media_map {
         let mut refs = Vec::new();
         for (media_path, alt) in media_list {
-            if let Some(img_ref) = probe_zip_image_ref(&mut archive, refs.len() + 1, &media_path, alt)
+            if let Some(img_ref) =
+                probe_zip_image_ref_cached(&mut archive, refs.len() + 1, &media_path, alt, &mut img_cache)
             {
                 refs.push(img_ref);
             }
@@ -2290,10 +2325,32 @@ fn probe_zip_image_ref(
     })
 }
 
+fn probe_zip_image_ref_cached(
+    archive: &mut zip::ZipArchive<File>,
+    index: usize,
+    media_path: &str,
+    alt: Option<String>,
+    cache: &mut HashMap<String, Option<DocumentImageRef>>,
+) -> Option<DocumentImageRef> {
+    let cached = if let Some(entry) = cache.get(media_path) {
+        entry.clone()
+    } else {
+        let probed = probe_zip_image_ref(archive, 0, media_path, None);
+        cache.insert(media_path.to_string(), probed.clone());
+        probed
+    };
+    cached.map(|mut info| {
+        info.index = index;
+        info.alt = alt;
+        info
+    })
+}
+
 fn resolve_zip_image_refs(
     archive: &mut zip::ZipArchive<File>,
     rels_map: &HashMap<String, String>,
     blips: &[(String, Option<String>)],
+    cache: &mut HashMap<String, Option<DocumentImageRef>>,
 ) -> Vec<DocumentImageRef> {
     let mut out = Vec::new();
     for (rid, alt) in blips {
@@ -2303,7 +2360,9 @@ fn resolve_zip_image_refs(
         let Some(media_path) = rels_map.get(rid) else {
             continue;
         };
-        if let Some(img_ref) = probe_zip_image_ref(archive, out.len() + 1, media_path, alt.clone()) {
+        if let Some(img_ref) =
+            probe_zip_image_ref_cached(archive, out.len() + 1, media_path, alt.clone(), cache)
+        {
             out.push(img_ref);
         }
     }

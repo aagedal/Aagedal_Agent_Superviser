@@ -610,7 +610,7 @@ pub(super) struct ToolCallBlock {
 #[derive(Clone)]
 pub(super) struct AttachedImage {
     pub(super) id: usize,
-    pub(super) attachment: ImageAttachment,
+    pub(super) attachment: Arc<ImageAttachment>,
     pub(super) preview: Option<Arc<Image>>,
     pub(super) dimensions: Option<(u32, u32)>,
 }
@@ -624,7 +624,7 @@ impl AttachedImage {
         });
         Self {
             id,
-            attachment,
+            attachment: Arc::new(attachment),
             preview,
             dimensions,
         }
@@ -636,7 +636,7 @@ impl AttachedImage {
             ImageAttachment::from_bytes(name, image.format.mime_type(), &image.bytes)?;
         Ok(Self {
             id,
-            attachment,
+            attachment: Arc::new(attachment),
             preview: Some(Arc::new(image.clone())),
             dimensions,
         })

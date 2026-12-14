@@ -354,6 +354,7 @@ pub struct SettingsWindow {
     confirm_delete_model: Option<String>,
     confirm_remove_addon: Option<String>,
     confirm_delete_project: Option<String>,
+    deleting_project: Option<String>,
     confirm_update_all_projects: bool,
     linux_vm_unavailable: Option<String>,
     new_project_name_input: Entity<InputState>,
@@ -421,6 +422,7 @@ pub struct SettingsWindow {
     confirm_delete_knowledge_snapshot: Option<(String, String)>,
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
     kiwix_info: Option<superviser_core::knowledge::KiwixRuntimeInfo>,
+    kiwix_probed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -728,6 +730,7 @@ impl SettingsWindow {
             confirm_delete_model: None,
             confirm_remove_addon: None,
             confirm_delete_project: None,
+            deleting_project: None,
             confirm_update_all_projects: false,
             linux_vm_unavailable: None,
             new_project_name_input,
@@ -798,6 +801,7 @@ impl SettingsWindow {
             confirm_delete_knowledge_snapshot: None,
             pending_knowledge_swap: None,
             kiwix_info: None,
+            kiwix_probed: false,
             _subscriptions: vec![
                 sub,
                 hf_sub,
@@ -960,6 +964,7 @@ impl SettingsWindow {
                     this.update_state = update_state;
                     this.conv_summary = conv_summary;
                     this.kiwix_info = kiwix_info;
+                    this.kiwix_probed = true;
                     this.installed_companions = installed_companions;
                     this.linux_vm_unavailable = linux_vm_unavailable;
                     if !this.launch_at_login_saving {
@@ -1350,6 +1355,9 @@ impl SettingsWindow {
         if tab_changed {
             self.scroll_handle
                 .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            if self.active_tab == SettingsTab::Connect {
+                self.reveal_key = false;
+            }
         }
         if self.notice.as_ref().is_some_and(|(_, is_err)| !*is_err) {
             self.notice = None;
@@ -1401,11 +1409,13 @@ impl SettingsWindow {
 
     pub fn on_mode_changed(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         if mode == AppMode::Server {
-            self.surface = SettingsSurface::Server;
-            self.active_tab = self.last_server_tab.coerce_for_surface(SettingsSurface::Server);
+            if self.models_view == ModelsView::Cloud {
+                self.models_view = ModelsView::Available;
+            }
             if !self.ensure_initialized(cx) {
                 self.refresh_connect_info(cx);
             }
+            self.ensure_live_stats_ticker(cx);
         }
         cx.notify();
     }
@@ -1548,6 +1558,51 @@ impl SettingsWindow {
         .detach();
     }
 
+    pub(super) fn delete_project_async(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.deleting_project.is_some() {
+            return;
+        }
+        self.confirm_delete_project = None;
+        self.deleting_project = Some(project_id.clone());
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.delete_project(&project_id).map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Project delete task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.deleting_project = None;
+                    match res {
+                        Ok(()) => {
+                            this.editing_project = None;
+                            this.projects_selection = ProjectsSelection::AllProjects;
+                            this.sync_projects_editor(window, cx);
+                            let app = this.backend.app.clone();
+                            this.backend.tokio.spawn(async move {
+                                app.sync_judge().await;
+                            });
+                            cx.notify();
+                        }
+                        Err(e) => this.set_notice(e, true, cx),
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn create_developer_project_in_settings(
         &mut self,
         window: &mut Window,
@@ -1655,15 +1710,23 @@ impl SettingsWindow {
                 match res {
                     Ok(Ok((Ok(()), live))) => {
                         this.launch_at_login = live;
-                        this.set_notice(
-                            if next {
-                                "Agent Superviser will now launch in the menu bar when your Mac starts."
-                            } else {
-                                "Removed Agent Superviser from macOS login items."
-                            },
-                            false,
-                            cx,
-                        );
+                        if live == next {
+                            this.set_notice(
+                                if next {
+                                    "Agent Superviser will now launch in the menu bar when your Mac starts."
+                                } else {
+                                    "Removed Agent Superviser from macOS login items."
+                                },
+                                false,
+                                cx,
+                            );
+                        } else {
+                            this.set_notice(
+                                "macOS login item setting did not take effect — check System Settings → Login Items.",
+                                true,
+                                cx,
+                            );
+                        }
                     }
                     Ok(Ok((Err(err), live))) => {
                         this.launch_at_login = live;
@@ -2028,6 +2091,27 @@ impl SettingsWindow {
                 cx,
             );
             self.focus_handle.focus(window, cx);
+        } else if self.active_tab == SettingsTab::Models
+            && !self.search_input.read(cx).value().trim().is_empty()
+        {
+            self.search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.active_tab == SettingsTab::Safety
+            && !self.safety_search_input.read(cx).value().trim().is_empty()
+        {
+            self.safety_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.active_tab == SettingsTab::Knowledge
+            && !self.knowledge_search_input.read(cx).value().trim().is_empty()
+        {
+            self.knowledge_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
         } else if self.active_tab == SettingsTab::Models && self.models_show_engine {
             self.models_show_engine = false;
             self.models_detail_scroll
@@ -2035,6 +2119,7 @@ impl SettingsWindow {
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.surface == SettingsSurface::Settings {
+            self.reveal_key = false;
             close_settings_overlay(cx);
         }
     }

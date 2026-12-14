@@ -637,6 +637,7 @@ impl SpeechManager {
                     self.app.clear_external_download(&self.dl_id);
                 }
             }
+            let _awake = Awake::hold();
             let _cleanup = SpeechDownloadCleanup {
                 app: Arc::clone(&app_clone),
                 dl_id: dl_id_task.clone(),
@@ -644,7 +645,19 @@ impl SpeechManager {
 
             let hf_token = secrets::hf_token();
             let dl_name = spec.name.to_string();
+            let last_emit = Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(250))
+                    .unwrap_or_else(std::time::Instant::now),
+            );
             let emit_progress = |done: u64, total: u64, finished: bool, error: Option<String>| {
+                if !finished && error.is_none() {
+                    let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                    if last.elapsed() < std::time::Duration::from_millis(250) {
+                        return;
+                    }
+                    *last = std::time::Instant::now();
+                }
                 let ev = DownloadEvent {
                     id: dl_id_task.clone(),
                     name: dl_name.clone(),
@@ -683,7 +696,7 @@ impl SpeechManager {
                     bus.emit(AppEvent::Speech);
                 }
                 Err(err) => {
-                    emit_progress(0, spec.approx_bytes, true, Some(format!("{err:#}")));
+                    emit_progress(0, spec.approx_bytes, false, Some(format!("{err:#}")));
                     bus.emit(AppEvent::Speech);
                 }
             }

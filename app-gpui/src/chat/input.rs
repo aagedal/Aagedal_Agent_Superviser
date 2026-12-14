@@ -168,11 +168,18 @@ impl ChatWindow {
         if visible.is_empty() {
             return;
         }
-        let next_idx = match self
-            .active_session
-            .as_deref()
-            .and_then(|id| visible.iter().position(|x| x.id == id))
-        {
+        let next_idx = match (
+            self.selected_project.as_deref(),
+            self.active_session.as_deref(),
+        ) {
+            (Some(pid), Some(id)) => visible
+                .iter()
+                .position(|x| x.project_id == pid && x.id == id)
+                .or_else(|| visible.iter().position(|x| x.id == id)),
+            (None, Some(id)) => visible.iter().position(|x| x.id == id),
+            _ => None,
+        };
+        let next_idx = match next_idx {
             Some(cur) => {
                 let len = visible.len() as isize;
                 ((cur as isize + delta).rem_euclid(len)) as usize
@@ -257,7 +264,7 @@ impl ChatWindow {
             .iter()
             .filter(|s| {
                 q.is_empty()
-                    || s.name.contains(&q)
+                    || s.name.to_ascii_lowercase().contains(&q)
                     || s.description.to_ascii_lowercase().contains(&q)
             })
             .cloned()
@@ -1514,15 +1521,17 @@ impl ChatWindow {
             }
         }
 
-        // 3. Cmd+Backspace (composer empty) or Cmd+Shift+Backspace (anytime) denies a pending permission prompt.
+        // 3. Cmd+Shift+Backspace denies a pending permission prompt (bare Cmd+Backspace
+        // stays reserved for macOS delete-to-start-of-line so clearing the composer never
+        // accidentally rejects an agent action).
         let allow_deny_shortcut = composer_focused || !self.is_any_text_input_focused(window, cx);
         allow_deny_shortcut
             && (mods.platform || mods.control)
+            && mods.shift
             && !mods.alt
             && key == "backspace"
             && self.skill_editor.is_none()
             && self.git_panel.is_none()
-            && (mods.shift || self.composer.read(cx).value().trim().is_empty())
             && self.respond_pending_permission_mode(false, false, cx)
     }
 
@@ -1720,7 +1729,7 @@ impl ChatWindow {
         } else if self.active_skill.is_some() && self.composer.read(cx).value().trim().is_empty() {
             self.active_skill = None;
             cx.notify();
-        } else if self.busy && self.composer.read(cx).value().trim().is_empty() {
+        } else if self.busy {
             // Require double-Esc within 1.5s to abort active generation (⌘. still stops immediately).
             let armed = self
                 .last_esc_stop_prompt
@@ -1729,8 +1738,21 @@ impl ChatWindow {
                 self.last_esc_stop_prompt = None;
                 self.stop_current(cx);
             } else {
-                self.last_esc_stop_prompt = Some(Instant::now());
+                let armed_at = Instant::now();
+                self.last_esc_stop_prompt = Some(armed_at);
                 cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1550))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.last_esc_stop_prompt == Some(armed_at) {
+                            this.last_esc_stop_prompt = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -1897,6 +1919,7 @@ impl ChatWindow {
         self.close_all_header_popovers();
         self.show_new_chat_modal = true;
         self.new_chat_selected = 0;
+        self.new_chat_modal_scroll.scroll_to_item(0);
         self.new_chat_search.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);

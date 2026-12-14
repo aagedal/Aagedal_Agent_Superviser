@@ -458,15 +458,15 @@ impl Hub {
                     }
                     Err(e) => return Err(e.into()),
                 };
-                // Recover from HTTP 416 Range Not Satisfiable by discarding the stale `.part` and restarting from byte 0.
-                let response = if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
+                // Recover from HTTP 416 Range Not Satisfiable by discarding the stale `.part` and restarting from byte 0
+                // inside the retry loop so transient errors on the retry are handled cleanly.
+                if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 {
                     let _ = tokio::fs::remove_file(&part).await;
                     have = 0;
                     progress(0);
-                    self.get(&url).send().await?
-                } else {
-                    response
-                };
+                    attempt = attempt.saturating_sub(1);
+                    continue;
+                }
                 if response.status().is_server_error() && attempt < MAX_DOWNLOAD_ATTEMPTS {
                     let backoff = std::time::Duration::from_secs(1u64 << (attempt - 1));
                     tracing::warn!("download {} HTTP {} (attempt {attempt}/{MAX_DOWNLOAD_ATTEMPTS}); retrying in {}s", file.path, response.status(), backoff.as_secs());

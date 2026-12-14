@@ -105,7 +105,31 @@ pub fn decode_image_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicIma
     match mime {
         "image/avif" => decode_avif_to_dynamic(bytes),
         "image/jxl" => decode_jxl_to_dynamic(bytes),
-        _ => image::load_from_memory(bytes).with_context(|| format!("decoding {mime} image")),
+        _ => {
+            let mut reader = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .with_context(|| format!("identifying {mime} image"))?;
+            let (w, h) = reader
+                .into_dimensions()
+                .with_context(|| format!("reading {mime} dimensions"))?;
+            let pixels = u64::from(w).saturating_mul(u64::from(h));
+            if pixels > MAX_DECODE_PIXELS {
+                bail!(
+                    "{mime} image dimensions ({w}x{h}) exceed safety limit ({MAX_DECODE_PIXELS} pixels)."
+                );
+            }
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(65_535);
+            limits.max_image_height = Some(65_535);
+            limits.max_alloc = Some(MAX_DECODE_PIXELS.saturating_mul(16));
+            reader = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .with_context(|| format!("identifying {mime} image"))?;
+            reader.limits(limits);
+            reader
+                .decode()
+                .with_context(|| format!("decoding {mime} image"))
+        }
     }
 }
 
@@ -810,6 +834,7 @@ fn parse_png(
     let mut icc_profile: Option<String> = None;
     let mut has_trns = false;
     let mut frame_count: Option<usize> = Some(1);
+    let mut text_budget_remaining: usize = 4 * 1024 * 1024;
 
     let mut pos = 8usize; // skip PNG signature
     while pos + 12 <= bytes.len() {
@@ -874,16 +899,25 @@ fn parse_png(
                 parse_tiff_metadata(data, exif, &mut dummy_iptc, &mut dummy_xmp, &mut None);
             }
             b"tEXt" => {
-                if let Some(nul) = data.iter().position(|&b| b == 0) {
+                if text_budget_remaining > 0
+                    && let Some(nul) = data.iter().position(|&b| b == 0)
+                {
                     let key = String::from_utf8_lossy(&data[..nul]).trim().to_string();
-                    let val = String::from_utf8_lossy(&data[nul + 1..]).trim().to_string();
+                    let val_slice = &data[nul + 1..];
+                    let take_len = val_slice.len().min(text_budget_remaining);
+                    text_budget_remaining = text_budget_remaining.saturating_sub(take_len);
+                    let val = String::from_utf8_lossy(&val_slice[..take_len])
+                        .trim()
+                        .to_string();
                     if !key.is_empty() && !val.is_empty() {
                         text_chunks.insert(key, val);
                     }
                 }
             }
             b"iTXt" => {
-                if let Some(nul1) = data.iter().position(|&b| b == 0) {
+                if text_budget_remaining > 0
+                    && let Some(nul1) = data.iter().position(|&b| b == 0)
+                {
                     let key = String::from_utf8_lossy(&data[..nul1]).trim().to_string();
                     if nul1 + 3 <= data.len() {
                         let comp_flag = data[nul1 + 1];
@@ -893,14 +927,17 @@ fn parse_png(
                             let rest2 = &rest[nul2 + 1..];
                             if let Some(nul3) = rest2.iter().position(|&b| b == 0) {
                                 let raw_val = &rest2[nul3 + 1..];
+                                let cap = text_budget_remaining.min(2 * 1024 * 1024);
                                 let decoded_bytes = if comp_flag == 1 {
                                     let dec = ZlibDecoder::new(raw_val);
                                     let mut out = Vec::new();
-                                    let _ = dec.take(2 * 1024 * 1024).read_to_end(&mut out);
+                                    let _ = dec.take(cap as u64).read_to_end(&mut out);
                                     out
                                 } else {
-                                    raw_val.to_vec()
+                                    raw_val[..raw_val.len().min(cap)].to_vec()
                                 };
+                                text_budget_remaining =
+                                    text_budget_remaining.saturating_sub(decoded_bytes.len());
                                 if key == "XML:com.adobe.xmp" {
                                     parse_xmp_xml(&decoded_bytes, xmp);
                                 } else if !key.is_empty() {
@@ -1258,7 +1295,12 @@ fn parse_tiff_image(
     let channels = info.samples_per_pixel.map(|s| s as u8);
     let bpc = info.bits_per_sample.first().copied().map(|b| b as u8);
     let bpp = if !info.bits_per_sample.is_empty() {
-        Some(info.bits_per_sample.iter().copied().sum::<u16>())
+        Some(
+            info.bits_per_sample
+                .iter()
+                .copied()
+                .fold(0u16, u16::saturating_add),
+        )
     } else {
         bpc.zip(channels).map(|(b, c)| u16::from(b) * u16::from(c))
     };
@@ -2325,6 +2367,20 @@ fn parse_xmp_xml(bytes: &[u8], xmp: &mut BTreeMap<String, Vec<String>>) {
                     cur_text.push_str(&t);
                 }
             }
+            Ok(Event::GeneralRef(e)) => {
+                if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    cur_text.push(ch);
+                } else if let Ok(name) = e.decode()
+                    && let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&name)
+                {
+                    cur_text.push_str(resolved);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    cur_text.push_str(t);
+                }
+            }
             Ok(Event::End(_)) => {
                 if let Some(tag) = stack.pop() {
                     let trimmed = cur_text.trim();
@@ -2774,5 +2830,14 @@ mod tests {
 
         let png = transcode_image_to_png(&container).unwrap();
         assert_eq!(detect_image_mime(&png), Some("image/png"));
+    }
+
+    #[test]
+    fn xmp_parser_preserves_xml_entities_and_cdata() {
+        let xml = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">R&amp;D &lt;2026&gt;</rdf:li></rdf:Alt></dc:title><dc:description><rdf:Alt><rdf:li xml:lang="x-default"><![CDATA[AT&T Lab]]></rdf:li></rdf:Alt></dc:description></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let mut xmp = BTreeMap::new();
+        parse_xmp_xml(xml, &mut xmp);
+        assert_eq!(xmp.get("dc:title"), Some(&vec!["R&D <2026>".to_string()]));
+        assert_eq!(xmp.get("dc:description"), Some(&vec!["AT&T Lab".to_string()]));
     }
 }

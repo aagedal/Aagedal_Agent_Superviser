@@ -1680,6 +1680,16 @@ impl Engine {
     /// the background (join to wait for it).
     fn stop(&self) -> Option<std::thread::JoinHandle<()>> {
         self.alive.store(false, Ordering::SeqCst);
+        let label = self.backend.label();
+        let drained = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.closed = true;
+            std::mem::take(&mut pending.waiters)
+        };
+        for (_, waiting) in drained {
+            let _ = waiting.send(Err(format!("{label} stopped")));
+        }
+        self.asks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
             app.mcp_caps.revoke_engine(self.engine_id);
         }
@@ -2804,8 +2814,6 @@ impl Engine {
                 }
             }
             .await;
-            busy_guard.finished = true;
-            drop(busy_guard);
             let event = match result {
                 Ok(result) => {
                     if let Some(u) = extract_acp_usage(&result) {
@@ -2836,6 +2844,8 @@ impl Engine {
                 },
             };
             bus.emit(AppEvent::Acp(event));
+            busy_guard.finished = true;
+            drop(busy_guard);
         });
         Ok(())
     }

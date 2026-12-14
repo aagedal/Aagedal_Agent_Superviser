@@ -395,8 +395,29 @@ pub fn export_deck_to_pdf_with_base(
     }
 
     let pdf_bytes = assemble_pdf(&deck.title, &pages, &image_store.images);
-    std::fs::write(output_path, pdf_bytes)
-        .with_context(|| format!("writing presentation PDF {}", output_path.display()))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("presentation"),
+        std::process::id()
+    );
+    let tmp_path = output_path.with_file_name(tmp_name);
+    if let Err(err) = std::fs::write(&tmp_path, pdf_bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("writing presentation PDF {}", output_path.display()));
+    }
+    #[cfg(target_os = "windows")]
+    if output_path.exists() {
+        let _ = std::fs::remove_file(output_path);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("committing presentation PDF {}", output_path.display()));
+    }
     Ok(())
 }
 
@@ -2048,15 +2069,17 @@ fn truncate_word_to_width(word: &str, max_w: f32, size: f32, face: PdfFontFace) 
     let ellipsis = "...";
     let ellipsis_w = estimate_text_width(ellipsis, size, face);
     let mut out = String::new();
+    let mut cur_w = 0.0f32;
+    let mut ch_buf = [0u8; 4];
     for ch in word.chars() {
-        let mut next = out.clone();
-        next.push(ch);
-        if !out.is_empty() && estimate_text_width(&next, size, face) + ellipsis_w > max_w {
+        let ch_w = estimate_text_width(ch.encode_utf8(&mut ch_buf), size, face);
+        if !out.is_empty() && cur_w + ch_w + ellipsis_w > max_w {
             break;
         }
-        out = next;
+        out.push(ch);
+        cur_w += ch_w;
     }
-    if estimate_text_width(&out, size, face) + ellipsis_w <= max_w {
+    if cur_w + ellipsis_w <= max_w {
         out.push_str(ellipsis);
     }
     out

@@ -10,29 +10,50 @@ impl SettingsWindow {
     pub(super) fn render_models_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
+        let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
         let hw = &self.backend.app.hardware;
         let installed = self.backend.app.installed();
         let loaded = self.backend.app.models();
         let enabled_providers = self.backend.app.enabled_subscription_providers();
-        let active_view = self.models_view;
+        let active_view = if !is_chat_mode && self.models_view == ModelsView::Cloud {
+            ModelsView::Available
+        } else {
+            self.models_view
+        };
 
-        let all_offers = self.backend.app.catalog_offers();
-        let all_groups = Catalog::group_offers(&all_offers);
-        let mut picks = Catalog::picks(&all_offers, hw.total_memory);
-        let primary_names: HashSet<String> = picks
-            .iter()
-            .filter(|pk| pk.role != Role::Mlx)
-            .map(|pk| pk.offer.model.name.to_ascii_lowercase())
-            .collect();
-        picks.retain(|pk| {
-            pk.role != Role::Mlx || !primary_names.contains(&pk.offer.model.name.to_ascii_lowercase())
-        });
+        let (all_groups, picks) = if active_view == ModelsView::Cloud {
+            (Vec::new(), Vec::new())
+        } else {
+            let all_offers = self.backend.app.catalog_offers();
+            let all_groups = Catalog::group_offers(&all_offers);
+            let mut picks = if active_view == ModelsView::Discover {
+                Catalog::picks(&all_offers, hw.total_memory)
+            } else {
+                Vec::new()
+            };
+            if !picks.is_empty() {
+                let primary_names: HashSet<String> = picks
+                    .iter()
+                    .filter(|pk| pk.role != Role::Mlx)
+                    .map(|pk| pk.offer.model.name.to_ascii_lowercase())
+                    .collect();
+                picks.retain(|pk| {
+                    pk.role != Role::Mlx
+                        || !primary_names.contains(&pk.offer.model.name.to_ascii_lowercase())
+                });
+            }
+            (all_groups, picks)
+        };
 
         let query = self.search_input.read(cx).value().trim().to_string();
         let query_lower = query.to_ascii_lowercase();
-        let available_count = installed.len() + enabled_providers.len();
+        let available_count = installed.len()
+            + if is_chat_mode {
+                enabled_providers.len()
+            } else {
+                0
+            };
 
-        let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
         v_flex()
             .size_full()
             .min_h_0()

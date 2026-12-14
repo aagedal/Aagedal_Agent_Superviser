@@ -317,6 +317,7 @@ pub struct ChatWindow {
     draft_worktree_mode: WorktreeMode,
     show_worktree_explainer: bool,
     git_gen: u64,
+    git_op_gen: u64,
     git_panel: Option<GitPanel>,
     git_busy: Option<String>,
     git_drafting: bool,
@@ -521,8 +522,7 @@ impl ChatWindow {
                     this.commit_rename_session(window, cx);
                 }
                 InputEvent::Blur if this.renaming_session.is_some() => {
-                    this.renaming_session = None;
-                    cx.notify();
+                    this.commit_rename_session(window, cx);
                 }
                 _ => {}
             },
@@ -1201,6 +1201,7 @@ impl ChatWindow {
             draft_worktree_mode: WorktreeMode::Auto,
             show_worktree_explainer: false,
             git_gen: 0,
+            git_op_gen: 0,
             git_panel: None,
             git_busy: None,
             git_drafting: false,
@@ -5724,6 +5725,26 @@ impl Render for ChatWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
 
+        // Short-circuit building the hidden chat workspace when the opaque fullscreen
+        // presentation overlay is active.
+        if let Some(pres) = self.active_presentation.as_ref() {
+            return h_flex()
+                .id("chat-window-root")
+                .relative()
+                .size_full()
+                .bg(p.bg)
+                .text_color(p.text)
+                .track_focus(&self.focus_handle)
+                .key_context("ChatWindow")
+                .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                    this.handle_dismiss(window, cx);
+                }))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    this.handle_key_down(ev, window, cx);
+                }))
+                .child(self.render_presentation_overlay(pres, window, cx));
+        }
+
         let proj = self
             .selected_project
             .as_deref()
@@ -5838,9 +5859,21 @@ impl Render for ChatWindow {
 
         let slash_query = self.active_slash_query(cx);
 
+        let (
+            active_sessions_empty,
+            archived_count,
+            archived_expanded,
+            search_empty,
+            group_by_project,
+            rendered_active_sessions,
+            rendered_archived_sessions,
+        ) = if self.sidebar_collapsed {
+            (false, 0usize, false, true, false, Vec::new(), Vec::new())
+        } else {
         let (active_sessions, archived_sessions) = self.filtered_sessions(cx);
         let active_subagents = self.backend.app.subagents.active_count_by_session();
         let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
+        let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
         let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
         let archived_count = archived_sessions.len();
         let archived_expanded = self.show_archived
@@ -5964,6 +5997,7 @@ impl Render for ChatWindow {
                                 *depth,
                                 false,
                                 false,
+                                any_subscription_session,
                                 &active_subagents,
                                 &active_pr_watches,
                                 p,
@@ -6133,6 +6167,7 @@ impl Render for ChatWindow {
                         *depth,
                         false,
                         true,
+                        any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
                         p,
@@ -6154,6 +6189,7 @@ impl Render for ChatWindow {
                         *depth,
                         true,
                         true,
+                        any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
                         p,
@@ -6165,6 +6201,16 @@ impl Render for ChatWindow {
                 .collect()
         } else {
             Vec::new()
+        };
+        (
+            active_sessions.is_empty(),
+            archived_count,
+            archived_expanded,
+            search_empty,
+            group_by_project,
+            rendered_active_sessions,
+            rendered_archived_sessions,
+        )
         };
 
         let is_empty = self.blocks.is_empty();
@@ -6962,7 +7008,7 @@ impl Render for ChatWindow {
                                     })
                                     .children(rendered_active_sessions)
                                     .when(
-                                        active_sessions.is_empty() && !search_empty,
+                                        active_sessions_empty && !search_empty,
                                         |col| {
                                             col.child(
                                                 div()
@@ -6975,7 +7021,7 @@ impl Render for ChatWindow {
                                         },
                                     )
                                     .when(
-                                        active_sessions.is_empty()
+                                        active_sessions_empty
                                             && search_empty
                                             && !group_by_project
                                             && !self.draft_open,

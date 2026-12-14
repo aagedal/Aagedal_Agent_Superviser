@@ -71,6 +71,9 @@ impl ScheduleKind {
 
 struct AutomationEditor {
     editing_id: Option<String>,
+    initial_name: String,
+    initial_prompt: String,
+    dirty: bool,
     name_input: Entity<InputState>,
     prompt_input: Entity<TextareaState>,
     project_id: String,
@@ -415,8 +418,12 @@ impl AutomationsView {
         let cron_sub = cx.subscribe_in(
             &cron_input,
             window,
-            |_this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
                     cx.notify();
                 }
             },
@@ -424,8 +431,64 @@ impl AutomationsView {
         let time_sub = cx.subscribe_in(
             &time_input,
             window,
-            |_this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let interval_sub = cx.subscribe_in(
+            &interval_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let once_sub = cx.subscribe_in(
+            &once_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let name_sub = cx.subscribe_in(
+            &name_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        let prompt_sub = cx.subscribe_in(
+            &prompt_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
                     cx.notify();
                 }
             },
@@ -436,6 +499,9 @@ impl AutomationsView {
         self.notice = None;
         self.editor = Some(AutomationEditor {
             editing_id,
+            initial_name: name.trim().to_string(),
+            initial_prompt: prompt.trim().to_string(),
+            dirty: false,
             name_input,
             prompt_input,
             project_id,
@@ -451,7 +517,7 @@ impl AutomationsView {
             notify_on_run,
             enabled,
             error: None,
-            _subs: vec![cron_sub, time_sub],
+            _subs: vec![cron_sub, time_sub, interval_sub, once_sub, name_sub, prompt_sub],
         });
         cx.notify();
     }
@@ -2014,8 +2080,15 @@ impl Render for AutomationsView {
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if let Some(ed) = this.editor.as_ref() {
-                    let has_draft = !ed.name_input.read(cx).value().trim().is_empty()
-                        || !ed.prompt_input.read(cx).value().trim().is_empty();
+                    let cur_name = ed.name_input.read(cx).value().trim().to_string();
+                    let cur_prompt = ed.prompt_input.read(cx).value().trim().to_string();
+                    let has_draft = if ed.editing_id.is_some() {
+                        ed.dirty
+                            || cur_name != ed.initial_name
+                            || cur_prompt != ed.initial_prompt
+                    } else {
+                        ed.dirty || !cur_name.is_empty() || !cur_prompt.is_empty()
+                    };
                     let confirmed = this
                         .last_esc_discard_editor
                         .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));

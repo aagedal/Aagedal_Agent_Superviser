@@ -1884,7 +1884,9 @@ impl ChatWindow {
                     }
                 }
                 match &mut self.blocks[block_idx] {
-                    ChatBlock::Thinking { open, .. } => *open = true,
+                    ChatBlock::Thinking { open, .. } | ChatBlock::Compaction { open, .. } => {
+                        *open = true;
+                    }
                     ChatBlock::ToolCall(tc) => tc.open = true,
                     _ => {}
                 }
