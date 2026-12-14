@@ -1311,10 +1311,16 @@ impl Launch {
         project: &Project,
     ) -> anyhow::Result<(std::process::Command, Option<(PathBuf, String)>)> {
         std::fs::create_dir_all(app.paths.logs())?;
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(app.paths.logs().join(self.backend.log_file_name()))?;
+        let log = {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            opts.open(app.paths.logs().join(self.backend.log_file_name()))?
+        };
         let (mut command, vm) = match self.backend {
             AcpBackend::Antigravity
             | AcpBackend::Claude

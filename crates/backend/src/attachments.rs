@@ -259,6 +259,12 @@ pub fn project_relative_image_path(source_path: &str, project_root: &Path) -> Op
     let main = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let path = std::fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
     let rel = path.strip_prefix(&main).ok()?;
+    if rel
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     (!rel_str.is_empty()).then_some(rel_str)
 }
@@ -439,7 +445,7 @@ pub fn copy_image_path_into_project(
     source_path: &Path,
     project_root: &Path,
 ) -> anyhow::Result<(PathBuf, String)> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
 
     if !is_supported_image_path(source_path) {
         bail!(
@@ -447,26 +453,29 @@ pub fn copy_image_path_into_project(
             source_path.display()
         );
     }
-    let meta = std::fs::metadata(source_path)
+    // Open once and read with a hard byte bound so the validated bytes are the exact bytes
+    // written into the project assets directory (no TOCTOU between metadata/header check and copy).
+    let src_file = std::fs::File::open(source_path)
+        .with_context(|| format!("reading image {}", source_path.display()))?;
+    let meta = src_file
+        .metadata()
         .with_context(|| format!("inspecting image {}", source_path.display()))?;
     if !meta.is_file() {
         bail!("{} is not a regular file.", source_path.display());
     }
-    if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+    let mut bytes = Vec::new();
+    src_file
+        .take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading image {}", source_path.display()))?;
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         bail!(
             "{} exceeds the {} MiB image size limit (or is empty).",
             source_path.display(),
             MAX_IMAGE_BYTES / (1024 * 1024)
         );
     }
-
-    let mut header = Vec::with_capacity(64);
-    std::fs::File::open(source_path)
-        .with_context(|| format!("reading image {}", source_path.display()))?
-        .take(64)
-        .read_to_end(&mut header)
-        .with_context(|| format!("reading image header {}", source_path.display()))?;
-    let detected_mime = superviser_docs::detect_image_mime(&header).ok_or_else(|| {
+    let detected_mime = superviser_docs::detect_image_mime(&bytes).ok_or_else(|| {
         anyhow::anyhow!(
             "{} does not have a recognized image file signature.",
             source_path.display()
@@ -495,9 +504,7 @@ pub fn copy_image_path_into_project(
     );
     let ext = validated_image_extension(source_path, detected_mime);
     let (dest, mut out_file) = create_unique_asset_file(&canon_assets, &stem, &ext)?;
-    let mut src_file = std::fs::File::open(source_path)
-        .with_context(|| format!("reading image {}", source_path.display()))?;
-    if let Err(e) = std::io::copy(&mut src_file, &mut out_file) {
+    if let Err(e) = out_file.write_all(&bytes) {
         let _ = std::fs::remove_file(&dest);
         return Err(e).with_context(|| {
             format!(

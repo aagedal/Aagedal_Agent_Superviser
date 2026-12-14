@@ -351,9 +351,9 @@ impl ThreadCoordinator {
             && let Some(last) = entry.turns.back_mut()
             && last.role == "assistant"
         {
-            if last.text.len() < MAX_MIRRORED_TURN_CHARS {
+            if last.text.chars().count() < MAX_MIRRORED_TURN_CHARS {
                 last.text.push_str(text);
-                if last.text.len() > MAX_MIRRORED_TURN_CHARS {
+                if last.text.chars().count() > MAX_MIRRORED_TURN_CHARS {
                     last.text = truncate_chars(&last.text, MAX_MIRRORED_TURN_CHARS);
                 }
             }
@@ -1171,7 +1171,8 @@ async fn exec_thread_create(
                 *provider,
                 family_id.as_deref(),
                 role_target.as_ref().map(|t| t.reasoning).unwrap_or_default(),
-            );
+            )
+            .await;
             DispatchTarget::Subscription {
                 provider: *provider,
                 model_id: raw_model,
@@ -1188,19 +1189,19 @@ async fn exec_thread_create(
         }
         None | Some(AgentRoleEngine::Inherit) => match ctx.harness.as_str() {
             "antigravity" => {
-                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Antigravity, None, ReasoningLevel::Default);
+                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Antigravity, None, ReasoningLevel::Default).await;
                 DispatchTarget::Subscription { provider: SubscriptionProvider::Antigravity, model_id: m, reasoning: r }
             }
             "claude" => {
-                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Claude, None, ReasoningLevel::Default);
+                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Claude, None, ReasoningLevel::Default).await;
                 DispatchTarget::Subscription { provider: SubscriptionProvider::Claude, model_id: m, reasoning: r }
             }
             "codex" => {
-                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Codex, None, ReasoningLevel::Default);
+                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::Codex, None, ReasoningLevel::Default).await;
                 DispatchTarget::Subscription { provider: SubscriptionProvider::Codex, model_id: m, reasoning: r }
             }
             "opencode-go" => {
-                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::OpenCodeGo, None, ReasoningLevel::Default);
+                let (m, r) = resolve_subscription_target_model(app, SubscriptionProvider::OpenCodeGo, None, ReasoningLevel::Default).await;
                 DispatchTarget::Subscription { provider: SubscriptionProvider::OpenCodeGo, model_id: m, reasoning: r }
             }
             _ => {
@@ -1356,7 +1357,7 @@ async fn exec_thread_create(
     }))?)
 }
 
-fn resolve_subscription_target_model(
+async fn resolve_subscription_target_model(
     app: &App,
     provider: SubscriptionProvider,
     family_override: Option<&str>,
@@ -1374,7 +1375,9 @@ fn resolve_subscription_target_model(
             })
             .collect()
     } else {
-        providers::probe_cli_models(provider)
+        tokio::task::spawn_blocking(move || providers::probe_cli_models(provider))
+            .await
+            .unwrap_or_default()
             .into_iter()
             .map(|m| RawCloudModel {
                 id: m.id,

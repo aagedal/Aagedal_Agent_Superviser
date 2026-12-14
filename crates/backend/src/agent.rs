@@ -1065,11 +1065,6 @@ pub fn send_with_options(
         error: None,
     }));
 
-    let sync_app = app.clone();
-    tokio::spawn(async move {
-        sync_app.sync_upstreams().await;
-    });
-
     tokio::spawn(async move {
         let _awake = Awake::hold();
         let mut turn_guard = ActiveTurnGuard {
@@ -1078,6 +1073,7 @@ pub fn send_with_options(
             chat_id: chat.id.clone(),
             finished: false,
         };
+        app.sync_upstreams().await;
         let cp_store = app.checkpoints.clone();
         let cp_root = app
             .effective_chat_root(&project.id, Some(&chat.id))
@@ -2231,14 +2227,19 @@ async fn run_project_turn(
 
     // Local speech transcription & meeting transcript tools: registered with zero idle cost only
     // when the project allows `"audio"` and a Whisper/Parakeet model is installed (or meetings exist).
+    // Root at `main` (the chat's linked Git worktree when active) so worktree transcripts stay isolated.
     let speech_provider = if project.allows("audio")
         && (app.speech.has_installed_model()
             || app.speech.is_recording()
-            || crate::speech::has_project_meetings(project.main()))
+            || crate::speech::has_project_meetings(&main))
     {
+        let mut speech_project = project.clone();
+        if !speech_project.folders.is_empty() {
+            speech_project.folders[0].path = main.clone();
+        }
         let provider = Arc::new(crate::speech::SpeechToolProvider::new(
             app.speech.clone(),
-            project.clone(),
+            speech_project,
             !edits,
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
