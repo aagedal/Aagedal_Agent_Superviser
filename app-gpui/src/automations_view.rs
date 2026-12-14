@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, NaiveDateTime, TimeZone};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
@@ -135,7 +136,9 @@ pub struct AutomationsView {
     search_input: Entity<InputState>,
     selected_id: Option<String>,
     editor: Option<AutomationEditor>,
+    last_esc_discard_editor: Option<std::time::Instant>,
     confirm_delete_id: Option<String>,
+    launching_ids: std::collections::HashSet<String>,
     notice: Option<(String, bool)>,
     list_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
@@ -169,7 +172,8 @@ impl AutomationsView {
             EventMask::AUTOMATIONS
                 | EventMask::PROJECTS
                 | EventMask::PROVIDERS
-                | EventMask::STATUS,
+                | EventMask::STATUS
+                | EventMask::CHAT,
         );
         cx.spawn(async move |this, cx| {
             while let Some(event) = rx.recv().await {
@@ -182,6 +186,7 @@ impl AutomationsView {
                         | AppEvent::Projects
                         | AppEvent::Providers
                         | AppEvent::Status(_)
+                        | AppEvent::Chat(superviser_backend::ChatEvent::State { .. })
                 ) {
                     let alive = this
                         .update(cx, |this, cx| {
@@ -222,7 +227,9 @@ impl AutomationsView {
             search_input,
             selected_id,
             editor: None,
+            last_esc_discard_editor: None,
             confirm_delete_id: None,
+            launching_ids: std::collections::HashSet::new(),
             notice: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -587,10 +594,17 @@ impl AutomationsView {
     }
 
     fn trigger_run_now(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.launching_ids.insert(id.clone()) {
+            return;
+        }
+        cx.notify();
+        let id_done = id.clone();
         let rx = self.backend.run_automation_now(id);
         cx.spawn(async move |this, cx| {
-            if let Ok(result) = rx.await {
-                let _ = this.update(cx, |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.launching_ids.remove(&id_done);
+                if let Ok(result) = result {
                     match result {
                         Ok(run) if run.ok => {
                             this.notice = Some(("Automation launched in Chat.".into(), false));
@@ -605,9 +619,9 @@ impl AutomationsView {
                             this.notice = Some((e, true));
                         }
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1180,7 +1194,7 @@ impl AutomationsView {
                                             cx.notify();
                                         })),
                                     )
-                                    .children(installed_models.iter().take(6).enumerate().map(
+                                    .children(installed_models.iter().enumerate().map(
                                         |(i, m)| {
                                             let active = matches!(
                                                 &editor.engine,
@@ -1479,16 +1493,18 @@ impl AutomationsView {
                             .flex_shrink_0()
                             .gap_1p5()
                             .items_center()
-                            .child(
+                            .child({
+                                let is_launching = self.launching_ids.contains(&rec.id);
                                 Button::new("auto-detail-run-now")
                                     .primary()
                                     .small()
+                                    .disabled(is_launching)
                                     .icon(IconName::Play)
-                                    .label("Run now")
+                                    .label(if is_launching { "Launching…" } else { "Run now" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_run_now(id_run.clone(), cx);
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
                                 Button::new("auto-detail-toggle")
                                     .ghost()
@@ -1561,32 +1577,6 @@ impl AutomationsView {
                     .px_6()
                     .py_5()
                     .gap_4()
-                    .when_some(self.notice.clone(), |col, (msg, is_err)| {
-                        let tint = if is_err { p.bad } else { p.good };
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .justify_between()
-                                .items_center()
-                                .rounded(crate::design::radius::MD)
-                                .bg(tint.opacity(0.12))
-                                .border_1()
-                                .border_color(tint.opacity(0.35))
-                                .child(div().text_xs().text_color(p.text).child(msg))
-                                .child(
-                                    Button::new("auto-notice-dismiss")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.notice = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
                     .when_some(rec.last_error.clone(), |col, err| {
                         col.child(
                             h_flex()
@@ -2023,8 +2013,25 @@ impl Render for AutomationsView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.editor.is_some() {
+                if let Some(ed) = this.editor.as_ref() {
+                    let has_draft = !ed.name_input.read(cx).value().trim().is_empty()
+                        || !ed.prompt_input.read(cx).value().trim().is_empty();
+                    let confirmed = this
+                        .last_esc_discard_editor
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+                    if has_draft && !confirmed {
+                        this.last_esc_discard_editor = Some(std::time::Instant::now());
+                        this.notice = Some((
+                            "Unsaved automation edits — save or press Esc again to discard.".into(),
+                            false,
+                        ));
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    this.last_esc_discard_editor = None;
                     this.editor = None;
+                    this.notice = None;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if !this.search_input.read(cx).value().trim().is_empty() {
@@ -2391,7 +2398,10 @@ impl Render for AutomationsView {
                                                     .on_click(move |_, _, cx| {
                                                         if let Some(view) = v_del.upgrade() {
                                                             view.update(cx, |this, cx| {
-                                                                this.delete_automation(&id_del, cx);
+                                                                this.editor = None;
+                                                                this.selected_id = Some(id_del.clone());
+                                                                this.confirm_delete_id = Some(id_del.clone());
+                                                                cx.notify();
                                                             });
                                                         }
                                                     }),
@@ -2413,6 +2423,38 @@ impl Render for AutomationsView {
                     .border_t_1()
                     .border_color(p.line.opacity(0.6))
                     .shadow(crate::design::shadow::plane(is_dark))
+                    .when_some(self.notice.clone(), |col, (msg, is_err)| {
+                        let tint = if is_err { p.bad } else { p.good };
+                        col.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_6()
+                                .pt_3()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .justify_between()
+                                        .items_center()
+                                        .rounded(crate::design::radius::MD)
+                                        .bg(tint.opacity(0.12))
+                                        .border_1()
+                                        .border_color(tint.opacity(0.35))
+                                        .child(div().text_xs().text_color(p.text).child(msg))
+                                        .child(
+                                            Button::new("auto-notice-dismiss")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.notice = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(if let Some(editor) = self.editor.as_ref() {
                         self.render_editor_pane(editor, p, is_dark, cx)
                     } else if let Some(rec) = selected_record.as_ref() {

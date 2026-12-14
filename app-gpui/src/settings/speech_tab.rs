@@ -790,45 +790,51 @@ impl SettingsWindow {
                     )
                     .child(lang_pills),
             )
-            // Detected from Handy card (always visible when Handy models exist, or subtle hint)
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_2p5()
-                    .rounded(crate::design::radius::LG)
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(format!(
-                                        "Detected from Handy ({})",
-                                        external_models.len()
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("Used in place · never copied or deleted"),
-                            ),
-                    )
-                    .when(external_models.is_empty(), |col| {
-                        col.child(
-                            div().text_xs().text_color(p.muted).child(format!(
-                                "No Handy models detected in {handy_path_hint}. Click Rescan after downloading models in Handy."
-                            )),
+            // Detected from Handy: show full card when models exist, or a compact 1-line hint when empty.
+            .when(!external_models.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .p_4()
+                        .gap_2p5()
+                        .rounded(crate::design::radius::LG)
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format!(
+                                            "Detected from Handy ({})",
+                                            external_models.len()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Used in place · never copied or deleted"),
+                                ),
                         )
-                    })
-                    .when(!external_models.is_empty(), |col| col.child(external_section)),
-            )
+                        .child(external_section),
+                )
+            })
+            .when(external_models.is_empty(), |col| {
+                col.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(format!(
+                            "Tip: Speech models downloaded in Handy ({handy_path_hint}) are automatically detected in place — click Rescan anytime."
+                        )),
+                )
+            })
             // Curated downloadable models card
             .child(
                 v_flex()

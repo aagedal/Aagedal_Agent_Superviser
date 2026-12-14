@@ -32,13 +32,14 @@ impl SettingsWindow {
         let query_lower = query.to_ascii_lowercase();
         let available_count = installed.len() + enabled_providers.len();
 
+        let is_chat_mode = self.backend.app.mode() == AppMode::Chat;
         v_flex()
             .size_full()
             .min_h_0()
             .bg(p.bg)
             .child(self.render_models_toolbar(
                 active_view,
-                true,
+                is_chat_mode,
                 available_count,
                 enabled_providers.len(),
                 p,
@@ -56,7 +57,7 @@ impl SettingsWindow {
                                 &loaded,
                                 &all_groups,
                                 &enabled_providers,
-                                true,
+                                is_chat_mode,
                                 &query_lower,
                                 is_dark,
                                 p,
@@ -1969,13 +1970,23 @@ impl SettingsWindow {
                                     .when(hidden_count > 0 && query.is_empty(), |col| {
                                         col.child(
                                             div()
+                                                .id("disc-hidden-models-hint")
+                                                .cursor_pointer()
                                                 .px_2p5()
                                                 .pt_2()
                                                 .pb_1()
+                                                .rounded(crate::design::radius::SM)
+                                                .hover(|s| s.bg(p.hover))
                                                 .text_size(px(10.5))
-                                                .text_color(p.muted.opacity(0.8))
+                                                .text_color(p.muted.opacity(0.85))
+                                                .tooltip(|w, cx| Tooltip::new("Click to adjust memory reserve").build(w, cx))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_memory_reserve_popover = true;
+                                                    this.refresh_live_free_memory(cx);
+                                                    cx.notify();
+                                                }))
                                                 .child(format!(
-                                                    "{hidden_count} larger catalog {} hidden for {}.",
+                                                    "{hidden_count} larger catalog {} hidden for {} · Adjust memory →",
                                                     if hidden_count == 1 { "model" } else { "models" },
                                                     whole_gib(hw.total_memory)
                                                 )),
@@ -2225,6 +2236,9 @@ impl SettingsWindow {
                 this.models_show_engine = false;
                 this.models_detail_scroll
                     .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                if !this.checked_hf.contains_key(&repo) && !this.checking_hf.contains(&repo) {
+                    this.check_hf_repo(repo.clone(), cx);
+                }
                 cx.notify();
             }))
             .child(render_model_avatar(&short_name, hit.format, None, p))
@@ -3205,25 +3219,43 @@ impl SettingsWindow {
                                                 .label("Use embedded Entropy")
                                                 .tooltip("Remove the updated Entropy sidecar and revert to the embedded harness")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    match this.backend.app.remove_entropy_sidecar() {
-                                                        Ok(true) => {
-                                                            this.refresh_local_storage_info(cx);
-                                                            this.set_notice(
-                                                                format!(
-                                                                    "Reverted to embedded Entropy v{}.",
-                                                                    entropy_runtime::EMBEDDED_VERSION
-                                                                ),
-                                                                false,
-                                                                cx,
-                                                            );
+                                                    let app = this.backend.app.clone();
+                                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                                    this.backend.tokio.spawn(async move {
+                                                        let res = tokio::task::spawn_blocking(move || {
+                                                            app.remove_entropy_sidecar()
+                                                                .map_err(|e| format!("{e:#}"))
+                                                        })
+                                                        .await
+                                                        .unwrap_or_else(|e| Err(format!("{e}")));
+                                                        let _ = tx.send(res);
+                                                    });
+                                                    cx.spawn(async move |this, cx| {
+                                                        if let Ok(res) = rx.await {
+                                                            let _ = this.update(cx, |this, cx| {
+                                                                match res {
+                                                                    Ok(true) => {
+                                                                        this.refresh_local_storage_info(cx);
+                                                                        this.set_notice(
+                                                                            format!(
+                                                                                "Reverted to embedded Entropy v{}.",
+                                                                                entropy_runtime::EMBEDDED_VERSION
+                                                                            ),
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    Ok(false) => {
+                                                                        this.refresh_local_storage_info(cx);
+                                                                    }
+                                                                    Err(e) => {
+                                                                        this.set_notice(e, true, cx);
+                                                                    }
+                                                                }
+                                                            });
                                                         }
-                                                        Ok(false) => {
-                                                            this.refresh_local_storage_info(cx);
-                                                        }
-                                                        Err(e) => {
-                                                            this.set_notice(format!("{e:#}"), true, cx);
-                                                        }
-                                                    }
+                                                    })
+                                                    .detach();
                                                 })),
                                         )
                                     })
@@ -3241,22 +3273,40 @@ impl SettingsWindow {
                                                     .label("Remove Splash")
                                                     .tooltip("Remove the on-demand Splash runtime from app storage")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        match this.backend.app.remove_splash_runtime() {
-                                                            Ok(true) => {
-                                                                this.refresh_local_storage_info(cx);
-                                                                this.set_notice(
-                                                                    "Removed Splash runtime from app storage.",
-                                                                    false,
-                                                                    cx,
-                                                                );
+                                                        let app = this.backend.app.clone();
+                                                        let (tx, rx) = tokio::sync::oneshot::channel();
+                                                        this.backend.tokio.spawn(async move {
+                                                            let res = tokio::task::spawn_blocking(move || {
+                                                                app.remove_splash_runtime()
+                                                                    .map_err(|e| format!("{e:#}"))
+                                                            })
+                                                            .await
+                                                            .unwrap_or_else(|e| Err(format!("{e}")));
+                                                            let _ = tx.send(res);
+                                                        });
+                                                        cx.spawn(async move |this, cx| {
+                                                            if let Ok(res) = rx.await {
+                                                                let _ = this.update(cx, |this, cx| {
+                                                                    match res {
+                                                                        Ok(true) => {
+                                                                            this.refresh_local_storage_info(cx);
+                                                                            this.set_notice(
+                                                                                "Removed Splash runtime from app storage.",
+                                                                                false,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        Ok(false) => {
+                                                                            this.refresh_local_storage_info(cx);
+                                                                        }
+                                                                        Err(e) => {
+                                                                            this.set_notice(e, true, cx);
+                                                                        }
+                                                                    }
+                                                                });
                                                             }
-                                                            Ok(false) => {
-                                                                this.refresh_local_storage_info(cx);
-                                                            }
-                                                            Err(e) => {
-                                                                this.set_notice(format!("{e:#}"), true, cx);
-                                                            }
-                                                        }
+                                                        })
+                                                        .detach();
                                                     })),
                                             )
                                         },
@@ -3648,6 +3698,12 @@ impl SettingsWindow {
                                                 this.backend.app.set_context_target(target)
                                             {
                                                 this.set_notice(format!("{e:#}"), true, cx);
+                                            } else if !this.backend.app.loaded_models().is_empty() {
+                                                this.set_notice(
+                                                    "Context limit saved. Reload running models to apply the new context size.",
+                                                    false,
+                                                    cx,
+                                                );
                                             } else {
                                                 cx.notify();
                                             }
@@ -3702,6 +3758,12 @@ impl SettingsWindow {
                                                 this.backend.app.set_kv_cache_policy(policy)
                                             {
                                                 this.set_notice(format!("{e:#}"), true, cx);
+                                            } else if !this.backend.app.loaded_models().is_empty() {
+                                                this.set_notice(
+                                                    "KV cache precision saved. Reload running models to apply.",
+                                                    false,
+                                                    cx,
+                                                );
                                             } else {
                                                 cx.notify();
                                             }
@@ -3758,6 +3820,12 @@ impl SettingsWindow {
                                                 this.backend.app.set_kv_offload_policy(policy)
                                             {
                                                 this.set_notice(format!("{e:#}"), true, cx);
+                                            } else if !this.backend.app.loaded_models().is_empty() {
+                                                this.set_notice(
+                                                    "KV cache placement saved. Reload running models to apply.",
+                                                    false,
+                                                    cx,
+                                                );
                                             } else {
                                                 cx.notify();
                                             }

@@ -8312,7 +8312,7 @@ impl Render for ChatWindow {
                                                         .track_scroll(&self.scroll_handle)
                                                         .size_full()
                                                         .overflow_y_scroll()
-                                                        .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollWheelEvent, window, cx| {
+                                                        .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
                                                             // Immediately release bottom-following on any upward wheel/trackpad gesture
                                                             // so gentle scroll-ups never fight rapid streaming token output.
                                                             let dy = ev.delta.pixel_delta(px(20.0)).y;

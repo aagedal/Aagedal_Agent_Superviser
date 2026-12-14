@@ -19,9 +19,11 @@ const MAX_TRAY_PROJECTS: usize = 8;
 pub enum TrayAction {
     OpenChat(Option<String>),
     OpenSettings(Option<SettingsTab>),
+    OpenAutomations,
     OpenSetup,
     OpenAbout,
     OpenLogs,
+    CopyApiUrl,
     ChooseProjectFolder,
     SwitchMode(AppMode),
     ToggleModel(String),
@@ -88,6 +90,8 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "quit" => Some(TrayAction::Quit),
         "chat" => Some(TrayAction::OpenChat(None)),
         "settings" => Some(TrayAction::OpenSettings(None)),
+        "automations" => Some(TrayAction::OpenAutomations),
+        "copy-api-url" => Some(TrayAction::CopyApiUrl),
         "projects" => Some(TrayAction::OpenSettings(Some(SettingsTab::Projects))),
         "server-status" => Some(TrayAction::OpenSettings(Some(SettingsTab::Status))),
         "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
@@ -156,7 +160,15 @@ fn build_menu(app: &App) -> Result<Menu> {
         .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
         .count();
 
-    let status_text = if running_count > 1 {
+    let loading_count = loaded
+        .iter()
+        .filter(|m| matches!(m.state, LoadState::Loading { .. }))
+        .count();
+    let status_text = if running_count > 0 && loading_count > 0 {
+        format!(
+            "● {running_count} loaded · loading {loading_count}…"
+        )
+    } else if running_count > 1 {
         format!("● {running_count} models loaded")
     } else {
         status_line(&status)
@@ -192,14 +204,16 @@ fn build_menu(app: &App) -> Result<Menu> {
                 ),
             };
             let fits = app.fit(&m.model).is_some();
-            let loaded_entry = loaded
-                .iter()
-                .find(|l| l.id == m.id && !matches!(l.state, LoadState::Failed { .. }));
-            let on = loaded_entry.is_some();
+            let loaded_entry = loaded.iter().find(|l| l.id == m.id);
+            let is_failed = loaded_entry
+                .is_some_and(|l| matches!(l.state, LoadState::Failed { .. }));
+            let on = loaded_entry.is_some() && !is_failed;
             let is_loading = loaded_entry
                 .is_some_and(|l| matches!(l.state, LoadState::Loading { .. }));
             if is_loading {
                 label.push_str(" (loading…)");
+            } else if is_failed {
+                label.push_str(" (failed)");
             } else if !fits {
                 label.push_str(" (too large)");
             }
@@ -310,8 +324,16 @@ fn build_menu(app: &App) -> Result<Menu> {
                 &proj_refs,
             )?;
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
+            let automations_item = MenuItem::with_id("automations", "Automations…", true, None);
+            let models_win_item = MenuItem::with_id("server-models", "Models…", true, None);
             let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
-            menu.append_items(&[&code_sub, &chat_item, &settings_item])?;
+            menu.append_items(&[
+                &code_sub,
+                &chat_item,
+                &automations_item,
+                &models_win_item,
+                &settings_item,
+            ])?;
         }
         AppMode::Server => {
             let server_running = app.guard_running();
@@ -320,6 +342,8 @@ fn build_menu(app: &App) -> Result<Menu> {
             } else {
                 MenuItem::with_id("start-server", "Start Server", true, None)
             };
+            let copy_url_item =
+                MenuItem::with_id("copy-api-url", "Copy API URL", app.guard_url().is_some(), None);
             let status_win_item = MenuItem::with_id("server-status", "Server Status…", true, None);
             let models_win_item = MenuItem::with_id("server-models", "Models…", true, None);
             let connect_item =
@@ -327,6 +351,7 @@ fn build_menu(app: &App) -> Result<Menu> {
             let safety_item = MenuItem::with_id("safety", "Safety & Guard…", true, None);
             menu.append_items(&[
                 &toggle_server_item,
+                &copy_url_item,
                 &PredefinedMenuItem::separator(),
                 &status_win_item,
                 &models_win_item,

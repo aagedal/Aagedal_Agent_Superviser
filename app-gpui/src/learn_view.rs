@@ -192,8 +192,16 @@ impl Render for LearnView {
             learn::find_concept(self.concept_id).unwrap_or(&learn::HARNESS_CONCEPT);
         let related_ids = selected.related;
         let query = self.filter_input.read(cx).value().trim().to_ascii_lowercase();
-        let cmd_text = self.cmd_input.read(cx).value().to_string();
-        let explained_tokens = explain::parse_command(&cmd_text);
+        let cmd_text = if self.section == LearnSection::Commands {
+            self.cmd_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let explained_tokens = if self.section == LearnSection::Commands {
+            explain::parse_command(&cmd_text)
+        } else {
+            Vec::new()
+        };
         let explained_count = explained_tokens
             .iter()
             .filter(|t| t.explanation.is_some())
