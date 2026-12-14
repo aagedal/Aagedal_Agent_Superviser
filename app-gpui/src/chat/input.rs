@@ -35,22 +35,33 @@ impl ChatWindow {
         self.sidebar_search_gen += 1;
         let mine = self.sidebar_search_gen;
         let query = self.sidebar_search.read(cx).value().trim().to_string();
-        if query.is_empty() {
+        if query.chars().count() < 2 {
             self.sidebar_search_hits.clear();
             return;
         }
         let app = self.backend.app.clone();
+        let tokio_rt = self.backend.tokio.clone();
         let filter_pid = self.filter_project.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.backend.tokio.spawn(async move {
-            let hits = tokio::task::spawn_blocking(move || {
-                superviser_backend::agent::search_chats(&app, filter_pid.as_deref(), &query, 40)
-            })
-            .await
-            .unwrap_or_default();
-            let _ = tx.send(hits);
-        });
         cx.spawn(async move |this, cx| {
+            // Debounce full-text disk scans while typing; title/project filtering stays instant.
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let still_current = this
+                .update(cx, |this, _| this.sidebar_search_gen == mine)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio_rt.spawn(async move {
+                let hits = tokio::task::spawn_blocking(move || {
+                    superviser_backend::agent::search_chats(&app, filter_pid.as_deref(), &query, 40)
+                })
+                .await
+                .unwrap_or_default();
+                let _ = tx.send(hits);
+            });
             let Ok(hits) = rx.await else {
                 return;
             };
@@ -84,7 +95,11 @@ impl ChatWindow {
                 continue;
             }
             if !query.is_empty() {
-                let meta_matches = s.title.to_ascii_lowercase().contains(&query)
+                let meta_matches = self
+                    .display_session_title(s)
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                    || s.title.to_ascii_lowercase().contains(&query)
                     || s.project_name.to_ascii_lowercase().contains(&query)
                     || s.engine.short_label().to_ascii_lowercase().contains(&query)
                     || s.model_name
@@ -730,6 +745,23 @@ impl ChatWindow {
         cx.notify();
     }
 
+    pub(super) fn mark_block_copied(&mut self, block_id: usize, cx: &mut Context<Self>) {
+        self.copied_block = Some(block_id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_block == Some(block_id) {
+                    this.copied_block = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn copy_last_assistant_reply(
         &mut self,
         _window: &mut Window,
@@ -743,7 +775,7 @@ impl ChatWindow {
         });
         if let Some((block_id, text)) = last {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.copied_block = Some(block_id);
+            self.mark_block_copied(block_id, cx);
             self.show_toast("Copied last assistant reply".into(), None, cx);
         }
     }
@@ -755,6 +787,10 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Ensure the sidebar and project group containing the row are visible so
+        // `rename_session_input` is mounted when focused (e.g. via ⌘⇧U).
+        self.sidebar_collapsed = false;
+        self.collapsed_projects.remove(&project_id);
         let current = self
             .sessions
             .iter()
@@ -1103,8 +1139,11 @@ impl ChatWindow {
                         return true;
                     }
                     "enter" => {
-                        if let Some(entry) = entries.get(self.command_palette_selected) {
-                            self.execute_command_palette_action(entry.action.clone(), window, cx);
+                        if !entries.is_empty() {
+                            let idx = self.command_palette_selected.min(entries.len() - 1);
+                            if let Some(entry) = entries.get(idx) {
+                                self.execute_command_palette_action(entry.action.clone(), window, cx);
+                            }
                         }
                         return true;
                     }
@@ -1283,7 +1322,8 @@ impl ChatWindow {
             }
         }
 
-        // -0.25. Shift+Tab cycles Build / Plan / Desk mode (built-in harness) even from composer.
+        // -0.25. Shift+Tab cycles Build / Plan / Desk mode (built-in harness) from composer
+        // or when no other text input is focused (preserving reverse-Tab in sidebar/find/drawer inputs).
         if key == "tab"
             && mods.shift
             && !mods.platform
@@ -1293,6 +1333,8 @@ impl ChatWindow {
             && self.skill_editor.is_none()
             && self.git_panel.is_none()
             && self.renaming_session.is_none()
+            && (self.composer.read(cx).focus_handle(cx).is_focused(window)
+                || !self.is_any_text_input_focused(window, cx))
         {
             self.cycle_chat_mode(cx);
             return true;
@@ -1423,12 +1465,17 @@ impl ChatWindow {
                     self.toggle_transcript_find(window, cx);
                     return true;
                 }
+                "t" => {
+                    self.toggle_all_thinking(cx);
+                    return true;
+                }
                 _ => {}
             }
         }
 
-        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools, ⌘⇧T toggle thinking,
-        // ⌘⇧↓ inspect sub-agent, ⌘⇧↑ step back to parent, ⌘⇧K stop sub-agent.
+        // 1e. Power-user chat shortcuts: ⌘⇧D diff drawer, ⌘⇧E toggle all tools (⌘⌥T toggles thinking
+        // so global ⌘⇧T stays dedicated to opening Automations), ⌘⇧↓ inspect sub-agent,
+        // ⌘⇧↑ step back to parent, ⌘⇧K stop sub-agent.
         if (mods.platform || mods.control) && mods.shift && !mods.alt {
             match key {
                 "down" if !self.subagents.is_empty() => {
@@ -1445,10 +1492,6 @@ impl ChatWindow {
                 }
                 "e" => {
                     self.toggle_all_tools(cx);
-                    return true;
-                }
-                "t" => {
-                    self.toggle_all_thinking(cx);
                     return true;
                 }
                 "k" => {
@@ -1894,7 +1937,8 @@ impl ChatWindow {
     pub(super) fn confirm_projects_popout_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.projects_popout_search.read(cx).value().to_string();
         let projects = self.ordered_projects(&query);
-        let idx = self.projects_popout_selected;
+        let max_idx = projects.len() + 1;
+        let idx = self.projects_popout_selected.min(max_idx);
         if idx == 0 {
             self.show_projects_popout = false;
             self.open_new_project_modal(window, cx);
@@ -1936,7 +1980,12 @@ impl ChatWindow {
     pub(super) fn confirm_new_chat_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.new_chat_search.read(cx).value().to_string();
         let projects = self.ordered_projects(&query);
-        if let Some(proj) = projects.get(self.new_chat_selected) {
+        let idx = if projects.is_empty() {
+            0
+        } else {
+            self.new_chat_selected.min(projects.len() - 1)
+        };
+        if let Some(proj) = projects.get(idx) {
             self.start_new_chat_in_project(proj.id.clone(), window, cx);
         } else {
             self.show_new_chat_modal = false;

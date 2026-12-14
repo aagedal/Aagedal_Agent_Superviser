@@ -299,11 +299,24 @@ pub fn on_window_closed(closed_id: WindowId, cx: &mut App) {
         }
     }
     let has_other_windows = cx.windows().iter().any(|w| w.window_id() != closed_id);
+    let has_tray = cx.has_global::<AppGlobals>() && cx.global::<AppGlobals>().tray.is_some();
     if has_other_windows {
         cx.set_activation_policy(ActivationPolicy::Regular);
         set_app_icon();
-    } else {
+    } else if has_tray {
         cx.set_activation_policy(ActivationPolicy::Accessory);
+    } else {
+        // Without a menu-bar tray icon, switching to Accessory would strand the app with no
+        // visible window or tray entry. Keep the Dock icon on macOS, or exit cleanly elsewhere.
+        #[cfg(target_os = "macos")]
+        {
+            cx.set_activation_policy(ActivationPolicy::Regular);
+            set_app_icon();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.quit();
+        }
     }
 }
 
@@ -482,6 +495,24 @@ pub fn open_chat(project_id: Option<String>, cx: &mut App) {
 pub fn open_settings(initial_tab: Option<SettingsTab>, cx: &mut App) {
     cx.defer(move |cx| {
         open_settings_now(initial_tab, cx);
+    });
+}
+
+/// Opens Settings on the Models tab with the search box focused, keeping `MainWindow.secondary_nav`
+/// synchronized so `Escape` cleanly returns to Server mode.
+pub fn open_settings_models_search(cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_settings_models_search(window, cx));
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                activate_regular(cx);
+                return;
+            }
+        }
+        open_settings_now(Some(SettingsTab::Models), cx);
     });
 }
 

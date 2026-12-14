@@ -727,6 +727,7 @@ impl ChatWindow {
         self.diff_expanded_files.insert(path);
         self.show_diff_drawer = true;
         self.show_desk_drawer = false;
+        self.show_info_panel = false;
         self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.refresh_diff_drawer(cx);
@@ -1858,22 +1859,20 @@ impl ChatWindow {
             .collect()
     }
 
-    pub(super) fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_transcript_find_match(&mut self, cx: &mut Context<Self>) {
         let query = self.transcript_find_input.read(cx).value().to_string();
         let matches = self.transcript_find_matches(&query);
         if matches.is_empty() {
+            cx.notify();
             return;
         }
-        let len = matches.len();
-        let cur = self.transcript_find_idx % len;
-        self.transcript_find_idx = if forward {
-            (cur + 1) % len
-        } else if cur == 0 {
-            len - 1
-        } else {
-            cur - 1
-        };
-        let block_idx = matches[self.transcript_find_idx];
+        let idx = self.transcript_find_idx % matches.len();
+        self.transcript_find_idx = idx;
+        let block_idx = matches[idx];
+        // Expand standalone Compaction blocks directly (they are outside `work_group_ranges`).
+        if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx) {
+            *open = true;
+        }
         for (gid, start, end) in self.work_group_ranges() {
             if block_idx >= start && block_idx < end {
                 self.expanded_work_groups.insert(gid);
@@ -1884,9 +1883,7 @@ impl ChatWindow {
                     }
                 }
                 match &mut self.blocks[block_idx] {
-                    ChatBlock::Thinking { open, .. } | ChatBlock::Compaction { open, .. } => {
-                        *open = true;
-                    }
+                    ChatBlock::Thinking { open, .. } => *open = true,
                     ChatBlock::ToolCall(tc) => tc.open = true,
                     _ => {}
                 }
@@ -1902,6 +1899,24 @@ impl ChatWindow {
             self.last_offset_y = target_y;
         }
         cx.notify();
+    }
+
+    pub(super) fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self.transcript_find_input.read(cx).value().to_string();
+        let matches = self.transcript_find_matches(&query);
+        if matches.is_empty() {
+            return;
+        }
+        let len = matches.len();
+        let cur = self.transcript_find_idx % len;
+        self.transcript_find_idx = if forward {
+            (cur + 1) % len
+        } else if cur == 0 {
+            len - 1
+        } else {
+            cur - 1
+        };
+        self.jump_to_transcript_find_match(cx);
     }
 
     pub(super) fn render_transcript_find_bar(

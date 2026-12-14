@@ -2633,10 +2633,30 @@ impl ChatWindow {
                                                                     this.select_model(row_id_load.clone(), cx);
                                                                     match this.backend.app.room_for(&row_id_load) {
                                                                         Ok(room) => {
-                                                                            this.backend.spawn_load_model(
+                                                                            let rx = this.backend.load_model(
                                                                                 row_id_load.clone(),
                                                                                 room.unload,
                                                                             );
+                                                                            let id_err = row_id_load.clone();
+                                                                            cx.spawn(async move |this, cx| {
+                                                                                if let Ok(Err(err)) = rx.await {
+                                                                                    tracing::warn!("loading {id_err} from chat picker failed: {err}");
+                                                                                    let _ = this.update(cx, |this, cx| {
+                                                                                        this.blocks.push(ChatBlock::StatusNote {
+                                                                                            text: format!("Failed to load model: {err}"),
+                                                                                            is_error: true,
+                                                                                        });
+                                                                                        this.scroll_if_following();
+                                                                                        this.show_toast(
+                                                                                            format!("Failed to load model: {err}"),
+                                                                                            None,
+                                                                                            cx,
+                                                                                        );
+                                                                                        cx.notify();
+                                                                                    });
+                                                                                }
+                                                                            })
+                                                                            .detach();
                                                                         }
                                                                         Err(e) => {
                                                                             this.blocks.push(ChatBlock::StatusNote {

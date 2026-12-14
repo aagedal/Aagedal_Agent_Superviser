@@ -368,7 +368,7 @@ impl ChatWindow {
         push_action(
             "Expand / collapse all thinking blocks",
             None,
-            Some("⌘⇧T"),
+            Some("⌘⌥T"),
             IconName::ChevronsUpDown,
             "thinking reasoning expand collapse",
             PaletteAction::ToggleAllThinking,

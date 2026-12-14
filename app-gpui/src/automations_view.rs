@@ -18,8 +18,8 @@ use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, hsla, px,
+    KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, div, hsla, px,
 };
 use superviser_backend::automations::{parse_hh_mm, weekday_short};
 use superviser_backend::{
@@ -647,6 +647,7 @@ impl AutomationsView {
                 };
                 self.selected_id = Some(saved.id);
                 self.editor = None;
+                self.last_esc_discard_editor = None;
                 self.notice = Some((msg, false));
                 cx.notify();
             }
@@ -657,6 +658,39 @@ impl AutomationsView {
                 cx.notify();
             }
         }
+    }
+
+    fn try_close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(ed) = self.editor.as_ref() else {
+            return true;
+        };
+        let cur_name = ed.name_input.read(cx).value().trim().to_string();
+        let cur_prompt = ed.prompt_input.read(cx).value().trim().to_string();
+        let has_draft = if ed.editing_id.is_some() {
+            ed.dirty || cur_name != ed.initial_name || cur_prompt != ed.initial_prompt
+        } else {
+            ed.dirty || !cur_name.is_empty() || !cur_prompt.is_empty()
+        };
+        let confirmed = self
+            .last_esc_discard_editor
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if has_draft && !confirmed {
+            self.last_esc_discard_editor = Some(std::time::Instant::now());
+            self.notice = Some((
+                "Unsaved automation edits — save, or click Cancel / press Esc again to discard."
+                    .into(),
+                false,
+            ));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return false;
+        }
+        self.last_esc_discard_editor = None;
+        self.editor = None;
+        self.notice = None;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+        true
     }
 
     fn trigger_run_now(&mut self, id: String, cx: &mut Context<Self>) {
@@ -670,20 +704,21 @@ impl AutomationsView {
             let result = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.launching_ids.remove(&id_done);
-                if let Ok(result) = result {
-                    match result {
-                        Ok(run) if run.ok => {
-                            this.notice = Some(("Automation launched in Chat.".into(), false));
-                        }
-                        Ok(run) => {
-                            this.notice = Some((
-                                run.error.unwrap_or_else(|| "Automation run failed.".into()),
-                                true,
-                            ));
-                        }
-                        Err(e) => {
-                            this.notice = Some((e, true));
-                        }
+                match result {
+                    Ok(Ok(run)) if run.ok => {
+                        this.notice = Some(("Automation launched in Chat.".into(), false));
+                    }
+                    Ok(Ok(run)) => {
+                        this.notice = Some((
+                            run.error.unwrap_or_else(|| "Automation run failed.".into()),
+                            true,
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        this.notice = Some((e, true));
+                    }
+                    Err(_) => {
+                        this.notice = Some(("Automation launch was cancelled.".into(), true));
                     }
                 }
                 cx.notify();
@@ -821,9 +856,8 @@ impl AutomationsView {
                                     .ghost()
                                     .small()
                                     .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editor = None;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.try_close_editor(window, cx);
                                     })),
                             )
                             .child(
@@ -842,6 +876,30 @@ impl AutomationsView {
                             ),
                     ),
             )
+            // Pin validation errors above the scroll container so clicking Save while scrolled
+            // down never hides the error banner above the fold.
+            .when_some(editor.error.clone(), |col, err| {
+                col.child(
+                    div().px_6().pt_3().max_w(px(760.0)).child(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(crate::design::radius::MD)
+                            .bg(p.bad.opacity(0.14))
+                            .border_1()
+                            .border_color(p.bad.opacity(0.45))
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .size(px(14.0))
+                                    .text_color(p.bad),
+                            )
+                            .child(div().text_xs().text_color(p.text).child(err)),
+                    ),
+                )
+            })
             .child(
                 v_flex()
                     .id("auto-editor-scroll")
@@ -852,26 +910,6 @@ impl AutomationsView {
                     .py_5()
                     .gap_4()
                     .max_w(px(760.0))
-                    .when_some(editor.error.clone(), |col, err| {
-                        col.child(
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_2()
-                                .gap_2()
-                                .items_center()
-                                .rounded(crate::design::radius::MD)
-                                .bg(p.bad.opacity(0.14))
-                                .border_1()
-                                .border_color(p.bad.opacity(0.45))
-                                .child(
-                                    Icon::new(IconName::CircleAlert)
-                                        .size(px(14.0))
-                                        .text_color(p.bad),
-                                )
-                                .child(div().text_xs().text_color(p.text).child(err)),
-                        )
-                    })
                     // Name
                     .child(
                         v_flex()
@@ -925,6 +963,7 @@ impl AutomationsView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.project_id = pid.clone();
+                                                ed.dirty = true;
                                                 ed.error = None;
                                             }
                                             cx.notify();
@@ -982,6 +1021,7 @@ impl AutomationsView {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(ed) = this.editor.as_mut() {
                                                         ed.schedule_kind = kind;
+                                                        ed.dirty = true;
                                                         ed.error = None;
                                                     }
                                                     cx.notify();
@@ -2078,35 +2118,23 @@ impl Render for AutomationsView {
                 this.search_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if let Some(ed) = this.editor.as_ref() {
-                    let cur_name = ed.name_input.read(cx).value().trim().to_string();
-                    let cur_prompt = ed.prompt_input.read(cx).value().trim().to_string();
-                    let has_draft = if ed.editing_id.is_some() {
-                        ed.dirty
-                            || cur_name != ed.initial_name
-                            || cur_prompt != ed.initial_prompt
-                    } else {
-                        ed.dirty || !cur_name.is_empty() || !cur_prompt.is_empty()
-                    };
-                    let confirmed = this
-                        .last_esc_discard_editor
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
-                    if has_draft && !confirmed {
-                        this.last_esc_discard_editor = Some(std::time::Instant::now());
-                        this.notice = Some((
-                            "Unsaved automation edits — save or press Esc again to discard.".into(),
-                            false,
-                        ));
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                        return;
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
+                if this.editor.is_some() {
+                    let mods = &ev.keystroke.modifiers;
+                    let key = ev.keystroke.key.as_str();
+                    if (mods.platform || mods.control)
+                        && !mods.alt
+                        && !mods.shift
+                        && (key == "s" || key == "enter")
+                    {
+                        cx.stop_propagation();
+                        this.save_editor(cx);
                     }
-                    this.last_esc_discard_editor = None;
-                    this.editor = None;
-                    this.notice = None;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.editor.is_some() {
+                    this.try_close_editor(window, cx);
                 } else if !this.search_input.read(cx).value().trim().is_empty() {
                     this.search_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2263,13 +2291,24 @@ impl Render for AutomationsView {
                                             .project(&rec.project_id)
                                             .map(|pr| pr.name)
                                             .unwrap_or_else(|| "Unknown project".into());
-                                        let dot_color = match rec.status {
-                                            AutomationStatus::Running => p.accent,
-                                            AutomationStatus::Error => p.bad,
-                                            AutomationStatus::Idle if rec.enabled => p.good,
-                                            _ => p.muted.opacity(0.55),
+                                        let is_live_busy = rec.status == AutomationStatus::Running
+                                            || self.launching_ids.contains(&rec.id)
+                                            || rec.last_thread_id.as_deref().is_some_and(|tid| {
+                                                self.backend.app.chats.busy(tid)
+                                            });
+                                        let dot_color = if is_live_busy {
+                                            p.accent
+                                        } else {
+                                            match rec.status {
+                                                AutomationStatus::Running => p.accent,
+                                                AutomationStatus::Error => p.bad,
+                                                AutomationStatus::Idle if rec.enabled => p.good,
+                                                _ => p.muted.opacity(0.55),
+                                            }
                                         };
-                                        let right_meta = if rec.status == AutomationStatus::Error {
+                                        let right_meta = if is_live_busy {
+                                            "Running".to_string()
+                                        } else if rec.status == AutomationStatus::Error {
                                             "Error".to_string()
                                         } else if !rec.enabled {
                                             "Paused".to_string()
@@ -2307,8 +2346,12 @@ impl Render for AutomationsView {
                                             .when(!is_selected, |el| {
                                                 el.hover(move |d| d.bg(p.hover))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.editor = None;
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.editor.is_some()
+                                                    && !this.try_close_editor(window, cx)
+                                                {
+                                                    return;
+                                                }
                                                 this.confirm_delete_id = None;
                                                 this.selected_id = Some(id_select.clone());
                                                 cx.notify();

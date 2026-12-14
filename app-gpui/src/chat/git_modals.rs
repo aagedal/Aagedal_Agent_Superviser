@@ -3988,6 +3988,8 @@ impl ChatWindow {
             .id("projects-popout-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -4487,12 +4489,18 @@ impl ChatWindow {
             .id("new-project-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui_kit::black().opacity(0.45))
             .flex()
             .items_start()
             .justify_center()
             .pt(px(84.0))
             .px_4()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.close_new_project_modal(window, cx);
             }))
@@ -4505,6 +4513,7 @@ impl ChatWindow {
                     .bg(p.panel)
                     .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
@@ -4841,7 +4850,7 @@ impl ChatWindow {
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
                     ("⌘⇧V", "Toggle voice dictation into composer"),
                     ("⌘↵ / ⌘⇧↵", "Allow once / Allow always pending tool approval"),
-                    ("⌘⌫ / ⌘⇧⌫", "Deny pending tool approval"),
+                    ("⌘⇧⌫", "Deny pending tool approval"),
                     ("⌘.  or  Esc ×2", "Stop active generation"),
                 ],
             ),
@@ -4854,7 +4863,7 @@ impl ChatWindow {
                     ("⌘⇧G", "Toggle Git commit panel"),
                     ("⌘↵ / ⌘⇧↵  (in Git)", "Commit & Push / Commit only (also saves skill & slide)"),
                     ("⌘⌥F", "Find in current chat transcript (↵ / ⇧↵ step matches)"),
-                    ("⌘⇧E / ⌘⇧T", "Expand/collapse all tool cards / thinking blocks"),
+                    ("⌘⇧E / ⌘⌥T", "Expand/collapse all tool cards / thinking blocks"),
                     ("⌘⇧↓ / ⌘⇧↑", "Inspect sub-agent (full view on 2nd press) / step back"),
                     ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
                     ("⌥PgUp / ⌥PgDn", "Scroll transcript while composer is focused"),

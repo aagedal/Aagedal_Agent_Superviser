@@ -291,12 +291,24 @@ impl SettingsWindow {
                 } else {
                     0.0
                 };
-                actions = actions.child(
-                    div()
-                        .text_xs()
-                        .text_color(p.accent)
-                        .child(format!("Downloading {pct:.0}%…")),
-                );
+                let dl_id = ev.id.clone();
+                actions = actions
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.accent)
+                            .child(format!("Downloading {pct:.0}%…")),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("speech-cancel-{spec_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.backend.app.cancel_download(&dl_id);
+                                this.set_notice("Cancelling speech model download…", false, cx);
+                            })),
+                    );
             } else if let Some(ref resolved) = loc {
                 if !is_active {
                     let id_use = spec_id.clone();

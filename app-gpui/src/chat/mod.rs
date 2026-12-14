@@ -91,7 +91,8 @@ use helpers::*;
 pub(crate) use helpers::{project_badge_colors, project_monogram};
 use types::*;
 
-type MentionedFilesCache = HashMap<(String, usize, usize, u64), Vec<(String, files::FileInfo)>>;
+type MentionedFilesCache =
+    HashMap<(String, usize), (usize, u64, Vec<(String, files::FileInfo)>)>;
 type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::MarkdownPart>>)>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 type ImageRelCache = HashMap<(String, std::path::PathBuf), Option<String>>;
@@ -504,8 +505,11 @@ impl ChatWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     let entries = this.command_palette_entries(cx);
-                    if let Some(entry) = entries.get(this.command_palette_selected) {
-                        this.execute_command_palette_action(entry.action.clone(), window, cx);
+                    if !entries.is_empty() {
+                        let idx = this.command_palette_selected.min(entries.len() - 1);
+                        if let Some(entry) = entries.get(idx) {
+                            this.execute_command_palette_action(entry.action.clone(), window, cx);
+                        }
                     }
                 }
                 _ => {}
@@ -808,7 +812,7 @@ impl ChatWindow {
             |this, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     this.transcript_find_idx = 0;
-                    cx.notify();
+                    this.jump_to_transcript_find_match(cx);
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     this.step_transcript_find(!*shift, cx);
@@ -902,8 +906,26 @@ impl ChatWindow {
             },
         );
 
-        // Listen for all backend events (ACP, Built-in Chat, Model status, Projects, Discovery).
-        let mut rx = backend.app.bus.subscribe();
+        // Listen for chat-relevant backend events (skipping high-frequency server/guard/stats
+        // traffic that `ChatWindow` ignores).
+        let mut rx = backend.app.bus.subscribe_filtered(
+            superviser_backend::events::EventMask::STATUS
+                | superviser_backend::events::EventMask::LOAD_PROGRESS
+                | superviser_backend::events::EventMask::DISCOVERY
+                | superviser_backend::events::EventMask::PROJECTS
+                | superviser_backend::events::EventMask::PROVIDERS
+                | superviser_backend::events::EventMask::JUDGE
+                | superviser_backend::events::EventMask::REASONING
+                | superviser_backend::events::EventMask::KNOWLEDGE
+                | superviser_backend::events::EventMask::SPEECH
+                | superviser_backend::events::EventMask::DOCS
+                | superviser_backend::events::EventMask::DOWNLOAD
+                | superviser_backend::events::EventMask::ACP
+                | superviser_backend::events::EventMask::CHAT
+                | superviser_backend::events::EventMask::SUBAGENT
+                | superviser_backend::events::EventMask::PR_WATCH
+                | superviser_backend::events::EventMask::THREAD,
+        );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
                 if this
@@ -3607,7 +3629,7 @@ impl ChatWindow {
                                         Button::new("sticky-perm-deny")
                                             .small()
                                             .label("Deny")
-                                            .tooltip("Decline this request (⌘⌫)")
+                                            .tooltip("Decline this request (⌘⇧⌫)")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.answer_permission(
                                                     block_id,
@@ -3626,7 +3648,7 @@ impl ChatWindow {
                                             .trigger(FooterPopoverTrigger {
                                                 id: "sticky-perm-more-trig".into(),
                                                 icon: None,
-                                                label: "Always… ▾".into(),
+                                                label: "Always…".into(),
                                                 text_color: p.muted,
                                                 hover_bg: p.chip,
                                                 selected: false,
@@ -7341,7 +7363,7 @@ impl Render for ChatWindow {
                                                 .sessions
                                                 .iter()
                                                 .find(|s| s.id == parent_id)
-                                                .map(|s| s.title.clone())
+                                                .map(|s| self.display_session_title(s))
                                                 .unwrap_or_else(|| "parent chat".into());
                                             row.child(
                                                 Button::new("header-jump-parent")
@@ -8383,12 +8405,29 @@ impl Render for ChatWindow {
                                                             v_flex()
                                                                 .w_full()
                                                                 .when(is_empty, |box_| {
+                                                                    let empty_el: gpui_kit::AnyElement = if self.loading_chat_gen.is_some() {
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap_2()
+                                                                            .text_sm()
+                                                                            .text_color(p.muted)
+                                                                            .child("Loading conversation…")
+                                                                            .into_any_element()
+                                                                    } else if self.selected_project.is_some() {
+                                                                        div()
+                                                                            .text_sm()
+                                                                            .text_color(p.muted)
+                                                                            .child("No messages yet — type below to get started.")
+                                                                            .into_any_element()
+                                                                    } else {
+                                                                        self.render_empty_state(cx).into_any_element()
+                                                                    };
                                                                     box_.min_h_full()
                                                                         .items_center()
                                                                         .justify_center()
                                                                         .px_6()
                                                                         .py_8()
-                                                                        .child(self.render_empty_state(cx))
+                                                                        .child(empty_el)
                                                                 })
                                                                 .when(!is_empty, |box_| {
                                                                     box_.max_w(px(780.0))
@@ -8508,7 +8547,7 @@ impl Render for ChatWindow {
                             .when(self.chat_mode.is_desk() && self.show_desk_drawer && !full_sub, |row| {
                                 row.child(self.render_desk_drawer(p, window, cx))
                             })
-                            .when(!self.chat_mode.is_desk() && self.show_diff_drawer && !full_sub, |row| {
+                            .when(self.show_diff_drawer && !full_sub, |row| {
                                 row.child(self.render_diff_drawer(p, window, cx))
                             })
                     }),
@@ -8519,12 +8558,20 @@ impl Render for ChatWindow {
                     .filter(|t| t.created_at.elapsed() < Duration::from_secs(6))
                     .cloned(),
                 |root, toast| {
+                    let right_drawer_open = self.show_info_panel
+                        || self.inspected_subagent.is_some()
+                        || (self.chat_mode.is_desk() && self.show_desk_drawer)
+                        || self.show_diff_drawer;
                     root.child(
                         h_flex()
                             .id("chat-toast-pill")
+                            .occlude()
                             .absolute()
                             .top(px(54.0))
-                            .right(px(20.0))
+                            .when(!right_drawer_open, |d| d.right(px(20.0)))
+                            .when(right_drawer_open, |d| {
+                                d.left(px(if self.sidebar_collapsed { 20.0 } else { 324.0 }))
+                            })
                             .px_3()
                             .py_2()
                             .gap_2p5()

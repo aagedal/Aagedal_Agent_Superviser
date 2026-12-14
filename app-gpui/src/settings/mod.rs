@@ -375,6 +375,7 @@ pub struct SettingsWindow {
     confirm_quit_app: bool,
     judge_saving: bool,
     confirm_clear_guard_feed: bool,
+    confirm_reset_stats: bool,
     server_transitioning: bool,
     launch_at_login: bool,
     launch_at_login_saving: bool,
@@ -751,6 +752,7 @@ impl SettingsWindow {
             confirm_quit_app: false,
             judge_saving: false,
             confirm_clear_guard_feed: false,
+            confirm_reset_stats: false,
             server_transitioning: false,
             launch_at_login: initial_launch_at_login,
             launch_at_login_saving: false,
@@ -827,17 +829,14 @@ impl SettingsWindow {
         match &self.projects_selection {
             ProjectsSelection::Project(pid) => {
                 if let Some(proj) = projects.iter().find(|pr| pr.id == *pid).cloned() {
-                    if self
-                        .editing_project
-                        .as_ref()
-                        .is_none_or(|ed| ed.project.id != proj.id)
-                    {
-                        self.start_editing_project(
-                            proj,
-                            ProjectEditorTab::Folders,
-                            window,
-                            cx,
-                        );
+                    let reload_tab = match self.editing_project.as_ref() {
+                        None => Some(ProjectEditorTab::Folders),
+                        Some(ed) if ed.project.id != proj.id => Some(ProjectEditorTab::Folders),
+                        Some(ed) if ed.original != proj && !ed.is_dirty(cx) => Some(ed.tab),
+                        _ => None,
+                    };
+                    if let Some(tab) = reload_tab {
+                        self.start_editing_project(proj, tab, window, cx);
                     }
                 } else if let Some(first) = projects.first().cloned() {
                     self.projects_selection = ProjectsSelection::Project(first.id.clone());
@@ -1545,15 +1544,15 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |this, cx| match res {
-                    Ok(()) => {
-                        this.refresh_local_storage_info(cx);
-                        cx.notify();
-                    }
-                    Err(e) => this.set_notice(e, true, cx),
-                });
-            }
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(Ok(())) => {
+                    this.refresh_local_storage_info(cx);
+                    this.set_notice("Deleted model.", false, cx);
+                }
+                Ok(Err(e)) => this.set_notice(e, true, cx),
+                Err(_) => this.set_notice("Model delete was cancelled.", true, cx),
+            });
         })
         .detach();
     }
@@ -1581,24 +1580,24 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.deleting_project = None;
-                    match res {
-                        Ok(()) => {
-                            this.editing_project = None;
-                            this.projects_selection = ProjectsSelection::AllProjects;
-                            this.sync_projects_editor(window, cx);
-                            let app = this.backend.app.clone();
-                            this.backend.tokio.spawn(async move {
-                                app.sync_judge().await;
-                            });
-                            cx.notify();
-                        }
-                        Err(e) => this.set_notice(e, true, cx),
+            let res = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.deleting_project = None;
+                match res {
+                    Ok(Ok(())) => {
+                        this.editing_project = None;
+                        this.projects_selection = ProjectsSelection::AllProjects;
+                        this.sync_projects_editor(window, cx);
+                        let app = this.backend.app.clone();
+                        this.backend.tokio.spawn(async move {
+                            app.sync_judge().await;
+                        });
+                        cx.notify();
                     }
-                });
-            }
+                    Ok(Err(e)) => this.set_notice(e, true, cx),
+                    Err(_) => this.set_notice("Project delete was cancelled.", true, cx),
+                }
+            });
         })
         .detach();
     }
@@ -2077,6 +2076,7 @@ impl SettingsWindow {
             || std::mem::take(&mut self.confirm_stop_server)
             || std::mem::take(&mut self.confirm_quit_app)
             || std::mem::take(&mut self.confirm_clear_guard_feed)
+            || std::mem::take(&mut self.confirm_reset_stats)
             || std::mem::take(&mut self.show_memory_reserve_popover)
             || self.pending_core_folder_warning.take().is_some()
             || self.pending_related_core_folder_warning.take().is_some()
@@ -3796,9 +3796,9 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.surface == SettingsSurface::Server {
-                    // Match advertised `⌘F search models` shortcut from the Server surface.
-                    this.set_surface(SettingsSurface::Settings, Some(SettingsTab::Models), window, cx);
-                    this.focus_models_search(window, cx);
+                    // Route through `windows::open_settings_models_search` so `MainWindow.secondary_nav`
+                    // transitions to `Settings` and `Escape` cleanly returns to Server mode.
+                    crate::windows::open_settings_models_search(cx);
                     return;
                 }
                 match this.active_tab {
