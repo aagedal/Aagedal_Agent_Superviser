@@ -263,13 +263,10 @@ impl Render for LearnView {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                     this.focus_handle.focus(window, cx);
                     cx.notify();
-                } else if this.section == LearnSection::Concepts
-                    && this.filter_input.read(cx).focus_handle(cx).is_focused(window)
-                {
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                } else if this.section == LearnSection::Commands
-                    && this.cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                } else if (this.section == LearnSection::Concepts
+                    && this.filter_input.read(cx).focus_handle(cx).is_focused(window))
+                    || (this.section == LearnSection::Commands
+                        && this.cmd_input.read(cx).focus_handle(cx).is_focused(window))
                 {
                     this.focus_handle.focus(window, cx);
                     cx.notify();
