@@ -2865,25 +2865,17 @@ impl Engine {
                 .write_all(format!("{msg}\n").as_bytes())
                 .await
                 .with_context(|| format!("{label} stopped"))
+                && first_err.is_none()
             {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
+                first_err = Some(e);
             }
         }
         let cancel_msg = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": { "sessionId": session } });
-        let cancel_res = async {
-            stdin
-                .write_all(format!("{cancel_msg}\n").as_bytes())
-                .await
-                .with_context(|| format!("{label} stopped"))?;
-            stdin.flush().await?;
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-        if let Err(e) = cancel_res {
-            return Err(e);
-        }
+        stdin
+            .write_all(format!("{cancel_msg}\n").as_bytes())
+            .await
+            .with_context(|| format!("{label} stopped"))?;
+        stdin.flush().await?;
         if let Some(e) = first_err {
             return Err(e);
         }
