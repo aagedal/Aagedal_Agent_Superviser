@@ -1903,6 +1903,9 @@ impl MlxServer {
                 {
                     bail!("{fatal}");
                 }
+                if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
+                    bail!("{} exited while loading ({status}):\n{snippet}", self.kind.label());
+                }
                 bail!("{} exited while loading ({status})", self.kind.label());
             }
             if crate::runtime::port_owned_by_child(self.port, self.child.id(), self.pgid).await
@@ -1930,6 +1933,13 @@ impl MlxServer {
                 }
             }
             if start.elapsed() > timeout {
+                if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
+                    bail!(
+                        "{} did not load the model within {}s:\n{snippet}",
+                        self.kind.label(),
+                        timeout.as_secs()
+                    );
+                }
                 bail!("{} did not load the model within {}s", self.kind.label(), timeout.as_secs());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;

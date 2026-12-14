@@ -806,6 +806,21 @@ pub(crate) fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Formats the last few non-empty lines of a runtime log file for inclusion in startup errors.
+pub(crate) fn format_log_tail_snippet(log_file: &Path) -> Option<String> {
+    let tail = read_log_tail(log_file, 16 * 1024).ok()?;
+    let lines: Vec<&str> = tail
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(12);
+    Some(lines[start..].join("\n"))
+}
+
 #[cfg(unix)]
 fn unix_kill_pgid(pgid: u32, sig: i32) -> i32 {
     unsafe extern "C" {
@@ -924,11 +939,96 @@ pub(crate) async fn port_owned_by_child(port: u16, expected_pid: Option<u32>, ex
         }
         saw_owned
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_port_owned_by_child(port, pid, expected_pgid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (port, pid, expected_pgid);
         true
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_port_owned_by_child(port: u16, expected_pid: u32, expected_pgid: Option<u32>) -> bool {
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let mut inodes: Vec<String> = Vec::new();
+    for line in table.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _slot = cols.next();
+        let Some(local_addr) = cols.next() else { continue };
+        let _rem_addr = cols.next();
+        let Some(state) = cols.next() else { continue };
+        if state != "0A" {
+            // 0A = TCP_LISTEN
+            continue;
+        }
+        let Some((ip_hex, port_hex)) = local_addr.split_once(':') else { continue };
+        let Ok(listen_port) = u16::from_str_radix(port_hex, 16) else { continue };
+        // Match 127.0.0.1 (0100007F on little-endian, 7F000001 on big-endian) or 0.0.0.0.
+        if listen_port != port
+            || !matches!(ip_hex, "0100007F" | "7F000001" | "00000000")
+        {
+            continue;
+        }
+        // Columns after state (idx 3): tx_queue:rx_queue(4), tr:tm(5), retrnsmt(6), uid(7), timeout(8), inode(9)
+        if let Some(inode) = cols.nth(5)
+            && inode != "0"
+        {
+            inodes.push(format!("socket:[{inode}]"));
+        }
+    }
+    if inodes.is_empty() {
+        return false;
+    }
+
+    let mut candidate_pids = vec![expected_pid];
+    if let Some(pgid) = expected_pgid
+        && let Ok(entries) = std::fs::read_dir("/proc")
+    {
+        for entry in entries.flatten() {
+            let Ok(other_pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if other_pid == expected_pid {
+                continue;
+            }
+            if linux_pid_pgid(other_pid) == Some(pgid) {
+                candidate_pids.push(other_pid);
+            }
+        }
+    }
+
+    let mut matched = 0usize;
+    for target in &inodes {
+        let owned = candidate_pids.iter().any(|cand| {
+            let Ok(fds) = std::fs::read_dir(format!("/proc/{cand}/fd")) else {
+                return false;
+            };
+            fds.flatten().any(|fd| {
+                std::fs::read_link(fd.path())
+                    .ok()
+                    .and_then(|p| p.to_str().map(str::to_string))
+                    .is_some_and(|link| link == *target)
+            })
+        });
+        if !owned {
+            return false;
+        }
+        matched += 1;
+    }
+    matched > 0
+}
+
+#[cfg(target_os = "linux")]
+fn linux_pid_pgid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // After `)`, fields are: state(0), ppid(1), pgrp(2)
+    after_comm.split_whitespace().nth(2)?.parse::<u32>().ok()
 }
 
 /// What a model reads when its reasoning budget runs out, before thinking ends: a nudge to act
@@ -1191,6 +1291,9 @@ impl LlamaServer {
             if let Some(status) = self.child.try_wait()? {
                 self.stopped = true;
                 self.pgid = None;
+                if let Some(snippet) = format_log_tail_snippet(&self.log_file) {
+                    bail!("llama-server exited while loading ({status}):\n{snippet}");
+                }
                 bail!("llama-server exited while loading ({status})");
             }
             if port_owned_by_child(self.port, self.child.id(), self.pgid).await
@@ -1212,6 +1315,12 @@ impl LlamaServer {
                 }
             }
             if start.elapsed() > timeout {
+                if let Some(snippet) = format_log_tail_snippet(&self.log_file) {
+                    bail!(
+                        "llama-server did not load the model within {}s:\n{snippet}",
+                        timeout.as_secs()
+                    );
+                }
                 bail!("llama-server did not load the model within {}s", timeout.as_secs());
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1801,6 +1910,26 @@ mod tests {
             .expect("empty api key file must fail");
         assert!(empty_err.to_string().contains("empty"), "{empty_err:#}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_log_tail_snippet_keeps_last_non_empty_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-log-tail-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("server.log");
+        let body = (1..=20)
+            .map(|i| format!("line-{i}\n\n"))
+            .collect::<String>();
+        std::fs::write(&log, body).unwrap();
+        let snippet = format_log_tail_snippet(&log).expect("snippet");
+        let lines: Vec<&str> = snippet.lines().collect();
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[0], "line-9");
+        assert_eq!(lines[11], "line-20");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

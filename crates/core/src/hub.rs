@@ -524,10 +524,18 @@ impl Hub {
                         Err(e) => return Err(e.into()),
                     };
                     let next_have = have.saturating_add(chunk.len() as u64);
-                    if next_have > file.size {
+                    // Cap unknown-size (`file.size == 0`) downloads at 256 GiB as a safety guard,
+                    // while enforcing exact upper bounds whenever `file.size > 0`.
+                    const MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+                    let limit = if file.size > 0 {
+                        file.size
+                    } else {
+                        MAX_UNKNOWN_SIZE_DOWNLOAD_BYTES
+                    };
+                    if next_have > limit {
                         out.flush().await?;
                         tokio::fs::remove_file(&part).await.ok();
-                        bail!("{} exceeded expected size ({} bytes)", file.path, file.size);
+                        bail!("{} exceeded expected size ({limit} bytes)", file.path);
                     }
                     out.write_all(&chunk).await?;
                     have = next_have;
@@ -547,7 +555,7 @@ impl Hub {
         // Verify final on-disk size and SHA-256 directly from `.part` before renaming to eliminate
         // TOCTOU between resume read, append, and rename.
         let on_disk = tokio::fs::metadata(&part).await?.len();
-        if on_disk != file.size {
+        if (file.size > 0 || confirmed_empty) && on_disk != file.size {
             bail!("{} ended after {on_disk} of {} bytes", file.path, file.size);
         }
         if let Some(expected) = &file.sha256 {

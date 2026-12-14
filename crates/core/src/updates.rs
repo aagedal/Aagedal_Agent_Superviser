@@ -499,11 +499,21 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         .await
         .context("staging llama.cpp task panicked")??;
 
-        // Smoke-test the extracted binary before activating it.
-        let check = tokio::process::Command::new(&staged_bin)
+        // Smoke-test the extracted binary before activating it with a minimal environment so
+        // pre-promotion verification never leaks host secrets or dynamic loader overrides.
+        let mut check_cmd = tokio::process::Command::new(&staged_bin);
+        check_cmd
             .arg("--version")
-            .kill_on_drop(true)
-            .output();
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .kill_on_drop(true);
+        if let Ok(home) = std::env::var("HOME") {
+            check_cmd.env("HOME", home);
+        }
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            check_cmd.env("TMPDIR", tmpdir);
+        }
+        let check = check_cmd.output();
         let verify_res = tokio::time::timeout(Duration::from_secs(10), check).await;
         let out = match verify_res {
             Ok(Ok(out)) => out,

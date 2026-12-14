@@ -289,10 +289,10 @@ impl GuardServer {
                     ));
                 }
                 let euid = unsafe { geteuid() };
-                if meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+                if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        "guard socket parent must be owned by the current user and not group/world writable",
+                        "guard socket parent must be owned by the current user and private (mode 0700)",
                     ));
                 }
             } else {

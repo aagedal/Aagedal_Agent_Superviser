@@ -148,6 +148,15 @@ pub fn decode_audio_file_to_16k_mono(path: &Path) -> anyhow::Result<DecodedAudio
         source_sample_rate = spec.rate;
         source_channels = spec.channels.count().max(1);
         append_downmixed_mono(&decoded, &mut mono_raw);
+        // Guard against compressed silence/audio bombs exhausting RAM (cap at 6 hours of audio).
+        const MAX_DECODED_AUDIO_SECS: usize = 6 * 3600;
+        let max_raw_samples = (source_sample_rate.max(1) as usize).saturating_mul(MAX_DECODED_AUDIO_SECS);
+        if mono_raw.len() > max_raw_samples {
+            bail!(
+                "audio file {} exceeds the 6-hour safety decoding limit",
+                path.display()
+            );
+        }
     }
 
     if mono_raw.is_empty() {

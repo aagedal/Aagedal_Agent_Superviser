@@ -668,8 +668,13 @@ pub(crate) fn available_space(dir: &Path) -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = existing;
-        None
+        let target = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+        let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+        disks
+            .iter()
+            .filter(|d| target.starts_with(d.mount_point()))
+            .max_by_key(|d| d.mount_point().as_os_str().len())
+            .map(|d| d.available_space())
     }
 }
 
