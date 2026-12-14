@@ -2096,7 +2096,7 @@ impl ChatWindow {
                         "`.entropy/config.toml` contains safe preferences only (applied automatically).".into()
                     }
                     superviser_backend::agent::ProjectWorkspaceTrustStatus::Trusted { config_sha256, .. } => {
-                        let short = &config_sha256[..config_sha256.len().min(12)];
+                        let short: String = config_sha256.chars().take(12).collect();
                         format!(
                             "`.entropy/config.toml` is **trusted** (SHA-256 `{short}…`). Run `/trust revoke` to revoke."
                         )

@@ -92,8 +92,9 @@ pub(crate) use helpers::{project_badge_colors, project_monogram};
 use types::*;
 
 type MentionedFilesCache = HashMap<(String, usize, usize, u64), Vec<(String, files::FileInfo)>>;
-type VisualPartsCache = HashMap<(usize, usize, u64), std::sync::Arc<Vec<visuals::MarkdownPart>>>;
+type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::MarkdownPart>>)>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
+type ImageRelCache = HashMap<(String, std::path::PathBuf), Option<String>>;
 
 pub struct ChatWindow {
     backend: Arc<Backend>,
@@ -395,6 +396,7 @@ pub struct ChatWindow {
     command_palette_search: Entity<InputState>,
     _command_palette_sub: Subscription,
     command_palette_selected: usize,
+    command_palette_last_mouse: Option<gpui_kit::Point<Pixels>>,
     command_palette_scroll: ScrollHandle,
     projects_popout_scroll: ScrollHandle,
     new_chat_modal_scroll: ScrollHandle,
@@ -411,9 +413,12 @@ pub struct ChatWindow {
     // Streaming UI coalesce flag (prevents per-token full-window re-renders)
     stream_notify_pending: bool,
     initial_probes_started: bool,
+    // Pending scroll offset restored after async chat load completes (prevents loading frame reset)
+    pending_restore_scroll_y: Option<Pixels>,
     // Render-time caches for filesystem `stat` lookups and context breakdown (cleared on turn end / session switch)
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
+    image_rel_cache: std::cell::RefCell<ImageRelCache>,
     visual_parts_cache: std::cell::RefCell<VisualPartsCache>,
     context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
@@ -1265,6 +1270,7 @@ impl ChatWindow {
             command_palette_search,
             _command_palette_sub: command_palette_sub,
             command_palette_selected: 0,
+            command_palette_last_mouse: None,
             command_palette_scroll: ScrollHandle::new(),
             projects_popout_scroll: ScrollHandle::new(),
             new_chat_modal_scroll: ScrollHandle::new(),
@@ -1280,8 +1286,10 @@ impl ChatWindow {
             isolation_choices: HashMap::new(),
             stream_notify_pending: false,
             initial_probes_started: false,
+            pending_restore_scroll_y: None,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
+            image_rel_cache: std::cell::RefCell::new(HashMap::new()),
             visual_parts_cache: std::cell::RefCell::new(HashMap::new()),
             context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
@@ -3357,6 +3365,11 @@ impl ChatWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let pending_approval_count = self
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()))
+            .count();
         let tc = self.blocks.iter().find_map(|b| match b {
             ChatBlock::ToolCall(tc) if tc.approval.is_some() => Some(tc),
             _ => None,
@@ -3463,6 +3476,19 @@ impl ChatWindow {
                                                 .text_color(p.text)
                                                 .child(question),
                                         )
+                                        .when(pending_approval_count > 1, |row| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded(crate::design::radius::XS)
+                                                    .bg(p.warn.opacity(0.16))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.warn)
+                                                    .child(format!("1 of {pending_approval_count}")),
+                                            )
+                                        })
                                         .when(diff_adds > 0 || diff_dels > 0, |row| {
                                             row.child(
                                                 h_flex()
@@ -3523,6 +3549,39 @@ impl ChatWindow {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1p5()
+                                .child(
+                                    Button::new("sticky-perm-view")
+                                        .small()
+                                        .ghost()
+                                        .label("View ↓")
+                                        .tooltip("Jump to the full diff or command in the transcript")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            for (gid, start, end) in this.work_group_ranges() {
+                                                if this.blocks[start..end].iter().any(|b| {
+                                                    matches!(b, ChatBlock::ToolCall(tc) if tc.id == block_id)
+                                                }) {
+                                                    this.expanded_work_groups.insert(gid);
+                                                }
+                                            }
+                                            for b in &mut this.blocks {
+                                                if let ChatBlock::ToolCall(tc) = b
+                                                    && tc.id == block_id
+                                                {
+                                                    tc.open = true;
+                                                }
+                                            }
+                                            this.jump_to_bottom();
+                                            let ent = cx.entity().downgrade();
+                                            window.defer(cx, move |_, cx| {
+                                                if let Some(v) = ent.upgrade() {
+                                                    v.update(cx, |this, _| {
+                                                        this.jump_to_bottom();
+                                                    });
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
                                 .when_some(allow_opt, |row, opt| {
                                     let req = req_id.clone();
                                     row.child(
@@ -3639,7 +3698,17 @@ impl ChatWindow {
         let view_for_paste = cx.entity().downgrade();
         let composer_val = self.composer.read(cx).value();
         let min_rows = if centered { 3 } else { 2 };
-        let line_count = composer_val.split('\n').count().clamp(min_rows, 6) as f32;
+        // Estimate wrapped visual lines (~76 chars per line at standard composer width) so long
+        // single-paragraph prompts auto-grow cleanly instead of staying stuck at 2 rows.
+        let approx_cols: usize = if centered { 72 } else { 76 };
+        let visual_lines: usize = composer_val
+            .split('\n')
+            .map(|line| {
+                let chars = line.chars().count();
+                chars.div_ceil(approx_cols).max(1)
+            })
+            .sum();
+        let line_count = visual_lines.clamp(min_rows, 7) as f32;
         let composer_h = px(line_count * 21.0 + 6.0);
         let composer_focused = self
             .composer
@@ -3956,7 +4025,7 @@ impl ChatWindow {
                                                     .source_path
                                                     .as_deref()
                                                     .and_then(|sp| {
-                                                        attachments::project_relative_image_path(
+                                                        self.cached_project_relative_image_path(
                                                             sp, root,
                                                         )
                                                     })
@@ -3976,7 +4045,7 @@ impl ChatWindow {
                                             let in_project_rel = active_root.as_deref().and_then(|r| {
                                                 attached.attachment.source_path.as_deref().and_then(
                                                     |sp| {
-                                                        attachments::project_relative_image_path(
+                                                        self.cached_project_relative_image_path(
                                                             sp, r,
                                                         )
                                                     },
@@ -5647,7 +5716,9 @@ impl ChatWindow {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_scroll_state();
+        if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
+            self.sync_scroll_state();
+        }
         self.sync_session_focus_handles(cx);
 
         let is_dark = cx.theme().mode == ThemeMode::Dark;
@@ -6097,7 +6168,9 @@ impl Render for ChatWindow {
         };
 
         let is_empty = self.blocks.is_empty();
-        let centered_empty = is_empty && proj.is_some();
+        // Never flash the centered empty-state hero while an existing thread is loading from disk.
+        let centered_empty =
+            is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
         let mut bi = 0;
         while bi < self.blocks.len() {
@@ -8239,7 +8312,14 @@ impl Render for ChatWindow {
                                                         .track_scroll(&self.scroll_handle)
                                                         .size_full()
                                                         .overflow_y_scroll()
-                                                        .on_scroll(cx.listener(|_this, _, window, cx| {
+                                                        .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
+                                                            // Immediately release bottom-following on any upward wheel/trackpad gesture
+                                                            // so gentle scroll-ups never fight rapid streaming token output.
+                                                            let dy = ev.delta.pixel_delta(px(20.0)).y;
+                                                            if dy > px(0.0) && this.auto_scroll {
+                                                                this.auto_scroll = false;
+                                                                cx.notify();
+                                                            }
                                                             let ent = cx.entity().downgrade();
                                                             window.defer(cx, move |_, cx| {
                                                                 if let Some(view) = ent.upgrade() {

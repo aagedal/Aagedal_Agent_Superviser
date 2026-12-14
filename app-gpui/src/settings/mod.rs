@@ -383,6 +383,7 @@ pub struct SettingsWindow {
     projects_list_scroll: ScrollHandle,
     projects_detail_scroll: ScrollHandle,
     editing_project: Option<ProjectEditor>,
+    last_esc_discard_project: Option<std::time::Instant>,
     connect_info: ConnectInfo,
     provider_probes: HashMap<SubscriptionProvider, ProviderProbe>,
     provider_models: HashMap<SubscriptionProvider, Vec<superviser_backend::AcpModelOption>>,
@@ -395,11 +396,13 @@ pub struct SettingsWindow {
     show_request_log: bool,
     show_all_requests: bool,
     live_stats_ticker: bool,
+    local_storage_gen: u64,
     notice: Option<(String, bool)>, // (message, is_error)
     notice_gen: u64,
     rescanning: bool,
     reveal_key: bool,
     copied_field: Option<String>,
+    copied_field_gen: u64,
     show_shortcuts_help: bool,
     show_memory_reserve_popover: bool,
     live_free_memory_bytes: Option<u64>,
@@ -754,6 +757,7 @@ impl SettingsWindow {
             projects_list_scroll: ScrollHandle::new(),
             projects_detail_scroll: ScrollHandle::new(),
             editing_project: None,
+            last_esc_discard_project: None,
             connect_info: ConnectInfo::default(),
             provider_probes: SubscriptionProvider::ALL
                 .iter()
@@ -769,11 +773,13 @@ impl SettingsWindow {
             show_request_log: true,
             show_all_requests: false,
             live_stats_ticker: false,
+            local_storage_gen: 0,
             notice: None,
             notice_gen: 0,
             rescanning: false,
             reveal_key: false,
             copied_field: None,
+            copied_field_gen: 0,
             show_shortcuts_help: false,
             show_memory_reserve_popover: false,
             live_free_memory_bytes: None,
@@ -899,6 +905,8 @@ impl SettingsWindow {
     }
 
     fn refresh_local_storage_info(&mut self, cx: &mut Context<Self>) {
+        self.local_storage_gen = self.local_storage_gen.wrapping_add(1);
+        let req_gen = self.local_storage_gen;
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -941,6 +949,10 @@ impl SettingsWindow {
             )) = rx.await
             {
                 let _ = this.update(cx, |this, cx| {
+                    // Discard stale completions from superseded refreshes.
+                    if this.local_storage_gen != req_gen {
+                        return;
+                    }
                     this.mlx_status = mlx_status;
                     this.splash_status = splash_status;
                     this.entropy_status = entropy_status;
@@ -1266,7 +1278,7 @@ impl SettingsWindow {
     }
 
     fn ensure_live_stats_ticker(&mut self, cx: &mut Context<Self>) {
-        if self.live_stats_ticker {
+        if self.live_stats_ticker || self.surface != SettingsSurface::Server {
             return;
         }
         let has_active = self
@@ -1285,15 +1297,19 @@ impl SettingsWindow {
                     .await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        let active = this
-                            .backend
-                            .app
-                            .proxy_stats()
-                            .is_some_and(|s| !s.active_requests.is_empty());
+                        let visible_server = this.surface == SettingsSurface::Server;
+                        let active = visible_server
+                            && this
+                                .backend
+                                .app
+                                .proxy_stats()
+                                .is_some_and(|s| !s.active_requests.is_empty());
                         if !active {
                             this.live_stats_ticker = false;
                         }
-                        cx.notify();
+                        if visible_server {
+                            cx.notify();
+                        }
                         active
                     })
                     .unwrap_or(false);
@@ -1451,43 +1467,58 @@ impl SettingsWindow {
         if project_ids.is_empty() {
             return;
         }
-        let mut updated = 0usize;
-        let mut first_err: Option<String> = None;
-        for pid in &project_ids {
-            match self
-                .backend
-                .app
-                .update_project(pid, |pr| defaults.apply_to(pr))
-            {
-                Ok(_) => updated += 1,
-                Err(e) if first_err.is_none() => first_err = Some(format!("{e:#}")),
-                Err(_) => {}
-            }
-        }
         let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let app_bg = app.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let mut updated = 0usize;
+                let mut first_err: Option<String> = None;
+                for pid in &project_ids {
+                    match app_bg.update_project(pid, |pr| defaults.apply_to(pr)) {
+                        Ok(_) => updated += 1,
+                        Err(e) if first_err.is_none() => first_err = Some(format!("{e:#}")),
+                        Err(_) => {}
+                    }
+                }
+                (updated, first_err)
+            })
+            .await;
             app.sync_judge().await;
-        });
-        // Keep any currently loaded inline editor synced with the updated project on disk.
-        if let Some(ed) = self.editing_project.as_ref() {
-            let pid = ed.project.id.clone();
-            let tab = ed.tab;
-            if let Some(fresh) = self.backend.app.project(&pid) {
-                self.start_editing_project(fresh, tab, window, cx);
+            if let Ok(res) = outcome {
+                let _ = tx.send(res);
             }
-        }
-        if let Some(err) = first_err {
-            self.set_notice(format!("Updated {updated} project(s); error: {err}"), true, cx);
-        } else {
-            self.set_notice(
-                format!(
-                    "Updated all {updated} existing project{}.",
-                    if updated == 1 { "" } else { "s" }
-                ),
-                false,
-                cx,
-            );
-        }
+        });
+        let win_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let Ok((updated, first_err)) = rx.await else {
+                return;
+            };
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(ed) = this.editing_project.as_ref() {
+                        let pid = ed.project.id.clone();
+                        let tab = ed.tab;
+                        if let Some(fresh) = this.backend.app.project(&pid) {
+                            this.start_editing_project(fresh, tab, window, cx);
+                        }
+                    }
+                    if let Some(err) = first_err {
+                        this.set_notice(format!("Updated {updated} project(s); error: {err}"), true, cx);
+                    } else {
+                        this.set_notice(
+                            format!(
+                                "Updated all {updated} existing project{}.",
+                                if updated == 1 { "" } else { "s" }
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(super) fn delete_model_async(&mut self, model_id: String, cx: &mut Context<Self>) {
@@ -1939,6 +1970,29 @@ impl SettingsWindow {
     }
 
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project_dirty = self.active_tab == SettingsTab::Projects
+            && self
+                .editing_project
+                .as_ref()
+                .is_some_and(|ed| ed.is_dirty(cx));
+        if project_dirty
+            && self
+                .last_esc_discard_project
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4))
+        {
+            self.last_esc_discard_project = None;
+            self.notice = None;
+            if let Some(ed) = self.editing_project.as_ref() {
+                let pid = ed.project.id.clone();
+                let tab = ed.tab;
+                if let Some(fresh) = self.backend.app.project(&pid) {
+                    self.start_editing_project(fresh, tab, window, cx);
+                }
+            }
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
             self.focus_handle.focus(window, cx);
@@ -1966,21 +2020,14 @@ impl SettingsWindow {
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
-        } else if self.active_tab == SettingsTab::Projects
-            && self
-                .editing_project
-                .as_ref()
-                .is_some_and(|ed| ed.is_dirty(cx))
-        {
-            if let Some(ed) = self.editing_project.as_ref() {
-                let pid = ed.project.id.clone();
-                let tab = ed.tab;
-                if let Some(fresh) = self.backend.app.project(&pid) {
-                    self.start_editing_project(fresh, tab, window, cx);
-                }
-            }
+        } else if project_dirty {
+            self.last_esc_discard_project = Some(std::time::Instant::now());
+            self.set_notice(
+                "Unsaved project changes — press ⌘S to save, or Esc again to discard.",
+                false,
+                cx,
+            );
             self.focus_handle.focus(window, cx);
-            cx.notify();
         } else if self.active_tab == SettingsTab::Models && self.models_show_engine {
             self.models_show_engine = false;
             self.models_detail_scroll
@@ -2564,15 +2611,17 @@ impl SettingsWindow {
 
     fn copy_text(&mut self, field: impl Into<String>, text: String, cx: &mut Context<Self>) {
         let field = field.into();
+        self.copied_field_gen = self.copied_field_gen.wrapping_add(1);
+        let copy_gen = self.copied_field_gen;
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied_field = Some(field.clone());
+        self.copied_field = Some(field);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied_field.as_deref() == Some(field.as_str()) {
+                if this.copied_field_gen == copy_gen {
                     this.copied_field = None;
                     cx.notify();
                 }
@@ -3662,6 +3711,9 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.surface == SettingsSurface::Server {
+                    // Match advertised `⌘F search models` shortcut from the Server surface.
+                    this.set_surface(SettingsSurface::Settings, Some(SettingsTab::Models), window, cx);
+                    this.focus_models_search(window, cx);
                     return;
                 }
                 match this.active_tab {

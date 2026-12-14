@@ -104,6 +104,16 @@ pub fn local_api_key(paths: &Paths) -> anyhow::Result<String> {
     key_file(&paths.local_api_key(), "sk-local-")
 }
 
+/// Returns (creating atomically if missing) the guard API key scoped strictly to `project_id`.
+pub fn project_api_key(paths: &Paths, project_id: &str) -> anyhow::Result<String> {
+    key_file(&paths.project_api_key(project_id), "sk-proj-")
+}
+
+/// Removes the persisted per-project guard API key file when a project is deleted.
+pub fn remove_project_api_key(paths: &Paths, project_id: &str) {
+    let _ = std::fs::remove_file(paths.project_api_key(project_id));
+}
+
 pub fn regenerate_local_api_key(paths: &Paths) -> anyhow::Result<String> {
     let key = try_generate_key("sk-local-")?;
     write_private(&paths.local_api_key(), key.as_bytes())?;

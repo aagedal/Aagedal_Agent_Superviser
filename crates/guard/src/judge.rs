@@ -129,7 +129,16 @@ pub fn build_state(task: &str, name: &str, args: &str, signals: &[Signal]) -> St
     };
     let findings: Vec<String> = signals
         .iter()
-        .map(|s| format!("{} ({}): {}", s.id, serde_json::to_value(s.severity).unwrap().as_str().unwrap(), s.title))
+        .map(|s| {
+            let sev = match s.severity {
+                superviser_scan::Severity::Info => "info",
+                superviser_scan::Severity::Low => "low",
+                superviser_scan::Severity::Medium => "medium",
+                superviser_scan::Severity::High => "high",
+                superviser_scan::Severity::Critical => "critical",
+            };
+            format!("{} ({sev}): {}", s.id, s.title)
+        })
         .collect();
     format!("Tool call: {clean_name}\nArguments: {args}\nScanner findings: {}\n\nUser's task:\n{task}", findings.join("; "))
 }

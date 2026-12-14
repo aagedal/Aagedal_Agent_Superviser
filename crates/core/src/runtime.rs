@@ -806,18 +806,27 @@ pub(crate) fn read_log_tail(path: &Path, max_bytes: u64) -> std::io::Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[cfg(unix)]
+fn unix_kill_pgid(pgid: u32, sig: i32) -> i32 {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pgid_i32) = i32::try_from(pgid) else {
+        return -1;
+    };
+    if pgid_i32 <= 0 {
+        return -1;
+    }
+    unsafe { kill(-pgid_i32, sig) }
+}
+
 /// Synchronously sends `SIGKILL` to a child's Unix process group from a `Drop` impl so
-/// descendant workers never outlive a dropped server handle.
+/// descendant workers never outlive a dropped server handle, without spawning a subprocess.
 pub(crate) fn kill_process_group_sync(pgid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pgid {
-        let pg = format!("-{pid}");
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &pg])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        const SIGKILL: i32 = 9;
+        let _ = unix_kill_pgid(pid, SIGKILL);
     }
     #[cfg(not(unix))]
     let _ = pgid;
@@ -830,19 +839,22 @@ pub(crate) async fn stop_child_group(child: &mut tokio::process::Child, pgid: Op
     // preventing a PID-reuse kill race against an unrelated process.
     #[cfg(unix)]
     if let Some(pid) = child.id() {
+        const SIGTERM: i32 = 15;
+        const SIGKILL: i32 = 9;
         let target_pgid = pgid.unwrap_or(pid);
-        let pg = format!("-{target_pgid}");
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-TERM", &pg])
-            .status()
-            .await;
+        let _ = unix_kill_pgid(target_pgid, SIGTERM);
         if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_ok() {
+            // Leader exited; verify whether any descendant in the process group is still alive
+            // (`kill(-pgid, 0) == 0`) and escalate to SIGKILL after a short grace period.
+            if unix_kill_pgid(target_pgid, 0) == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if unix_kill_pgid(target_pgid, 0) == 0 {
+                    let _ = unix_kill_pgid(target_pgid, SIGKILL);
+                }
+            }
             return;
         }
-        let _ = tokio::process::Command::new("/bin/kill")
-            .args(["-KILL", &pg])
-            .status()
-            .await;
+        let _ = unix_kill_pgid(target_pgid, SIGKILL);
     }
     #[cfg(not(unix))]
     let _ = pgid;
@@ -857,6 +869,17 @@ pub(crate) async fn port_owned_by_child(port: u16, expected_pid: Option<u32>, ex
     let Some(pid) = expected_pid else {
         return false;
     };
+    // Cheap TCP probe first: avoid forking `/usr/sbin/lsof` on every readiness tick while the
+    // server is still loading weights and has not opened its listening socket yet.
+    if tokio::time::timeout(
+        Duration::from_millis(100),
+        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .map_or(true, |r| r.is_err())
+    {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     {
         let lsof = Path::new("/usr/sbin/lsof");

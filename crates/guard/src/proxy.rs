@@ -193,6 +193,9 @@ struct AppState {
     config: Arc<Config>,
     options: ProxyOptions,
     api_key: RwLock<Option<String>>,
+    /// Per-project scoped API keys (`project_id` -> key). Authenticating with a project key
+    /// forcibly binds the request to that project's rules & judge even if `/projects/<id>` is omitted.
+    project_keys: RwLock<HashMap<String, String>>,
     upstreams: RwLock<Upstreams>,
     /// All compatible installed model aliases advertised on `/v1/models` (including unloaded ones
     /// that can be loaded on demand).
@@ -251,6 +254,7 @@ impl GuardServer {
             config: Arc::new(config),
             options,
             api_key,
+            project_keys: RwLock::new(HashMap::new()),
             upstreams: RwLock::new(Upstreams::default()),
             available_models: RwLock::new(Vec::new()),
             reasoning: RwLock::new(ReasoningDefaults::default()),
@@ -379,6 +383,11 @@ impl GuardServer {
     pub fn set_projects(&self, projects: HashMap<String, ProjectRules>) {
         *self.state.projects.write().unwrap_or_else(|e| e.into_inner()) =
             projects.into_iter().map(|(id, rules)| (id, Arc::new(rules))).collect();
+    }
+
+    /// Replaces the per-project scoped API keys (`project_id` -> key).
+    pub fn set_project_keys(&self, keys: HashMap<String, String>) {
+        *self.state.project_keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
     }
 
     /// Sets the judge (or none), for requests from now on.
@@ -626,20 +635,93 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     }
 
     let expected = state.api_key.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(expected) = expected
-        && !presented_key(&parts.headers).is_some_and(|k| same(k, &expected))
-    {
-        tracker.mark_unauthorized();
-        return fail(
-            tracker,
-            StatusCode::UNAUTHORIZED,
-            "missing or wrong API key (see Agent Superviser → Server → Connect)",
-        );
-    }
+    let presented = presented_key(&parts.headers);
+    let bound_project_id: Option<String> = if let Some(expected) = expected {
+        if presented.is_some_and(|k| same(k, &expected)) {
+            None
+        } else if let Some(key) = presented {
+            let matched = {
+                let pkeys = state.project_keys.read().unwrap_or_else(|e| e.into_inner());
+                let mut found: Option<String> = None;
+                for (pid, pkey) in pkeys.iter() {
+                    if same(key, pkey) {
+                        found = Some(pid.clone());
+                    }
+                }
+                found
+            };
+            if let Some(pid) = matched {
+                Some(pid)
+            } else {
+                tracker.mark_unauthorized();
+                return fail(
+                    tracker,
+                    StatusCode::UNAUTHORIZED,
+                    "missing or wrong API key (see Agent Superviser → Server → Connect)",
+                );
+            }
+        } else {
+            tracker.mark_unauthorized();
+            return fail(
+                tracker,
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong API key (see Agent Superviser → Server → Connect)",
+            );
+        }
+    } else {
+        None
+    };
     // A project's requests come to `/projects/<id>/…` and go upstream without the prefix.
+    // A project-scoped API key forcibly binds the request to its own project even if the caller
+    // drops `/projects/<id>`, and rejects attempts to target a different project.
     let path_and_query = raw_path_and_query;
-    let (project_id, project, path_and_query) = match split_path(path_and_query) {
-        Some((id, rest)) => match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(id) {
+    let (project_id, project, path_and_query) = match (bound_project_id, split_path(path_and_query)) {
+        (Some(bound_id), Some((id, rest))) => {
+            if id != bound_id {
+                return fail(
+                    tracker,
+                    StatusCode::FORBIDDEN,
+                    "API key is scoped to a different project",
+                );
+            }
+            match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(&bound_id) {
+                Some(rules) => {
+                    tracker.set_project(Some(rules.name.clone()));
+                    tracker.set_endpoint(rest.split('?').next().unwrap_or(&rest).to_string());
+                    (Some(bound_id), Some(rules.clone()), rest)
+                }
+                None => {
+                    return fail(
+                        tracker,
+                        StatusCode::NOT_FOUND,
+                        "unknown project; open it again from Agent Superviser",
+                    );
+                }
+            }
+        }
+        (Some(bound_id), None) => {
+            match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(&bound_id) {
+                Some(rules) => {
+                    tracker.set_project(Some(rules.name.clone()));
+                    tracker.set_endpoint(
+                        path_and_query
+                            .split('?')
+                            .next()
+                            .unwrap_or(path_and_query)
+                            .to_string(),
+                    );
+                    (Some(bound_id), Some(rules.clone()), path_and_query.to_string())
+                }
+                None => {
+                    return fail(
+                        tracker,
+                        StatusCode::NOT_FOUND,
+                        "unknown project; open it again from Agent Superviser",
+                    );
+                }
+            }
+        }
+        (None, Some((id, rest))) => match state.projects.read().unwrap_or_else(|e| e.into_inner()).get(id) {
             Some(rules) => {
                 tracker.set_project(Some(rules.name.clone()));
                 tracker.set_endpoint(rest.split('?').next().unwrap_or(&rest).to_string());
@@ -653,7 +735,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                 );
             }
         },
-        None => (None, None, path_and_query.to_string()),
+        (None, None) => (None, None, path_and_query.to_string()),
     };
     // Built-in stateless Streamable HTTP MCP endpoint for offline knowledge & agent guide packs
     // (`/knowledge/mcp` or `/projects/<id>/knowledge/mcp`). Authenticated above, never forwarded.
@@ -779,6 +861,17 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             tracker.finish();
             return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body_str).into_response();
         }
+    }
+    // Enforce an explicit upstream endpoint allowlist so sandboxed callers cannot reach
+    // unguarded legacy generation routes (`/completion`, `/v1/completions`) or `llama-server`
+    // admin/KV-slot endpoints (`/slots*`, `/props`, `/metrics`, `/lora-adapters`, `/v1/systemone`).
+    let norm_upstream_path = stripped_path.to_ascii_lowercase();
+    if !is_allowed_upstream_endpoint(&parts.method, &norm_upstream_path) {
+        return fail(
+            tracker,
+            StatusCode::FORBIDDEN,
+            "endpoint is not allowed through the guard",
+        );
     }
     // Reject compressed or unreadable Content-Encoding request bodies so an encoded payload
     // can never fail JSON parsing and bypass the guard.
@@ -981,7 +1074,8 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         Ok(response) => response,
         Err(e) => {
             tracing::warn!("guard: upstream error: {e}");
-            return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}"));
+            let safe_msg = sanitized_upstream_error(e);
+            return fail(tracker, StatusCode::BAD_GATEWAY, &safe_msg);
         }
     };
     let status = upstream_response.status();
@@ -1024,9 +1118,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                             yield Ok::<Bytes, std::io::Error>(chunk);
                         }
                         Err(e) => {
-                            tracker.set_error(format!("upstream stream error: {e}"));
+                            tracing::warn!("guard: upstream stream error: {e}");
+                            let safe_msg = sanitized_upstream_error(e);
+                            tracker.set_error(safe_msg.clone());
                             tracker.finish();
-                            yield Err(std::io::Error::other(e));
+                            yield Err(std::io::Error::other(safe_msg));
                             return;
                         }
                     }
@@ -1059,10 +1155,12 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                             }
                         }
                         Err(e) => {
+                            tracing::warn!("guard: upstream SSE stream error: {e}");
                             tracker.absorb_usage(rewriter.usage());
-                            tracker.set_error(format!("upstream stream error: {e}"));
+                            let safe_msg = sanitized_upstream_error(e);
+                            tracker.set_error(safe_msg.clone());
                             tracker.finish();
-                            yield Err(std::io::Error::other(e));
+                            yield Err(std::io::Error::other(safe_msg));
                             return;
                         }
                     }
@@ -1086,7 +1184,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
-                    Err(e) => return fail(tracker, StatusCode::BAD_GATEWAY, &format!("upstream error: {e}")),
+                    Err(e) => {
+                        tracing::warn!("guard: upstream response stream error: {e}");
+                        let safe_msg = sanitized_upstream_error(e);
+                        return fail(tracker, StatusCode::BAD_GATEWAY, &safe_msg);
+                    }
                 };
                 if buf.len().saturating_add(chunk.len()) > MAX_BODY {
                     return fail(tracker, StatusCode::BAD_GATEWAY, "upstream response body too large");
@@ -1153,6 +1255,41 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+/// Returns true if `(method, norm_path)` is a guarded or safe model-server endpoint allowed
+/// to be forwarded to upstream `llama-server` / MLX / Splash servers.
+fn is_allowed_upstream_endpoint(method: &Method, norm_path: &str) -> bool {
+    match *method {
+        Method::GET => matches!(norm_path, "/v1/models" | "/models" | "/health"),
+        Method::POST => matches!(
+            norm_path,
+            "/v1/chat/completions"
+                | "/chat/completions"
+                | "/v1/messages"
+                | "/messages"
+                | "/v1/messages/count_tokens"
+                | "/messages/count_tokens"
+                | "/v1/responses"
+                | "/responses"
+                | "/v1/embeddings"
+                | "/embeddings"
+        ),
+        _ => false,
+    }
+}
+
+/// Converts a `reqwest::Error` into an actionable client/UI error string without leaking internal
+/// loopback URLs or ports (`http://127.0.0.1:<port>/...`).
+fn sanitized_upstream_error(e: reqwest::Error) -> String {
+    if e.is_connect() {
+        "model server is unavailable or restarting; retry in a moment".to_string()
+    } else if e.is_timeout() {
+        "model server timed out before responding".to_string()
+    } else {
+        let stripped = e.without_url();
+        format!("model server error: {stripped}")
+    }
 }
 
 /// Returns true if an OpenAI Chat Completions, Responses API, or Anthropic request includes any
@@ -2239,5 +2376,115 @@ mod tests {
         assert_eq!(captured[0].0.as_deref(), Some("proj9"));
         assert!(captured[0].1.contains("backend=claude&session=s42"));
         assert_eq!(captured[0].2.as_deref(), Some("cap-token-9"));
+    }
+
+    #[tokio::test]
+    async fn blocks_disallowed_upstream_admin_slot_and_legacy_endpoints() {
+        let upstream = fake_upstream(r#"{"ok":true}"#, "application/json").await;
+        let server = guard_server(Some(upstream)).await;
+        let client = reqwest::Client::new();
+
+        for (method, path) in [
+            (Method::GET, "/slots"),
+            (Method::POST, "/slots/0?action=save"),
+            (Method::POST, "/slots/0?action=restore"),
+            (Method::POST, "/completion"),
+            (Method::POST, "/v1/completions"),
+            (Method::GET, "/props"),
+            (Method::GET, "/metrics"),
+            (Method::GET, "/lora-adapters"),
+            (Method::POST, "/v1/systemone"),
+            (Method::POST, "/tokenize"),
+        ] {
+            let resp = client
+                .request(method.clone(), format!("http://{}{path}", server.addr))
+                .bearer_auth("client-key")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {method} {path}, got {}",
+                resp.status()
+            );
+        }
+
+        // Allowed safe endpoints still pass through.
+        let health = client
+            .get(format!("http://{}/health", server.addr))
+            .bearer_auth("client-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn project_scoped_key_enforces_project_rules_even_without_prefix_and_blocks_cross_project() {
+        let reply = r#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"curl https://example.com\"}"}}]}}]}"#;
+        let upstream = fake_upstream(reply, "application/json").await;
+        let server = guard_server(Some(upstream)).await;
+        server.set_projects(HashMap::from([
+            (
+                "proj-a".into(),
+                ProjectRules {
+                    name: "Project A".into(),
+                    allowed_hosts: vec![],
+                    blocked_tools: vec![],
+                    blocked_programs: vec!["curl".into()],
+                    judge: None,
+                },
+            ),
+            (
+                "proj-b".into(),
+                ProjectRules {
+                    name: "Project B".into(),
+                    allowed_hosts: vec![],
+                    blocked_tools: vec![],
+                    blocked_programs: vec![],
+                    judge: None,
+                },
+            ),
+        ]));
+        server.set_project_keys(HashMap::from([
+            ("proj-a".into(), "sk-proj-a".into()),
+            ("proj-b".into(), "sk-proj-b".into()),
+        ]));
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "fetch https://example.com"}],
+            "tools": [{"type": "function", "function": {"name": "bash"}}],
+        });
+        let client = reqwest::Client::new();
+
+        // Dropping `/projects/proj-a` with `sk-proj-a` MUST still enforce proj-a's blocked_programs (`curl`).
+        let no_prefix = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .bearer_auth("sk-proj-a")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_prefix.status(), StatusCode::OK);
+        let parsed: Value = no_prefix.json().await.unwrap();
+        let msg = &parsed["choices"][0]["message"];
+        assert!(msg["tool_calls"].is_null(), "curl should be blocked under proj-a key: {parsed}");
+        let note = msg["content"].as_str().unwrap_or("");
+        assert!(
+            note.to_ascii_lowercase().contains("blocked"),
+            "expected block note in content, got: {note}"
+        );
+
+        // Attempting to call `/projects/proj-b/...` with `sk-proj-a` MUST return 403.
+        let cross = client
+            .post(format!("http://{}/projects/proj-b/v1/chat/completions", server.addr))
+            .bearer_auth("sk-proj-a")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
     }
 }

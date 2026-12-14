@@ -1264,17 +1264,20 @@ impl SpeechManager {
                     (st.title.clone(), st.notes.clone())
                 };
                 let live_hint = build_meeting_context_hint(&latest_title, &latest_notes);
-                let mut guard = worker_loaded.blocking_lock();
-                let Some(model) = guard.as_mut() else {
-                    // Keep draining raw audio even if the STT model was unexpectedly cleared.
-                    continue;
+                let feed_res = {
+                    let mut guard = worker_loaded.blocking_lock();
+                    let Some(model) = guard.as_mut() else {
+                        // Keep draining raw audio even if the STT model was unexpectedly cleared.
+                        continue;
+                    };
+                    model.set_context_hint(live_hint.as_deref());
+                    let stream = match chunk.channel {
+                        SpeakerChannel::You => &mut mic_stream,
+                        SpeakerChannel::Other | SpeakerChannel::File => &mut sys_stream,
+                    };
+                    model.feed_live(stream, &processed_samples)
                 };
-                model.set_context_hint(live_hint.as_deref());
-                let stream = match chunk.channel {
-                    SpeakerChannel::You => &mut mic_stream,
-                    SpeakerChannel::Other | SpeakerChannel::File => &mut sys_stream,
-                };
-                match model.feed_live(stream, &processed_samples) {
+                match feed_res {
                     Ok(new_segs) if !new_segs.is_empty() => {
                         if worker_discard.load(Ordering::Relaxed) {
                             break;

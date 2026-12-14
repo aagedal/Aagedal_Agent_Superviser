@@ -1502,7 +1502,11 @@ impl ChatWindow {
                 );
                 return true;
             }
-            if self.skill_editor.is_none()
+            // Only trigger global permission approval shortcuts when not typing in an auxiliary
+            // text input (sidebar search, diff filter, transcript find, notes, subagent follow-up).
+            let allow_perm_shortcut = composer_focused || !self.is_any_text_input_focused(window, cx);
+            if allow_perm_shortcut
+                && self.skill_editor.is_none()
                 && self.git_panel.is_none()
                 && self.respond_pending_permission_mode(true, mods.shift, cx)
             {
@@ -1511,7 +1515,9 @@ impl ChatWindow {
         }
 
         // 3. Cmd+Backspace (composer empty) or Cmd+Shift+Backspace (anytime) denies a pending permission prompt.
-        (mods.platform || mods.control)
+        let allow_deny_shortcut = composer_focused || !self.is_any_text_input_focused(window, cx);
+        allow_deny_shortcut
+            && (mods.platform || mods.control)
             && !mods.alt
             && key == "backspace"
             && self.skill_editor.is_none()

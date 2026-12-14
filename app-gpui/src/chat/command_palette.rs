@@ -777,10 +777,20 @@ impl ChatWindow {
                                             hsla(0.0, 0.0, 0.0, 0.0)
                                         })
                                         .hover(|d| d.bg(p.hover))
-                                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                            if this.command_palette_selected != idx {
-                                                this.command_palette_selected = idx;
-                                                cx.notify();
+                                        .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                                            // Only move selection on real pointer movement (> 2px) so
+                                            // keyboard ↑/↓ scrolling doesn't snap back under a stationary cursor.
+                                            let moved = this.command_palette_last_mouse.is_none_or(|prev| {
+                                                let dx = (f32::from(ev.position.x) - f32::from(prev.x)).abs();
+                                                let dy = (f32::from(ev.position.y) - f32::from(prev.y)).abs();
+                                                dx > 2.0 || dy > 2.0
+                                            });
+                                            if moved {
+                                                this.command_palette_last_mouse = Some(ev.position);
+                                                if this.command_palette_selected != idx {
+                                                    this.command_palette_selected = idx;
+                                                    cx.notify();
+                                                }
                                             }
                                         }))
                                         .on_click(cx.listener(move |this, _, window, cx| {

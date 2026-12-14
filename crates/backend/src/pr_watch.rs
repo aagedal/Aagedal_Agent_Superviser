@@ -482,6 +482,8 @@ pub struct PrWatcher {
     store_path: PathBuf,
     bus: EventBus,
     watches: Mutex<HashMap<String, PrWatchRecord>>,
+    /// Serializes disk persistence so concurrent poll updates never reorder stale snapshots.
+    persist_lock: Mutex<()>,
     in_flight: Mutex<HashSet<String>>,
     /// Tracks the last `(fingerprint, error)` already notified per watch so repeated 25s poll
     /// retries never flood the user with duplicate notifications.
@@ -506,6 +508,7 @@ impl PrWatcher {
             store_path,
             bus,
             watches: Mutex::new(map),
+            persist_lock: Mutex::new(()),
             in_flight: Mutex::new(HashSet::new()),
             last_error_notified: Mutex::new(HashMap::new()),
             wake: Arc::new(Notify::new()),
@@ -538,6 +541,7 @@ impl PrWatcher {
     /// Signals the poller and any in-flight poll tasks to stop dispatching new actions (called on shutdown).
     pub fn stop(&self) {
         self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.wake.notify_one();
         self.wake.notify_waiters();
     }
 
@@ -557,8 +561,13 @@ impl PrWatcher {
         }
     }
 
-    fn persist_bytes(&self, bytes: Option<Vec<u8>>) {
-        let Some(bytes) = bytes else { return };
+    fn persist_bytes(&self, _bytes: Option<Vec<u8>>) {
+        let _io = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = {
+            let map = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+            Self::snapshot_for_persist(&map)
+        };
+        let Some(bytes) = latest else { return };
         if let Err(e) = superviser_core::paths::write_private(&self.store_path, &bytes) {
             tracing::warn!(
                 path = %self.store_path.display(),
@@ -844,24 +853,36 @@ impl PrWatcher {
         Some(out)
     }
 
-    /// Starts the background PR polling loop on Tokio.
+    /// Starts the background PR polling loop on Tokio (holding a `Weak<App>` so dropping `App` ends it).
     pub fn start_poller(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+        let wake = app.pr_watcher.wake.clone();
+        let weak_app = Arc::downgrade(&app);
         tokio::spawn(async move {
-            let wake = app.pr_watcher.wake.clone();
             loop {
+                let Some(app) = weak_app.upgrade() else {
+                    break;
+                };
                 if app.pr_watcher.is_stopped() {
                     break;
                 }
+                drop(app);
                 tokio::select! {
                     _ = tokio::time::sleep(POLL_INTERVAL) => {}
                     _ = wake.notified() => {
+                        let Some(app) = weak_app.upgrade() else {
+                            break;
+                        };
                         if app.pr_watcher.is_stopped() {
                             break;
                         }
+                        drop(app);
                         // Brief coalesce delay so burst updates only trigger one poll wave.
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
+                let Some(app) = weak_app.upgrade() else {
+                    break;
+                };
                 if app.pr_watcher.is_stopped() {
                     break;
                 }

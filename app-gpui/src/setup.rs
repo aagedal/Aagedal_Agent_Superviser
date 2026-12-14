@@ -493,7 +493,7 @@ impl SetupWindow {
                 AppMode::Chat => open_chat_and_close_setup(first_project_id, cx),
                 AppMode::Server => {
                     let tab = if has_model {
-                        SettingsTab::Status
+                        SettingsTab::Connect
                     } else {
                         SettingsTab::Models
                     };
@@ -1392,13 +1392,34 @@ impl Render for SetupWindow {
                                             .items_center()
                                             .gap_3()
                                             .child(
-                                                Button::new("quick-server-mode")
-                                                    .link()
-                                                    .xsmall()
-                                                    .label("Just want a local API server? Switch to Server Mode →")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.choose_initial_mode(AppMode::Server, window, cx);
-                                                    })),
+                                                v_flex()
+                                                    .gap_1()
+                                                    .items_start()
+                                                    .child(
+                                                        Button::new("quick-server-mode")
+                                                            .link()
+                                                            .xsmall()
+                                                            .label("Just want a local API server? Switch to Server Mode →")
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.choose_initial_mode(AppMode::Server, window, cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("quick-cloud-or-skip")
+                                                            .link()
+                                                            .xsmall()
+                                                            .label("Using a cloud subscription (Claude / Codex) or want to skip? Open Models →")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                switch_mode(AppMode::Chat, false, cx);
+                                                                {
+                                                                    let mut settings = this.backend.app.settings.lock_or_recover();
+                                                                    settings.setup_done = true;
+                                                                }
+                                                                let _ = this.backend.app.save_settings();
+                                                                cx.global::<AppGlobals>().refresh_tray();
+                                                                open_settings_and_close_setup(Some(SettingsTab::Models), cx);
+                                                            })),
+                                                    ),
                                             )
                                             .child(
                                                 Button::new("quick-start-chat")
@@ -1487,7 +1508,7 @@ impl Render for SetupWindow {
             .map_or(0, |j| j.judge_required());
         let judge_warns = judge_fits
             && ready.as_ref().is_some_and(|(_, _, req)| {
-                req + judge_mem > self.backend.app.hardware.model_budget
+                req + judge_mem > self.backend.app.model_hardware().model_budget
             });
 
         let next_button_label = match (cur_step, mode) {

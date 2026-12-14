@@ -384,6 +384,9 @@ pub async fn install_to(
                     continue;
                 }
                 let _ = tokio::fs::remove_file(&dest).await;
+                if let Some(free) = available_space(&dir) {
+                    check_space(&model.name, file.size, free)?;
+                }
             } else {
                 finished += file.size;
                 progress(Progress { done: finished, total });
@@ -428,6 +431,9 @@ pub async fn install_to(
                         continue;
                     }
                     let _ = tokio::fs::remove_file(&dest).await;
+                if let Some(free) = available_space(&dir) {
+                    check_space(&model.name, file.size, free)?;
+                }
                 } else {
                     finished += file.size;
                     progress(Progress { done: finished, total });
@@ -594,9 +600,14 @@ async fn verify_sha256(path: &Path, expected: &str, cancel: &Arc<AtomicBool>) ->
 /// Room a download must leave, so it never fills the disk to the last byte.
 const SPARE_DISK: u64 = 1 << 30;
 
-/// Bytes of `model` still to download into `dir`: files not there yet, less what earlier
-/// attempts left in `.part` files.
+/// Bytes of `model` still to download into `dir`: files not there yet (or hard-linkable from a
+/// sibling Splash base quant folder), less what earlier attempts left in `.part` files.
 fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
+    let sibling_base_dir = model
+        .format
+        .is_splash()
+        .then(|| dir.parent().map(|p| p.join(sanitize(&model.quant.label))))
+        .flatten();
     let primary = model
         .quant
         .files
@@ -605,6 +616,13 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
             let dest = local_file_dest(dir, model, &file.path);
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
+                _ if sibling_base_dir.as_ref().is_some_and(|sib| {
+                    std::fs::metadata(local_file_dest(sib, model, &file.path))
+                        .is_ok_and(|m| m.len() == file.size)
+                }) =>
+                {
+                    file.size
+                }
                 _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
             };
             acc.saturating_add(file.size.saturating_sub(have))

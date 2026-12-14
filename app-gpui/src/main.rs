@@ -506,9 +506,16 @@ fn main() {
                         cx.update(|cx| match action {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
+                            TrayAction::OpenAutomations => crate::windows::open_automations(cx),
                             TrayAction::OpenSetup => open_setup(cx),
                             TrayAction::OpenAbout => open_about(cx),
                             TrayAction::OpenLogs => open_logs_folder(cx),
+                            TrayAction::CopyApiUrl => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                if let Some(url) = backend.app.guard_url() {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
+                                }
+                            }
                             TrayAction::ChooseProjectFolder => {
                                 choose_project_folder("Choose a project folder", true, cx);
                             }
@@ -534,7 +541,21 @@ fn main() {
                                             return;
                                         }
                                     };
-                                    backend.spawn_load_model(model_id, unload);
+                                    let rx = backend.load_model(model_id.clone(), unload);
+                                    cx.spawn(async move |cx| {
+                                        if let Ok(Err(err)) = rx.await {
+                                            tracing::warn!("loading {model_id} from tray failed: {err}");
+                                            cx.update(|cx| {
+                                                crate::windows::open_settings_with_notice(
+                                                    crate::settings::SettingsTab::Models,
+                                                    format!("Failed to load model: {err}"),
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 }
                             }
                             TrayAction::UnloadAll => {
@@ -601,6 +622,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", MinimizeWindow, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-,", OpenSettingsAction, None),
+        KeyBinding::new("cmd-shift-t", OpenAutomationsAction, None),
         KeyBinding::new("cmd-shift-l", OpenLearnAction, None),
         // Chat window shortcuts (include `ChatWindow > Input` overrides where `Input` would shadow)
         KeyBinding::new("cmd-k", OpenCommandPalette, Some("ChatWindow")),

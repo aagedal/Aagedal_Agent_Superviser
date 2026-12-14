@@ -45,6 +45,16 @@ impl Paths {
     pub fn local_api_key(&self) -> PathBuf {
         self.data.join("keys").join("local-api-key")
     }
+    /// A per-project guard API key file bound to `project_id` so sandboxed processes cannot drop
+    /// `/projects/<id>` or impersonate another project.
+    pub fn project_api_key(&self, project_id: &str) -> PathBuf {
+        let sanitized: String = project_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect();
+        let safe = if sanitized.is_empty() { "default" } else { sanitized.as_str() };
+        self.data.join("keys").join(format!("project-{safe}.key"))
+    }
     /// The key the guard sends to llama-server, which no one else is given.
     pub fn upstream_api_key(&self) -> PathBuf {
         self.data.join("keys").join("upstream-api-key")

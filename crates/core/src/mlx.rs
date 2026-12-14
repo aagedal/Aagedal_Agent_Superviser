@@ -942,7 +942,21 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             .context("downloading uv release archive")?
             .error_for_status()
             .context("uv release download returned error status")?;
-        let bytes = resp.bytes().await.context("reading uv release archive")?;
+        const MAX_UV_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+        if let Some(len) = resp.content_length()
+            && len > MAX_UV_ARCHIVE_BYTES as u64
+        {
+            bail!("uv release archive is unexpectedly large ({len} bytes)");
+        }
+        let mut bytes = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk.context("reading uv release archive")?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_UV_ARCHIVE_BYTES {
+                bail!("uv release archive exceeded {} MiB safety cap", MAX_UV_ARCHIVE_BYTES / (1024 * 1024));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         let actual_sha = {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&bytes))
@@ -1386,7 +1400,7 @@ pub fn args(config: &MlxServerConfig) -> Vec<String> {
                 "--log-level".into(),
                 "INFO".into(),
             ]);
-            if config.kv == KvType::Q8 {
+            if matches!(config.kv, KvType::Q8 | KvType::Q8K4V) {
                 // Attention on a quantized MLX KV cache is unfused, allocating a
                 // `prefill_step_size × context_length` score matrix; keeping step size at 512
                 // avoids eating back the memory saved by 8-bit KV quantization (per mlx-lm SERVER.md).

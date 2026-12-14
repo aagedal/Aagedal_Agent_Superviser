@@ -378,16 +378,16 @@ impl KiwixClient {
 
     /// Lists all books currently served by `kiwix-serve` via `/catalog/v2/entries`.
     pub async fn books(&self) -> anyhow::Result<Vec<RemoteLibrary>> {
+        const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
         let url = format!("{}/catalog/v2/entries", self.base_url);
-        let xml = self
+        let resp = self
             .client
             .get(&url)
             .send()
             .await?
             .error_for_status()
-            .context("querying local kiwix-serve catalog")?
-            .text()
-            .await?;
+            .context("querying local kiwix-serve catalog")?;
+        let xml = super::opds::read_response_text_bounded(resp, MAX_CATALOG_BYTES, "kiwix catalog").await?;
         opds::parse_opds_feed(&xml)
     }
 
@@ -417,15 +417,15 @@ impl KiwixClient {
                 pairs.append_pair("content", book_id);
             }
         }
-        let xml = self
+        const MAX_SEARCH_BYTES: usize = 4 * 1024 * 1024;
+        let resp = self
             .client
             .get(url)
             .send()
             .await?
             .error_for_status()
-            .context("searching local kiwix-serve")?
-            .text()
-            .await?;
+            .context("searching local kiwix-serve")?;
+        let xml = super::opds::read_response_text_bounded(resp, MAX_SEARCH_BYTES, "kiwix search").await?;
         opds::parse_search_rss(&xml, &self.base_url)
     }
 

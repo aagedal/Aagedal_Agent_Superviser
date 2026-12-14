@@ -618,6 +618,18 @@ pub async fn working_tree_diff(root: &Path) -> anyhow::Result<DiffReport> {
 /// current `PATH` before `/usr/bin` (whose `git` is Apple's `xcrun` shim), while still
 /// falling back to the user's login-shell `PATH` for Finder-launched apps.
 fn resolve_program(program: &str) -> Option<std::path::PathBuf> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    type Cache = Mutex<HashMap<String, (Instant, Option<std::path::PathBuf>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, path)) = guard.get(program)
+        && at.elapsed() < Duration::from_secs(60)
+    {
+        return path.clone();
+    }
     let parent = std::env::var_os("PATH").unwrap_or_default();
     let login = seatbelt::login_path();
     let preferred = ["/opt/homebrew/bin", "/usr/local/bin"];
@@ -629,35 +641,45 @@ fn resolve_program(program: &str) -> Option<std::path::PathBuf> {
         .iter()
         .filter(|d| !matches!(d.to_str(), Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")))
         .cloned();
-    non_system_parent
+    let found = non_system_parent
         .chain(preferred.into_iter().map(std::path::PathBuf::from))
         .chain(std::env::split_paths(&login))
         .chain(system.into_iter().map(std::path::PathBuf::from))
         .map(|dir| dir.join(program))
-        .find(|p| p.is_file())
+        .find(|p| p.is_file());
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(program.to_string(), (Instant::now(), found.clone()));
+    }
+    found
 }
 
 fn host_path() -> String {
-    let login = seatbelt::login_path();
-    let mut parts: Vec<String> = Vec::new();
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        if Path::new(dir).is_dir() {
-            parts.push(dir.to_string());
-        }
-    }
-    if let Ok(parent) = std::env::var("PATH") {
-        for seg in parent.split(':').filter(|s| !s.is_empty()) {
-            if !parts.iter().any(|p| p == seg) {
-                parts.push(seg.to_string());
+    use std::sync::OnceLock;
+    static HOST_PATH: OnceLock<String> = OnceLock::new();
+    HOST_PATH
+        .get_or_init(|| {
+            let login = seatbelt::login_path();
+            let mut parts: Vec<String> = Vec::new();
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+                if Path::new(dir).is_dir() {
+                    parts.push(dir.to_string());
+                }
             }
-        }
-    }
-    for seg in login.split(':').filter(|s| !s.is_empty()) {
-        if !parts.iter().any(|p| p == seg) {
-            parts.push(seg.to_string());
-        }
-    }
-    parts.join(":")
+            if let Ok(parent) = std::env::var("PATH") {
+                for seg in parent.split(':').filter(|s| !s.is_empty()) {
+                    if !parts.iter().any(|p| p == seg) {
+                        parts.push(seg.to_string());
+                    }
+                }
+            }
+            for seg in login.split(':').filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+            parts.join(":")
+        })
+        .clone()
 }
 
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;
@@ -1525,61 +1547,83 @@ pub async fn status(root: &Path) -> GitStatus {
     if !root.is_dir() {
         return GitStatus::default();
     }
-    let Ok(inside) = run_output(
-        "git",
-        &["rev-parse", "--is-inside-work-tree"],
-        root,
-        Duration::from_secs(5),
-    )
-    .await
-    else {
-        return GitStatus::default();
-    };
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return GitStatus::default();
-    }
-
-    let mut st = match run_output(
+    let Ok(porcelain) = run_output(
         "git",
         &["status", "--porcelain=v2", "--branch", "--ignore-submodules=all"],
         root,
         Duration::from_secs(10),
     )
     .await
-    {
-        Ok(out) if out.status.success() => parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout)),
-        _ => GitStatus {
-            is_repo: true,
-            ..Default::default()
-        },
+    else {
+        return GitStatus::default();
     };
+    if !porcelain.status.success() {
+        return GitStatus::default();
+    }
+
+    let mut st = parse_porcelain_v2(&String::from_utf8_lossy(&porcelain.stdout));
     st.is_repo = true;
-    if !st.dirty_files.is_empty()
-        && let Ok(numstat) = run_output(
+    st.gh_available = find_program("gh");
+    let has_dirty = !st.dirty_files.is_empty();
+    let gh_avail = st.gh_available;
+
+    let numstat_fut = async {
+        if !has_dirty {
+            return None;
+        }
+        run_output(
             "git",
             &["diff", "--numstat", "HEAD", "--ignore-submodules=all"],
             root,
             Duration::from_secs(5),
         )
         .await
-        && numstat.status.success()
-    {
+        .ok()
+        .filter(|o| o.status.success())
+    };
+    let remote_fut = run_output("git", &["remote"], root, Duration::from_secs(5));
+    let identity_fut = read_git_identity(Some(root));
+    let gh_auth_fut = async {
+        if gh_avail {
+            check_gh_authenticated_cached(Some(root)).await
+        } else {
+            false
+        }
+    };
+
+    let (numstat_opt, remote_res, (user_name, user_email), gh_auth) =
+        tokio::join!(numstat_fut, remote_fut, identity_fut, gh_auth_fut);
+
+    if let Some(numstat) = numstat_opt {
         let (added, removed) = parse_numstat(&String::from_utf8_lossy(&numstat.stdout));
         st.total_added = added;
         st.total_removed = removed;
     }
-    st.has_remote = run_output("git", &["remote"], root, Duration::from_secs(5))
-        .await
-        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
-    st.gh_available = find_program("gh");
-    let (user_name, user_email) = read_git_identity(Some(root)).await;
+    st.has_remote =
+        remote_res.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
     st.git_identity_configured = user_name.is_some() && user_email.is_some();
-    st.gh_authenticated = if st.gh_available {
-        check_gh_authenticated(Some(root)).await
-    } else {
-        false
-    };
+    st.gh_authenticated = gh_auth;
     st
+}
+
+/// Cached variant of [`check_gh_authenticated`] (30s TTL) so rapid Git status refreshes don't
+/// spawn the Go `gh` binary repeatedly.
+async fn check_gh_authenticated_cached(cwd: Option<&Path>) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, authed)) = *guard
+        && at.elapsed() < Duration::from_secs(30)
+    {
+        return authed;
+    }
+    let authed = check_gh_authenticated(cwd).await;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), authed));
+    }
+    authed
 }
 
 /// Fast local check for whether `gh` has a stored GitHub token (no network calls; never logs tokens).
@@ -1591,30 +1635,35 @@ async fn check_gh_authenticated(cwd: Option<&Path>) -> bool {
     out.status.success() && out.stdout.iter().any(|b| !b.is_ascii_whitespace())
 }
 
-/// Reads effective `user.name` and `user.email` from Git config (falling back to global config).
+/// Reads effective `user.name` and `user.email` from Git config in a single subprocess call.
 async fn read_git_identity(cwd: Option<&Path>) -> (Option<String>, Option<String>) {
     let dir = cwd.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
-    let read_key = |key: &'static str| {
-        let dir = dir.clone();
-        let has_cwd = cwd.is_some();
-        async move {
-            let args: &[&str] = if has_cwd {
-                &["config", "--get", key]
-            } else {
-                &["config", "--global", "--get", key]
-            };
-            let out = run_output("git", args, &dir, Duration::from_secs(5))
-                .await
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!val.is_empty()).then_some(val)
-        }
+    let args: &[&str] = if cwd.is_some() {
+        &["config", "--get-regexp", "^user\\.(name|email)$"]
+    } else {
+        &["config", "--global", "--get-regexp", "^user\\.(name|email)$"]
     };
-    let name = read_key("user.name").await;
-    let email = read_key("user.email").await;
+    let Ok(out) = run_output("git", args, &dir, Duration::from_secs(5)).await else {
+        return (None, None);
+    };
+    if !out.status.success() {
+        return (None, None);
+    }
+    let mut name: Option<String> = None;
+    let mut email: Option<String> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((key, val)) = line.split_once(' ') {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("user.name") {
+                name = Some(trimmed.to_string());
+            } else if key.eq_ignore_ascii_case("user.email") {
+                email = Some(trimmed.to_string());
+            }
+        }
+    }
     (name, email)
 }
 
@@ -2133,9 +2182,9 @@ pub async fn discard_file(root: &Path, rel_path: &str) -> anyhow::Result<()> {
         }
     } else if let Some(meta) = target_meta {
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            std::fs::remove_dir_all(&target)?;
+            tokio::fs::remove_dir_all(&target).await?;
         } else {
-            std::fs::remove_file(&target)?;
+            tokio::fs::remove_file(&target).await?;
         }
     }
     Ok(())
@@ -2313,8 +2362,7 @@ pub async fn resolve_fresh_worktree_base(
         }
     }
 
-    // 3. Fallback to local main/master, or current branch
-    let st = status(main_root).await;
+    // 3. Fallback to local main/master, or current branch (avoid spawning full `git::status`)
     if default_branch.is_none() {
         for candidate in ["main", "master"] {
             let ref_name = format!("refs/heads/{candidate}");
@@ -2359,11 +2407,26 @@ pub async fn resolve_fresh_worktree_base(
         }
     }
 
+    let current_branch_fallback = async || -> anyhow::Result<String> {
+        let cur = run_output(
+            "git",
+            &["symbolic-ref", "--short", "-q", "HEAD"],
+            main_root,
+            Duration::from_secs(5),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+        match cur {
+            Some(br) => validate_branch_name(&br),
+            None => Ok("HEAD".into()),
+        }
+    };
+
     if !has_origin {
-        return match st.branch {
-            Some(br) if !br.trim().is_empty() => validate_branch_name(&br),
-            _ => Ok("HEAD".into()),
-        };
+        return current_branch_fallback().await;
     }
 
     if let Some(def_br) = default_branch {
@@ -2381,10 +2444,7 @@ pub async fn resolve_fresh_worktree_base(
         }
     }
 
-    match st.branch {
-        Some(br) if !br.trim().is_empty() => validate_branch_name(&br),
-        _ => Ok("HEAD".into()),
-    }
+    current_branch_fallback().await
 }
 
 /// Creates a persistent linked Git worktree for a chat thread under
@@ -2401,8 +2461,15 @@ pub async fn create_worktree(
 ) -> anyhow::Result<WorktreeCreated> {
     check_repo_git_config_safe(main_root)?;
 
-    let st = status(main_root).await;
-    if !st.is_repo {
+    let is_repo = run_output(
+        "git",
+        &["rev-parse", "--is-inside-work-tree"],
+        main_root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
+    if !is_repo {
         bail!("Initialize Git in this project first before creating a worktree.");
     }
     let base_branch = resolve_fresh_worktree_base(main_root, base_ref, true).await?;

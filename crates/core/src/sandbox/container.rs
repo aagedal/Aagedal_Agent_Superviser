@@ -78,6 +78,8 @@ pub async fn installer_url() -> String {
     let found = async {
         let release: Release = reqwest::Client::builder()
             .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
             .build()
             .ok()?
             .get(LATEST_API)
@@ -332,7 +334,15 @@ impl Vm {
             Use::Chat => (dir.join("chat-config"), dir.join("chat-state")),
             Use::Shell => (dir.join("shell-config"), dir.join("shell-state")),
         };
-        let key = secrets::local_api_key(request.paths)?;
+        let key = match request
+            .guard_path
+            .strip_prefix("/projects/")
+            .and_then(|rest| rest.split('/').next())
+            .filter(|id| !id.is_empty())
+        {
+            Some(project_id) => secrets::project_api_key(request.paths, project_id)?,
+            None => secrets::local_api_key(request.paths)?,
+        };
         write_private(&config.join("guard-key"), key.as_bytes())?;
         crate::paths::private_dir(&state)?;
 
@@ -758,13 +768,19 @@ fn append_git_readonly_overlays_with_mode(
     vm_root: &str,
     case_insensitive: bool,
 ) -> anyhow::Result<()> {
-    let mut stack: Vec<(PathBuf, String)> = vec![(host_root.to_path_buf(), String::new())];
+    let mut queue: std::collections::VecDeque<(PathBuf, String)> =
+        std::collections::VecDeque::from([(host_root.to_path_buf(), String::new())]);
     let mut discovered: Vec<(PathBuf, String, String)> = Vec::new();
     let mut scanned = 0usize;
 
-    while let Some((dir, rel_dir)) = stack.pop() {
+    while let Some((dir, rel_dir)) = queue.pop_front() {
         scanned += 1;
         if scanned > MAX_GIT_SCAN_DIRS {
+            tracing::warn!(
+                root = %host_root.display(),
+                limit = MAX_GIT_SCAN_DIRS,
+                "Linux VM .git overlay scan hit directory limit; deep nested repos rely on LD_PRELOAD git guard"
+            );
             break;
         }
         let entries = match std::fs::read_dir(&dir) {
@@ -792,7 +808,7 @@ fn append_git_readonly_overlays_with_mode(
             } else {
                 format!("{rel_dir}/{name}")
             };
-            stack.push((path, next_rel));
+            queue.push_back((path, next_rel));
         }
     }
 

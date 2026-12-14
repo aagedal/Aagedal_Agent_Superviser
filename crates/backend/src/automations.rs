@@ -1126,11 +1126,15 @@ impl AutomationManager {
         }
     }
 
-    /// Spawns the background Tokio scheduler loop for all persisted automations.
+    /// Spawns the background Tokio scheduler loop for all persisted automations (holding `Weak<App>`).
     pub fn start_scheduler(app: Arc<App>) -> tokio::task::JoinHandle<()> {
+        let wake = app.automations.wake.clone();
+        let weak_app = Arc::downgrade(&app);
         tokio::spawn(async move {
-            let wake = app.automations.wake.clone();
             loop {
+                let Some(app) = weak_app.upgrade() else {
+                    break;
+                };
                 if app.automations.is_stopped() {
                     break;
                 }
@@ -1146,6 +1150,7 @@ impl AutomationManager {
                     break;
                 }
                 let sleep_for = app.automations.next_sleep_duration(now_unix_secs());
+                drop(app);
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_for) => {}
                     _ = wake.notified() => {}

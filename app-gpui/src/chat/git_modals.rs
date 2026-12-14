@@ -4796,7 +4796,7 @@ impl ChatWindow {
                     ("↵ / ⇧↵", "Send message / Insert a new line"),
                     ("⇧Tab", "Cycle Build / Plan / Desk mode (Local harness)"),
                     ("↑ / ↓ / Tab / ↵", "Navigate / commands & @file workspace autocomplete"),
-                    ("↵  (while busy)", "Steer the running agent mid-turn"),
+                    ("↵  (while busy)", "Steer mid-turn (Local) or queue follow-up (Cloud/ACP)"),
                     ("⌥↵  (while busy)", "Queue follow-up message for after this turn"),
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
                     ("⌘⇧V", "Toggle voice dictation into composer"),
@@ -4958,7 +4958,7 @@ impl ChatWindow {
         let in_project_rel = active_root.as_deref().and_then(|r| {
             source_path
                 .as_deref()
-                .and_then(|sp| attachments::project_relative_image_path(sp, r))
+                .and_then(|sp| self.cached_project_relative_image_path(sp, r))
         });
         let attached_for_copy = attached.clone();
         let vp = window.viewport_size();
