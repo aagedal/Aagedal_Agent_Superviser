@@ -40,7 +40,7 @@ impl ChatWindow {
             return;
         }
         let app = self.backend.app.clone();
-        let tokio_rt = self.backend.tokio.clone();
+        let tokio_rt = self.backend.tokio.handle().clone();
         let filter_pid = self.filter_project.clone();
         cx.spawn(async move |this, cx| {
             // Debounce full-text disk scans while typing; title/project filtering stays instant.

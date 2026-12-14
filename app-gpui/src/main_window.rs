@@ -198,7 +198,7 @@ impl IntoElement for ServerModelTrigger {
             .gap_1p5()
             .rounded(px(6.0))
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| window.prevent_default())
             .bg(if self.selected { hover_bg } else { self.bg_color })
             .border_1()
             .border_color(self.border_color)
