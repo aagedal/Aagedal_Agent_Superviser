@@ -1050,13 +1050,6 @@ async fn exec_thread_message(
             None,
         )?;
         let woke = true;
-        app.threads.record_acp_turn(
-            target_project,
-            target_tid,
-            backend.key(),
-            "user",
-            &handoff,
-        );
         app.bus.emit(AppEvent::Thread(ThreadEvent::MessageDelivered {
             from_project_id: ctx.project_id.clone(),
             from_session_id: ctx.session_id.clone(),

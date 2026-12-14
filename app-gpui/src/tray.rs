@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use superviser_backend::{App, AppMode, LoadState, ServerStatus};
 use superviser_core::installed::Source;
-use superviser_guard::Verdict;
 use tokio::sync::mpsc;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
@@ -153,12 +152,7 @@ fn build_menu(app: &App) -> Result<Menu> {
         .filter(|m| matches!(m.state, LoadState::Running { .. } | LoadState::Loading { .. }))
         .count();
     let any_active = active_count > 0;
-    let blocked = app
-        .events
-        .lock_or_recover()
-        .iter()
-        .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
-        .count();
+    let blocked = app.guard_totals().blocked;
 
     let loading_count = loaded
         .iter()

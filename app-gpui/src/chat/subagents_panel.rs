@@ -9,6 +9,7 @@ impl ChatWindow {
         if self.selected_project.as_deref() != Some(rec.project.as_str())
             || self.active_session.as_deref() != Some(rec.parent_session.as_str())
         {
+            cx.notify();
             return;
         }
         let should_load_patch = rec.patch_path.is_some()

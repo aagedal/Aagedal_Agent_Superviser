@@ -1293,6 +1293,19 @@ impl SettingsWindow {
                                                             .justify_end()
                                                             .gap_2()
                                                             .child(
+                                                                Button::new("settings-core-cancel")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .label("Cancel")
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.pending_core_folder_warning =
+                                                                                None;
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
                                                                 Button::new("settings-core-pick-other")
                                                                     .ghost()
                                                                     .xsmall()
@@ -1557,27 +1570,20 @@ impl SettingsWindow {
                         .border_1()
                         .border_color(p.bad.opacity(0.45))
                         .child(div().flex_1().text_xs().child(format!(
-                            "Remove project \"{pname}\" from Agent Superviser? (Your files on disk are not touched.)"
+                            "Remove project \"{pname}\" from Agent Superviser? This deletes its saved chats, checkpoints, PR watches, and automations. (Your source files on disk are not touched.)"
                         )))
                         .child(
                             Button::new("confirm-del-proj-inline")
                                 .danger()
                                 .small()
-                                .label("Remove")
+                                .disabled(self.deleting_project.is_some())
+                                .label(if self.deleting_project.is_some() {
+                                    "Removing…"
+                                } else {
+                                    "Remove"
+                                })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_delete_project = None;
-                                    this.editing_project = None;
-                                    this.projects_selection = ProjectsSelection::AllProjects;
-                                    if let Err(e) = this.backend.app.delete_project(&pid_confirm) {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        this.sync_projects_editor(window, cx);
-                                        let app = this.backend.app.clone();
-                                        this.backend.tokio.spawn(async move {
-                                            app.sync_judge().await;
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.delete_project_async(pid_confirm.clone(), window, cx);
                                 })),
                         )
                         .child(

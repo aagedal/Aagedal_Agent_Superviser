@@ -944,7 +944,6 @@ impl ChatWindow {
         let is_focused = focus_handle.is_focused(window);
         let preview_snippet = (!open).then(|| thought_preview(text)).filter(|s| s != "Thought");
         let has_preview = preview_snippet.is_some();
-        let body_text = text.to_string();
         let label_color = if open { p.text.opacity(0.88) } else { p.muted };
         let underline_color = if open {
             p.accent.opacity(0.6)
@@ -1044,7 +1043,7 @@ impl ChatWindow {
                         .text_xs()
                         .text_color(p.text.opacity(0.88))
                         .child(
-                            TextView::markdown(("md-thought", block_id), body_text)
+                            TextView::markdown(("md-thought", block_id), text.to_string())
                                 .selectable(true),
                         ),
                 )
@@ -2892,6 +2891,7 @@ impl ChatWindow {
         depth: usize,
         is_archived: bool,
         show_project_header: bool,
+        any_subscription_session: bool,
         active_subagents: &HashMap<(String, String), usize>,
         active_pr_watches: &HashMap<String, PrWatchRecord>,
         p: crate::theme::Palette,
@@ -2914,8 +2914,7 @@ impl ChatWindow {
         let active = self.active_session.as_deref() == Some(s.id.as_str())
             && self.selected_project.as_deref() == Some(s.project_id.as_str())
             && self.engine == s.engine;
-        let show_harness_badge = s.engine.is_subscription()
-            || self.sessions.iter().any(|item| item.engine.is_subscription());
+        let show_harness_badge = s.engine.is_subscription() || any_subscription_session;
         let harness_badge_label = s.engine.short_label();
         let harness_is_sub = s.engine.is_subscription();
         let focus_handle = self

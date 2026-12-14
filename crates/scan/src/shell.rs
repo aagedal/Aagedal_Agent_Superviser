@@ -138,6 +138,9 @@ impl Command {
                 }
                 if base.eq_ignore_ascii_case("timeout") && i < words.len() {
                     i += 1; // the duration
+                    if words.get(i).is_some_and(|(w, _)| *w == "--") {
+                        i += 1;
+                    }
                 }
             } else {
                 break;
@@ -1658,7 +1661,10 @@ mod tests {
         assert_eq!(names("exec -l -a fake ssh host"), ["ssh"]);
         assert_eq!(names("exec -ca fake ssh host"), ["ssh"]);
         assert_eq!(names("exec -- ssh host"), ["ssh"]);
+        assert_eq!(names("timeout 10 -- ssh host"), ["ssh"]);
+        assert_eq!(names("timeout -s KILL 10 -- curl https://example.org"), ["curl"]);
         assert!(crate::detectors::side_channel::proxy_bypass("env --unset https_proxy curl https://example.org").is_some());
+        assert!(crate::detectors::side_channel::proxy_bypass("timeout 10 -- curl --noproxy '*' https://example.org").is_some());
     }
 
     #[test]

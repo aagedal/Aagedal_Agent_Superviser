@@ -19,10 +19,9 @@ use gpui_kit::{
     hsla, px,
 };
 use superviser_backend::{AppEvent, AppMode, EventMask, LoadState, ReasoningLevel};
-use superviser_guard::Verdict;
 
 use crate::automations_view::AutomationsView;
-use crate::backend::{Backend, MutexExt};
+use crate::backend::Backend;
 use crate::chat::ChatWindow;
 use crate::learn_view::LearnView;
 use crate::settings::{SettingsSurface, SettingsTab, SettingsWindow};
@@ -146,7 +145,7 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
             IconName::Clock,
             (active == NavView::Automations).then_some("Automations"),
             active == NavView::Automations,
-            "Automations: scheduled tasks & recurring agent runs",
+            "Automations: scheduled tasks & recurring agent runs (⌘⇧T)",
             NavView::Automations,
         ))
         .child(segment(
@@ -484,6 +483,7 @@ impl MainWindow {
         self.secondary_nav = Some(SecondaryNav::Settings);
         self.show_server_model_popover = false;
         self.settings.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
             view.open_subscriptions_tab(cx);
             view.focus(window, cx);
         });
@@ -883,10 +883,30 @@ impl MainWindow {
                                                                 return;
                                                             }
                                                         };
-                                                        backend_load.spawn_load_model(
+                                                        let rx = backend_load.load_model(
                                                             id_load.clone(),
                                                             unload,
                                                         );
+                                                        let view_err = view_row.clone();
+                                                        let id_err = id_load.clone();
+                                                        cx.spawn(async move |cx| {
+                                                            if let Ok(Err(err)) = rx.await {
+                                                                tracing::warn!(
+                                                                    "loading {id_err} from toolbar failed: {err}"
+                                                                );
+                                                                let _ = view_err.update(cx, |this, cx| {
+                                                                    this.settings.update(cx, |s, cx| {
+                                                                        s.show_notice(
+                                                                            format!("Failed to load model: {err}"),
+                                                                            true,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                    cx.notify();
+                                                                });
+                                                            }
+                                                        })
+                                                        .detach();
                                                         if let Some(pop) = pop_row.upgrade() {
                                                             pop.update(cx, |s, cx| {
                                                                 s.dismiss(window, cx)
@@ -1103,14 +1123,9 @@ impl MainWindow {
             .map_or(0, |s| s.active_requests.len());
         let total_reqs = proxy_stats.as_ref().map_or(0, |s| s.total_requests);
         let last_tps = proxy_stats.as_ref().and_then(|s| s.last_tok_per_sec);
-        let blocked = self
-            .backend
-            .app
-            .events
-            .lock_or_recover()
-            .iter()
-            .filter(|e| matches!(e.verdict, Verdict::Blocked | Verdict::Flagged))
-            .count();
+        let guard_totals = self.backend.app.guard_totals();
+        let blocked = guard_totals.blocked;
+        let flagged = guard_totals.flagged;
         let copied_url = self.copied_url;
 
         h_flex()
@@ -1286,7 +1301,13 @@ impl MainWindow {
                         ),
                 )
             })
-            .when(blocked > 0, |row| {
+            .when(blocked > 0 || flagged > 0, |row| {
+                let badge_label = match (blocked > 0, flagged > 0) {
+                    (true, true) => format!("{blocked} blocked · {flagged} flagged"),
+                    (true, false) => format!("{blocked} blocked"),
+                    (false, true) => format!("{flagged} flagged"),
+                    (false, false) => String::new(),
+                };
                 row.child(
                     div()
                         .id("toolbar-blocked-badge")
@@ -1308,7 +1329,7 @@ impl MainWindow {
                         .on_click(cx.listener(|_, _, _, cx| {
                             open_settings(Some(SettingsTab::Safety), cx);
                         }))
-                        .child(format!("{blocked} blocked")),
+                        .child(badge_label),
                 )
             })
             .into_any_element()

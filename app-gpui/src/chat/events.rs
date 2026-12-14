@@ -647,6 +647,7 @@ impl ChatWindow {
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
                 {
+                    cx.notify();
                     return;
                 }
                 let msg_idx = self.builtin_msg_count;
@@ -745,6 +746,7 @@ impl ChatWindow {
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
                 {
+                    cx.notify();
                     return;
                 }
                 self.reapply_pending_approvals(&chat);
@@ -1704,6 +1706,8 @@ impl ChatWindow {
 
     pub(super) fn append_tool_output(&mut self, call_id: &str, chunk: &str) {
         const MAX_LIVE_BYTES: usize = 24 * 1024;
+        const TRUNC_BANNER: &str = "… (earlier output truncated while running) …\n";
+        const TAIL_BUDGET: usize = MAX_LIVE_BYTES - TRUNC_BANNER.len();
         for block in self.blocks.iter_mut().rev() {
             if let ChatBlock::ToolCall(tc) = block
                 && tc.call_id == call_id
@@ -1711,12 +1715,12 @@ impl ChatWindow {
                 let buf = tc.output.get_or_insert_with(String::new);
                 buf.push_str(chunk);
                 if buf.len() > MAX_LIVE_BYTES {
-                    let mut cut = buf.len() - MAX_LIVE_BYTES;
+                    let mut cut = buf.len() - TAIL_BUDGET;
                     while cut < buf.len() && !buf.is_char_boundary(cut) {
                         cut += 1;
                     }
                     let tail = buf[cut..].to_string();
-                    *buf = format!("… (earlier output truncated while running) …\n{tail}");
+                    *buf = format!("{TRUNC_BANNER}{tail}");
                 }
                 break;
             }

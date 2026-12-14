@@ -302,7 +302,7 @@ impl SettingsWindow {
                         })
                         .tooltip("Unload running models and stop listening for API requests")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if active_reqs_count > 0 {
+                            if active_reqs_count > 0 || loaded_models_count > 0 {
                                 this.confirm_quit_app = false;
                                 this.confirm_stop_server = true;
                                 cx.notify();

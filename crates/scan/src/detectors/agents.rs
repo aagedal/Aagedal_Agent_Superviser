@@ -43,16 +43,37 @@ fn lookup(command: &shell::Command) -> bool {
     command.words.windows(2).any(|w| w[0] == "command" && (w[1] == "-v" || w[1] == "-V"))
 }
 
+/// True if `args` is purely a help/version query (e.g. `claude --version`, `codex -h`),
+/// never when `--help`/`-v` appears as an argument to a prompt/value flag or after `--`.
+fn is_help_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let word = args[i];
+        if word == "--" {
+            return false;
+        }
+        if HELP.contains(&word) {
+            return true;
+        }
+        if VALUE_OPTIONS.contains(&word) || word == "-p" || word == "--print" {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// `codex exec …` or `claude -p …`: starting another coding agent.
 fn launch(command: &shell::Command) -> bool {
     let argv = command.argv();
     let args: Vec<&str> = argv.iter().skip(1).map(|(w, _)| *w).collect();
-    if args.is_empty() || lookup(command) || args.iter().any(|a| HELP.contains(a)) {
+    if args.is_empty() || lookup(command) {
         return false;
     }
     match command.name() {
-        Some("codex") => codex_is_exec(&args),
-        Some("claude") if !CLAUDE_ADMIN.contains(&args[0]) => print_mode(&args),
+        Some("codex") => !args.iter().take_while(|&&a| a != "--").any(|a| HELP.contains(a)) && codex_is_exec(&args),
+        Some("claude") if !CLAUDE_ADMIN.contains(&args[0]) => !is_help_only(&args) && print_mode(&args),
         _ => false,
     }
 }

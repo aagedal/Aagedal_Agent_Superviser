@@ -1100,13 +1100,13 @@ pub fn send_with_options(
                     message,
                 }));
             }
-            turn_guard.finished = true;
-            drop(turn_guard);
             app.bus.emit(AppEvent::Chat(ChatEvent::State {
                 chat: chat.id.clone(),
                 busy: false,
                 error: None,
             }));
+            turn_guard.finished = true;
+            drop(turn_guard);
             return;
         }
         // Emit `ChatEvent::Message` only after the checkpoint is persisted so UI listeners
@@ -1128,13 +1128,13 @@ pub fn send_with_options(
             follow_up_rx,
         )
         .await;
-        turn_guard.finished = true;
-        drop(turn_guard);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),
             busy: false,
             error: result.err().map(|e| format!("{e:#}")),
         }));
+        turn_guard.finished = true;
+        drop(turn_guard);
     });
     Ok(id)
 }

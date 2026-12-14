@@ -2,7 +2,7 @@
 //! choose Chat mode or Server mode, pick/download a model, pick a project folder (Chat mode only),
 //! optionally enable the judge, and start chatting or serving.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -106,6 +106,7 @@ pub struct SetupWindow {
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _project_name_sub: Subscription,
     downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
+    cancelling_downloads: HashSet<String>,
     last_progress_notify: Instant,
     progress_notify_pending: bool,
     error: Option<String>,
@@ -202,6 +203,7 @@ impl SetupWindow {
                         let terminal = dl.finished || dl.error.is_some();
                         if terminal {
                             this.downloads.remove(&dl.id);
+                            this.cancelling_downloads.remove(&dl.id);
                             if let Some(err) = dl.error {
                                 this.error = Some(format!("{}: {err}", dl.name));
                             } else if is_chat_model_download(&dl.id) && this.chosen_model.is_none()
@@ -257,6 +259,7 @@ impl SetupWindow {
             pending_core_folder_warning: None,
             _project_name_sub: project_name_sub,
             downloads,
+            cancelling_downloads: HashSet::new(),
             last_progress_notify: Instant::now(),
             progress_notify_pending: false,
             error: None,
@@ -676,15 +679,23 @@ impl SetupWindow {
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .child(progress_text),
                                 )
-                                .child(
+                                .child({
+                                    let is_cancelling = self.cancelling_downloads.contains(&dl_id);
                                     Button::new(("setup-cancel-dl", i))
                                         .flex_shrink_0()
                                         .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(move |this, _, _, _| {
+                                        .disabled(is_cancelling)
+                                        .label(if is_cancelling {
+                                            "Cancelling…"
+                                        } else {
+                                            "Cancel"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancelling_downloads.insert(dl_id.clone());
                                             this.backend.app.cancel_download(&dl_id);
-                                        })),
-                                ),
+                                            cx.notify();
+                                        }))
+                                }),
                         )
                         .child(
                             div()
@@ -1234,13 +1245,23 @@ impl Render for SetupWindow {
                                                                 .primary()
                                                                 .small()
                                                                 .label("Open Settings → Models")
-                                                                .on_click(|_, _, cx| {
+                                                                .on_click(cx.listener(|this, _, _, cx| {
                                                                     switch_mode(AppMode::Chat, false, cx);
+                                                                    {
+                                                                        let mut settings = this
+                                                                            .backend
+                                                                            .app
+                                                                            .settings
+                                                                            .lock_or_recover();
+                                                                        settings.setup_done = true;
+                                                                    }
+                                                                    let _ = this.backend.app.save_settings();
+                                                                    cx.global::<AppGlobals>().refresh_tray();
                                                                     open_settings_and_close_setup(
                                                                         Some(SettingsTab::Models),
                                                                         cx,
                                                                     );
-                                                                }),
+                                                                })),
                                                         ),
                                                     )
                                                     .into_any_element()
@@ -1866,12 +1887,22 @@ impl Render for SetupWindow {
                                                                 .primary()
                                                                 .small()
                                                                 .label("Open Settings → Models")
-                                                                .on_click(|_, _, cx| {
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    {
+                                                                        let mut settings = this
+                                                                            .backend
+                                                                            .app
+                                                                            .settings
+                                                                            .lock_or_recover();
+                                                                        settings.setup_done = true;
+                                                                    }
+                                                                    let _ = this.backend.app.save_settings();
+                                                                    cx.global::<AppGlobals>().refresh_tray();
                                                                     open_settings_and_close_setup(
                                                                         Some(SettingsTab::Models),
                                                                         cx,
                                                                     );
-                                                                }),
+                                                                })),
                                                         ),
                                                     ),
                                             )

@@ -1094,6 +1094,9 @@ impl ChatWindow {
                         window.defer(cx, move |_, cx| {
                             if let Some(v) = ent_scroll.upgrade() {
                                 v.update(cx, |this, _| {
+                                    if this.chat_gen != mine {
+                                        return;
+                                    }
                                     if should_jump {
                                         this.jump_to_bottom();
                                     } else if let Some(saved_y) = restore_y {
@@ -1577,14 +1580,16 @@ impl ChatWindow {
                             let mut updated_pending = false;
                             for item in &mut this.pending_images {
                                 if item.id == img_id {
-                                    item.attachment.source_path = Some(dest_str.clone());
+                                    Arc::make_mut(&mut item.attachment).source_path =
+                                        Some(dest_str.clone());
                                     updated_pending = true;
                                 }
                             }
                             if let Some(insp) = this.inspected_image.as_mut()
                                 && insp.id == img_id
                             {
-                                insp.attachment.source_path = Some(dest_str.clone());
+                                Arc::make_mut(&mut insp.attachment).source_path =
+                                    Some(dest_str.clone());
                             }
                             if insert_ref_if_sent && !updated_pending {
                                 this.insert_composer_text_non_destructive(
@@ -1973,7 +1978,8 @@ impl ChatWindow {
             msg_index: None,
             steered: false,
         });
-        let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
+        let raw_images: Vec<ImageAttachment> =
+            images.iter().map(|i| (*i.attachment).clone()).collect();
         let started_at = Instant::now();
         self.busy = true;
         self.sending_pre_turn = true;
@@ -2686,7 +2692,8 @@ impl ChatWindow {
             msg_index: None,
             steered: true,
         });
-        let raw_images: Vec<ImageAttachment> = images.iter().map(|i| i.attachment.clone()).collect();
+        let raw_images: Vec<ImageAttachment> =
+            images.iter().map(|i| (*i.attachment).clone()).collect();
         self.jump_to_bottom();
         cx.notify();
 

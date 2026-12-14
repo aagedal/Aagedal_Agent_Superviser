@@ -220,7 +220,7 @@ impl SettingsWindow {
         let installed_keys: HashSet<String> = libraries.iter().map(|l| l.key.clone()).collect();
         let installed_pack_keys: HashSet<String> = packs.iter().map(|pk| pk.key.clone()).collect();
 
-        let kiwix_missing = self.kiwix_info.is_none();
+        let kiwix_missing = self.kiwix_probed && self.kiwix_info.is_none();
         let has_installed = !libraries.is_empty() || !packs.is_empty();
 
         let wiki_picks: Vec<_> = CURATED_LIBRARIES

@@ -29,7 +29,7 @@ RUN gcc -O2 -Wall -Wextra -Werror -pthread -o /usr/local/bin/superviser-git-guar
 # is listening (port 8787 = 0x2253, state 0A = LISTEN), then run OpenCode as `agent`
 # under `superviser-git-guard`.
 RUN printf '%s\n' '#!/bin/sh' \
-      'socat TCP-LISTEN:8787,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:"${SSH_AUTH_SOCK:?the guard socket is missing}" &' \
+      'socat TCP-LISTEN:8787,bind=127.0.0.1,fork,max-children=64,reuseaddr UNIX-CONNECT:"${SSH_AUTH_SOCK:?the guard socket is missing}" &' \
       'i=0; while [ "$i" -lt 60 ] && ! grep -q ":2253 .* 0A " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done' \
       'exec /usr/local/bin/superviser-git-guard --uid 1000 --gid 1000 --protect-root /workspace --protect-root /folders -- env HOME=/home/agent USER=agent LOGNAME=agent SSH_AUTH_SOCK= "$@"' \
       > /usr/local/bin/superviser-entry \

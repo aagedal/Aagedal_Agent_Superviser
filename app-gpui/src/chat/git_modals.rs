@@ -147,6 +147,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Initializing Git…".into());
         self.git_notice = None;
         cx.notify();
@@ -162,7 +164,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -195,6 +199,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some(if create_new {
             format!("Creating `{branch}`…")
         } else {
@@ -214,7 +220,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -263,6 +271,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Pulling…".into());
         self.git_notice = None;
         cx.notify();
@@ -276,7 +286,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -308,6 +320,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some(format!("Discarding {rel_path}…"));
         self.git_notice = None;
         cx.notify();
@@ -324,7 +338,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -373,6 +389,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Drafting, committing, pushing & opening PR…".into());
         self.git_notice = None;
         self.git_panel = None;
@@ -392,7 +410,9 @@ impl ChatWindow {
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -594,6 +614,8 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Saving Git identity…".into());
         self.git_notice = None;
         cx.notify();
@@ -609,7 +631,9 @@ impl ChatWindow {
             let res = rx.await;
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.git_busy = None;
+                    if this.git_op_gen == op_gen {
+                        this.git_busy = None;
+                    }
                     match res {
                         Ok(Ok(())) => {
                             this.git_notice = Some(GitNotice::new(
@@ -723,6 +747,8 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some(format!("Publishing `{repo_name}` to GitHub…"));
         self.git_notice = None;
         cx.notify();
@@ -738,7 +764,9 @@ impl ChatWindow {
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 if same_target {
@@ -1032,6 +1060,8 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some(if also_push {
             "Committing & pushing…".into()
         } else {
@@ -1061,7 +1091,9 @@ impl ChatWindow {
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {
@@ -1105,6 +1137,8 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Pushing…".into());
         self.git_notice = None;
         cx.notify();
@@ -1119,7 +1153,9 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {
@@ -1187,6 +1223,8 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        self.git_op_gen = self.git_op_gen.wrapping_add(1);
+        let op_gen = self.git_op_gen;
         self.git_busy = Some("Creating PR…".into());
         self.git_notice = None;
         cx.notify();
@@ -1207,7 +1245,9 @@ impl ChatWindow {
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.git_busy = None;
+                if this.git_op_gen == op_gen {
+                    this.git_busy = None;
+                }
                 let same_target = this.selected_project == origin_project
                     && this.project_root().as_deref() == Some(origin_root.as_path());
                 match res {

@@ -750,13 +750,12 @@ pub fn open_project_settings(
 
 pub fn open_setup(cx: &mut App) {
     cx.defer(|cx| {
-        activate_regular(cx);
-
         if let Some((handle, _)) = cx.global::<AppGlobals>().setup.clone()
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            activate_regular(cx);
             return;
         }
 
@@ -778,6 +777,7 @@ pub fn open_setup(cx: &mut App) {
             cx.new(|cx| SetupWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                activate_regular(cx);
                 cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
             }
             Err(e) => tracing::warn!("opening setup window: {e:#}"),
@@ -787,13 +787,12 @@ pub fn open_setup(cx: &mut App) {
 
 pub fn open_about(cx: &mut App) {
     cx.defer(|cx| {
-        activate_regular(cx);
-
         if let Some((handle, _)) = cx.global::<AppGlobals>().about.clone()
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            activate_regular(cx);
             return;
         }
 
@@ -822,6 +821,7 @@ pub fn open_about(cx: &mut App) {
             cx.new(|cx| AboutWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                activate_regular(cx);
                 cx.global_mut::<AppGlobals>().about = Some((handle, entity));
             }
             Err(e) => tracing::warn!("opening about window: {e:#}"),
@@ -895,6 +895,7 @@ pub fn choose_file(
     on_pick: impl FnOnce(PathBuf, &mut App) + 'static,
     cx: &mut App,
 ) {
+    cx.activate(true);
     let rx = cx.prompt_for_paths(PathPromptOptions {
         files: true,
         directories: false,
@@ -919,6 +920,7 @@ pub fn choose_folder(
     on_pick: impl FnOnce(PathBuf, &mut App) + 'static,
     cx: &mut App,
 ) {
+    cx.activate(true);
     let rx = cx.prompt_for_paths(PathPromptOptions {
         files: false,
         directories: true,
