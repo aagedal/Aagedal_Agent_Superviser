@@ -217,8 +217,8 @@ fn build_menu(app: &App) -> Result<Menu> {
     let none_item = MenuItem::with_id(
         "none",
         match mode {
-            AppMode::Chat => "No models yet. Open Settings to download one.",
-            AppMode::Server => "No models yet. Open Server Window to download one.",
+            AppMode::Chat => "No models yet. Open Settings → Models to download one.",
+            AppMode::Server => "No models yet. Open Models to download one.",
         },
         false,
         None,

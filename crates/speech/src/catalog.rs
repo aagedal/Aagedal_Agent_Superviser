@@ -4,8 +4,9 @@
 //! immediately see which local Whisper and Parakeet V3 models support it best, along with their
 //! disk size, compute backend (GPU vs CPU), and install status.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,6 +20,22 @@ use tokio::io::AsyncWriteExt;
 pub const BUNDLED_SILERO_VAD_V4: &[u8] = include_bytes!("../assets/silero_vad_v4.onnx");
 
 static SILERO_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SPEECH_DOWNLOAD_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn speech_download_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = SPEECH_DOWNLOAD_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = map.get(dir).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(dir.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 
 /// Materializes the bundled Silero VAD v4 ONNX file into `<speech_models_dir>/silero-vad-v4/silero_vad_v4.onnx`
 /// if not already present (idempotent, checked by exact byte length).
@@ -1227,6 +1244,7 @@ pub async fn download_model(
     mut on_progress: impl FnMut(SpeechDownloadProgress),
 ) -> anyhow::Result<PathBuf> {
     let dir = spec.dir(speech_models_dir);
+    let _guard = speech_download_lock(&dir).lock_owned().await;
     tokio::fs::create_dir_all(&dir)
         .await
         .with_context(|| format!("creating {}", dir.display()))?;

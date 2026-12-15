@@ -150,20 +150,6 @@ pub fn parse_mcp_request(body: &[u8], require_jsonrpc_field: bool) -> McpParseOu
             })),
         ));
     }
-    if require_jsonrpc_field
-        && let Some(ref req_id) = id
-        && req_id.is_null()
-    {
-        return McpParseOutcome::Response((
-            400,
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32600, "message": "Invalid Request: id must be a string or number" }
-            })),
-        ));
-    }
-
     let Some(method) = msg.get("method").and_then(Value::as_str).map(str::to_string) else {
         return McpParseOutcome::Response((
             400,
@@ -181,6 +167,16 @@ pub fn parse_mcp_request(body: &[u8], require_jsonrpc_field: bool) -> McpParseOu
     };
     if req_id.is_null() && method.starts_with("notifications/") {
         return McpParseOutcome::Response((202, None));
+    }
+    if require_jsonrpc_field && req_id.is_null() {
+        return McpParseOutcome::Response((
+            400,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: id must be a string or number" }
+            })),
+        ));
     }
 
     let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -260,6 +256,25 @@ mod tests {
                 assert!(body.is_none());
             }
             McpParseOutcome::Request(_) => panic!("expected 202 notification response"),
+        }
+
+        // Compliant MCP clients may also send `"id": null` on `notifications/*`.
+        let null_id_notif = br#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#;
+        match parse_mcp_request(null_id_notif, true) {
+            McpParseOutcome::Response((status, body)) => {
+                assert_eq!(status, 202);
+                assert!(body.is_none());
+            }
+            McpParseOutcome::Request(_) => panic!("expected 202 notification response for id:null"),
+        }
+
+        // Non-notification methods with `"id": null` are still rejected when `require_jsonrpc_field` is true.
+        let null_id_req = br#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#;
+        match parse_mcp_request(null_id_req, true) {
+            McpParseOutcome::Response((400, Some(v))) => {
+                assert_eq!(v["error"]["code"], -32600);
+            }
+            _ => panic!("expected 400 invalid request for non-notification id:null"),
         }
     }
 

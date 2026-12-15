@@ -5,6 +5,7 @@ pub mod capture;
 pub mod catalog;
 pub mod decode;
 pub mod detect;
+pub mod diarize;
 pub mod dsp;
 pub mod engine;
 pub mod playback;
@@ -31,6 +32,7 @@ pub use decode::{
 pub use detect::{
     CallStartDetector, detect_active_call_app, detect_call_app_from_process_names,
 };
+pub use diarize::{DiarizationConfig, DiarizationSummary, diarize_segments};
 pub use dsp::{AcousticEchoCanceller, normalize_speech_chunk};
 pub use engine::{
     FileTranscription, LiveChannelStream, LoadedSpeechModel, SpeakerChannel, SpeechModelLoadTarget,

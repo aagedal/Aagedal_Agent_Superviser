@@ -57,7 +57,7 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     fn string(&mut self) -> Result<&'a str, GgufError> {
-        let len = self.u64()? as usize;
+        let len = usize::try_from(self.u64()?).map_err(|_| GgufError::Malformed("length overflow"))?;
         std::str::from_utf8(self.take(len)?).map_err(|_| GgufError::Malformed("string is not UTF-8"))
     }
 }

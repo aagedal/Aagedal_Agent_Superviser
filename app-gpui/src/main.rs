@@ -394,10 +394,12 @@ fn main() {
             let tray_app = backend.app.clone();
             let tray_tokio = backend.tokio.handle().clone();
             cx.spawn(async move |cx| {
-                let mut last_stats_refresh = std::time::Instant::now()
-                    .checked_sub(std::time::Duration::from_secs(2))
-                    .unwrap_or_else(std::time::Instant::now);
-                let mut stats_refresh_pending = false;
+                let stats_throttle = std::sync::Arc::new(std::sync::Mutex::new((
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(2))
+                        .unwrap_or_else(std::time::Instant::now),
+                    false,
+                )));
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Mode(mode) = *event {
                         cx.update(|cx| {
@@ -420,23 +422,34 @@ fn main() {
                         AppEvent::Download(dl) => dl.finished || dl.error.is_some(),
                         AppEvent::ProxyStats => {
                             if tray_app.mode() == AppMode::Server {
-                                if last_stats_refresh.elapsed() >= std::time::Duration::from_millis(1500) {
-                                    last_stats_refresh = std::time::Instant::now();
-                                    stats_refresh_pending = false;
+                                let now = std::time::Instant::now();
+                                let mut state = stats_throttle.lock().unwrap_or_else(|e| e.into_inner());
+                                if state.0.elapsed() >= std::time::Duration::from_millis(1500) {
+                                    state.0 = now;
+                                    state.1 = false;
                                     true
                                 } else {
-                                    if !stats_refresh_pending {
-                                        stats_refresh_pending = true;
+                                    if !state.1 {
+                                        state.1 = true;
                                         let (tx, delayed_rx) = tokio::sync::oneshot::channel();
                                         tray_tokio.spawn(async move {
                                             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                                             let _ = tx.send(());
                                         });
+                                        let throttle_cb = stats_throttle.clone();
+                                        let app_cb = tray_app.clone();
                                         cx.spawn(async move |cx| {
                                             if delayed_rx.await.is_ok() {
-                                                cx.update(|cx| {
-                                                    cx.global::<AppGlobals>().refresh_tray();
-                                                });
+                                                {
+                                                    let mut st = throttle_cb.lock().unwrap_or_else(|e| e.into_inner());
+                                                    st.0 = std::time::Instant::now();
+                                                    st.1 = false;
+                                                }
+                                                if app_cb.mode() == AppMode::Server {
+                                                    cx.update(|cx| {
+                                                        cx.global::<AppGlobals>().refresh_tray();
+                                                    });
+                                                }
                                             }
                                         })
                                         .detach();
@@ -693,6 +706,7 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow")),
         KeyBinding::new("cmd-f", FocusSearch, Some("SettingsWindow > Input")),
         KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("SettingsWindow")),
+        KeyBinding::new("cmd-/", ToggleShortcutsHelp, Some("SettingsWindow > Input")),
         KeyBinding::new("escape", Dismiss, Some("SettingsWindow")),
         // Learn view shortcuts
         KeyBinding::new("cmd-1", SelectTab1, Some("LearnWindow")),

@@ -787,10 +787,21 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Ensure the sidebar and project group containing the row are visible so
-        // `rename_session_input` is mounted when focused (e.g. via ⌘⇧U).
+        // Ensure the sidebar, project filter, archive section, and project group containing the row
+        // are visible so `rename_session_input` is mounted when focused (e.g. via ⌘⇧U).
         self.sidebar_collapsed = false;
         self.collapsed_projects.remove(&project_id);
+        if self
+            .filter_project
+            .as_deref()
+            .is_some_and(|f| f != project_id.as_str())
+        {
+            self.filter_project = None;
+            self.refresh_sidebar_search(cx);
+        }
+        if self.is_archived(&project_id, &session_id) {
+            self.show_archived = true;
+        }
         let current = self
             .sessions
             .iter()
@@ -1538,6 +1549,7 @@ impl ChatWindow {
                     self.composer.update(cx, |s, cx| s.set_value("", window, cx));
                     self.pending_images.clear();
                     self.pending_referenced_threads.clear();
+                    self.active_skill = None;
                     self.attach_notice = None;
                 }
                 self.dispatch_send(
@@ -1980,12 +1992,7 @@ impl ChatWindow {
     pub(super) fn confirm_new_chat_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.new_chat_search.read(cx).value().to_string();
         let projects = self.ordered_projects(&query);
-        let idx = if projects.is_empty() {
-            0
-        } else {
-            self.new_chat_selected.min(projects.len() - 1)
-        };
-        if let Some(proj) = projects.get(idx) {
+        if let Some(proj) = projects.get(self.new_chat_selected) {
             self.start_new_chat_in_project(proj.id.clone(), window, cx);
         } else {
             self.show_new_chat_modal = false;

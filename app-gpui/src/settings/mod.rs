@@ -69,7 +69,7 @@ use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    AppGlobals, choose_file, choose_folder, close_settings_overlay, open_chat,
+    AppGlobals, choose_file, choose_folder, choose_save_path, close_settings_overlay, open_chat,
     open_chat_subscription, open_folder_in_file_manager, open_logs_folder, open_server_connect,
     open_settings, open_setup,
 };
@@ -352,10 +352,12 @@ pub struct SettingsWindow {
     cancelling_downloads: HashSet<String>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
+    deleting_models: HashSet<String>,
     confirm_remove_addon: Option<String>,
     confirm_delete_project: Option<String>,
     deleting_project: Option<String>,
     confirm_update_all_projects: bool,
+    applying_project_defaults: bool,
     linux_vm_unavailable: Option<String>,
     new_project_name_input: Entity<InputState>,
     new_project_kind: ProjectKind,
@@ -366,6 +368,10 @@ pub struct SettingsWindow {
     speech_refresh_gen: u64,
     confirm_delete_speech_model: Option<String>,
     deleting_speech_models: HashSet<String>,
+    speech_vocab_scope: superviser_backend::VocabularyScope,
+    speech_vocab_input: Entity<InputState>,
+    confirm_clear_speech_vocab: bool,
+    speech_vocab_busy: bool,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     pending_related_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
@@ -399,6 +405,8 @@ pub struct SettingsWindow {
     show_all_requests: bool,
     live_stats_ticker: bool,
     local_storage_gen: u64,
+    companions_gen: u64,
+    connect_info_gen: u64,
     notice: Option<(String, bool)>, // (message, is_error)
     notice_gen: u64,
     rescanning: bool,
@@ -458,6 +466,10 @@ impl SettingsWindow {
         let knowledge_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. wikipedia, mdn, python, archlinux…")
         });
+        let speech_vocab_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add terms (comma-separated, e.g. PR, Git, SwiftUI)…")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -507,6 +519,19 @@ impl SettingsWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     this.run_knowledge_search(cx);
+                }
+                _ => {}
+            },
+        );
+        let speech_vocab_sub = cx.subscribe_in(
+            &speech_vocab_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.add_speech_vocab_from_input(window, cx);
                 }
                 _ => {}
             },
@@ -729,10 +754,12 @@ impl SettingsWindow {
             cancelling_downloads: HashSet::new(),
             pending_load: None,
             confirm_delete_model: None,
+            deleting_models: HashSet::new(),
             confirm_remove_addon: None,
             confirm_delete_project: None,
             deleting_project: None,
             confirm_update_all_projects: false,
+            applying_project_defaults: false,
             linux_vm_unavailable: None,
             new_project_name_input,
             new_project_kind: ProjectKind::Develop,
@@ -743,6 +770,10 @@ impl SettingsWindow {
             speech_refresh_gen: 0,
             confirm_delete_speech_model: None,
             deleting_speech_models: HashSet::new(),
+            speech_vocab_scope: superviser_backend::VocabularyScope::Shared,
+            speech_vocab_input,
+            confirm_clear_speech_vocab: false,
+            speech_vocab_busy: false,
             pending_core_folder_warning: None,
             pending_related_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
@@ -779,6 +810,8 @@ impl SettingsWindow {
             show_all_requests: false,
             live_stats_ticker: false,
             local_storage_gen: 0,
+            companions_gen: 0,
+            connect_info_gen: 0,
             notice: None,
             notice_gen: 0,
             rescanning: false,
@@ -809,6 +842,7 @@ impl SettingsWindow {
                 hf_sub,
                 safety_sub,
                 knowledge_sub,
+                speech_vocab_sub,
                 global_prompt_sub,
             ],
         };
@@ -977,6 +1011,8 @@ impl SettingsWindow {
     }
 
     fn refresh_installed_companions(&mut self, cx: &mut Context<Self>) {
+        self.companions_gen = self.companions_gen.wrapping_add(1);
+        let req_gen = self.companions_gen;
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -994,6 +1030,9 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(installed_companions) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.companions_gen != req_gen {
+                        return;
+                    }
                     this.installed_companions = installed_companions;
                     cx.notify();
                 });
@@ -1003,6 +1042,8 @@ impl SettingsWindow {
     }
 
     fn refresh_connect_info(&mut self, cx: &mut Context<Self>) {
+        self.connect_info_gen = self.connect_info_gen.wrapping_add(1);
+        let req_gen = self.connect_info_gen;
         let paths = self.backend.app.paths.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1034,6 +1075,9 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(info) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.connect_info_gen != req_gen {
+                        return;
+                    }
                     this.connect_info = info;
                     cx.notify();
                 });
@@ -1261,10 +1305,9 @@ impl SettingsWindow {
         cx.notify();
 
         let app = self.backend.app.clone();
-        let project_id = self.connect_project.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = app.probe_guard_health(project_id.as_deref()).await;
+            let res = app.probe_guard_health(None).await;
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
@@ -1462,6 +1505,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.applying_project_defaults {
+            return;
+        }
         self.confirm_update_all_projects = false;
         let defaults = self.all_projects_draft;
         let project_ids: Vec<String> = self
@@ -1476,6 +1522,8 @@ impl SettingsWindow {
         if project_ids.is_empty() {
             return;
         }
+        self.applying_project_defaults = true;
+        cx.notify();
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -1500,12 +1548,17 @@ impl SettingsWindow {
         });
         let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
-            let Ok((updated, first_err)) = rx.await else {
-                return;
-            };
+            let res = rx.await;
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(ed) = this.editing_project.as_ref() {
+                    this.applying_project_defaults = false;
+                    let Ok((updated, first_err)) = res else {
+                        this.set_notice("Updating project defaults was cancelled.", true, cx);
+                        return;
+                    };
+                    if let Some(ed) = this.editing_project.as_ref()
+                        && !ed.is_dirty(cx)
+                    {
                         let pid = ed.project.id.clone();
                         let tab = ed.tab;
                         if let Some(fresh) = this.backend.app.project(&pid) {
@@ -1531,9 +1584,13 @@ impl SettingsWindow {
     }
 
     pub(super) fn delete_model_async(&mut self, model_id: String, cx: &mut Context<Self>) {
+        if !self.deleting_models.insert(model_id.clone()) {
+            return;
+        }
         self.confirm_delete_model = None;
         cx.notify();
         let app = self.backend.app.clone();
+        let mid_done = model_id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -1545,13 +1602,16 @@ impl SettingsWindow {
         });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
-            let _ = this.update(cx, |this, cx| match res {
-                Ok(Ok(())) => {
-                    this.refresh_local_storage_info(cx);
-                    this.set_notice("Deleted model.", false, cx);
+            let _ = this.update(cx, |this, cx| {
+                this.deleting_models.remove(&mid_done);
+                match res {
+                    Ok(Ok(())) => {
+                        this.refresh_local_storage_info(cx);
+                        this.set_notice("Deleted model.", false, cx);
+                    }
+                    Ok(Err(e)) => this.set_notice(e, true, cx),
+                    Err(_) => this.set_notice("Model delete was cancelled.", true, cx),
                 }
-                Ok(Err(e)) => this.set_notice(e, true, cx),
-                Err(_) => this.set_notice("Model delete was cancelled.", true, cx),
             });
         })
         .detach();
@@ -1568,6 +1628,7 @@ impl SettingsWindow {
         }
         self.confirm_delete_project = None;
         self.deleting_project = Some(project_id.clone());
+        let deleted_id = project_id.clone();
         cx.notify();
         let app = self.backend.app.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1585,6 +1646,9 @@ impl SettingsWindow {
                 this.deleting_project = None;
                 match res {
                     Ok(Ok(())) => {
+                        if this.connect_project.as_deref() == Some(deleted_id.as_str()) {
+                            this.connect_project = None;
+                        }
                         this.editing_project = None;
                         this.projects_selection = ProjectsSelection::AllProjects;
                         this.sync_projects_editor(window, cx);
@@ -1668,7 +1732,11 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.backend.app.project_for_folder(&folder) {
+        match self
+            .backend
+            .app
+            .project_for_folder_with_kind(&folder, self.new_project_kind)
+        {
             Ok(project) => {
                 cx.global::<AppGlobals>().refresh_tray();
                 self.pending_core_folder_warning = None;
@@ -1682,6 +1750,33 @@ impl SettingsWindow {
                 self.set_notice(format!("Couldn't add folder: {e:#}"), true, cx);
             }
         }
+    }
+
+    /// Guards navigating away from a dirty project editor on the Projects rail (double-click
+    /// within 4 seconds confirms discarding unsaved edits, matching Escape behavior).
+    pub(super) fn confirm_discard_project_navigation(&mut self, cx: &mut Context<Self>) -> bool {
+        let dirty = self
+            .editing_project
+            .as_ref()
+            .is_some_and(|ed| ed.is_dirty(cx));
+        if !dirty {
+            self.last_esc_discard_project = None;
+            return true;
+        }
+        let confirmed = self
+            .last_esc_discard_project
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if !confirmed {
+            self.last_esc_discard_project = Some(std::time::Instant::now());
+            self.set_notice(
+                "Unsaved project changes — save first, or click again to discard.",
+                false,
+                cx,
+            );
+            return false;
+        }
+        self.last_esc_discard_project = None;
+        true
     }
 
     pub(super) fn set_launch_at_login_async(&mut self, next: bool, cx: &mut Context<Self>) {

@@ -38,6 +38,14 @@ impl SettingsWindow {
                     .icon(IconName::Plus)
                     .label("New project")
                     .on_click(cx.listener(|this, _, window, cx| {
+                        if matches!(this.projects_selection, ProjectsSelection::NewProject) {
+                            this.new_project_name_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                            return;
+                        }
+                        if !this.confirm_discard_project_navigation(cx) {
+                            return;
+                        }
                         this.projects_selection = ProjectsSelection::NewProject;
                         this.editing_project = None;
                         this.confirm_delete_project = None;
@@ -67,6 +75,12 @@ impl SettingsWindow {
                     })
                     .hover(|s| s.bg(if is_all_selected { p.selected } else { p.hover }))
                     .on_click(cx.listener(|this, _, _, cx| {
+                        if matches!(this.projects_selection, ProjectsSelection::AllProjects) {
+                            return;
+                        }
+                        if !this.confirm_discard_project_navigation(cx) {
+                            return;
+                        }
                         this.projects_selection = ProjectsSelection::AllProjects;
                         this.editing_project = None;
                         this.confirm_delete_project = None;
@@ -192,6 +206,16 @@ impl SettingsWindow {
                                                 s.bg(if is_sel { p.selected } else { p.hover })
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if matches!(
+                                                    &this.projects_selection,
+                                                    ProjectsSelection::Project(cur) if cur == &pid
+                                                ) && this.editing_project.as_ref().is_some_and(|ed| ed.project.id == pid)
+                                                {
+                                                    return;
+                                                }
+                                                if !this.confirm_discard_project_navigation(cx) {
+                                                    return;
+                                                }
                                                 this.projects_selection =
                                                     ProjectsSelection::Project(pid.clone());
                                                 this.confirm_delete_project = None;
@@ -838,9 +862,12 @@ impl SettingsWindow {
                                                             )
                                                             .danger()
                                                             .small()
-                                                            .label(format!(
-                                                                "Update all {count}"
-                                                            ))
+                                                            .disabled(self.applying_project_defaults)
+                                                            .label(if self.applying_project_defaults {
+                                                                "Updating…".to_string()
+                                                            } else {
+                                                                format!("Update all {count}")
+                                                            })
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
                                                                     this.apply_all_projects_defaults(
@@ -1051,6 +1078,13 @@ impl SettingsWindow {
         let typed = self.new_project_name_input.read(cx).value().to_string();
         let kind = self.new_project_kind;
         let root_display = kind.default_root_display();
+        let name_validation_err = if typed.trim().is_empty() {
+            None
+        } else {
+            superviser_core::project::sanitize_project_folder_name(&typed)
+                .err()
+                .map(|e| format!("{e:#}"))
+        };
         let preview_path = if typed.trim().is_empty() {
             format!(
                 "{root_display}/{}",
@@ -1209,8 +1243,15 @@ impl SettingsWindow {
                                                 div()
                                                     .text_xs()
                                                     .font_family("Menlo")
-                                                    .text_color(p.muted)
-                                                    .child(preview_path),
+                                                    .text_color(if name_validation_err.is_some() {
+                                                        p.bad
+                                                    } else {
+                                                        p.muted
+                                                    })
+                                                    .child(
+                                                        name_validation_err
+                                                            .unwrap_or(preview_path),
+                                                    ),
                                             ),
                                     )
                                     .child(Input::new(&self.new_project_name_input))

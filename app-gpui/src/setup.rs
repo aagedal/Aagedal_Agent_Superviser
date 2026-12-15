@@ -510,8 +510,7 @@ impl SetupWindow {
             }
         } else {
             window.set_window_title("Set Up Agent Superviser");
-            self.step = 1;
-            cx.notify();
+            self.go_to_step(1, cx);
         }
     }
 
@@ -960,19 +959,26 @@ impl Render for SetupWindow {
         let chat_already_ready = setup_done || (ready.is_some() && project.is_some());
         let server_already_ready = setup_done || ready.is_some();
 
-        let offers = self.backend.app.catalog_offers();
-        let mut picks = superviser_core::catalog::Catalog::picks(
-            &offers,
-            self.backend.app.hardware.total_memory,
-        );
-        let primary_names: std::collections::HashSet<String> = picks
-            .iter()
-            .filter(|p| p.role != Role::Mlx)
-            .map(|p| p.offer.model.name.to_ascii_lowercase())
-            .collect();
-        picks.retain(|p| {
-            p.role != Role::Mlx || !primary_names.contains(&p.offer.model.name.to_ascii_lowercase())
-        });
+        let need_picks = !mode_chosen || cur_step == SetupStep::Model;
+        let mut picks = if need_picks {
+            let offers = self.backend.app.catalog_offers();
+            let mut p = superviser_core::catalog::Catalog::picks(
+                &offers,
+                self.backend.app.hardware.total_memory,
+            );
+            let primary_names: std::collections::HashSet<String> = p
+                .iter()
+                .filter(|p| p.role != Role::Mlx)
+                .map(|p| p.offer.model.name.to_ascii_lowercase())
+                .collect();
+            p.retain(|p| {
+                p.role != Role::Mlx || !primary_names.contains(&p.offer.model.name.to_ascii_lowercase())
+            });
+            p
+        } else {
+            Vec::new()
+        };
+        let _ = &mut picks;
 
         let downloading_model = self
             .downloads
@@ -1018,7 +1024,10 @@ impl Render for SetupWindow {
                 .track_focus(&self.focus_handle)
                 .key_context("SetupWindow")
                 .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                    if this.pending_core_folder_warning.take().is_some()
+                    if this.project_name_input.read(cx).focus_handle(cx).is_focused(window) {
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    } else if this.pending_core_folder_warning.take().is_some()
                         || this.error.take().is_some()
                     {
                         cx.notify();
@@ -1107,8 +1116,7 @@ impl Render for SetupWindow {
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 switch_mode(AppMode::Chat, false, cx);
                                                                 window.set_window_title("Set Up Agent Superviser");
-                                                                this.step = 1;
-                                                                cx.notify();
+                                                                this.go_to_step(1, cx);
                                                             })),
                                                     ),
                                             )
@@ -1590,7 +1598,10 @@ impl Render for SetupWindow {
                 this.go_to_step((this.step + 1).min(max), cx);
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.pending_core_folder_warning.take().is_some()
+                if this.project_name_input.read(cx).focus_handle(cx).is_focused(window) {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                } else if this.pending_core_folder_warning.take().is_some()
                     || this.error.take().is_some()
                 {
                     cx.notify();
@@ -2353,8 +2364,7 @@ impl Render for SetupWindow {
                             .label("Back")
                             .disabled(cur_ix == 0)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.step = this.step.saturating_sub(1);
-                                cx.notify();
+                                this.go_to_step(this.step.saturating_sub(1), cx);
                             })),
                     )
                     .child(if cur_step == SetupStep::Start {
@@ -2383,8 +2393,7 @@ impl Render for SetupWindow {
                             .label(next_button_label)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let max = this.steps().len().saturating_sub(1);
-                                this.step = (this.step + 1).min(max);
-                                cx.notify();
+                                this.go_to_step((this.step + 1).min(max), cx);
                             }))
                             .into_any_element()
                     }),

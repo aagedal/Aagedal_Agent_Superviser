@@ -564,6 +564,17 @@ fn validate_stem(stem: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Controls which guard API key file (if any) a Seatbelt profile exposes for reading.
+#[derive(Debug, Clone, Copy)]
+pub enum GuardKeyAccess<'a> {
+    /// Expose no guard API key file (e.g. built-in harness bash commands that never talk to the guard).
+    None,
+    /// Expose only a per-project scoped API key file (`keys/projects/<id>.key`), hiding the global key.
+    Scoped(&'a Path),
+    /// Expose the global `local_api_key` file (only for project-less global launches).
+    Global,
+}
+
 /// Writes a Seatbelt profile with full project folder/cache options and optional harness carve-outs.
 #[allow(clippy::too_many_arguments)]
 pub fn write_project_profile_with_options(
@@ -585,7 +596,35 @@ pub fn write_project_profile_with_options(
         allow_common_dirs,
         harness_dirs,
         &[],
-        None,
+        GuardKeyAccess::Global,
+        stem,
+    )
+}
+
+/// Like [`write_project_profile_with_options`], with explicit control over which guard API key
+/// file (none, project-scoped, or global) is readable inside the sandbox.
+#[allow(clippy::too_many_arguments)]
+pub fn write_project_profile_with_key_access(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    allow_common_dirs: bool,
+    harness_dirs: &[PathBuf],
+    key_access: GuardKeyAccess<'_>,
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
+    write_project_profile_inner(
+        paths,
+        main,
+        related,
+        network,
+        blocked_programs,
+        allow_common_dirs,
+        harness_dirs,
+        &[],
+        key_access,
         stem,
     )
 }
@@ -625,7 +664,7 @@ fn write_project_profile_inner(
     allow_common_dirs: bool,
     harness_dirs: &[PathBuf],
     harness_ro_configs: &[(&Path, &[&str])],
-    scoped_key_path: Option<&Path>,
+    key_access: GuardKeyAccess<'_>,
     stem: &str,
 ) -> anyhow::Result<PathBuf> {
     validate_stem(stem)?;
@@ -638,10 +677,17 @@ fn write_project_profile_inner(
         validate_seatbelt_folder(dir, home.as_deref(), false)?;
     }
     let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
-    if let Some(key_path) = scoped_key_path {
-        let global_key = real(&paths.local_api_key());
-        policy.readable.retain(|p| p != &global_key);
-        policy.readable.push(real(key_path));
+    match key_access {
+        GuardKeyAccess::None => {
+            let global_key = real(&paths.local_api_key());
+            policy.readable.retain(|p| p != &global_key);
+        }
+        GuardKeyAccess::Scoped(key_path) => {
+            let global_key = real(&paths.local_api_key());
+            policy.readable.retain(|p| p != &global_key);
+            policy.readable.push(real(key_path));
+        }
+        GuardKeyAccess::Global => {}
     }
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
     policy.block_programs(blocked_programs);
@@ -883,7 +929,11 @@ impl Backend for Seatbelt {
                 false,
             ),
         };
-        let scoped_key_path = scoped_key.then_some(key_path.as_path());
+        let key_access = if scoped_key {
+            GuardKeyAccess::Scoped(key_path.as_path())
+        } else {
+            GuardKeyAccess::Global
+        };
 
         match request.harness {
             ExternalHarness::OpenCode => {
@@ -960,7 +1010,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&opencode_dir),
                     &[(opencode_dir.as_path(), &["config"])],
-                    scoped_key_path,
+                    key_access,
                     stem,
                 )?;
                 let extra_env = vec![
@@ -989,7 +1039,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     &[],
                     &[],
-                    scoped_key_path,
+                    key_access,
                     &format!("shell-{stem}"),
                 )?;
                 let mut extra_env = vec![
@@ -1053,7 +1103,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&pi_dir),
                     &[(pi_dir.as_path(), &["models.json", "settings.json", "extensions"])],
-                    scoped_key_path,
+                    key_access,
                     &format!("pi-{stem}"),
                 )?;
                 let extra_env = vec![
@@ -1098,7 +1148,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&codex_dir),
                     &[(codex_dir.as_path(), &["config.toml"])],
-                    scoped_key_path,
+                    key_access,
                     &format!("codex-{stem}"),
                 )?;
                 let extra_env = vec![("CODEX_HOME", codex_dir.display().to_string())];
@@ -1133,7 +1183,7 @@ impl Backend for Seatbelt {
                     request.allow_common_dirs,
                     std::slice::from_ref(&claude_dir),
                     &[(claude_dir.as_path(), &["settings.json", "settings.local.json", ".claude.json"])],
-                    scoped_key_path,
+                    key_access,
                     &format!("claude-{stem}"),
                 )?;
                 let extra_env = vec![

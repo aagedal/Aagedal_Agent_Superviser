@@ -60,6 +60,10 @@ pub struct TranscriptSegment {
     pub end_secs: f32,
     /// Source speaker channel (`You`, `Other`, or `File`).
     pub speaker: SpeakerChannel,
+    /// Optional diarized or custom speaker label (e.g. `"Speaker 1"`, `"Other 2"`).
+    /// When `None`, falls back to [`SpeakerChannel::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
     /// Transcribed text.
     pub text: String,
 }
@@ -68,6 +72,14 @@ impl TranscriptSegment {
     /// Formats `start_secs` as `[MM:SS]` or `[H:MM:SS]`.
     pub fn timestamp_label(&self) -> String {
         format_timestamp(self.start_secs)
+    }
+
+    /// Returns the display speaker name (diarized label when available, else channel label).
+    pub fn display_speaker(&self) -> &str {
+        self.speaker_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.speaker.label())
     }
 }
 
@@ -79,6 +91,9 @@ pub struct FileTranscription {
     pub language: String,
     pub duration_secs: f32,
     pub vad_used: String,
+    /// Optional diarization summary (number of distinct speakers detected, if diarization ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_count: Option<usize>,
     pub text: String,
     pub segments: Vec<TranscriptSegment>,
 }
@@ -239,7 +254,8 @@ impl SpeechModel for TranscribeCppAdapter {
                     initial_prompt: Some(compact),
                     ..Default::default()
                 }));
-            } else if self.supports_vocabulary {
+            }
+            if self.supports_vocabulary {
                 let terms = extract_vocabulary_terms(&raw_hint);
                 if !terms.is_empty() {
                     opts.vocabulary = terms;
@@ -487,6 +503,56 @@ impl LoadedSpeechModel {
             language: config.language.clone(),
             duration_secs: decoded.duration_secs,
             vad_used,
+            speaker_count: None,
+            text,
+            segments,
+        })
+    }
+
+    /// Like [`Self::transcribe_file_with_progress`], optionally running pure-Rust acoustic
+    /// speaker diarization on the decoded 16 kHz audio buffer when `diarize` is `Some`.
+    pub fn transcribe_file_with_diarization(
+        &mut self,
+        audio_path: &Path,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+        diarize: Option<&crate::diarize::DiarizationConfig>,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(f32),
+    ) -> anyhow::Result<FileTranscription> {
+        on_progress(0.03);
+        let decoded = decode_audio_file_to_16k_mono(audio_path)
+            .with_context(|| format!("decoding {}", audio_path.display()))?;
+        on_progress(0.08);
+        let (text, mut segments, vad_used) = self.transcribe_samples_with_progress(
+            &decoded.samples_16k,
+            speech_models_dir,
+            config,
+            SpeakerChannel::File,
+            cancel,
+            |p| on_progress(0.08 + p * 0.88),
+        )?;
+        let speaker_count = if let Some(d_cfg) = diarize
+            && segments.len() >= 2
+        {
+            let summary = crate::diarize::diarize_segments(
+                &decoded.samples_16k,
+                &mut segments,
+                Some(SpeakerChannel::File),
+                d_cfg,
+            );
+            Some(summary.speaker_count)
+        } else {
+            None
+        };
+        on_progress(1.0);
+        Ok(FileTranscription {
+            model_id: self.id.clone(),
+            model_name: self.name.clone(),
+            language: config.language.clone(),
+            duration_secs: decoded.duration_secs,
+            vad_used,
+            speaker_count,
             text,
             segments,
         })
@@ -509,6 +575,9 @@ impl LoadedSpeechModel {
         config: &TranscriptionConfig,
         speaker: SpeakerChannel,
     ) -> LiveChannelStream {
+        if let Some(slot) = &self.context_hint {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = config.context_hint.clone();
+        }
         let (vad, vad_label) = if config.use_vad {
             build_vad(speech_models_dir, config.vad_threshold)
         } else {
@@ -557,7 +626,8 @@ impl LoadedSpeechModel {
             .map_err(|e| anyhow::anyhow!("live transcription failed: {e}"))?;
         let mut out = Vec::new();
         for res in completed {
-            if res.segments.is_some() {
+            let has_real_segments = res.segments.as_ref().is_some_and(|s| !s.is_empty());
+            if has_real_segments {
                 let segs = convert_segments(&res, stream.speaker);
                 if let Some(last) = segs.last() {
                     stream.last_emitted_end_secs = stream.last_emitted_end_secs.max(last.end_secs);
@@ -579,6 +649,7 @@ impl LoadedSpeechModel {
                         start_secs,
                         end_secs: chunk_end_secs,
                         speaker: stream.speaker,
+                        speaker_label: None,
                         text,
                     });
                 }
@@ -629,7 +700,7 @@ fn extract_unemitted_live_tail(
     emitted_text_chunks: &[String],
     fallback_secs: f32,
 ) -> Vec<TranscriptSegment> {
-    if final_res.segments.is_some() {
+    if final_res.segments.as_ref().is_some_and(|s| !s.is_empty()) {
         let all = convert_segments(final_res, speaker);
         return all.into_iter().skip(emitted_segments).collect();
     }
@@ -638,13 +709,34 @@ fn extract_unemitted_live_tail(
         return Vec::new();
     }
     let raw_prefix = emitted_text_chunks.join(" ");
+    let owned_tail: String;
     let raw_tail = if raw_prefix.is_empty() {
         raw_full
     } else if let Some(rest) = raw_full.strip_prefix(&raw_prefix) {
         rest.trim()
     } else {
-        // Fallback: if merged text diverged slightly, avoid duplicating identical text.
-        if raw_full == raw_prefix { "" } else { raw_full }
+        // Fallback: compare normalized whitespace word sequences so minor spacing differences
+        // at chunk boundaries don't duplicate the already-emitted transcript at finish.
+        let prefix_words: Vec<&str> = raw_prefix.split_whitespace().collect();
+        let full_words: Vec<&str> = raw_full.split_whitespace().collect();
+        if !prefix_words.is_empty() && full_words.starts_with(&prefix_words) {
+            owned_tail = full_words[prefix_words.len()..].join(" ");
+            owned_tail.as_str()
+        } else if prefix_words == full_words {
+            ""
+        } else {
+            let common = prefix_words
+                .iter()
+                .zip(full_words.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common >= prefix_words.len().saturating_mul(3) / 4 && common > 0 {
+                owned_tail = full_words[common..].join(" ");
+                owned_tail.as_str()
+            } else {
+                raw_full
+            }
+        }
     };
     let tail = clean_transcript_text(raw_tail);
     if tail.is_empty() {
@@ -654,6 +746,7 @@ fn extract_unemitted_live_tail(
             start_secs: fallback_secs.max(0.0),
             end_secs: fallback_secs.max(0.0),
             speaker,
+            speaker_label: None,
             text: tail,
         }]
     }
@@ -698,6 +791,7 @@ fn convert_segments(
                 start_secs: seg.start.max(0.0),
                 end_secs: seg.end.max(seg.start.max(0.0)),
                 speaker,
+                speaker_label: None,
                 text,
             });
         }
@@ -713,6 +807,7 @@ fn convert_segments(
             start_secs: 0.0,
             end_secs: 0.0,
             speaker,
+            speaker_label: None,
             text,
         }]
     }
@@ -865,5 +960,14 @@ mod tests {
             segments: None,
         };
         assert!(extract_unemitted_live_tail(&exact, SpeakerChannel::Other, 0, &emitted, 12.5).is_empty());
+
+        // Whitespace normalization avoids duplicating the full transcript on minor spacing shifts.
+        let spaced = TranscriptionResult {
+            text: "hello   world  trailing words".into(),
+            segments: None,
+        };
+        let tail3 = extract_unemitted_live_tail(&spaced, SpeakerChannel::Other, 0, &emitted, 12.5);
+        assert_eq!(tail3.len(), 1);
+        assert_eq!(tail3[0].text, "trailing words");
     }
 }

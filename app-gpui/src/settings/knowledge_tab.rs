@@ -131,7 +131,35 @@ impl SettingsWindow {
         remote: RemoteLibrary,
         cx: &mut Context<Self>,
     ) {
-        let free_bytes = superviser_core::knowledge::available_disk_space(&self.backend.app.paths);
+        let paths = self.backend.app.paths.clone();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let free_bytes =
+                tokio::task::spawn_blocking(move || superviser_core::knowledge::available_disk_space(&paths))
+                    .await
+                    .ok()
+                    .flatten();
+            let _ = tx.send((free_bytes, app));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((free_bytes, _app)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_trigger_knowledge_update(key, remote, free_bytes, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_trigger_knowledge_update(
+        &mut self,
+        key: String,
+        remote: RemoteLibrary,
+        free_bytes: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(free) = free_bytes
             && remote.size_bytes > 0
         {
@@ -1117,7 +1145,7 @@ impl SettingsWindow {
                                                     let key_use = lib.key.clone();
                                                     let key_sdel = lib.key.clone();
                                                     let key_sdel_confirm = lib.key.clone();
-                                                    let bid = idx * 64 + s_idx;
+                                                    let bid = (idx << 16) | s_idx;
                                                     let confirming_snap = self
                                                         .confirm_delete_knowledge_snapshot
                                                         .as_ref()
@@ -1409,12 +1437,20 @@ impl SettingsWindow {
                                                         .child(entry.title.clone()),
                                                 )
                                                 .child(div().text_xs().text_color(p.muted).child(
-                                                    format!(
-                                                        "{} · {} · {}",
-                                                        format_bytes(entry.size_bytes),
-                                                        entry.release_tag(),
-                                                        entry.summary
-                                                    ),
+                                                    if entry.summary.trim().is_empty() {
+                                                        format!(
+                                                            "{} · {}",
+                                                            format_bytes(entry.size_bytes),
+                                                            entry.release_tag(),
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} · {} · {}",
+                                                            format_bytes(entry.size_bytes),
+                                                            entry.release_tag(),
+                                                            entry.summary.trim()
+                                                        )
+                                                    },
                                                 )),
                                         )
                                         .child(

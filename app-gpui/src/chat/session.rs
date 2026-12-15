@@ -76,6 +76,7 @@ impl ChatWindow {
         self.diff_loading = false;
         self.diff_error = None;
         self.diff_expanded_files.clear();
+        self.expanded_full_diffs.clear();
         self.diff_copied_path = None;
         self.diff_show_filter = false;
         self.skill_editor = None;
@@ -93,6 +94,9 @@ impl ChatWindow {
         self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
         self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
         self.desk_doc_search_gen = self.desk_doc_search_gen.wrapping_add(1);
+        self.desk_meeting_search_gen = self.desk_meeting_search_gen.wrapping_add(1);
+        self.desk_meeting_search_hits.clear();
+        self.desk_meeting_searching = false;
         self.desk_confirm_delete_meeting = None;
         self.desk_confirm_delete_deck = None;
         self.desk_editing_title = false;
@@ -209,6 +213,7 @@ impl ChatWindow {
         let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         if projects.is_empty() {
             self.sessions.clear();
+            self.sync_session_focus_handles(cx);
             self.archived.clear();
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
@@ -515,6 +520,7 @@ impl ChatWindow {
                 }
                 this.starting_note = None;
                 this.sessions = sessions;
+                this.sync_session_focus_handles(cx);
                 this.archived = archived;
                 for (provider, needed) in provider_auth_errors {
                     this.provider_auth_needed.insert(provider, needed);
@@ -620,7 +626,7 @@ impl ChatWindow {
         }
     }
 
-    fn save_current_thread_ui_state(&mut self, cx: &App) {
+    pub(super) fn save_current_thread_ui_state(&mut self, cx: &App) {
         // Save per-thread UI state (draft text, images, referenced threads, active skill,
         // follow-up queue, scroll position) before switching away so nothing leaks or gets wiped.
         let prev_key = (self.selected_project.clone(), self.active_session.clone());
@@ -653,7 +659,7 @@ impl ChatWindow {
         self.show_chat_after_save(session_id, true, window, cx);
     }
 
-    fn show_chat_after_save(
+    pub(super) fn show_chat_after_save(
         &mut self,
         session_id: Option<String>,
         save_prev: bool,
@@ -744,6 +750,7 @@ impl ChatWindow {
         self.file_open_error = None;
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
+        self.expanded_full_diffs.clear();
         self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.subagent_followup_error = None;
@@ -757,51 +764,6 @@ impl ChatWindow {
         self.checkpoints.clear();
         self.can_redo = false;
         self.citations_by_msg.clear();
-        if let (Some(pid_meta), Some(sid_meta)) = (self.selected_project.clone(), session_id.clone())
-        {
-            let app_meta = self.backend.app.clone();
-            let (meta_tx, meta_rx) = tokio::sync::oneshot::channel();
-            self.backend.tokio.spawn(async move {
-                let loaded = tokio::task::spawn_blocking(move || {
-                    let subagents = app_meta.subagents.for_session(&pid_meta, &sid_meta);
-                    let checkpoints: HashSet<usize> = app_meta
-                        .checkpoints
-                        .list(&pid_meta, &sid_meta)
-                        .into_iter()
-                        .map(|c| c.msg_index)
-                        .collect();
-                    let can_redo = app_meta.checkpoints.can_redo(&pid_meta, &sid_meta);
-                    let citations_by_msg: HashMap<usize, superviser_backend::TurnCitations> =
-                        app_meta
-                            .knowledge
-                            .citations
-                            .list(&pid_meta, &sid_meta)
-                            .into_iter()
-                            .map(|t| (t.msg_index, t))
-                            .collect();
-                    (subagents, checkpoints, can_redo, citations_by_msg)
-                })
-                .await;
-                if let Ok(payload) = loaded {
-                    let _ = meta_tx.send(payload);
-                }
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok((subagents, checkpoints, can_redo, citations_by_msg)) = meta_rx.await {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.chat_gen != mine {
-                            return;
-                        }
-                        this.subagents = subagents;
-                        this.checkpoints = checkpoints;
-                        this.can_redo = can_redo;
-                        this.citations_by_msg = citations_by_msg;
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
         self.expanded_citation = None;
         self.expanded_citation_full = None;
         self.expanded_consulted_msgs.clear();
@@ -859,12 +821,19 @@ impl ChatWindow {
         let sid_for_ui = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            type SessionMeta = (
+                Vec<superviser_backend::SubagentRecord>,
+                HashSet<usize>,
+                bool,
+                HashMap<usize, superviser_backend::TurnCitations>,
+            );
             type LoadResult = (
                 Option<Instant>,
                 Option<Chat>,
                 Vec<superviser_backend::agent::PendingToolApproval>,
                 superviser_backend::ReconcileReport,
                 bool,
+                Option<SessionMeta>,
             );
             let res: Result<LoadResult, String> = match engine {
                 ChatEngine::OpenCode | ChatEngine::EntropySidecar | ChatEngine::Subscription(_) => async {
@@ -885,12 +854,37 @@ impl ChatWindow {
                     } else {
                         false
                     };
+                    let app_meta = app.clone();
+                    let pid_meta = pid.clone();
+                    let sid_meta = sid.clone();
+                    let meta = tokio::task::spawn_blocking(move || {
+                        let subagents = app_meta.subagents.for_session(&pid_meta, &sid_meta);
+                        let checkpoints: HashSet<usize> = app_meta
+                            .checkpoints
+                            .list(&pid_meta, &sid_meta)
+                            .into_iter()
+                            .map(|c| c.msg_index)
+                            .collect();
+                        let can_redo = app_meta.checkpoints.can_redo(&pid_meta, &sid_meta);
+                        let citations_by_msg: HashMap<usize, superviser_backend::TurnCitations> =
+                            app_meta
+                                .knowledge
+                                .citations
+                                .list(&pid_meta, &sid_meta)
+                                .into_iter()
+                                .map(|t| (t.msg_index, t))
+                                .collect();
+                        (subagents, checkpoints, can_redo, citations_by_msg)
+                    })
+                    .await
+                    .ok();
                     Ok((
                         eng.busy_since(&sid),
                         None,
                         Vec::new(),
                         superviser_backend::ReconcileReport::default(),
                         did_load_session,
+                        meta,
                     ))
                 }
                 .await,
@@ -899,7 +893,29 @@ impl ChatWindow {
                         Ok((chat, reconcile)) => {
                             let busy_since = app.chats.busy_since(&chat.id);
                             let approvals = app.chats.pending_approvals(&chat.id);
-                            Ok((busy_since, Some(chat), approvals, reconcile, true))
+                            let subagents = app.subagents.for_session(&pid, &sid);
+                            let checkpoints: HashSet<usize> = app
+                                .checkpoints
+                                .list(&pid, &sid)
+                                .into_iter()
+                                .map(|c| c.msg_index)
+                                .collect();
+                            let can_redo = app.checkpoints.can_redo(&pid, &sid);
+                            let citations_by_msg: HashMap<usize, superviser_backend::TurnCitations> =
+                                app.knowledge
+                                    .citations
+                                    .list(&pid, &sid)
+                                    .into_iter()
+                                    .map(|t| (t.msg_index, t))
+                                    .collect();
+                            Ok((
+                                busy_since,
+                                Some(chat),
+                                approvals,
+                                reconcile,
+                                true,
+                                Some((subagents, checkpoints, can_redo, citations_by_msg)),
+                            ))
                         }
                         Err(e) => Err(format!("{e:#}")),
                     }
@@ -941,7 +957,22 @@ impl ChatWindow {
                     return;
                 }
                 match result {
-                    Ok((busy_since, maybe_chat, backend_approvals, reconcile, did_load_session)) => {
+                    Ok((
+                        busy_since,
+                        maybe_chat,
+                        backend_approvals,
+                        reconcile,
+                        did_load_session,
+                        loaded_meta,
+                    )) => {
+                        if let Some((subagents, checkpoints, can_redo, citations_by_msg)) =
+                            loaded_meta
+                        {
+                            this.subagents = subagents;
+                            this.checkpoints = checkpoints;
+                            this.can_redo = can_redo;
+                            this.citations_by_msg = citations_by_msg;
+                        }
                         if let Some(provider) = this.engine.subscription() {
                             this.provider_auth_needed.insert(provider, false);
                         }
@@ -1071,12 +1102,36 @@ impl ChatWindow {
                                 is_error: false,
                             });
                         }
-                        let mut skipped_msgs = 0usize;
-                        for ev in queued_during_load {
-                            if matches!(ev, AppEvent::Chat(ChatEvent::Message { .. }))
-                                && skipped_msgs < skip_messages
+                        // Find the index of the `skip_messages`-th `ChatEvent::Message` so we also
+                        // skip earlier `Delta` / `ToolOutput` chunks belonging to already-persisted
+                        // messages (preventing a stuck duplicate `live-text` block below them).
+                        let skip_stream_until_idx = if skip_messages > 0 {
+                            let mut seen = 0usize;
+                            let mut cutoff = None;
+                            for (idx, ev) in queued_during_load.iter().enumerate() {
+                                if matches!(ev, AppEvent::Chat(ChatEvent::Message { .. })) {
+                                    seen += 1;
+                                    if seen == skip_messages {
+                                        cutoff = Some(idx);
+                                        break;
+                                    }
+                                }
+                            }
+                            cutoff
+                        } else {
+                            None
+                        };
+                        for (idx, ev) in queued_during_load.into_iter().enumerate() {
+                            if skip_stream_until_idx.is_some_and(|cutoff| idx <= cutoff)
+                                && matches!(
+                                    ev,
+                                    AppEvent::Chat(
+                                        ChatEvent::Message { .. }
+                                            | ChatEvent::Delta { .. }
+                                            | ChatEvent::ToolOutput { .. }
+                                    )
+                                )
                             {
-                                skipped_msgs += 1;
                                 continue;
                             }
                             this.handle_app_event(ev, window, cx);
@@ -1815,6 +1870,48 @@ impl ChatWindow {
         );
     }
 
+    /// Retries the most recent user turn in the active transcript without touching the user's
+    /// current composer draft text, pending attachments, referenced threads, or active skill.
+    pub(super) fn retry_last_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.compacting {
+            return;
+        }
+        let Some((text, images)) = self.blocks.iter().rev().find_map(|b| match b {
+            ChatBlock::User { text, images, .. }
+                if !text.trim().is_empty() || !images.is_empty() =>
+            {
+                Some((text.clone(), images.clone()))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        let model_id = if let Some(provider) = self.engine.subscription() {
+            self.resolved_cloud_model(provider)
+                .map(|r| r.raw_model_id)
+                .or_else(|| self.provider_selected_model.get(&provider).cloned())
+                .unwrap_or_default()
+        } else {
+            let Some(mid) = self.selected_model.clone() else {
+                self.show_model_popover = true;
+                self.show_toast("Select or load a local model first.".into(), None, cx);
+                cx.notify();
+                return;
+            };
+            mid
+        };
+        self.send_or_prompt_room(
+            text.clone(),
+            text,
+            images,
+            Vec::new(),
+            model_id,
+            false,
+            window,
+            cx,
+        );
+    }
+
     /// Checks whether a local model needs memory room before dispatching a turn; returns `true`
     /// if the send was dispatched immediately or `false` if it paused on `pending_send` / error.
     #[allow(clippy::too_many_arguments)]
@@ -1946,7 +2043,6 @@ impl ChatWindow {
         }
         self.pending_harness_switch = None;
         self.mid_thread_model_warning = None;
-        self.active_skill = None;
         self.loading_chat_gen = None;
         self.loading_chat_events.clear();
         self.send_gen += 1;
@@ -3005,7 +3101,20 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.request_switch_engine_with_model(next, None, window, cx);
+    }
+
+    pub(super) fn request_switch_engine_with_model(
+        &mut self,
+        next: ChatEngine,
+        target_model_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.engine == next {
+            if let Some(mid) = target_model_id {
+                self.select_model(mid, cx);
+            }
             return;
         }
         let turn_count = self
@@ -3020,10 +3129,14 @@ impl ChatWindow {
                 from: self.engine,
                 to: next,
                 turn_count,
+                target_model_id,
             });
             self.show_model_popover = false;
             cx.notify();
             return;
+        }
+        if let Some(mid) = target_model_id {
+            self.selected_model = Some(mid);
         }
         self.switch_engine(next, window, cx);
     }
@@ -3077,6 +3190,9 @@ impl ChatWindow {
         self.transcript_find_idx = 0;
         self.pending_handoff = (!handoff.is_empty()).then_some(handoff);
         self.engine = pending.to;
+        if let Some(mid) = pending.target_model_id {
+            self.selected_model = Some(mid);
+        }
         self.active_session = None;
         self.active_parent_id = None;
         self.draft_open = true;
@@ -3089,6 +3205,12 @@ impl ChatWindow {
             self.handle_app_event(ev, window, cx);
         }
         self.usage = None;
+        self.tasks.clear();
+        self.tasks_expanded = false;
+        self.last_turn_metrics = None;
+        self.session_metrics = TurnMetrics::default();
+        self.expanded_full_diffs.clear();
+        self.clear_file_caches();
         self.sessions_error = None;
         self.pending_send = None;
         self.mid_thread_model_warning = None;
@@ -3803,6 +3925,8 @@ impl ChatWindow {
         self.chat_mode = mode;
         if mode.is_desk() {
             self.show_diff_drawer = false;
+            self.inspected_subagent = None;
+            self.subagent_full_view = false;
             self.show_desk_drawer = true;
             self.refresh_desk_files(cx);
         } else {

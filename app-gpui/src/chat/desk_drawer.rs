@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::Textarea;
 use superviser_backend::{
-    MeetingDetail, MeetingSummaryTemplate, delete_project_presentation,
+    MeetingDetail, MeetingSummaryTemplate, VocabularyScope, delete_project_presentation,
     export_project_presentation_pdf, list_project_audio_files, list_project_documents,
     list_project_meetings, list_project_presentations, read_meeting_detail,
+    search_project_meetings,
 };
 use superviser_core::project::ProjectKind;
 use superviser_docs::{
@@ -36,6 +37,51 @@ pub(super) struct DeskInspectedDocument {
 use super::*;
 use crate::settings::SettingsTab;
 use crate::windows::{choose_file, open_settings};
+
+/// Deterministic, high-contrast badge color for speaker labels (including diarized labels like
+/// `Speaker 1`, `Speaker 2`, `Other 1`, `Other 2`, and custom renamed names).
+fn speaker_badge_color(label: &str, dark: bool, p: &crate::theme::Palette) -> Hsla {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("you") {
+        return p.good;
+    }
+    const DARK_SWATCHES: [u32; 6] = [
+        0x60a5fa, // blue
+        0xc084fc, // purple
+        0xfbbf24, // amber
+        0x2dd4bf, // teal
+        0xfb7185, // rose
+        0x818cf8, // indigo
+    ];
+    const LIGHT_SWATCHES: [u32; 6] = [
+        0x2563eb, // blue
+        0x7c3aed, // purple
+        0xd97706, // amber
+        0x0d9488, // teal
+        0xe11d48, // rose
+        0x4f46e5, // indigo
+    ];
+    let swatches = if dark { &DARK_SWATCHES } else { &LIGHT_SWATCHES };
+    // Map numbered diarization labels ("Speaker 1", "Other 2", …) directly by their 1-based index
+    // so adjacent speakers never collide on color.
+    let idx = trimmed
+        .rsplit_once(' ')
+        .and_then(|(_, num)| num.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .unwrap_or_else(|| {
+            if trimmed.eq_ignore_ascii_case("other") {
+                0
+            } else {
+                let mut hash: u32 = 2166136261;
+                for b in trimmed.to_ascii_lowercase().bytes() {
+                    hash ^= u32::from(b);
+                    hash = hash.wrapping_mul(16777619);
+                }
+                hash as usize
+            }
+        });
+    rgb(swatches[idx % swatches.len()]).into()
+}
 
 /// Compact icon-only dropdown trigger for choosing the live recording audio source inside the Desk drawer.
 struct DeskSourceDropdownTrigger {
@@ -261,6 +307,79 @@ impl ChatWindow {
                     }
                     this.desk_selected_meeting = updated_detail;
                 }
+                if !this.desk_filter_input.read(cx).value().trim().is_empty() {
+                    this.refresh_desk_meeting_search(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Returns the custom vocabulary scope (`Office` vs `Coding`) for the current chat/project
+    /// workflow so technical coding terms don't bias Office/Desk document & meeting voice input.
+    pub(super) fn active_vocab_scope(&self) -> VocabularyScope {
+        if matches!(self.chat_mode, ChatMode::Desk)
+            || self
+                .active_project()
+                .is_some_and(|p| p.kind == ProjectKind::Office)
+        {
+            VocabularyScope::Office
+        } else {
+            VocabularyScope::Coding
+        }
+    }
+
+    /// Runs full-text search across the active project's `meetings/` folder (strictly locked to
+    /// `<project_root>/meetings/`) off the UI thread whenever the Desk filter query changes.
+    pub(super) fn refresh_desk_meeting_search(&mut self, cx: &mut Context<Self>) {
+        self.desk_meeting_search_gen = self.desk_meeting_search_gen.wrapping_add(1);
+        let req_gen = self.desk_meeting_search_gen;
+        let query = self.desk_filter_input.read(cx).value().trim().to_string();
+        let Some(proj) = self.active_project() else {
+            self.desk_meeting_search_hits.clear();
+            self.desk_meeting_searching = false;
+            return;
+        };
+        if query.is_empty() {
+            self.desk_meeting_search_hits.clear();
+            self.desk_meeting_searching = false;
+            return;
+        }
+        let origin_proj_id = proj.id.clone();
+        let root = proj.main().to_path_buf();
+        self.desk_meeting_searching = true;
+        let tokio = self.backend.tokio.handle().clone();
+        cx.spawn(async move |this, cx| {
+            // Brief debounce so fast typing stays smooth without firing disk reads per keystroke.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(90))
+                .await;
+            let still_current = this
+                .update(cx, |this, _| {
+                    this.desk_meeting_search_gen == req_gen
+                        && this.selected_project.as_deref() == Some(origin_proj_id.as_str())
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio.spawn_blocking(move || {
+                let hits = search_project_meetings(&root, &query, None, 30);
+                let _ = tx.send(hits);
+            });
+            let Ok(hits) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.desk_meeting_search_gen != req_gen
+                    || this.selected_project.as_deref() != Some(origin_proj_id.as_str())
+                {
+                    return;
+                }
+                this.desk_meeting_search_hits = hits;
+                this.desk_meeting_searching = false;
                 cx.notify();
             });
         })
@@ -894,6 +1013,19 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_desk_meeting_with_search(path, None, None, window, cx);
+    }
+
+    /// Opens a meeting transcript inline, optionally pre-filling the in-transcript search bar
+    /// and seeking paired audio to `seek_secs` (used when jumping from project-locked search hits).
+    pub(super) fn open_desk_meeting_with_search(
+        &mut self,
+        path: PathBuf,
+        initial_search: Option<String>,
+        seek_secs: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
@@ -924,6 +1056,7 @@ impl ChatWindow {
                         }
                         let title_val = detail.title.clone();
                         let notes_val = detail.notes.clone();
+                        let audio_for_seek = detail.audio_path.clone();
                         this.desk_detail_title_input
                             .update(cx, |s, cx| s.set_value(title_val, window, cx));
                         this.desk_detail_notes_input
@@ -935,11 +1068,15 @@ impl ChatWindow {
                         this.desk_renaming_speaker = None;
                         this.desk_editing_segment = None;
                         this.desk_copied_target = None;
+                        let search_val = initial_search.unwrap_or_default();
                         this.desk_transcript_search_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
+                            .update(cx, |s, cx| s.set_value(search_val, window, cx));
                         this.show_desk_drawer = true;
                         this.show_diff_drawer = false;
                         this.desk_error = None;
+                        if let (Some(ap), Some(secs)) = (audio_for_seek, seek_secs) {
+                            this.play_meeting_at(ap, secs, cx);
+                        }
                     }
                     Err(e) => {
                         this.desk_error = Some(format!("Could not open meeting transcript: {e}"));
@@ -1311,6 +1448,15 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_desk_meeting_metadata_with_followup(None, window, cx);
+    }
+
+    fn save_desk_meeting_metadata_with_followup(
+        &mut self,
+        followup_summary_filename: Option<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
@@ -1358,6 +1504,9 @@ impl ChatWindow {
                         this.desk_selected_meeting = Some(updated);
                         this.desk_editing_title = false;
                         this.desk_error = None;
+                        if let Some(summary_file) = followup_summary_filename {
+                            this.dispatch_meeting_summary_prompt(summary_file, window, cx);
+                        }
                         this.desk_notice = Some("Saved meeting title and notes.".to_string());
                         this.refresh_desk_files(cx);
                     }
@@ -1555,12 +1704,14 @@ impl ChatWindow {
         self.desk_busy = Some("Re-transcribing audio…".into());
         cx.notify();
 
+        let vocab_scope = self.active_vocab_scope();
         let rx = self.backend.retranscribe_meeting(
             root,
             transcript_path.clone(),
             audio_path,
             Some(lang),
             pending_meta,
+            Some(vocab_scope),
         );
         cx.spawn(async move |this, cx| {
             let res = rx
@@ -1686,12 +1837,14 @@ impl ChatWindow {
         let title = (!title_raw.is_empty()).then_some(title_raw);
         let source = self.backend.app.speech.settings().capture_source;
         let lang = self.backend.app.speech.settings().language;
+        let vocab_scope = self.active_vocab_scope();
         let rx = self.backend.start_meeting(
             proj.id.clone(),
             proj.main().to_path_buf(),
             title,
             Some(source),
             Some(lang),
+            Some(vocab_scope),
         );
         self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
         let op_gen = self.desk_op_gen;
@@ -1868,10 +2021,12 @@ impl ChatWindow {
             .to_string();
         let lang = self.backend.app.speech.settings().language;
         let win_handle = window.window_handle();
+        let vocab_scope = self.active_vocab_scope();
         let rx = self.backend.transcribe_audio_file(
             path,
             Some(lang),
             Some(proj.main().to_path_buf()),
+            Some(vocab_scope),
         );
         self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
         let op_gen = self.desk_op_gen;
@@ -1938,9 +2093,19 @@ impl ChatWindow {
             let title_draft = self.desk_detail_title_input.read(cx).value().trim().to_string();
             let notes_draft = self.desk_detail_notes_input.read(cx).value().trim().to_string();
             if title_draft != detail.title.trim() || notes_draft != detail.notes.trim() {
-                self.save_desk_meeting_metadata(window, cx);
+                self.save_desk_meeting_metadata_with_followup(Some(filename), window, cx);
+                return;
             }
         }
+        self.dispatch_meeting_summary_prompt(filename, window, cx);
+    }
+
+    fn dispatch_meeting_summary_prompt(
+        &mut self,
+        filename: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let template = self.desk_summary_template;
         let template_guidance = template.prompt_instructions();
         let prompt = match filename {
@@ -2020,7 +2185,8 @@ impl ChatWindow {
             self.dictating_starting = false;
             let origin_chat_gen = self.chat_gen;
             let origin_key = (self.selected_project.clone(), self.active_session.clone());
-            let rx = self.backend.stop_dictation();
+            let vocab_scope = self.active_vocab_scope();
+            let rx = self.backend.stop_dictation(Some(vocab_scope));
             let win_handle = window.window_handle();
             cx.notify();
             cx.spawn(async move |this, cx| {
@@ -2401,7 +2567,8 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let proj = self.active_project();
-        let is_git_repo = proj.as_ref().is_some_and(|pr| pr.is_git_repo());
+        // Reuse cached git status instead of walking the filesystem synchronously on every frame.
+        let is_git_repo = self.git_status.as_ref().is_some_and(|s| s.is_repo);
         let proj_name = proj
             .as_ref()
             .map(|pr| pr.name.clone())
@@ -3448,15 +3615,10 @@ impl ChatWindow {
                             )),
                     );
                 }
-                let other_speaker_color: Hsla = rgb(if cx.theme().mode == ThemeMode::Dark {
-                    0x60a5fa
-                } else {
-                    0x2563eb
-                })
-                .into();
+                let is_dark = cx.theme().mode == ThemeMode::Dark;
                 for seg in live.segments.iter().rev().take(LIVE_FEED_LIMIT).rev() {
-                    let is_you = matches!(seg.speaker, superviser_speech::SpeakerChannel::You);
-                    let badge_color = if is_you { p.good } else { other_speaker_color };
+                    let spk_label = seg.display_speaker();
+                    let badge_color = speaker_badge_color(spk_label, is_dark, &p);
                     seg_list = seg_list.child(
                         v_flex()
                             .gap_0p5()
@@ -3476,7 +3638,7 @@ impl ChatWindow {
                                             .text_size(px(10.0))
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(badge_color)
-                                            .child(seg.speaker.label()),
+                                            .child(spk_label.to_string()),
                                     )
                                     .child(
                                         div()
@@ -3554,27 +3716,239 @@ impl ChatWindow {
                     ),
             );
 
-        let filtered_meetings: Vec<&superviser_backend::MeetingFileSummary> = self
-            .desk_meetings
-            .iter()
-            .filter(|m| {
-                filter_query.is_empty()
-                    || m.title.to_ascii_lowercase().contains(&filter_query)
-                    || m.filename.to_ascii_lowercase().contains(&filter_query)
-                    || m.preview.to_ascii_lowercase().contains(&filter_query)
-            })
-            .collect();
-        if filtered_meetings.is_empty() {
+        if !filter_query.is_empty() {
+            let proj_name = self
+                .active_project()
+                .map(|pr| pr.name.clone())
+                .unwrap_or_else(|| "project".to_string());
+            let total_matches: usize = self
+                .desk_meeting_search_hits
+                .iter()
+                .map(|h| h.total_matches)
+                .sum();
+            let raw_query = self.desk_filter_input.read(cx).value().trim().to_string();
+            let is_dark = cx.theme().mode == ThemeMode::Dark;
+
             meetings_card = meetings_card.child(
-                div().text_xs().text_color(p.muted).child(if self.desk_meetings.is_empty() {
-                    "No recordings or transcripts yet. Record a meeting above or transcribe an audio file below."
-                } else {
-                    "No meetings match the current filter."
-                }),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line.opacity(0.75))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .truncate()
+                            .child(format!("Locked to {proj_name}/meetings/")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if self.desk_meeting_searching {
+                                p.muted
+                            } else {
+                                p.accent
+                            })
+                            .child(if self.desk_meeting_searching {
+                                "Searching…".to_string()
+                            } else {
+                                format!(
+                                    "{} hit{}",
+                                    total_matches,
+                                    if total_matches == 1 { "" } else { "s" }
+                                )
+                            }),
+                    ),
+            );
+
+            if self.desk_meeting_search_hits.is_empty() && !self.desk_meeting_searching {
+                meetings_card = meetings_card.child(
+                    div().text_xs().text_color(p.muted).child(format!(
+                        "No meetings in {proj_name}/meetings/ match \"{raw_query}\"."
+                    )),
+                );
+            } else {
+                let mut hit_list = v_flex().gap_1p5();
+                for (hidx, hit) in self.desk_meeting_search_hits.iter().enumerate() {
+                    let open_path = hit.path.clone();
+                    let open_query = raw_query.clone();
+                    let has_audio = hit.audio_path.is_some();
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if let Some(dur) = &hit.duration_label {
+                        meta_parts.push(dur.clone());
+                    }
+                    meta_parts.push(hit.filename.clone());
+                    let meta_line = meta_parts.join("  ·  ");
+
+                    let mut snippets_col = v_flex().gap_1().pt_0p5();
+                    for (sidx, snip) in hit.snippets.iter().take(3).enumerate() {
+                        let snip_path = hit.path.clone();
+                        let snip_query = raw_query.clone();
+                        let snip_seek = if has_audio { snip.start_secs } else { None };
+                        let spk_color = snip
+                            .speaker
+                            .as_deref()
+                            .map(|s| speaker_badge_color(s, is_dark, &p));
+                        snippets_col = snippets_col.child(
+                            h_flex()
+                                .id(("desk-search-snip", hidx * 16 + sidx))
+                                .cursor_pointer()
+                                .px_1p5()
+                                .py_1()
+                                .gap_1p5()
+                                .items_start()
+                                .rounded(px(4.0))
+                                .bg(p.surface_subtle)
+                                .hover(move |d| d.bg(p.hover))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_desk_meeting_with_search(
+                                        snip_path.clone(),
+                                        Some(snip_query.clone()),
+                                        snip_seek,
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .when_some(snip.timestamp_label.clone(), |row, ts| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .font_family("Menlo")
+                                            .text_color(if has_audio { p.accent } else { p.muted })
+                                            .child(ts),
+                                    )
+                                })
+                                .when_some(
+                                    snip.speaker.clone().zip(spk_color),
+                                    |row, (spk, col)| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(3.0))
+                                                .bg(col.opacity(0.14))
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(col)
+                                                .child(spk),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(snip.line.clone()),
+                                ),
+                        );
+                    }
+
+                    hit_list = hit_list.child(
+                        v_flex()
+                            .id(("desk-meeting-hit", hidx))
+                            .cursor_pointer()
+                            .p_2p5()
+                            .gap_1()
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .hover(move |d| d.bg(p.hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_desk_meeting_with_search(
+                                    open_path.clone(),
+                                    Some(open_query.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        Icon::new(if has_audio {
+                                            IconName::FilePlay
+                                        } else {
+                                            IconName::FileText
+                                        })
+                                        .size(px(13.0))
+                                        .flex_shrink_0()
+                                        .text_color(if has_audio { p.accent } else { p.muted }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .truncate()
+                                            .child(hit.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(p.accent.opacity(0.14))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .child(format!(
+                                                "{} match{}",
+                                                hit.total_matches,
+                                                if hit.total_matches == 1 { "" } else { "es" }
+                                            )),
+                                    ),
+                            )
+                            .when(!meta_line.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(meta_line),
+                                )
+                            })
+                            .when(!hit.snippets.is_empty(), |col| col.child(snippets_col)),
+                    );
+                }
+                meetings_card = meetings_card.child(hit_list);
+            }
+        } else if self.desk_meetings.is_empty() {
+            meetings_card = meetings_card.child(
+                div().text_xs().text_color(p.muted).child(
+                    "No recordings or transcripts yet. Record a meeting above or transcribe an audio file below.",
+                ),
             );
         } else {
+            let filtered_meetings: Vec<&superviser_backend::MeetingFileSummary> =
+                self.desk_meetings.iter().collect();
             let mut list = v_flex().gap_1p5();
-            let meeting_limit = if self.desk_show_all_meetings || !filter_query.is_empty() {
+            let meeting_limit = if self.desk_show_all_meetings {
                 filtered_meetings.len()
             } else {
                 20
@@ -5626,17 +6000,6 @@ impl ChatWindow {
             })
             .map(|(i, _)| i)
             .collect();
-        let full_transcript_copy = detail
-            .lines
-            .iter()
-            .map(|l| match (&l.timestamp_label, &l.speaker) {
-                (Some(ts), Some(sp)) => format!("[{ts}] {sp}: {}", l.text),
-                (Some(ts), None) => format!("[{ts}] {}", l.text),
-                (None, Some(sp)) => format!("{sp}: {}", l.text),
-                (None, None) => l.text.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
 
         let mut transcript_card = v_flex()
             .p_3()
@@ -5694,9 +6057,23 @@ impl ChatWindow {
                                     "Copy"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(detail) = this.desk_selected_meeting.as_ref() else {
+                                        return;
+                                    };
+                                    let full_transcript_copy = detail
+                                        .lines
+                                        .iter()
+                                        .map(|l| match (&l.timestamp_label, &l.speaker) {
+                                            (Some(ts), Some(sp)) => format!("[{ts}] {sp}: {}", l.text),
+                                            (Some(ts), None) => format!("[{ts}] {}", l.text),
+                                            (None, Some(sp)) => format!("{sp}: {}", l.text),
+                                            (None, None) => l.text.clone(),
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
                                     this.copy_desk_meeting_text(
                                         DeskCopyTarget::Transcript,
-                                        full_transcript_copy.clone(),
+                                        full_transcript_copy,
                                         "Copied transcript to clipboard.",
                                         cx,
                                     );
@@ -5820,15 +6197,9 @@ impl ChatWindow {
                 let can_seek = audio_for_seek.is_some() && start_secs.is_some();
                 let text_for_edit = line.text.clone();
 
-                let other_speaker_color: Hsla = rgb(if cx.theme().mode == ThemeMode::Dark {
-                    0x60a5fa
-                } else {
-                    0x2563eb
-                })
-                .into();
+                let is_dark = cx.theme().mode == ThemeMode::Dark;
                 let speaker_color = match line.speaker.as_deref() {
-                    Some("You") => p.good,
-                    Some(_) => other_speaker_color,
+                    Some(label) => speaker_badge_color(label, is_dark, &p),
                     None => p.muted,
                 };
 

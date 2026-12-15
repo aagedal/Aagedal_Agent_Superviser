@@ -358,18 +358,23 @@ fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::
 /// Relative slide image paths are resolved against the parent project directory (if `output_path`
 /// lives inside a `presentations/` directory, its parent is used; otherwise `output_path`'s parent).
 pub fn export_deck_to_pdf(output_path: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
-    let inferred_root = output_path.parent().map(|parent| {
-        if parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("presentations"))
-        {
-            parent.parent().unwrap_or(parent)
-        } else {
-            parent
-        }
-    });
-    export_deck_to_pdf_with_base(output_path, deck, inferred_root)
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let inferred_root = if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("presentations"))
+    {
+        parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else {
+        parent
+    };
+    export_deck_to_pdf_with_base(output_path, deck, Some(inferred_root))
 }
 
 /// Exports a [`PresentationDeck`] to a 16:9 vector PDF file, resolving relative slide image paths

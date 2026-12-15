@@ -479,6 +479,7 @@ impl Backend {
         audio_path: std::path::PathBuf,
         language: Option<String>,
         save_root: Option<std::path::PathBuf>,
+        vocab_scope: Option<superviser_backend::VocabularyScope>,
     ) -> tokio::sync::oneshot::Receiver<
         std::result::Result<(superviser_speech::FileTranscription, Option<std::path::PathBuf>), String>,
     > {
@@ -487,7 +488,12 @@ impl Backend {
         self.tokio.spawn(async move {
             let res = app
                 .speech
-                .transcribe_audio_file(&audio_path, language.as_deref(), save_root.as_deref())
+                .transcribe_audio_file_for_scope(
+                    &audio_path,
+                    language.as_deref(),
+                    save_root.as_deref(),
+                    vocab_scope,
+                )
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -503,6 +509,7 @@ impl Backend {
         title: Option<String>,
         source: Option<superviser_speech::CaptureSource>,
         language: Option<String>,
+        vocab_scope: Option<superviser_backend::VocabularyScope>,
     ) -> tokio::sync::oneshot::Receiver<
         std::result::Result<superviser_backend::ActiveMeetingSnapshot, String>,
     > {
@@ -511,12 +518,13 @@ impl Backend {
         self.tokio.spawn(async move {
             let res = app
                 .speech
-                .start_meeting(
+                .start_meeting_for_scope(
                     &project_id,
                     &project_root,
                     title.as_deref(),
                     source,
                     language.as_deref(),
+                    vocab_scope,
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -569,6 +577,7 @@ impl Backend {
         audio_path: std::path::PathBuf,
         language: Option<String>,
         pending_metadata: Option<(String, String)>,
+        vocab_scope: Option<superviser_backend::VocabularyScope>,
     ) -> tokio::sync::oneshot::Receiver<std::result::Result<superviser_speech::FileTranscription, String>>
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -590,11 +599,12 @@ impl Backend {
             }
             let res = app
                 .speech
-                .retranscribe_meeting(
+                .retranscribe_meeting_for_scope(
                     &project_root,
                     &transcript_path,
                     &audio_path,
                     language.as_deref(),
+                    vocab_scope,
                 )
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -649,13 +659,14 @@ impl Backend {
     /// Stops composer dictation and returns the locally transcribed text.
     pub fn stop_dictation(
         self: &Arc<Self>,
+        vocab_scope: Option<superviser_backend::VocabularyScope>,
     ) -> tokio::sync::oneshot::Receiver<std::result::Result<String, String>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
         self.tokio.spawn(async move {
             let res = app
                 .speech
-                .stop_dictation_and_transcribe()
+                .stop_dictation_and_transcribe_for_scope(vocab_scope)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);

@@ -1276,9 +1276,15 @@ impl ChatWindow {
         pres.redo_stack.clear();
     }
 
-    /// Persists the active presentation deck to `.deck.json` off the UI thread with monotonic
-    /// generation tracking so rapid drags never race, and keeps any external audience stage synced.
+    /// Persists the active presentation deck to `.deck.json` off the UI thread with serialized
+    /// per-path locking and monotonic latest-seq coalescing so rapid edits never overwrite newer
+    /// snapshots with older ones on disk, and keeps any external audience stage synced.
     fn persist_active_presentation_deck(&mut self, cx: &mut Context<Self>) {
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+        static DECK_SAVE_LOCKS: OnceLock<
+            Mutex<HashMap<PathBuf, Weak<Mutex<u64>>>>,
+        > = OnceLock::new();
+
         self.sync_external_stage(cx);
         let Some((path, deck, save_seq)) = self.active_presentation.as_mut().map(|pres| {
             pres.save_gen = pres.save_gen.wrapping_add(1);
@@ -1286,10 +1292,33 @@ impl ChatWindow {
         }) else {
             return;
         };
+        let path_lock = {
+            let mut map = DECK_SAVE_LOCKS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, v| v.strong_count() > 0);
+            if let Some(existing) = map.get(&path).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let lock = Arc::new(Mutex::new(0u64));
+                map.insert(path.clone(), Arc::downgrade(&lock));
+                lock
+            }
+        };
         let target_path = path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let _ = tx.send(save_deck(&path, &deck).map_err(|e| format!("{e:#}")));
+            let mut last_written = path_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *last_written >= save_seq {
+                let _ = tx.send(Ok(()));
+                return;
+            }
+            let res = save_deck(&path, &deck).map_err(|e| format!("{e:#}"));
+            if res.is_ok() {
+                *last_written = save_seq;
+            }
+            let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
@@ -1645,6 +1674,7 @@ impl ChatWindow {
     /// full-screen if Presentation Mode entered it).
     pub(super) fn close_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_inspector_edits(cx);
         self.flush_presentation_notes_save(cx);
         self.close_external_presentation_stage(cx);
         let should_exit_fullscreen = self
@@ -1659,6 +1689,163 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Commits any pending changes in the Edit Inspector inputs if they differ from the active
+    /// slide/selected element, so clicking Done or stepping slides never silently discards edits.
+    fn flush_presentation_inspector_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(pres) = self.active_presentation.as_ref() else {
+            return;
+        };
+        if !pres.editing {
+            return;
+        }
+        let idx = pres.slide_idx.min(pres.deck.slides.len().saturating_sub(1));
+        let Some(slide) = pres.deck.slides.get(idx) else {
+            return;
+        };
+        let selected = pres.selected.clone();
+        let mut changed = false;
+        match selected {
+            Some(CanvasTarget::Element(ref id))
+                if slide
+                    .elements
+                    .iter()
+                    .any(|e| matches!(e, SlideCanvasElement::Text { id: eid, .. } if eid == id)) =>
+            {
+                let new_text = self
+                    .pres_edit_element_text_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let next_val = if new_text.is_empty() {
+                    "Text".to_string()
+                } else {
+                    new_text
+                };
+                let prev_val = slide.elements.iter().find_map(|e| match e {
+                    SlideCanvasElement::Text { id: eid, text, .. } if eid == id => Some(text.as_str()),
+                    _ => None,
+                });
+                if prev_val != Some(next_val.as_str()) {
+                    self.push_presentation_undo();
+                    if let Some(pres) = self.active_presentation.as_mut()
+                        && let Some(slide) = pres.deck.slides.get_mut(idx)
+                        && let Some(SlideCanvasElement::Text { text, .. }) =
+                            slide.elements.iter_mut().find(|e| e.id() == id)
+                    {
+                        *text = next_val;
+                        changed = true;
+                    }
+                }
+            }
+            Some(CanvasTarget::Slot(SlideSlot::PrimaryImage)) => {
+                let new_cap = self
+                    .pres_edit_image_caption_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let next_opt = (!new_cap.is_empty()).then_some(new_cap);
+                if slide.image.as_ref().is_some_and(|im| im.caption != next_opt) {
+                    self.push_presentation_undo();
+                    if let Some(pres) = self.active_presentation.as_mut()
+                        && let Some(slide) = pres.deck.slides.get_mut(idx)
+                        && let Some(im) = slide.image.as_mut()
+                    {
+                        im.caption = next_opt;
+                        changed = true;
+                    }
+                }
+            }
+            Some(CanvasTarget::Element(ref id)) => {
+                let new_cap = self
+                    .pres_edit_image_caption_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let next_opt = (!new_cap.is_empty()).then_some(new_cap);
+                let prev_differs = slide.elements.iter().any(|e| match e {
+                    SlideCanvasElement::Image { id: eid, image, .. } if eid == id => {
+                        image.caption != next_opt
+                    }
+                    _ => false,
+                });
+                if prev_differs {
+                    self.push_presentation_undo();
+                    if let Some(pres) = self.active_presentation.as_mut()
+                        && let Some(slide) = pres.deck.slides.get_mut(idx)
+                        && let Some(SlideCanvasElement::Image { image, .. }) =
+                            slide.elements.iter_mut().find(|e| e.id() == id)
+                    {
+                        image.caption = next_opt;
+                        changed = true;
+                    }
+                }
+            }
+            _ => {
+                let new_title = self
+                    .pres_edit_title_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let new_bullets: Vec<String> = self
+                    .pres_edit_bullets_input
+                    .read(cx)
+                    .value()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let new_notes = self
+                    .pres_edit_notes_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let next_notes = (!new_notes.is_empty()).then_some(new_notes);
+                let title_changed = !new_title.is_empty() && new_title != slide.title;
+                let cur_bullets = if slide.layout == SlideLayout::TwoColumn
+                    && !slide.left_bullets.is_empty()
+                {
+                    &slide.left_bullets
+                } else {
+                    &slide.bullets
+                };
+                let bullets_changed = new_bullets != *cur_bullets;
+                let notes_changed = next_notes != slide.speaker_notes;
+                if title_changed || bullets_changed || notes_changed {
+                    self.push_presentation_undo();
+                    if let Some(pres) = self.active_presentation.as_mut()
+                        && let Some(slide) = pres.deck.slides.get_mut(idx)
+                    {
+                        if title_changed {
+                            slide.title = new_title;
+                        }
+                        if bullets_changed {
+                            if slide.layout == SlideLayout::TwoColumn
+                                && !slide.left_bullets.is_empty()
+                            {
+                                slide.left_bullets = new_bullets;
+                            } else {
+                                slide.bullets = new_bullets;
+                            }
+                        }
+                        if notes_changed {
+                            slide.speaker_notes = next_notes;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.persist_active_presentation_deck(cx);
+        }
+    }
+
     /// Steps forward or backward by `delta` slides while Presentation Mode is open
     /// (preserving Edit mode and auto-committing any active inline or speaker-notes edit).
     pub(super) fn presentation_step_in(
@@ -1668,6 +1855,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_inspector_edits(cx);
         self.flush_presentation_notes_save(cx);
         let changed = {
             let Some(pres) = self.active_presentation.as_mut() else {
@@ -1738,6 +1926,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_inspector_edits(cx);
         self.flush_presentation_notes_save(cx);
         let changed = {
             let Some(pres) = self.active_presentation.as_mut() else {
@@ -2051,6 +2240,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.commit_inline_canvas_edit(window, cx);
+        self.flush_presentation_inspector_edits(cx);
         let entering = {
             let Some(pres) = self.active_presentation.as_mut() else {
                 return;

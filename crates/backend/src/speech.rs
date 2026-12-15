@@ -16,14 +16,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::awake::Awake;
 use superviser_core::paths::{Paths, write_private};
-use superviser_core::project::{Project, ensure_git_exclude_meetings};
+use superviser_core::project::{Project, ProjectKind, ensure_git_exclude_meetings};
 use superviser_core::secrets;
 use superviser_speech::{
     AcousticEchoCanceller, AudioPlayer, CaptureMeters, CaptureSource, CapturedChunk,
-    DiscoveredSpeechModel, FileTranscription, LiveCapture, LoadedSpeechModel, PlaybackState,
-    ResolvedSpeechModel, SILERO_VAD_ID, SPEECH_MODELS, SpeakerChannel, SpeechModelLoadTarget,
-    SpeechModelSource, StreamingWavWriter, TranscriptSegment, TranscriptionConfig,
-    decode_wav_stereo_16k, delete_model as delete_speech_files, discover_external_speech_models,
+    DiarizationConfig, DiscoveredSpeechModel, FileTranscription, LiveCapture, LoadedSpeechModel,
+    PlaybackState, ResolvedSpeechModel, SILERO_VAD_ID, SPEECH_MODELS, SpeakerChannel,
+    SpeechModelLoadTarget, SpeechModelSource, StreamingWavWriter, TranscriptSegment,
+    TranscriptionConfig, decode_audio_file_to_16k_mono, decode_wav_stereo_16k,
+    delete_model as delete_speech_files, diarize_segments, discover_external_speech_models,
     download_model as download_speech_files, find_model, format_timestamp, is_supported_audio_file,
     language_label, models_for_language, normalize_speech_chunk,
 };
@@ -34,8 +35,12 @@ use crate::state::App;
 
 pub const TOOL_TRANSCRIBE_AUDIO: &str = "transcribe_audio";
 pub const TOOL_READ_MEETING_TRANSCRIPT: &str = "read_meeting_transcript";
+pub const TOOL_SEARCH_MEETINGS: &str = "search_meetings";
 
 const MAX_TOOL_TRANSCRIPT_CHARS: usize = 24_000;
+const MAX_VOCAB_TERMS_PER_SCOPE: usize = 200;
+const MAX_VOCAB_IMPORT_BYTES: u64 = 1024 * 1024;
+const MAX_MEETING_SEARCH_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn default_true() -> bool {
     true
@@ -43,6 +48,47 @@ fn default_true() -> bool {
 
 fn default_auto() -> String {
     "auto".to_string()
+}
+
+/// Bucket separating custom vocabulary terms by workflow so technical coding jargon (`PR`, `Git`,
+/// `SwiftUI`) doesn't bias Office/document dictation and vice versa, while `Shared` always applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VocabularyScope {
+    #[default]
+    Shared,
+    Coding,
+    Office,
+}
+
+impl VocabularyScope {
+    pub const ALL: &'static [Self] = &[Self::Shared, Self::Coding, Self::Office];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shared => "Shared (All)",
+            Self::Coding => "Coding",
+            Self::Office => "Office",
+        }
+    }
+
+    pub fn from_project_kind(kind: ProjectKind) -> Self {
+        match kind {
+            ProjectKind::Develop => Self::Coding,
+            ProjectKind::Office => Self::Office,
+        }
+    }
+}
+
+/// Multi-scope JSON export/import bundle for custom vocabulary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VocabularyBundle {
+    #[serde(default)]
+    pub shared: Vec<String>,
+    #[serde(default)]
+    pub coding: Vec<String>,
+    #[serde(default)]
+    pub office: Vec<String>,
 }
 
 /// Persisted speech transcription and meeting capture preferences (`<data>/speech/state.json`).
@@ -73,6 +119,44 @@ pub struct SpeechSettings {
     /// Opt-in desktop notification when a video/audio call app becomes active (never auto-records).
     #[serde(default)]
     pub notify_on_call_detected: bool,
+    /// Enable pure-Rust acoustic speaker diarization to distinguish multiple voices (`Speaker 1`,
+    /// `Speaker 2`, ... on single-track audio, or `Other 1`, `Other 2`, ... on multi-person remote
+    /// tracks while preserving `You` on the microphone channel).
+    #[serde(default = "default_true")]
+    pub enable_diarization: bool,
+    /// Optional upper bound on detected speakers per track (`None` = automatic up to 6).
+    #[serde(default)]
+    pub max_speakers: Option<u8>,
+    /// Shared custom vocabulary always applied to both coding and office transcription/dictation
+    /// (e.g. your name, teammate names, company name).
+    #[serde(default)]
+    pub custom_vocabulary: Vec<String>,
+    /// Coding-only custom vocabulary applied in Develop/Build projects & coding dictation
+    /// (e.g. `PR`, `Git`, `SwiftUI`, `GPUI`, `Tokio`).
+    #[serde(default)]
+    pub coding_vocabulary: Vec<String>,
+    /// Office-only custom vocabulary applied in Office/Desk projects & document/meeting work
+    /// (e.g. client names, domain acronyms, business terms).
+    #[serde(default)]
+    pub office_vocabulary: Vec<String>,
+}
+
+impl SpeechSettings {
+    pub fn vocabulary_for_scope(&self, scope: VocabularyScope) -> &[String] {
+        match scope {
+            VocabularyScope::Shared => &self.custom_vocabulary,
+            VocabularyScope::Coding => &self.coding_vocabulary,
+            VocabularyScope::Office => &self.office_vocabulary,
+        }
+    }
+
+    pub fn vocabulary_for_scope_mut(&mut self, scope: VocabularyScope) -> &mut Vec<String> {
+        match scope {
+            VocabularyScope::Shared => &mut self.custom_vocabulary,
+            VocabularyScope::Coding => &mut self.coding_vocabulary,
+            VocabularyScope::Office => &mut self.office_vocabulary,
+        }
+    }
 }
 
 impl Default for SpeechSettings {
@@ -86,6 +170,11 @@ impl Default for SpeechSettings {
             keep_raw_audio: true,
             enable_aec: true,
             notify_on_call_detected: false,
+            enable_diarization: true,
+            max_speakers: None,
+            custom_vocabulary: Vec::new(),
+            coding_vocabulary: Vec::new(),
+            office_vocabulary: Vec::new(),
         }
     }
 }
@@ -237,6 +326,30 @@ pub struct ProjectAudioFile {
     pub rel_path: String,
     pub path: PathBuf,
     pub size_bytes: u64,
+}
+
+/// One matching excerpt snippet from a project-locked full-text meeting search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeetingSearchSnippet {
+    /// `"Title"`, `"Summary"`, `"Notes"`, or `"Transcript"`.
+    pub section: String,
+    pub timestamp_label: Option<String>,
+    pub start_secs: Option<f32>,
+    pub speaker: Option<String>,
+    pub line: String,
+}
+
+/// Ranked full-text search hit confined strictly to `<project_root>/meetings/`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeetingSearchHit {
+    pub filename: String,
+    pub title: String,
+    pub path: PathBuf,
+    pub audio_path: Option<PathBuf>,
+    pub duration_label: Option<String>,
+    pub modified_unix: u64,
+    pub total_matches: usize,
+    pub snippets: Vec<MeetingSearchSnippet>,
 }
 
 struct LiveMeetingRuntime {
@@ -460,8 +573,12 @@ impl SpeechManager {
 
     pub fn update_settings(&self, mutate: impl FnOnce(&mut SpeechSettings)) -> anyhow::Result<SpeechSettings> {
         let updated = {
-            let mut s = self.settings.lock().unwrap();
+            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             mutate(&mut s);
+            s.custom_vocabulary = normalize_vocabulary_terms(&s.custom_vocabulary);
+            s.coding_vocabulary = normalize_vocabulary_terms(&s.coding_vocabulary);
+            s.office_vocabulary = normalize_vocabulary_terms(&s.office_vocabulary);
+            s.max_speakers = s.max_speakers.map(|n| n.clamp(2, 12));
             s.clone()
         };
         write_private(
@@ -470,6 +587,181 @@ impl SpeechManager {
         )?;
         self.bus.emit(AppEvent::Speech);
         Ok(updated)
+    }
+
+    /// Parses one or more terms (comma/newline/semicolon separated) and appends them into `scope`.
+    pub fn add_vocabulary_terms(
+        &self,
+        scope: VocabularyScope,
+        raw: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let incoming = parse_flat_vocabulary(raw);
+        if incoming.is_empty() {
+            return Ok(self.settings().vocabulary_for_scope(scope).to_vec());
+        }
+        let updated = self.update_settings(|s| {
+            s.vocabulary_for_scope_mut(scope).extend(incoming);
+        })?;
+        Ok(updated.vocabulary_for_scope(scope).to_vec())
+    }
+
+    /// Removes one term (case-insensitive) from `scope`.
+    pub fn remove_vocabulary_term(
+        &self,
+        scope: VocabularyScope,
+        term: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let needle = term.trim();
+        let updated = self.update_settings(|s| {
+            s.vocabulary_for_scope_mut(scope)
+                .retain(|t| !t.eq_ignore_ascii_case(needle));
+        })?;
+        Ok(updated.vocabulary_for_scope(scope).to_vec())
+    }
+
+    /// Clears all saved vocabulary terms in `scope`.
+    pub fn clear_vocabulary(&self, scope: VocabularyScope) -> anyhow::Result<()> {
+        self.update_settings(|s| {
+            s.vocabulary_for_scope_mut(scope).clear();
+        })?;
+        Ok(())
+    }
+
+    /// Imports custom vocabulary from a local `.json`, `.csv`, `.tsv`, or `.txt` file.
+    ///
+    /// If the file is a multi-scope JSON bundle (`{ "shared": [...], "coding": [...], "office": [...] }`),
+    /// all present buckets are imported at once. Otherwise, flat terms are imported into `target_scope`.
+    /// Returns `(added_count, total_in_affected_scopes)`.
+    pub fn import_vocabulary_file(
+        &self,
+        path: &Path,
+        target_scope: VocabularyScope,
+        replace: bool,
+    ) -> anyhow::Result<(usize, usize)> {
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("inspecting vocabulary file {}", path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("Refusing to import symlinked or non-regular vocabulary file.");
+        }
+        if meta.len() > MAX_VOCAB_IMPORT_BYTES {
+            bail!("Vocabulary file exceeds the 1 MiB safety size limit.");
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading vocabulary file {}", path.display()))?;
+        match parse_vocabulary_import(&raw)? {
+            ParsedVocabularyImport::Bundle(bundle) => {
+                let prev = self.settings();
+                let prev_total = if replace {
+                    0
+                } else {
+                    prev.custom_vocabulary.len()
+                        + prev.coding_vocabulary.len()
+                        + prev.office_vocabulary.len()
+                };
+                let updated = self.update_settings(|s| {
+                    if replace {
+                        s.custom_vocabulary = bundle.shared;
+                        s.coding_vocabulary = bundle.coding;
+                        s.office_vocabulary = bundle.office;
+                    } else {
+                        s.custom_vocabulary.extend(bundle.shared);
+                        s.coding_vocabulary.extend(bundle.coding);
+                        s.office_vocabulary.extend(bundle.office);
+                    }
+                })?;
+                let total = updated.custom_vocabulary.len()
+                    + updated.coding_vocabulary.len()
+                    + updated.office_vocabulary.len();
+                Ok((total.saturating_sub(prev_total), total))
+            }
+            ParsedVocabularyImport::Flat(terms) => {
+                if terms.is_empty() {
+                    bail!("No valid vocabulary terms were found in {}.", path.display());
+                }
+                let prev_len = if replace {
+                    0
+                } else {
+                    self.settings().vocabulary_for_scope(target_scope).len()
+                };
+                let updated = self.update_settings(|s| {
+                    let bucket = s.vocabulary_for_scope_mut(target_scope);
+                    if replace {
+                        *bucket = terms;
+                    } else {
+                        bucket.extend(terms);
+                    }
+                })?;
+                let total = updated.vocabulary_for_scope(target_scope).len();
+                Ok((total.saturating_sub(prev_len), total))
+            }
+        }
+    }
+
+    /// Exports one vocabulary scope (`.json` array or plain-text `.txt` one per line) or all three
+    /// scopes as a multi-scope JSON bundle when `scope` is `None`. Returns the number of exported terms.
+    pub fn export_vocabulary_file(
+        &self,
+        path: &Path,
+        scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<usize> {
+        let s = self.settings();
+        let (body, count) = match scope {
+            None => {
+                let bundle = VocabularyBundle {
+                    shared: s.custom_vocabulary,
+                    coding: s.coding_vocabulary,
+                    office: s.office_vocabulary,
+                };
+                let n = bundle.shared.len() + bundle.coding.len() + bundle.office.len();
+                (export_vocabulary_bundle_json(&bundle), n)
+            }
+            Some(sc) => {
+                let terms = s.vocabulary_for_scope(sc);
+                let is_json = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+                let txt = if is_json {
+                    export_vocabulary_json(terms)
+                } else {
+                    export_vocabulary_txt(terms)
+                };
+                (txt, terms.len())
+            }
+        };
+        atomic_write_text(path, &body)
+            .with_context(|| format!("writing vocabulary file {}", path.display()))?;
+        Ok(count)
+    }
+
+    /// Merges the active vocabulary (`Shared` + optional `Coding` or `Office` bucket) with optional
+    /// per-meeting context (title + notes) for speech prompting & vocabulary biasing.
+    pub fn compose_context_hint(
+        &self,
+        scope: Option<VocabularyScope>,
+        extra: Option<&str>,
+    ) -> Option<String> {
+        let s = self.settings();
+        let mut combined: Vec<String> = Vec::new();
+        combined.extend(s.custom_vocabulary.iter().cloned());
+        match scope {
+            Some(VocabularyScope::Coding) => combined.extend(s.coding_vocabulary.iter().cloned()),
+            Some(VocabularyScope::Office) => combined.extend(s.office_vocabulary.iter().cloned()),
+            Some(VocabularyScope::Shared) | None => {}
+        }
+        let vocab = normalize_vocabulary_terms(&combined);
+        let mut parts: Vec<String> = Vec::new();
+        if !vocab.is_empty() {
+            parts.push(vocab.join(", "));
+        }
+        if let Some(ex) = extra.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(ex.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
     }
 
     /// Pure in-memory lookup (safe to call inside UI `render()` with zero disk I/O).
@@ -684,7 +976,8 @@ impl SpeechManager {
 
             match res {
                 Ok(_) => {
-                    app_clone.speech.rescan_models();
+                    let app_rescan = app_clone.clone();
+                    let _ = tokio::task::spawn_blocking(move || app_rescan.speech.rescan_models()).await;
                     if spec.id != SILERO_VAD_ID {
                         let _ = app_clone.speech.update_settings(|s| {
                             if s.active_model_id.is_none() {
@@ -718,7 +1011,10 @@ impl SpeechManager {
                 *guard = None;
             }
         }
-        delete_speech_files(spec, &self.models_dir())?;
+        let models_dir = self.models_dir();
+        tokio::task::spawn_blocking(move || delete_speech_files(spec, &models_dir))
+            .await
+            .context("speech model deletion task panicked")??;
         self.rescan_models();
         let _ = self.update_settings(|s| {
             if s.active_model_id.as_deref() == Some(model_id) {
@@ -745,10 +1041,29 @@ impl SpeechManager {
         language_override: Option<&str>,
         save_in_project_root: Option<&Path>,
     ) -> anyhow::Result<(FileTranscription, Option<PathBuf>)> {
+        self.transcribe_audio_file_for_scope(
+            audio_path,
+            language_override,
+            save_in_project_root,
+            Some(VocabularyScope::Office),
+        )
+        .await
+    }
+
+    /// Like [`Self::transcribe_audio_file`], selecting which custom vocabulary scope (`Coding` vs
+    /// `Office`) is merged with `Shared` terms during transcription.
+    pub async fn transcribe_audio_file_for_scope(
+        &self,
+        audio_path: &Path,
+        language_override: Option<&str>,
+        save_in_project_root: Option<&Path>,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<(FileTranscription, Option<PathBuf>)> {
         self.transcribe_audio_file_with_context(
             audio_path,
             language_override,
             save_in_project_root,
+            vocab_scope,
             None,
             false,
             None,
@@ -756,11 +1071,13 @@ impl SpeechManager {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn transcribe_audio_file_with_context(
         &self,
         audio_path: &Path,
         language_override: Option<&str>,
         save_in_project_root: Option<&Path>,
+        vocab_scope: Option<VocabularyScope>,
         context_hint: Option<String>,
         prefer_stereo_speakers: bool,
         external_cancel: Option<Arc<AtomicBool>>,
@@ -823,10 +1140,13 @@ impl SpeechManager {
         let transcribing_slot = self.transcribing.clone();
         let progress_bus = self.bus.clone();
         let worker_cancel = cancel_flag.clone();
+        let merged_context_hint = self.compose_context_hint(vocab_scope, context_hint.as_deref());
+        let enable_diarization = settings.enable_diarization;
+        let max_speakers = settings.max_speakers.map(usize::from);
         let cfg = TranscriptionConfig {
             language: lang.clone(),
             use_vad: settings.use_vad,
-            context_hint,
+            context_hint: merged_context_hint,
             ..Default::default()
         };
 
@@ -872,14 +1192,33 @@ impl SpeechManager {
                     Some(&worker_cancel),
                     |p| report_progress(0.05 + p * 0.46),
                 )?;
-                let (right_text, right_segs, _) = model.transcribe_samples_with_progress(
+                let (right_text, mut right_segs, _) = model.transcribe_samples_with_progress(
                     &stereo.right_16k,
                     &models_dir,
                     &cfg,
                     SpeakerChannel::Other,
                     Some(&worker_cancel),
-                    |p| report_progress(0.51 + p * 0.48),
+                    |p| report_progress(0.51 + p * 0.45),
                 )?;
+                let mut speaker_count = None;
+                if enable_diarization && right_segs.len() >= 2 {
+                    let d_cfg = DiarizationConfig {
+                        max_speakers,
+                        label_prefix: "Other".to_string(),
+                        preserve_single_speaker: true,
+                        ..Default::default()
+                    };
+                    let summary = diarize_segments(
+                        &stereo.right_16k,
+                        &mut right_segs,
+                        Some(SpeakerChannel::Other),
+                        &d_cfg,
+                    );
+                    if summary.speaker_count > 1 {
+                        let mic_present = usize::from(!left_segs.is_empty());
+                        speaker_count = Some(summary.speaker_count + mic_present);
+                    }
+                }
                 let mut segments = left_segs;
                 segments.extend(right_segs);
                 segments.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
@@ -903,15 +1242,23 @@ impl SpeechManager {
                     language: cfg.language.clone(),
                     duration_secs: stereo.duration_secs,
                     vad_used,
+                    speaker_count,
                     text,
                     segments,
                 });
             }
 
-            model.transcribe_file_with_progress(
+            let file_diarize = enable_diarization.then(|| DiarizationConfig {
+                max_speakers,
+                label_prefix: "Speaker".to_string(),
+                preserve_single_speaker: true,
+                ..Default::default()
+            });
+            model.transcribe_file_with_diarization(
                 &audio_owned,
                 &models_dir,
                 &cfg,
+                file_diarize.as_ref(),
                 Some(&worker_cancel),
                 report_progress,
             )
@@ -955,6 +1302,24 @@ impl SpeechManager {
         audio_path: &Path,
         language_override: Option<&str>,
     ) -> anyhow::Result<FileTranscription> {
+        self.retranscribe_meeting_for_scope(
+            project_root,
+            transcript_path,
+            audio_path,
+            language_override,
+            Some(VocabularyScope::Office),
+        )
+        .await
+    }
+
+    pub async fn retranscribe_meeting_for_scope(
+        &self,
+        project_root: &Path,
+        transcript_path: &Path,
+        audio_path: &Path,
+        language_override: Option<&str>,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<FileTranscription> {
         let (_, canon_transcript) = validate_meeting_transcript_path(project_root, transcript_path)?;
         let canon_audio = validate_project_audio_path(project_root, audio_path)?;
         {
@@ -976,6 +1341,7 @@ impl SpeechManager {
                 &canon_audio,
                 language_override,
                 None,
+                vocab_scope,
                 context_hint,
                 prefer_stereo,
                 None,
@@ -1010,6 +1376,7 @@ impl SpeechManager {
                     && !t.starts_with("- **Model:**")
                     && !t.starts_with("- **Language:**")
                     && !t.starts_with("- **VAD:**")
+                    && !t.starts_with("- **Diarization:**")
             })
             .collect();
         header_meta.push(format!("- **Audio:** `{audio_rel}`"));
@@ -1017,25 +1384,29 @@ impl SpeechManager {
         header_meta.push(format!("- **Model:** {}", transcription.model_name));
         header_meta.push(format!("- **Language:** {}", language_label(&transcription.language)));
         header_meta.push(format!("- **VAD:** {}", transcription.vad_used));
+        if let Some(n) = transcription.speaker_count
+            && n > 1
+        {
+            header_meta.push(format!("- **Diarization:** {n} speakers detected"));
+        }
 
         let mut transcript_section = vec!["## Transcript".to_string(), String::new()];
         if transcription.segments.is_empty() {
             transcript_section.push(transcription.text.clone());
         } else {
             for seg in &transcription.segments {
-                match seg.speaker {
-                    SpeakerChannel::You | SpeakerChannel::Other => {
-                        transcript_section.push(format!(
-                            "- **[{}] {}:** {}",
-                            seg.timestamp_label(),
-                            seg.speaker.label(),
-                            seg.text
-                        ));
-                    }
-                    SpeakerChannel::File => {
-                        transcript_section
-                            .push(format!("- **[{}]** {}", seg.timestamp_label(), seg.text));
-                    }
+                if seg.speaker_label.is_some()
+                    || matches!(seg.speaker, SpeakerChannel::You | SpeakerChannel::Other)
+                {
+                    transcript_section.push(format!(
+                        "- **[{}] {}:** {}",
+                        seg.timestamp_label(),
+                        seg.display_speaker(),
+                        seg.text
+                    ));
+                } else {
+                    transcript_section
+                        .push(format!("- **[{}]** {}", seg.timestamp_label(), seg.text));
                 }
             }
         }
@@ -1062,6 +1433,26 @@ impl SpeechManager {
         title: Option<&str>,
         source_override: Option<CaptureSource>,
         language_override: Option<&str>,
+    ) -> anyhow::Result<ActiveMeetingSnapshot> {
+        self.start_meeting_for_scope(
+            project_id,
+            project_root,
+            title,
+            source_override,
+            language_override,
+            Some(VocabularyScope::Office),
+        )
+        .await
+    }
+
+    pub async fn start_meeting_for_scope(
+        &self,
+        project_id: &str,
+        project_root: &Path,
+        title: Option<&str>,
+        source_override: Option<CaptureSource>,
+        language_override: Option<&str>,
+        vocab_scope: Option<VocabularyScope>,
     ) -> anyhow::Result<ActiveMeetingSnapshot> {
         self.pause_audio();
         if self
@@ -1174,10 +1565,15 @@ impl SpeechManager {
             )?;
         }
 
+        let live_context_hint = self.compose_context_hint(
+            vocab_scope,
+            build_meeting_context_hint(&title_str, "").as_deref(),
+        );
         let cfg = TranscriptionConfig {
             language: lang.clone(),
             use_vad: settings.use_vad,
             max_chunk_secs: 12.0,
+            context_hint: live_context_hint,
             ..Default::default()
         };
         let worker_models_dir = self.models_dir();
@@ -1608,10 +2004,91 @@ impl SpeechManager {
             .saturating_sub(started_at_unix)
             .saturating_sub(total_paused);
 
-        let (title, segments, notes) = {
+        let (title, mut segments, notes) = {
             let st = shared.lock().unwrap_or_else(|e| e.into_inner());
             (st.title.clone(), st.segments.clone(), st.notes.clone())
         };
+
+        // Run a fast post-meeting acoustic diarization pass on the saved WAV so multi-person
+        // meetings separate speakers (`Other 1`, `Other 2`, ... on dual-channel calls, or
+        // `Speaker 1`, `Speaker 2`, ... on single-channel room recordings) immediately on Stop.
+        let settings_after = self.settings();
+        if settings_after.enable_diarization
+            && segments.len() >= 2
+            && let Some(ref wav_path) = audio_path
+            && wav_path.is_file()
+        {
+            let wav_owned = wav_path.clone();
+            let mut segs_bg = segments.clone();
+            let max_speakers = settings_after.max_speakers.map(usize::from);
+            let diarized = tokio::task::spawn_blocking(move || -> Option<Vec<TranscriptSegment>> {
+                match source {
+                    CaptureSource::MicAndSystem => {
+                        let stereo = decode_wav_stereo_16k(&wav_owned).ok().flatten()?;
+                        let d_cfg = DiarizationConfig {
+                            max_speakers,
+                            label_prefix: "Other".to_string(),
+                            preserve_single_speaker: true,
+                            ..Default::default()
+                        };
+                        let sum = diarize_segments(
+                            &stereo.right_16k,
+                            &mut segs_bg,
+                            Some(SpeakerChannel::Other),
+                            &d_cfg,
+                        );
+                        (sum.speaker_count > 1).then_some(segs_bg)
+                    }
+                    CaptureSource::MicOnly | CaptureSource::SystemOnly => {
+                        let decoded = decode_audio_file_to_16k_mono(&wav_owned).ok()?;
+                        let prefix = if source == CaptureSource::SystemOnly {
+                            "Other"
+                        } else {
+                            "Speaker"
+                        };
+                        let d_cfg = DiarizationConfig {
+                            max_speakers,
+                            label_prefix: prefix.to_string(),
+                            preserve_single_speaker: true,
+                            ..Default::default()
+                        };
+                        let sum = diarize_segments(&decoded.samples_16k, &mut segs_bg, None, &d_cfg);
+                        (sum.speaker_count > 1).then_some(segs_bg)
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(updated_segs) = diarized {
+                segments = updated_segs;
+                let audio_filename = audio_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                let tp = transcript_path.clone();
+                let title_w = title.clone();
+                let lang_w = language.clone();
+                let model_w = model_name.clone();
+                let notes_w = notes.clone();
+                let segs_w = segments.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    write_live_meeting_markdown(
+                        &tp,
+                        &title_w,
+                        &lang_w,
+                        &model_w,
+                        source,
+                        audio_filename.as_deref(),
+                        &notes_w,
+                        &segs_w,
+                    )
+                })
+                .await;
+            }
+        }
         let snap = ActiveMeetingSnapshot {
             id,
             project_id,
@@ -1875,6 +2352,16 @@ impl SpeechManager {
     /// Stops composer voice dictation, runs Silero VAD + active Whisper/Parakeet model, and
     /// returns the transcribed text.
     pub async fn stop_dictation_and_transcribe(&self) -> anyhow::Result<String> {
+        self.stop_dictation_and_transcribe_for_scope(Some(VocabularyScope::Coding))
+            .await
+    }
+
+    /// Like [`Self::stop_dictation_and_transcribe`], choosing which vocabulary scope (`Coding` vs
+    /// `Office`) is merged with `Shared` terms for the dictation pass.
+    pub async fn stop_dictation_and_transcribe_for_scope(
+        &self,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<String> {
         let mut taken = {
             let mut guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
             let Some(rt) = guard.take() else {
@@ -1891,7 +2378,7 @@ impl SpeechManager {
             let _ = handle.await;
         }
         let samples = {
-            let mut guard = taken.samples.lock().unwrap();
+            let mut guard = taken.samples.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
         if samples.len() < 1600 {
@@ -1908,7 +2395,7 @@ impl SpeechManager {
         let cfg = TranscriptionConfig {
             language: settings.language,
             use_vad: settings.use_vad,
-            context_hint: None,
+            context_hint: self.compose_context_hint(vocab_scope, None),
             ..Default::default()
         };
 
@@ -2358,6 +2845,235 @@ pub fn list_project_meetings(project_root: &Path) -> Vec<MeetingFileSummary> {
             .then_with(|| b.filename.cmp(&a.filename))
     });
     out
+}
+
+/// Full-text search across saved meeting transcripts strictly locked to `<project_root>/meetings/`.
+///
+/// Never follows symlinks and never traverses outside `<project_root>/meetings/`. Multi-word
+/// queries match case-insensitively across title, summary, notes, and transcript lines (ranking
+/// exact phrase matches, title/summary matches, frequency, and recency). An optional `speaker_filter`
+/// restricts transcript-line matches to lines attributed to that speaker (case-insensitive substring).
+pub fn search_project_meetings(
+    project_root: &Path,
+    query: &str,
+    speaker_filter: Option<&str>,
+    limit: usize,
+) -> Vec<MeetingSearchHit> {
+    let trimmed = query.trim();
+    let speaker_needle = speaker_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if (trimmed.is_empty() && speaker_needle.is_none()) || limit == 0 {
+        return Vec::new();
+    }
+    let Ok(dir) = ensure_meetings_dir(project_root, false) else {
+        return Vec::new();
+    };
+    let Ok(canon_meetings) = std::fs::canonicalize(&dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+
+    let phrase_lower = trimmed.to_ascii_lowercase();
+    let terms: Vec<String> = phrase_lower
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let mut scored: Vec<(usize, MeetingSearchHit)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon_path) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon_path.parent() != Some(canon_meetings.as_path()) {
+            continue;
+        }
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_path) else {
+            continue;
+        };
+        if meta.len() > MAX_MEETING_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let modified_unix = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let Ok(content) = std::fs::read_to_string(&canon_path) else {
+            continue;
+        };
+
+        let detail = parse_meeting_markdown(&path, project_root, &content);
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+
+        let mut total_matches = 0usize;
+        let mut score = 0usize;
+        let mut snippets: Vec<MeetingSearchSnippet> = Vec::new();
+        let mut seen_terms: HashSet<usize> = HashSet::new();
+
+        let matches_text = |text_lower: &str, seen: &mut HashSet<usize>| -> (bool, usize) {
+            if terms.is_empty() {
+                return (true, 1);
+            }
+            let mut local_hits = 0usize;
+            for (ti, term) in terms.iter().enumerate() {
+                if text_lower.contains(term.as_str()) {
+                    seen.insert(ti);
+                    local_hits += 1;
+                }
+            }
+            let exact = !phrase_lower.is_empty() && text_lower.contains(&phrase_lower);
+            if exact {
+                (true, local_hits + 3)
+            } else if local_hits > 0 {
+                (true, local_hits)
+            } else {
+                (false, 0)
+            }
+        };
+
+        // Check Title, Summary, and Notes when no speaker filter is restricting strictly to speaker turns.
+        if speaker_needle.is_none() {
+            let title_lower = detail.title.to_ascii_lowercase();
+            let (hit, bonus) = matches_text(&title_lower, &mut seen_terms);
+            if hit {
+                total_matches += 1;
+                score += bonus * 6;
+                snippets.push(MeetingSearchSnippet {
+                    section: "Title".to_string(),
+                    timestamp_label: None,
+                    start_secs: None,
+                    speaker: None,
+                    line: detail.title.clone(),
+                });
+            }
+
+            for line in detail.summary.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let lower = t.to_ascii_lowercase();
+                let (hit, bonus) = matches_text(&lower, &mut seen_terms);
+                if hit {
+                    total_matches += 1;
+                    score += bonus * 4;
+                    if snippets.len() < 4 {
+                        snippets.push(MeetingSearchSnippet {
+                            section: "Summary".to_string(),
+                            timestamp_label: None,
+                            start_secs: None,
+                            speaker: None,
+                            line: t.chars().take(220).collect(),
+                        });
+                    }
+                }
+            }
+
+            for line in detail.notes.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let lower = t.to_ascii_lowercase();
+                let (hit, bonus) = matches_text(&lower, &mut seen_terms);
+                if hit {
+                    total_matches += 1;
+                    score += bonus * 3;
+                    if snippets.len() < 4 {
+                        snippets.push(MeetingSearchSnippet {
+                            section: "Notes".to_string(),
+                            timestamp_label: None,
+                            start_secs: None,
+                            speaker: None,
+                            line: t.chars().take(220).collect(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Check every transcript line (supports both speaker filter and query terms).
+        for line in &detail.lines {
+            if let Some(ref sp_need) = speaker_needle {
+                let matches_sp = line
+                    .speaker
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(sp_need.as_str()));
+                if !matches_sp {
+                    continue;
+                }
+            }
+            let combined_lower = match &line.speaker {
+                Some(sp) => format!("{} {}", sp.to_ascii_lowercase(), line.text.to_ascii_lowercase()),
+                None => line.text.to_ascii_lowercase(),
+            };
+            let (hit, bonus) = matches_text(&combined_lower, &mut seen_terms);
+            if hit {
+                total_matches += 1;
+                score += bonus * 2;
+                if snippets.len() < 4 {
+                    snippets.push(MeetingSearchSnippet {
+                        section: "Transcript".to_string(),
+                        timestamp_label: line.timestamp_label.clone(),
+                        start_secs: line.start_secs,
+                        speaker: line.speaker.clone(),
+                        line: line.text.chars().take(220).collect(),
+                    });
+                }
+            }
+        }
+
+        // For multi-term queries, require every query term to appear somewhere in the meeting.
+        if total_matches == 0 || (!terms.is_empty() && seen_terms.len() < terms.len()) {
+            continue;
+        }
+
+        scored.push((
+            score,
+            MeetingSearchHit {
+                filename,
+                title: detail.title,
+                path,
+                audio_path: detail.audio_path,
+                duration_label: detail.duration_label,
+                modified_unix,
+                total_matches,
+                snippets,
+            },
+        ));
+    }
+
+    scored.sort_by(|(sa, ha), (sb, hb)| {
+        sb.cmp(sa)
+            .then_with(|| hb.modified_unix.cmp(&ha.modified_unix))
+            .then_with(|| hb.filename.cmp(&ha.filename))
+    });
+    scored.into_iter().take(limit).map(|(_, h)| h).collect()
 }
 
 /// Reads and parses a saved meeting transcript (`meetings/*.md`) along with its paired audio file
@@ -2852,7 +3568,8 @@ impl SpeechToolProvider {
 
     pub fn prompt_guidance(&self) -> String {
         "\n\n## Audio Transcription & Meetings\n\
-         - Use `transcribe_audio` to transcribe audio files inside the workspace (`.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.mp4`, `.mov`) using the user's local Whisper/Parakeet model.\n\
+         - Use `transcribe_audio` to transcribe audio files inside the workspace (`.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.mp4`, `.mov`) using the user's local Whisper/Parakeet model (with optional speaker diarization and custom vocabulary).\n\
+         - Use `search_meetings` to full-text search saved meeting transcripts, notes, and summaries inside this project's `meetings/` folder (strictly scoped to this project; supports optional speaker filtering).\n\
          - Use `read_meeting_transcript` to read an ongoing live meeting transcript (and the user's scratchpad notes) or saved transcripts in `meetings/`.\n\
          - Never ask to record the microphone yourself; recording is strictly controlled by the user in the Desk drawer."
             .to_string()
@@ -2866,7 +3583,7 @@ impl ToolProvider for SpeechToolProvider {
                 "type": "function",
                 "function": {
                     "name": TOOL_TRANSCRIBE_AUDIO,
-                    "description": "Transcribe a local audio/media file inside this project using the installed local speech model (Whisper or Parakeet V3) with Silero VAD silence filtering. Returns timestamped transcript text.",
+                    "description": "Transcribe a local audio/media file inside this project using the installed local speech model (Whisper or Parakeet V3) with Silero VAD silence filtering and optional speaker diarization. Returns timestamped transcript text.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -2890,6 +3607,31 @@ impl ToolProvider for SpeechToolProvider {
             json!({
                 "type": "function",
                 "function": {
+                    "name": TOOL_SEARCH_MEETINGS,
+                    "description": "Search across saved meeting transcripts, summaries, and notes inside THIS project's meetings/ folder (strictly locked to the current project folder). Returns ranked meetings with matching timestamped snippets.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Keywords or phrase to search for across meeting titles, summaries, notes, and transcripts."
+                            },
+                            "speaker": {
+                                "type": "string",
+                                "description": "Optional speaker name filter (e.g. 'You', 'Alice', 'Speaker 1', 'Other 2')."
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum number of matching meetings to return (default 10, max 25)."
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": TOOL_READ_MEETING_TRANSCRIPT,
                     "description": "Read the active live meeting transcript (including the user's notes) or a saved transcript from the project's meetings/ folder.",
                     "parameters": {
@@ -2907,7 +3649,10 @@ impl ToolProvider for SpeechToolProvider {
     }
 
     fn handles(&self, name: &str) -> bool {
-        matches!(name, TOOL_TRANSCRIBE_AUDIO | TOOL_READ_MEETING_TRANSCRIPT)
+        matches!(
+            name,
+            TOOL_TRANSCRIBE_AUDIO | TOOL_READ_MEETING_TRANSCRIPT | TOOL_SEARCH_MEETINGS
+        )
     }
 
     fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
@@ -2947,6 +3692,11 @@ impl ToolProvider for SpeechToolProvider {
                     tokio::task::spawn_blocking(move || exec_read_meeting(&speech, &project, &args))
                         .await
                         .unwrap_or_else(|e| Err(anyhow::anyhow!("meeting reader panicked: {e}")))
+                }
+                TOOL_SEARCH_MEETINGS => {
+                    tokio::task::spawn_blocking(move || exec_search_meetings(&project, &args))
+                        .await
+                        .unwrap_or_else(|e| Err(anyhow::anyhow!("meeting search panicked: {e}")))
                 }
                 other => Err(anyhow::anyhow!("unknown speech tool: {other}")),
             };
@@ -3016,8 +3766,17 @@ async fn exec_transcribe(
     }
     let _bridge_guard = AbortOnDrop(cancel_bridge);
 
+    let scope = Some(VocabularyScope::from_project_kind(project.kind));
     let (result, saved_path) = speech
-        .transcribe_audio_file_with_context(&resolved, language, save_root, None, false, Some(cancel_flag))
+        .transcribe_audio_file_with_context(
+            &resolved,
+            language,
+            save_root,
+            scope,
+            None,
+            false,
+            Some(cancel_flag),
+        )
         .await?;
 
     let canon_root = std::fs::canonicalize(project.main()).unwrap_or_else(|_| project.main().to_path_buf());
@@ -3123,6 +3882,70 @@ fn exec_read_meeting(
     }
 }
 
+fn exec_search_meetings(project: &Project, args: &Value) -> anyhow::Result<String> {
+    let query = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let speaker = args
+        .get("speaker")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if query.is_empty() && speaker.is_none() {
+        bail!("search_meetings requires a non-empty `query` (or `speaker` filter).");
+    }
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as usize).clamp(1, 25))
+        .unwrap_or(10);
+
+    let hits = search_project_meetings(project.main(), query, speaker, limit);
+    if hits.is_empty() {
+        let mut msg = format!("No meetings matched \"{query}\"");
+        if let Some(sp) = speaker {
+            msg.push_str(&format!(" (speaker: {sp})"));
+        }
+        msg.push_str(" inside this project's `meetings/` folder.");
+        return Ok(msg);
+    }
+
+    let mut out = format!(
+        "Found {} matching meeting{} in `meetings/`:\n\n",
+        hits.len(),
+        if hits.len() == 1 { "" } else { "s" }
+    );
+    for (idx, hit) in hits.iter().enumerate() {
+        let dur = hit
+            .duration_label
+            .as_deref()
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{}. **{}** (`meetings/{}`{dur} · {} match{})\n",
+            idx + 1,
+            hit.title,
+            hit.filename,
+            hit.total_matches,
+            if hit.total_matches == 1 { "" } else { "es" },
+        ));
+        for snip in &hit.snippets {
+            let prefix = match (&snip.timestamp_label, &snip.speaker) {
+                (Some(ts), Some(sp)) => format!("[{ts}] {sp}: "),
+                (Some(ts), None) => format!("[{ts}] "),
+                (None, Some(sp)) => format!("[{}] {sp}: ", snip.section),
+                (None, None) => format!("[{}] ", snip.section),
+            };
+            out.push_str(&format!("   - {prefix}{}\n", snip.line));
+        }
+        out.push('\n');
+    }
+    out.push_str("Use `read_meeting_transcript` with `filename` to read a full meeting transcript.");
+    Ok(out)
+}
+
 fn format_active_meeting_for_tool(active: &ActiveMeetingSnapshot) -> String {
     let mut out = format!(
         "# {} (Live Recording · {})\n- **Status:** {}\n- **Model:** {} ({})\n- **File:** `{}`\n\n",
@@ -3154,7 +3977,7 @@ fn format_active_meeting_for_tool(active: &ActiveMeetingSnapshot) -> String {
             out.push_str(&format!(
                 "- **[{}] {}:** {}\n",
                 seg.timestamp_label(),
-                seg.speaker.label(),
+                seg.display_speaker(),
                 seg.text
             ));
         }
@@ -3181,19 +4004,35 @@ fn render_file_transcript_markdown(
          - **Duration:** {}\n\
          - **Model:** {}\n\
          - **Language:** {}\n\
-         - **VAD:** {}\n\n\
-         ## Transcript\n\n",
+         - **VAD:** {}\n",
         format_timestamp(result.duration_secs),
         result.model_name,
         language_label(&result.language),
         result.vad_used,
     );
+    if let Some(n) = result.speaker_count
+        && n > 1
+    {
+        out.push_str(&format!("- **Diarization:** {n} speakers detected\n"));
+    }
+    out.push_str("\n## Transcript\n\n");
     if result.segments.is_empty() {
         out.push_str(&result.text);
         out.push('\n');
     } else {
         for seg in &result.segments {
-            out.push_str(&format!("- **[{}]** {}\n", seg.timestamp_label(), seg.text));
+            if seg.speaker_label.is_some()
+                || matches!(seg.speaker, SpeakerChannel::You | SpeakerChannel::Other)
+            {
+                out.push_str(&format!(
+                    "- **[{}] {}:** {}\n",
+                    seg.timestamp_label(),
+                    seg.display_speaker(),
+                    seg.text
+                ));
+            } else {
+                out.push_str(&format!("- **[{}]** {}\n", seg.timestamp_label(), seg.text));
+            }
         }
     }
     out
@@ -3236,13 +4075,155 @@ fn write_live_meeting_markdown(
             out.push_str(&format!(
                 "- **[{}] {}:** {}\n",
                 seg.timestamp_label(),
-                seg.speaker.label(),
+                seg.display_speaker(),
                 seg.text
             ));
         }
     }
     atomic_write_text(path, &out)?;
     Ok(())
+}
+
+/// Normalizes custom vocabulary terms: trims whitespace & bullet markers, deduplicates
+/// case-insensitively while preserving first-seen casing and order, and enforces length/count caps.
+pub fn normalize_vocabulary_terms(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in raw {
+        let term = item
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .trim_start_matches(['-', '*', '•', '#'])
+            .trim();
+        if term.is_empty() || term.chars().count() > 80 {
+            continue;
+        }
+        // Reject control chars / newlines inside a single term.
+        let clean: String = term
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(clean);
+            if out.len() >= MAX_VOCAB_TERMS_PER_SCOPE {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Parses free-form user input or flat text/CSV lines into normalized vocabulary terms.
+pub fn parse_flat_vocabulary(raw: &str) -> Vec<String> {
+    let mut collected = Vec::new();
+    let mut first_non_empty = true;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Skip common CSV/TSV header lines on the very first non-empty line.
+        if first_non_empty {
+            first_non_empty = false;
+            let header = t
+                .split([',', '\t', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .to_ascii_lowercase();
+            if matches!(header.as_str(), "term" | "terms" | "word" | "words" | "vocabulary") {
+                continue;
+            }
+        }
+        for part in t.split([',', ';', '\t']) {
+            let clean = part.trim();
+            if !clean.is_empty() {
+                collected.push(clean.to_string());
+            }
+        }
+    }
+    normalize_vocabulary_terms(&collected)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedVocabularyImport {
+    Flat(Vec<String>),
+    Bundle(VocabularyBundle),
+}
+
+/// Auto-detects JSON array (`["PR", "SwiftUI"]`), JSON multi-scope bundle
+/// (`{"shared": [...], "coding": [...], "office": [...]}`), JSON object with `"vocabulary"` /
+/// `"terms"` array, CSV/TSV, or plain text (one term per line or comma/semicolon-separated).
+pub fn parse_vocabulary_import(raw: &str) -> anyhow::Result<ParsedVocabularyImport> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ParsedVocabularyImport::Flat(Vec::new()));
+    }
+    if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        if let Some(arr) = val.as_array() {
+            let terms: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            return Ok(ParsedVocabularyImport::Flat(normalize_vocabulary_terms(&terms)));
+        }
+        if let Some(obj) = val.as_object() {
+            if obj.contains_key("shared")
+                || obj.contains_key("coding")
+                || obj.contains_key("office")
+            {
+                let extract = |key: &str| -> Vec<String> {
+                    obj.get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                };
+                return Ok(ParsedVocabularyImport::Bundle(VocabularyBundle {
+                    shared: normalize_vocabulary_terms(&extract("shared")),
+                    coding: normalize_vocabulary_terms(&extract("coding")),
+                    office: normalize_vocabulary_terms(&extract("office")),
+                }));
+            }
+            for key in ["vocabulary", "terms", "words", "custom_vocabulary"] {
+                if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                    let terms: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    return Ok(ParsedVocabularyImport::Flat(normalize_vocabulary_terms(&terms)));
+                }
+            }
+        }
+    }
+    Ok(ParsedVocabularyImport::Flat(parse_flat_vocabulary(trimmed)))
+}
+
+pub fn export_vocabulary_txt(terms: &[String]) -> String {
+    let mut out = String::new();
+    for term in terms {
+        out.push_str(term);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn export_vocabulary_json(terms: &[String]) -> String {
+    serde_json::to_string_pretty(terms).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub fn export_vocabulary_bundle_json(bundle: &VocabularyBundle) -> String {
+    serde_json::to_string_pretty(bundle).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn build_meeting_context_hint(title: &str, notes: &str) -> Option<String> {
@@ -3322,7 +4303,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speech_tool_provider_declares_both_tools() {
+    fn speech_tool_provider_declares_all_tools() {
         let dir = std::env::temp_dir().join(format!("superviser-speech-tp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3331,7 +4312,8 @@ mod tests {
         let provider = SpeechToolProvider::new(manager, project, false);
         assert!(provider.handles(TOOL_TRANSCRIBE_AUDIO));
         assert!(provider.handles(TOOL_READ_MEETING_TRANSCRIPT));
-        assert_eq!(provider.definitions().len(), 2);
+        assert!(provider.handles(TOOL_SEARCH_MEETINGS));
+        assert_eq!(provider.definitions().len(), 3);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3541,5 +4523,125 @@ mod tests {
         assert_eq!(deleted.lines.len(), 2);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scoped_vocabulary_import_export_and_context_hint() {
+        let dir =
+            std::env::temp_dir().join(format!("superviser-vocab-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let paths = Paths::at(dir.clone());
+        let speech = SpeechManager::new(paths, EventBus::new());
+
+        speech
+            .add_vocabulary_terms(VocabularyScope::Shared, "Truls Aagedal, Agent Superviser")
+            .unwrap();
+        speech
+            .add_vocabulary_terms(VocabularyScope::Coding, "PR, Git, SwiftUI, pr")
+            .unwrap();
+        speech
+            .add_vocabulary_terms(VocabularyScope::Office, "EBITDA, Q4 Roadmap")
+            .unwrap();
+
+        let s = speech.settings();
+        assert_eq!(s.custom_vocabulary, vec!["Truls Aagedal", "Agent Superviser"]);
+        assert_eq!(s.coding_vocabulary, vec!["PR", "Git", "SwiftUI"]);
+        assert_eq!(s.office_vocabulary, vec!["EBITDA", "Q4 Roadmap"]);
+
+        // Coding context gets Shared + Coding (not Office); Office context gets Shared + Office (not Coding).
+        let coding_hint = speech
+            .compose_context_hint(Some(VocabularyScope::Coding), None)
+            .unwrap();
+        assert!(coding_hint.contains("SwiftUI"));
+        assert!(coding_hint.contains("Truls Aagedal"));
+        assert!(!coding_hint.contains("EBITDA"));
+
+        let office_hint = speech
+            .compose_context_hint(Some(VocabularyScope::Office), Some("Board sync"))
+            .unwrap();
+        assert!(office_hint.contains("EBITDA"));
+        assert!(office_hint.contains("Truls Aagedal"));
+        assert!(office_hint.contains("Board sync"));
+        assert!(!office_hint.contains("SwiftUI"));
+
+        // Export multi-scope JSON bundle and import into a fresh SpeechManager.
+        let bundle_path = dir.join("vocab-all.json");
+        let exported = speech.export_vocabulary_file(&bundle_path, None).unwrap();
+        assert_eq!(exported, 7);
+
+        let dir2 =
+            std::env::temp_dir().join(format!("superviser-vocab-test2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let speech2 = SpeechManager::new(Paths::at(dir2.clone()), EventBus::new());
+        let (added, total) = speech2
+            .import_vocabulary_file(&bundle_path, VocabularyScope::Shared, false)
+            .unwrap();
+        assert_eq!((added, total), (7, 7));
+        assert_eq!(speech2.settings().coding_vocabulary, vec!["PR", "Git", "SwiftUI"]);
+        assert_eq!(speech2.settings().office_vocabulary, vec!["EBITDA", "Q4 Roadmap"]);
+
+        // CSV import into Office scope skips header row and merges cleanly.
+        let csv_path = dir.join("office.csv");
+        std::fs::write(&csv_path, "term\nOKR\nARR, MRR\n").unwrap();
+        let (added_csv, total_csv) = speech2
+            .import_vocabulary_file(&csv_path, VocabularyScope::Office, false)
+            .unwrap();
+        assert_eq!(added_csv, 3);
+        assert_eq!(total_csv, 5);
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&dir2).ok();
+    }
+
+    #[test]
+    fn search_project_meetings_is_locked_to_project_meetings_dir() {
+        let base =
+            std::env::temp_dir().join(format!("superviser-msearch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        std::fs::create_dir_all(proj_a.join("meetings")).unwrap();
+        std::fs::create_dir_all(proj_b.join("meetings")).unwrap();
+
+        std::fs::write(
+            proj_a.join("meetings/2026-12-10-arch.md"),
+            "# Architecture Sync\n\n- **Duration:** 15:00\n\n## Summary\n\nDecided on SQLite cache.\n\n## Transcript\n\n- **[00:12] You:** Let's review SwiftUI rendering.\n- **[01:05] Alice:** The SQLite cache cut latency by half.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_a.join("meetings/2026-12-11-budget.md"),
+            "# Q4 Budget\n\n## Transcript\n\n- **[00:05] Bob:** Revenue targets look solid.\n",
+        )
+        .unwrap();
+        // Another project's secret meeting (must NEVER appear in proj_a search).
+        let secret_b = proj_b.join("meetings/2026-12-12-secret.md");
+        std::fs::write(
+            &secret_b,
+            "# Secret Project B\n\n## Transcript\n\n- **[00:01] Eve:** SQLite cache secret token.\n",
+        )
+        .unwrap();
+        // Even a symlink planted inside proj_a/meetings pointing to proj_b must be ignored.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(
+            &secret_b,
+            proj_a.join("meetings/2026-12-12-escape.md"),
+        );
+
+        let hits = search_project_meetings(&proj_a, "SQLite cache", None, 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].filename, "2026-12-10-arch.md");
+        assert!(hits[0].total_matches >= 2);
+        assert!(hits[0].snippets.iter().any(|s| s.timestamp_label.as_deref() == Some("01:05")));
+
+        // Speaker filter narrows matches to that speaker's lines only.
+        let alice_hits = search_project_meetings(&proj_a, "SQLite", Some("Alice"), 10);
+        assert_eq!(alice_hits.len(), 1);
+        let bob_hits = search_project_meetings(&proj_a, "SQLite", Some("Bob"), 10);
+        assert!(bob_hits.is_empty());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }

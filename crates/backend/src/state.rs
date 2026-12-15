@@ -1034,6 +1034,7 @@ pub struct McpCapability {
 
 #[derive(Debug, Clone)]
 struct McpApprovalGrant {
+    engine_id: Option<u64>,
     project_id: String,
     session_id: String,
     tool_name: String,
@@ -1149,10 +1150,13 @@ impl McpCapabilities {
         }
     }
 
-    /// Revokes all capability tokens belonging to a stopped/restarted ACP engine.
+    /// Revokes all capability tokens and pending approval grants belonging to a stopped/restarted ACP engine.
     pub fn revoke_engine(&self, engine_id: u64) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.tokens.retain(|_, cap| cap.engine_id != engine_id);
+        state
+            .approvals
+            .retain(|g| g.engine_id != Some(engine_id));
     }
 
     /// Revokes capability tokens and pending approval grants bound to one deleted session.
@@ -1183,6 +1187,27 @@ impl McpCapabilities {
         target_project_id: Option<&str>,
         explicit_user: bool,
     ) {
+        self.record_approval_for_engine(
+            None,
+            project_id,
+            session_id,
+            tool_name,
+            target_project_id,
+            explicit_user,
+        );
+    }
+
+    /// Like [`Self::record_approval`], tagging the grant with `engine_id` so stopping or crashing
+    /// that ACP engine revokes any unconsumed approval grants immediately.
+    pub fn record_approval_for_engine(
+        &self,
+        engine_id: Option<u64>,
+        project_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        target_project_id: Option<&str>,
+        explicit_user: bool,
+    ) {
         if project_id.is_empty() || session_id.is_empty() {
             return;
         }
@@ -1190,6 +1215,7 @@ impl McpCapabilities {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.approvals.retain(|g| g.expires_at > now);
         state.approvals.push(McpApprovalGrant {
+            engine_id,
             project_id: project_id.to_string(),
             session_id: session_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -1719,29 +1745,46 @@ impl App {
         model_id: &str,
         visible: bool,
     ) -> anyhow::Result<()> {
-        let model_id = model_id.trim();
-        if model_id.is_empty() {
-            return Ok(());
-        }
+        self.set_subscription_models_visible(provider, &[model_id.to_string()], visible)
+    }
+
+    /// Shows or hides multiple models from an external subscription harness in a single settings
+    /// write and event notification.
+    pub fn set_subscription_models_visible(
+        &self,
+        provider: SubscriptionProvider,
+        model_ids: &[String],
+        visible: bool,
+    ) -> anyhow::Result<()> {
         let changed = {
             let mut settings = self.settings.lock().unwrap();
-            let entry = settings
-                .hidden_subscription_models
-                .entry(provider)
-                .or_default();
-            let was_hidden = entry.iter().any(|id| id == model_id);
-            if visible && was_hidden {
-                entry.retain(|id| id != model_id);
-                if entry.is_empty() {
-                    settings.hidden_subscription_models.remove(&provider);
+            let mut any_changed = false;
+            for raw_id in model_ids {
+                let model_id = raw_id.trim();
+                if model_id.is_empty() {
+                    continue;
                 }
-                true
-            } else if !visible && !was_hidden {
-                entry.push(model_id.to_string());
-                true
-            } else {
-                false
+                let entry = settings
+                    .hidden_subscription_models
+                    .entry(provider)
+                    .or_default();
+                let was_hidden = entry.iter().any(|id| id == model_id);
+                if visible && was_hidden {
+                    entry.retain(|id| id != model_id);
+                    any_changed = true;
+                } else if !visible && !was_hidden {
+                    entry.push(model_id.to_string());
+                    any_changed = true;
+                }
             }
+            if settings
+                .hidden_subscription_models
+                .get(&provider)
+                .is_some_and(Vec::is_empty)
+            {
+                settings.hidden_subscription_models.remove(&provider);
+            }
+            any_changed
         };
         if changed {
             self.save_settings()?;
@@ -4980,7 +5023,23 @@ impl App {
                             break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
                         }
                         Err(e) if !server.is_running() => {
-                            let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
+                            let log_path = log_file.clone();
+                            let log_text = tokio::task::spawn_blocking(move || {
+                                use std::io::{Read, Seek, SeekFrom};
+                                const MAX_TAIL: u64 = 64 * 1024;
+                                let Ok(mut f) = std::fs::File::open(&log_path) else {
+                                    return String::new();
+                                };
+                                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                                if len > MAX_TAIL {
+                                    let _ = f.seek(SeekFrom::End(-(MAX_TAIL as i64)));
+                                }
+                                let mut buf = Vec::with_capacity(len.min(MAX_TAIL) as usize);
+                                let _ = f.take(MAX_TAIL).read_to_end(&mut buf);
+                                String::from_utf8_lossy(&buf).into_owned()
+                            })
+                            .await
+                            .unwrap_or_default();
                             let hint = classify_gguf_startup_failure(&log_text);
                             let can_offload_kv_to_ram = !config.kv_in_ram
                                 && self.kv_offload_policy() != KvOffloadPolicy::GpuOnly
@@ -6644,10 +6703,10 @@ impl App {
         self.speech.stop_audio();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.speech.stop_meeting()).await;
         self.chats.stop_all();
-        self.engines.stop_all();
+        self.engines.stop_all_async().await;
         // Clear `models` before killing mid-load servers so in-flight `load_model` loops
         // observe `!still_active()` immediately and never spawn fallback retries during shutdown.
-        self.models.lock().unwrap().clear();
+        self.models.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Stop any model server processes still mid-load before waiting on locks.
         let pids: Vec<u32> = self
             .loading_pids
@@ -6656,6 +6715,7 @@ impl App {
             .drain()
             .map(|(_, pid)| pid)
             .collect();
+        #[cfg(unix)]
         for pid in pids {
             let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-TERM", &format!("-{pid}")])
@@ -6666,6 +6726,8 @@ impl App {
                 .status()
                 .await;
         }
+        #[cfg(not(unix))]
+        let _ = pids;
         if let Ok(mut running) = tokio::time::timeout(Duration::from_secs(5), self.running.lock()).await {
             for (id, mut running) in running.drain() {
                 self.save_conversation(&id, &running).await;

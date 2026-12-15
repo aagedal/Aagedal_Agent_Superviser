@@ -40,17 +40,22 @@ const MAX_DECOMPRESSED_TAR_BYTES: u64 = MAX_TOTAL_PACK_BYTES * 4;
 /// Maximum PAX or GNU long-filename metadata payload size (64 KiB).
 const MAX_TAR_METADATA_BYTES: u64 = 64 * 1024;
 
-static PACK_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+static PACK_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn pack_install_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut map = PACK_LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .unwrap();
-    map.entry(key.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, v| v.strong_count() > 0);
+    if let Some(existing) = map.get(key).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(key.to_string(), Arc::downgrade(&lock));
+    lock
 }
 
 struct StagingCleanup {

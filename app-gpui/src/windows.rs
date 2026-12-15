@@ -513,6 +513,12 @@ pub fn open_settings_models_search(cx: &mut App) {
             }
         }
         open_settings_now(Some(SettingsTab::Models), cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_settings_models_search(window, cx));
+                window.activate_window();
+            });
+        }
     });
 }
 
@@ -808,6 +814,7 @@ pub fn open_setup(cx: &mut App) {
             cx.new(|cx| SetupWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
                 cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
             }
@@ -852,6 +859,7 @@ pub fn open_about(cx: &mut App) {
             cx.new(|cx| AboutWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
                 cx.global_mut::<AppGlobals>().about = Some((handle, entity));
             }
@@ -941,6 +949,31 @@ pub fn choose_file(
             return;
         };
         cx.update(|cx| on_pick(file, cx));
+    })
+    .detach();
+}
+
+/// Prompts for a save file location natively via GPUI and invokes `on_pick` with the chosen path.
+pub fn choose_save_path(
+    suggested_name: &'static str,
+    on_pick: impl FnOnce(PathBuf, &mut App) + 'static,
+    cx: &mut App,
+) {
+    cx.activate(true);
+    let default_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|home| {
+            let docs = home.join("Documents");
+            if docs.is_dir() { docs } else { home }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let rx = cx.prompt_for_new_path(&default_dir, Some(suggested_name));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(path))) = rx.await else {
+            return;
+        };
+        cx.update(|cx| on_pick(path, cx));
     })
     .detach();
 }

@@ -71,20 +71,46 @@ fn launch(command: &shell::Command) -> bool {
     if args.is_empty() || lookup(command) {
         return false;
     }
-    match command.name() {
-        Some("codex") => !args.iter().take_while(|&&a| a != "--").any(|a| HELP.contains(a)) && codex_is_exec(&args),
-        Some("claude") if !CLAUDE_ADMIN.contains(&args[0]) => !is_help_only(&args) && print_mode(&args),
-        _ => false,
+    let Some(name) = command.name() else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("codex") {
+        !codex_is_help_only(&args) && codex_is_exec(&args)
+    } else if name.eq_ignore_ascii_case("claude") && !CLAUDE_ADMIN.contains(&args[0]) {
+        !is_help_only(&args) && print_mode(&args)
+    } else {
+        false
     }
+}
+
+const CODEX_VALUE_FLAGS: &[&str] = &[
+    "-m", "--model", "-C", "--cd", "-c", "--config", "-p", "--profile",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
+    "--add-dir", "--local-provider", "--enable", "--disable",
+    "-o", "--output-last-message", "--output-schema",
+];
+
+fn codex_is_help_only(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "--" {
+            return false;
+        }
+        if HELP.contains(&a) {
+            return true;
+        }
+        if CODEX_VALUE_FLAGS.contains(&a) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// True if `codex` invokes its non-interactive `exec` / `e` subcommand, skipping leading global options.
 fn codex_is_exec(args: &[&str]) -> bool {
-    const VALUE_FLAGS: &[&str] = &[
-        "-m", "--model", "-C", "--cd", "-c", "--config", "-p", "--profile",
-        "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image",
-        "--add-dir", "--local-provider", "--enable", "--disable",
-    ];
     let mut i = 0;
     while i < args.len() {
         let a = args[i];
@@ -93,7 +119,7 @@ fn codex_is_exec(args: &[&str]) -> bool {
             break;
         }
         if a.starts_with('-') {
-            if VALUE_FLAGS.contains(&a) {
+            if CODEX_VALUE_FLAGS.contains(&a) {
                 i += 2;
             } else {
                 i += 1;

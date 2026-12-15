@@ -668,12 +668,13 @@ impl ChatWindow {
             }
             PaletteAction::SelectModel(mid) => {
                 if self.engine.is_subscription() {
-                    self.selected_model = Some(mid);
-                    self.request_switch_engine(ChatEngine::Builtin, window, cx);
+                    self.request_switch_engine_with_model(ChatEngine::Builtin, Some(mid), window, cx);
                 } else {
                     self.select_model(mid, cx);
                 }
-                self.focus_composer(window, cx);
+                if self.pending_harness_switch.is_none() {
+                    self.focus_composer(window, cx);
+                }
             }
         }
     }

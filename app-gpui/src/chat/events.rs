@@ -666,6 +666,29 @@ impl ChatWindow {
                     self.can_redo = self.backend.app.checkpoints.can_redo(pid, sid);
                 }
                 self.apply_builtin_message(&message, None, false, Some(msg_idx));
+                if message["role"].as_str() == Some("assistant")
+                    && let Some(tcs) = message["tool_calls"].as_array()
+                {
+                    for tc in tcs {
+                        let name = tc["function"]["name"].as_str().unwrap_or("");
+                        if matches!(name, "write" | "edit")
+                            && let Some(cid) = tc["id"].as_str()
+                        {
+                            let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                            let raw_input = serde_json::from_str::<Value>(raw_args)
+                                .unwrap_or_else(|_| serde_json::json!({ "raw": raw_args }));
+                            let synth = serde_json::json!({
+                                "toolCallId": cid,
+                                "name": name,
+                                "title": name,
+                                "kind": "edit",
+                                "status": "in_progress",
+                                "rawInput": raw_input,
+                            });
+                            self.upsert_tool_call_live(&synth, cx);
+                        }
+                    }
+                }
                 self.scroll_if_following();
                 cx.notify();
             }
@@ -714,9 +737,7 @@ impl ChatWindow {
                 if !content.is_empty() {
                     self.upsert_assistant("live-text", &content, true);
                 }
-                if self.auto_scroll {
-                    self.scroll_handle.scroll_to_bottom();
-                }
+                self.scroll_if_following();
                 self.schedule_stream_notify(cx);
             }
             ChatEvent::ToolOutput { chat, call, chunk } => {
@@ -727,9 +748,7 @@ impl ChatWindow {
                     return;
                 }
                 self.append_tool_output(&call, &chunk);
-                if self.auto_scroll {
-                    self.scroll_handle.scroll_to_bottom();
-                }
+                self.scroll_if_following();
                 self.schedule_stream_notify(cx);
             }
             ChatEvent::Approval {
@@ -741,7 +760,7 @@ impl ChatWindow {
                 self.record_pending_approval(
                     &chat,
                     call.clone(),
-                    builtin_pending_approval(call, &name, &arguments),
+                    builtin_pending_approval(call.clone(), &name, &arguments),
                 );
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
@@ -750,6 +769,19 @@ impl ChatWindow {
                     return;
                 }
                 self.reapply_pending_approvals(&chat);
+                if matches!(name.as_str(), "write" | "edit") {
+                    let raw_input = serde_json::from_str::<Value>(&arguments)
+                        .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
+                    let synth = serde_json::json!({
+                        "toolCallId": call,
+                        "name": name,
+                        "title": name,
+                        "kind": "edit",
+                        "status": "in_progress",
+                        "rawInput": raw_input,
+                    });
+                    self.upsert_tool_call_live(&synth, cx);
+                }
                 self.scroll_if_following();
                 cx.notify();
             }

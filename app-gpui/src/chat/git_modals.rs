@@ -3268,8 +3268,9 @@ impl ChatWindow {
                                                 .xsmall()
                                                 .ghost()
                                                 .label("Close")
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.git_panel = None;
+                                                    this.focus_composer(window, cx);
                                                     cx.notify();
                                                 })),
                                         ),
@@ -3445,8 +3446,9 @@ impl ChatWindow {
                                             .xsmall()
                                             .ghost()
                                             .label("Close")
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.git_panel = None;
+                                                this.focus_composer(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
