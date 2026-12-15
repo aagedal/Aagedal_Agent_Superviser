@@ -120,6 +120,9 @@ pub struct LearnView {
     concept_id: &'static str,
     filter_input: Entity<InputState>,
     cmd_input: Entity<InputState>,
+    cached_cmd_tokens: Vec<explain::ExplainedToken>,
+    copied_cmd: bool,
+    copied_cmd_gen: u64,
     left_scroll: ScrollHandle,
     right_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -173,12 +176,15 @@ impl LearnView {
         let cmd_sub = cx.subscribe_in(
             &cmd_input,
             window,
-            |_this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    let cmd_val = this.cmd_input.read(cx).value().to_string();
+                    this.cached_cmd_tokens = explain::parse_command(&cmd_val);
                     cx.notify();
                 }
             },
         );
+        let initial_cmd_tokens = explain::parse_command("git diff --staged --stat");
 
         Self {
             focus_handle,
@@ -186,6 +192,9 @@ impl LearnView {
             concept_id: "harness",
             filter_input,
             cmd_input,
+            cached_cmd_tokens: initial_cmd_tokens,
+            copied_cmd: false,
+            copied_cmd_gen: 0,
             left_scroll: ScrollHandle::new(),
             right_scroll: ScrollHandle::new(),
             _subs: vec![filter_sub, cmd_sub],
@@ -218,10 +227,10 @@ impl Render for LearnView {
         } else {
             String::new()
         };
-        let explained_tokens = if self.section == LearnSection::Commands {
-            explain::parse_command(&cmd_text)
+        let explained_tokens: &[explain::ExplainedToken] = if self.section == LearnSection::Commands {
+            &self.cached_cmd_tokens
         } else {
-            Vec::new()
+            &[]
         };
         let explained_count = explained_tokens
             .iter()
@@ -235,12 +244,15 @@ impl Render for LearnView {
             .text_color(p.text)
             .track_focus(&self.focus_handle)
             .key_context("LearnWindow")
-            .on_action(cx.listener(|this, _: &SelectTab1, _window, cx| {
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
                 this.section = LearnSection::Concepts;
+                this.right_scroll.set_offset(point(px(0.0), px(0.0)));
+                this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
                 this.section = LearnSection::Commands;
+                this.right_scroll.set_offset(point(px(0.0), px(0.0)));
                 this.cmd_input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }))
@@ -380,7 +392,33 @@ impl Render for LearnView {
                                     ),
                             )
                             .when(self.section == LearnSection::Concepts, |col| {
-                                col.child(Input::new(&self.filter_input).small())
+                                col.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&self.filter_input).small()),
+                                        )
+                                        .when(!query.is_empty(), |row| {
+                                            row.child(
+                                                Button::new("learn-filter-clear")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .tooltip("Clear filter")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.filter_input.update(cx, |s, cx| {
+                                                            s.set_value("", window, cx);
+                                                            s.focus(window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
                             }),
                     )
                     // Scrollable left list (connected concept layers OR example commands)
@@ -614,6 +652,8 @@ impl Render for LearnView {
                                                                         cx,
                                                                     );
                                                                 });
+                                                                this.cached_cmd_tokens =
+                                                                    explain::parse_command(&cmd_str);
                                                                 this.right_scroll.set_offset(
                                                                     point(px(0.0), px(0.0)),
                                                                 );
@@ -847,13 +887,37 @@ impl Render for LearnView {
                                                                 Button::new("learn-cmd-copy")
                                                                     .ghost()
                                                                     .small()
-                                                                    .icon(IconName::Copy)
+                                                                    .icon(if self.copied_cmd {
+                                                                        IconName::Check
+                                                                    } else {
+                                                                        IconName::Copy
+                                                                    })
                                                                     .disabled(cmd_text.trim().is_empty())
-                                                                    .tooltip("Copy command")
+                                                                    .tooltip(if self.copied_cmd {
+                                                                        "Copied!"
+                                                                    } else {
+                                                                        "Copy command"
+                                                                    })
                                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                                         let text = this.cmd_input.read(cx).value().to_string();
                                                                         if !text.trim().is_empty() {
                                                                             cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                                                            this.copied_cmd = true;
+                                                                            this.copied_cmd_gen = this.copied_cmd_gen.wrapping_add(1);
+                                                                            let req_gen = this.copied_cmd_gen;
+                                                                            cx.notify();
+                                                                            cx.spawn(async move |this, cx| {
+                                                                                cx.background_executor()
+                                                                                    .timer(std::time::Duration::from_secs(2))
+                                                                                    .await;
+                                                                                let _ = this.update(cx, |this, cx| {
+                                                                                    if this.copied_cmd_gen == req_gen {
+                                                                                        this.copied_cmd = false;
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                });
+                                                                            })
+                                                                            .detach();
                                                                         }
                                                                     })),
                                                             )
@@ -869,6 +933,7 @@ impl Render for LearnView {
                                                                             s.set_value("", window, cx);
                                                                             s.focus(window, cx);
                                                                         });
+                                                                        this.cached_cmd_tokens.clear();
                                                                         cx.notify();
                                                                     })),
                                                             ),
@@ -983,9 +1048,9 @@ impl Render for LearnView {
                                                             .gap_2()
                                                             .children(
                                                                 explained_tokens
-                                                                    .into_iter()
+                                                                    .iter()
                                                                     .filter_map(|tok| {
-                                                                        let exp = tok.explanation?;
+                                                                        let exp = tok.explanation.clone()?;
                                                                         Some(
                                                                             v_flex()
                                                                                 .p_3()

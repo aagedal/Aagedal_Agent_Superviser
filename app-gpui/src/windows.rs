@@ -513,6 +513,12 @@ pub fn open_settings_models_search(cx: &mut App) {
             }
         }
         open_settings_now(Some(SettingsTab::Models), cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| view.open_settings_models_search(window, cx));
+                window.activate_window();
+            });
+        }
     });
 }
 
@@ -808,6 +814,7 @@ pub fn open_setup(cx: &mut App) {
             cx.new(|cx| SetupWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
                 cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
             }
@@ -852,6 +859,7 @@ pub fn open_about(cx: &mut App) {
             cx.new(|cx| AboutWindow::new(backend, window, cx))
         }) {
             Ok((handle, entity)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
                 cx.global_mut::<AppGlobals>().about = Some((handle, entity));
             }

@@ -1178,10 +1178,14 @@ impl AutomationsView {
                                                     {
                                                         if ed.weekdays.len() > 1 {
                                                             ed.weekdays.remove(pos);
+                                                            ed.dirty = true;
+                                                            ed.error = None;
                                                         }
                                                     } else {
                                                         ed.weekdays.push(day);
                                                         ed.weekdays.sort_unstable();
+                                                        ed.dirty = true;
+                                                        ed.error = None;
                                                     }
                                                 }
                                                 cx.notify();
@@ -1296,6 +1300,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.engine = AutomationEngine::Auto;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1318,6 +1324,8 @@ impl AutomationsView {
                                                     ed.engine = AutomationEngine::Local {
                                                         model_id: Some(mid.clone()),
                                                     };
+                                                    ed.dirty = true;
+                                                    ed.error = None;
                                                 }
                                                 cx.notify();
                                             }))
@@ -1343,6 +1351,8 @@ impl AutomationsView {
                                                         provider,
                                                         model_id: None,
                                                     };
+                                                    ed.dirty = true;
+                                                    ed.error = None;
                                                 }
                                                 cx.notify();
                                             }))
@@ -1368,6 +1378,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.thread_mode = AutomationThreadMode::NewThread;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1381,6 +1393,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.thread_mode = AutomationThreadMode::ReuseThread;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1398,6 +1412,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.use_worktree = !ed.use_worktree;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1415,6 +1431,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.notify_on_run = !ed.notify_on_run;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -1432,6 +1450,8 @@ impl AutomationsView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(ed) = this.editor.as_mut() {
                                                 ed.enabled = !ed.enabled;
+                                                ed.dirty = true;
+                                                ed.error = None;
                                             }
                                             cx.notify();
                                         })),
@@ -2133,7 +2153,9 @@ impl Render for AutomationsView {
                 }
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.editor.is_some() {
+                if this.confirm_delete_id.take().is_some() {
+                    cx.notify();
+                } else if this.editor.is_some() {
                     this.try_close_editor(window, cx);
                 } else if !this.search_input.read(cx).value().trim().is_empty() {
                     this.search_input
@@ -2192,7 +2214,9 @@ impl Render for AutomationsView {
                                             .icon(IconName::Plus)
                                             .label("New")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_new_editor(None, window, cx);
+                                                if this.try_close_editor(window, cx) {
+                                                    this.open_new_editor(None, window, cx);
+                                                }
                                             })),
                                     ),
                             )
@@ -2491,11 +2515,13 @@ impl Render for AutomationsView {
                                                         .on_click(move |_, window, cx| {
                                                             if let Some(view) = v_edit.upgrade() {
                                                                 view.update(cx, |this, cx| {
-                                                                    this.open_edit_editor(
-                                                                        &rec_edit,
-                                                                        window,
-                                                                        cx,
-                                                                    );
+                                                                    if this.try_close_editor(window, cx) {
+                                                                        this.open_edit_editor(
+                                                                            &rec_edit,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
                                                                 });
                                                             }
                                                         }),
@@ -2511,10 +2537,12 @@ impl Render for AutomationsView {
                                                         Icon::new(IconName::Trash)
                                                             .text_color(danger_color),
                                                     )
-                                                    .on_click(move |_, _, cx| {
+                                                    .on_click(move |_, window, cx| {
                                                         if let Some(view) = v_del.upgrade() {
                                                             view.update(cx, |this, cx| {
-                                                                this.editor = None;
+                                                                if !this.try_close_editor(window, cx) {
+                                                                    return;
+                                                                }
                                                                 this.selected_id = Some(id_del.clone());
                                                                 this.confirm_delete_id = Some(id_del.clone());
                                                                 cx.notify();

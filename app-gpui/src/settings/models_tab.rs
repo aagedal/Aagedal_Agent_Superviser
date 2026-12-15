@@ -1135,7 +1135,12 @@ impl SettingsWindow {
                             Button::new("detail-confirm-del")
                                 .danger()
                                 .small()
-                                .label("Delete")
+                                .disabled(self.deleting_models.contains(&mid))
+                                .label(if self.deleting_models.contains(&mid) {
+                                    "Deleting…"
+                                } else {
+                                    "Delete"
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.delete_model_async(mid_d.clone(), cx);
                                 })),
@@ -3015,16 +3020,11 @@ impl SettingsWindow {
                                         .child("Reasoning:"),
                                 )
                                 .children(
-                                    [
-                                        ReasoningLevel::Default,
-                                        ReasoningLevel::Low,
-                                        ReasoningLevel::Medium,
-                                        ReasoningLevel::High,
-                                        ReasoningLevel::Max,
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(li, lvl)| {
+                                    ReasoningLevel::ALL
+                                        .iter()
+                                        .copied()
+                                        .enumerate()
+                                        .map(|(li, lvl)| {
                                         let active = cur_reasoning == lvl;
                                         let eng_c = eng_for_r.clone();
                                         Button::new(("role-reason", ri * 10 + li))
@@ -4684,23 +4684,21 @@ impl SettingsWindow {
                                                             .checked(is_shown)
                                                             .on_click(cx.listener(
                                                                 move |this, checked: &bool, _, cx| {
-                                                                    for rid in &raw_ids_toggle {
-                                                                        if let Err(e) = this
-                                                                            .backend
-                                                                            .app
-                                                                            .set_subscription_model_visible(
-                                                                                provider,
-                                                                                rid,
-                                                                                *checked,
-                                                                            )
-                                                                        {
-                                                                            this.set_notice(
-                                                                                format!("{e:#}"),
-                                                                                true,
-                                                                                cx,
-                                                                            );
-                                                                            return;
-                                                                        }
+                                                                    if let Err(e) = this
+                                                                        .backend
+                                                                        .app
+                                                                        .set_subscription_models_visible(
+                                                                            provider,
+                                                                            &raw_ids_toggle,
+                                                                            *checked,
+                                                                        )
+                                                                    {
+                                                                        this.set_notice(
+                                                                            format!("{e:#}"),
+                                                                            true,
+                                                                            cx,
+                                                                        );
+                                                                        return;
                                                                     }
                                                                     cx.notify();
                                                                 },
