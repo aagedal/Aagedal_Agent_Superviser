@@ -227,6 +227,13 @@ fn decode_jxl_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
         bail!("JPEG XL image dimensions ({w}x{h}) are invalid or exceed safety limit.");
     }
+    // Reject JXL files with excessive extra channels before rendering to prevent multi-GB allocations.
+    if img.image_header().metadata.ec_info.len() > 2 {
+        bail!(
+            "JPEG XL image has {} extra channels, exceeding safety limit.",
+            img.image_header().metadata.ec_info.len()
+        );
+    }
     // Convert CMYK JXL images to sRGB via pure-Rust moxcms so standard RGB/RGBA output works everywhere.
     if img.pixel_format().has_black() {
         img.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
@@ -240,6 +247,12 @@ fn decode_jxl_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     let sw = stream.width();
     let sh = stream.height();
     let ch = stream.channels() as usize;
+    if sw == 0 || sh == 0 || u64::from(sw) * u64::from(sh) > MAX_DECODE_PIXELS {
+        bail!("JPEG XL rendered frame dimensions ({sw}x{sh}) are invalid or exceed safety limit.");
+    }
+    if !(1..=4).contains(&ch) {
+        bail!("Unsupported JPEG XL rendered channel count: {ch}");
+    }
     let total = (sw as usize)
         .checked_mul(sh as usize)
         .and_then(|p| p.checked_mul(ch))
@@ -1964,10 +1977,13 @@ fn read_ifd(
     offset: usize,
     mut on_entry: impl FnMut(u16, u16, u32, &[u8]),
 ) {
-    if offset + 2 > data.len() {
+    let Some(header_end) = offset.checked_add(2) else {
+        return;
+    };
+    if header_end > data.len() {
         return;
     }
-    let count = endian.u16(&data[offset..offset + 2]) as usize;
+    let count = endian.u16(&data[offset..header_end]) as usize;
     let max_entries = count.min(512);
     for idx in 0..max_entries {
         let entry_off = offset + 2 + idx * 12;
@@ -2156,7 +2172,7 @@ fn parse_icc_profile_description(icc: &[u8]) -> Option<String> {
         let payload = &icc[tag_off..tag_off + tag_len];
         if &payload[0..4] == b"desc" && payload.len() >= 12 {
             let str_len = u32::from_be_bytes(payload[8..12].try_into().ok()?) as usize;
-            let end = (12 + str_len).min(payload.len());
+            let end = 12usize.saturating_add(str_len).min(payload.len());
             let s = clean_ascii(&payload[12..end]);
             if !s.is_empty() {
                 return Some(s);

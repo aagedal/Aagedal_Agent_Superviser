@@ -77,7 +77,12 @@ pub struct CaptureMeters {
 
 impl CaptureMeters {
     pub fn set(&self, channel: SpeakerChannel, rms: f32) {
-        let clamped = rms.clamp(0.0, 1.0).to_bits();
+        let clamped = if rms.is_finite() {
+            rms.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+        .to_bits();
         match channel {
             SpeakerChannel::You => self.mic_rms_bits.store(clamped, Ordering::Relaxed),
             SpeakerChannel::Other => self.system_rms_bits.store(clamped, Ordering::Relaxed),
@@ -99,8 +104,23 @@ pub(crate) fn chunk_rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    let mean_sq = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
-    (mean_sq.sqrt() * 3.5).clamp(0.0, 1.0)
+    let mut sum_sq = 0.0f32;
+    let mut count = 0usize;
+    for &s in samples {
+        if s.is_finite() {
+            sum_sq += s * s;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return 0.0;
+    }
+    let val = (sum_sq / count as f32).sqrt() * 3.5;
+    if val.is_finite() {
+        val.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Lists available microphone input devices on this machine.
@@ -255,5 +275,22 @@ impl Drop for LiveCapture {
         drop(self.mic_handle.take());
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         drop(self.sys_handle.take());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meters_and_chunk_rms_ignore_nan_samples() {
+        let meters = CaptureMeters::default();
+        meters.set(SpeakerChannel::You, f32::NAN);
+        assert_eq!(meters.mic_level(), 0.0);
+        meters.set(SpeakerChannel::Other, f32::INFINITY);
+        assert_eq!(meters.system_level(), 0.0);
+        assert_eq!(chunk_rms(&[f32::NAN, f32::INFINITY]), 0.0);
+        let rms = chunk_rms(&[f32::NAN, 0.25, -0.25]);
+        assert!(rms.is_finite() && rms > 0.0 && rms <= 1.0);
     }
 }

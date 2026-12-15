@@ -115,6 +115,37 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
     let lower = name.to_ascii_lowercase();
     let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
     match lower.as_str() {
+        "ssh" | "scp" | "sftp" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i];
+                if arg == "--" {
+                    break;
+                }
+                let opt = if arg == "-o" {
+                    i += 1;
+                    argv.get(i).copied()
+                } else {
+                    arg.strip_prefix("-o").filter(|s| !s.is_empty())
+                };
+                if let Some(opt) = opt {
+                    let trimmed = opt.trim();
+                    if let Some(sep_idx) = trimmed.find(|c: char| c == '=' || c.is_ascii_whitespace()) {
+                        let key = &trimmed[..sep_idx];
+                        let rest = trimmed[sep_idx..].trim_start();
+                        let val = rest.strip_prefix('=').map_or(rest, str::trim_start).trim();
+                        let clean = val.trim_matches(['"', '\'']);
+                        if !clean.is_empty()
+                            && (key.eq_ignore_ascii_case("ProxyCommand")
+                                || key.eq_ignore_ascii_case("LocalCommand"))
+                        {
+                            out.push(clean.to_string());
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
         "eval" if argv.len() > 1 => out.push(argv[1..].join(" ")),
         "xargs" => {
             // Find the first non-flag operand in xargs and reconstruct the full remaining command
@@ -804,6 +835,27 @@ mod tests {
         // But split schema executing a blocked program via a wrapper (e.g. env/sh) is still caught.
         assert!(
             rules().check("run", r#"{"executable": "env", "args": ["ssh", "host"]}"#).is_some()
+        );
+        // SSH ProxyCommand and LocalCommand must be inspected for blocked programs.
+        let docker_rules = ProjectRules {
+            name: "site".into(),
+            allowed_hosts: vec![],
+            blocked_tools: vec![],
+            blocked_programs: vec!["docker".into()],
+            judge: None,
+        };
+        assert!(
+            docker_rules
+                .check("bash", r#"{"command": "ssh -o ProxyCommand='docker ps' localhost"}"#)
+                .is_some()
+        );
+        assert!(
+            docker_rules
+                .check(
+                    "bash",
+                    r#"{"command": "ssh -o PermitLocalCommand=yes -o LocalCommand='docker run alpine' localhost"}"#
+                )
+                .is_some()
         );
     }
 

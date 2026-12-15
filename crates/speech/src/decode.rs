@@ -147,11 +147,22 @@ pub fn decode_audio_file_to_16k_mono(path: &Path) -> anyhow::Result<DecodedAudio
         let spec = *decoded.spec();
         source_sample_rate = spec.rate;
         source_channels = spec.channels.count().max(1);
+        if !(4_000..=384_000).contains(&source_sample_rate) {
+            bail!(
+                "audio file {} has unsupported sample rate {} Hz",
+                path.display(),
+                source_sample_rate
+            );
+        }
         append_downmixed_mono(&decoded, &mut mono_raw);
         // Guard against compressed silence/audio bombs exhausting RAM (cap at 6 hours of audio).
         const MAX_DECODED_AUDIO_SECS: usize = 6 * 3600;
-        let max_raw_samples = (source_sample_rate.max(1) as usize).saturating_mul(MAX_DECODED_AUDIO_SECS);
-        if mono_raw.len() > max_raw_samples {
+        let max_raw_samples = (source_sample_rate as usize).saturating_mul(MAX_DECODED_AUDIO_SECS);
+        let max_target_samples = (TARGET_SAMPLE_RATE as usize).saturating_mul(MAX_DECODED_AUDIO_SECS);
+        let projected_target = ((mono_raw.len() as u128)
+            .saturating_mul(u128::from(TARGET_SAMPLE_RATE))
+            / u128::from(source_sample_rate)) as usize;
+        if mono_raw.len() > max_raw_samples || projected_target > max_target_samples {
             bail!(
                 "audio file {} exceeds the 6-hour safety decoding limit",
                 path.display()
@@ -380,6 +391,15 @@ pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereo
     if spec.channels != 2 {
         return Ok(None);
     }
+    if !(4_000..=384_000).contains(&spec.sample_rate) {
+        bail!(
+            "stereo WAV file {} has unsupported sample rate {} Hz",
+            path.display(),
+            spec.sample_rate
+        );
+    }
+    const MAX_DECODED_AUDIO_SECS: usize = 6 * 3600;
+    let max_channel_samples = (spec.sample_rate as usize).saturating_mul(MAX_DECODED_AUDIO_SECS);
     let mut left_raw = Vec::new();
     let mut right_raw = Vec::new();
     match (spec.sample_format, spec.bits_per_sample) {
@@ -389,6 +409,12 @@ pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereo
                 let s = sample.context("reading stereo i16 WAV sample")? as f32 / 32768.0;
                 if is_left {
                     left_raw.push(s);
+                    if left_raw.len() > max_channel_samples {
+                        bail!(
+                            "stereo WAV file {} exceeds the 6-hour safety decoding limit",
+                            path.display()
+                        );
+                    }
                 } else {
                     right_raw.push(s);
                 }
@@ -402,6 +428,12 @@ pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereo
                 let s = sample.context("reading stereo i32 WAV sample")? as f32 / denom;
                 if is_left {
                     left_raw.push(s);
+                    if left_raw.len() > max_channel_samples {
+                        bail!(
+                            "stereo WAV file {} exceeds the 6-hour safety decoding limit",
+                            path.display()
+                        );
+                    }
                 } else {
                     right_raw.push(s);
                 }
@@ -414,6 +446,12 @@ pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereo
                 let s = sample.context("reading stereo f32 WAV sample")?;
                 if is_left {
                     left_raw.push(s);
+                    if left_raw.len() > max_channel_samples {
+                        bail!(
+                            "stereo WAV file {} exceeds the 6-hour safety decoding limit",
+                            path.display()
+                        );
+                    }
                 } else {
                     right_raw.push(s);
                 }

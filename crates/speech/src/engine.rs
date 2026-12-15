@@ -557,7 +557,8 @@ impl LoadedSpeechModel {
             .map_err(|e| anyhow::anyhow!("live transcription failed: {e}"))?;
         let mut out = Vec::new();
         for res in completed {
-            if res.segments.is_some() {
+            let has_real_segments = res.segments.as_ref().is_some_and(|s| !s.is_empty());
+            if has_real_segments {
                 let segs = convert_segments(&res, stream.speaker);
                 if let Some(last) = segs.last() {
                     stream.last_emitted_end_secs = stream.last_emitted_end_secs.max(last.end_secs);
@@ -629,7 +630,7 @@ fn extract_unemitted_live_tail(
     emitted_text_chunks: &[String],
     fallback_secs: f32,
 ) -> Vec<TranscriptSegment> {
-    if final_res.segments.is_some() {
+    if final_res.segments.as_ref().is_some_and(|s| !s.is_empty()) {
         let all = convert_segments(final_res, speaker);
         return all.into_iter().skip(emitted_segments).collect();
     }
@@ -638,13 +639,34 @@ fn extract_unemitted_live_tail(
         return Vec::new();
     }
     let raw_prefix = emitted_text_chunks.join(" ");
+    let owned_tail: String;
     let raw_tail = if raw_prefix.is_empty() {
         raw_full
     } else if let Some(rest) = raw_full.strip_prefix(&raw_prefix) {
         rest.trim()
     } else {
-        // Fallback: if merged text diverged slightly, avoid duplicating identical text.
-        if raw_full == raw_prefix { "" } else { raw_full }
+        // Fallback: compare normalized whitespace word sequences so minor spacing differences
+        // at chunk boundaries don't duplicate the already-emitted transcript at finish.
+        let prefix_words: Vec<&str> = raw_prefix.split_whitespace().collect();
+        let full_words: Vec<&str> = raw_full.split_whitespace().collect();
+        if !prefix_words.is_empty() && full_words.starts_with(&prefix_words) {
+            owned_tail = full_words[prefix_words.len()..].join(" ");
+            owned_tail.as_str()
+        } else if prefix_words == full_words {
+            ""
+        } else {
+            let common = prefix_words
+                .iter()
+                .zip(full_words.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common >= prefix_words.len().saturating_mul(3) / 4 && common > 0 {
+                owned_tail = full_words[common..].join(" ");
+                owned_tail.as_str()
+            } else {
+                raw_full
+            }
+        }
     };
     let tail = clean_transcript_text(raw_tail);
     if tail.is_empty() {
@@ -865,5 +887,14 @@ mod tests {
             segments: None,
         };
         assert!(extract_unemitted_live_tail(&exact, SpeakerChannel::Other, 0, &emitted, 12.5).is_empty());
+
+        // Whitespace normalization avoids duplicating the full transcript on minor spacing shifts.
+        let spaced = TranscriptionResult {
+            text: "hello   world  trailing words".into(),
+            segments: None,
+        };
+        let tail3 = extract_unemitted_live_tail(&spaced, SpeakerChannel::Other, 0, &emitted, 12.5);
+        assert_eq!(tail3.len(), 1);
+        assert_eq!(tail3[0].text, "trailing words");
     }
 }

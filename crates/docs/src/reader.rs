@@ -548,7 +548,7 @@ fn extract_pdf_image(
         .with_context(|| format!("opening PDF {} for image extraction", path.display()))?;
     let pages = doc.get_pages();
     let total_pages = pages.len();
-    let Some(&page_id) = pages.get(&(page_num as u32)) else {
+    let Some(&page_id) = u32::try_from(page_num).ok().and_then(|p| pages.get(&p)) else {
         bail!(
             "Page {page_num} is out of range for {} (available pages: 1..={total_pages}).",
             path.display()
@@ -639,9 +639,24 @@ fn decode_pdf_image_xobject(
                 bail!("PDF JPEG image exceeds 20 MiB safety limit.");
             }
             stream.content.clone()
+        } else if filters.len() == 2 && filters[0] == "FlateDecode" && stream.dict.get(b"DecodeParms").is_err() {
+            let max_bytes = MAX_IMAGE_ENTRY_BYTES as usize;
+            let mut decoder = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+            let mut out = Vec::new();
+            decoder
+                .by_ref()
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut out)
+                .context("decompressing FlateDecode+DCTDecode PDF image stream")?;
+            if out.len() > max_bytes {
+                bail!("PDF FlateDecode+DCTDecode image exceeded 20 MiB safety limit.");
+            }
+            out
         } else {
-            decompress_pdf_stream_bounded(stream, MAX_IMAGE_ENTRY_BYTES as usize)
-                .context("decompressing DCTDecode PDF image stream")?
+            bail!(
+                "PDF DCTDecode image uses unsupported filter chain ({})",
+                filters.join(", ")
+            );
         };
         let dyn_img = crate::image_meta::decode_image_to_dynamic(&jpeg_bytes)
             .context("decoding DCTDecode PDF image stream")?;

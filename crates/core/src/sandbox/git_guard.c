@@ -607,11 +607,17 @@ static int resolve_safe_target(
 
 /* --- Syscall handlers executed by worker threads under target fsuid/fsgid --- */
 
-static void set_worker_fs_ids(void) {
-    if (g_have_target_id) {
-        (void)setfsgid(g_target_gid);
-        (void)setfsuid(g_target_uid);
+static bool set_worker_fs_ids(void) {
+    if (!g_have_target_id) {
+        return true;
     }
+    (void)setfsgid(g_target_gid);
+    (void)setfsuid(g_target_uid);
+    /* setfsuid/setfsgid return the previous ID and do not reliably set errno on failure;
+     * query with -1 to confirm the active fsuid/fsgid actually switched. */
+    gid_t cur_gid = (gid_t)setfsgid((gid_t)-1);
+    uid_t cur_uid = (uid_t)setfsuid((uid_t)-1);
+    return cur_uid == g_target_uid && cur_gid == g_target_gid;
 }
 
 static void reply_notif(uint64_t id, int64_t val, int32_t err, uint32_t flags) {
@@ -1209,6 +1215,117 @@ static void handle_xattr(pid_t pid, uint64_t id, int nr, const __u64 *args) {
     reply_notif(id, 0, r == 0 ? 0 : -e, 0);
 }
 
+/* Normalize a tracee-supplied path component-by-component only enough to detect
+ * `/proc/self`, `/proc/thread-self`, `/dev/fd`, and `/dev/std*` even with redundant
+ * slashes (`//proc/self`) or `/./` segments, or relative references under `/proc` or `/dev`.
+ * Returns:
+ *   1 if rewritten into `out`
+ *   0 if safe to pass through unchanged
+ *  -1 if the path is a suspicious/unrewritable proc-self/dev-fd escape attempt (deny)
+ */
+static bool path_has_suspicious_self_component(const char *p) {
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') s++;
+        if (*s == '\0') break;
+        const char *end = s;
+        while (*end && *end != '/') end++;
+        size_t len = (size_t)(end - s);
+        if ((len == 4 && memcmp(s, "self", 4) == 0) ||
+            (len == 11 && memcmp(s, "thread-self", 11) == 0) ||
+            (len == 2 && memcmp(s, "fd", 2) == 0) ||
+            (len == 5 && memcmp(s, "stdin", 5) == 0) ||
+            (len == 6 && (memcmp(s, "stdout", 6) == 0 || memcmp(s, "stderr", 6) == 0))) {
+            return true;
+        }
+        s = end;
+    }
+    return false;
+}
+
+static bool strip_leading_slash_dot_prefix(const char *raw, const char **out_rest) {
+    const char *p = raw;
+    if (*p != '/') return false;
+    while (*p == '/') p++;
+    while (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+        p++;
+        while (*p == '/') p++;
+    }
+    *out_rest = p;
+    return true;
+}
+
+static int rewrite_ro_openat2_path(
+    pid_t pid,
+    const char *raw_path,
+    const char *base_path,
+    char *out,
+    size_t out_cap
+) {
+    const char *after_root = NULL;
+    if (strip_leading_slash_dot_prefix(raw_path, &after_root)) {
+        const char *seg1 = after_root;
+        const char *seg1_end = seg1;
+        while (*seg1_end && *seg1_end != '/') seg1_end++;
+        size_t seg1_len = (size_t)(seg1_end - seg1);
+        const char *rest1 = seg1_end;
+        while (*rest1 == '/') rest1++;
+        while (rest1[0] == '.' && (rest1[1] == '/' || rest1[1] == '\0')) {
+            rest1++;
+            while (*rest1 == '/') rest1++;
+        }
+        if (seg1_len == 4 && memcmp(seg1, "proc", 4) == 0) {
+            if (strcmp(rest1, "self") == 0 || strncmp(rest1, "self/", 5) == 0) {
+                int n = snprintf(out, out_cap, "/proc/%d%s", pid, rest1 + 4);
+                return (n < 0 || (size_t)n >= out_cap) ? -ENAMETOOLONG : 1;
+            }
+            if (strcmp(rest1, "thread-self") == 0 || strncmp(rest1, "thread-self/", 12) == 0) {
+                int n = snprintf(out, out_cap, "/proc/%d%s", pid, rest1 + 11);
+                return (n < 0 || (size_t)n >= out_cap) ? -ENAMETOOLONG : 1;
+            }
+            if (path_has_suspicious_self_component(rest1)) {
+                return -EACCES;
+            }
+        } else if (seg1_len == 3 && memcmp(seg1, "dev", 3) == 0) {
+            if (strcmp(rest1, "fd") == 0 || strncmp(rest1, "fd/", 3) == 0) {
+                int n = snprintf(out, out_cap, "/proc/%d/fd%s", pid, rest1 + 2);
+                return (n < 0 || (size_t)n >= out_cap) ? -ENAMETOOLONG : 1;
+            }
+            if (strcmp(rest1, "stdin") == 0) {
+                snprintf(out, out_cap, "/proc/%d/fd/0", pid);
+                return 1;
+            }
+            if (strcmp(rest1, "stdout") == 0) {
+                snprintf(out, out_cap, "/proc/%d/fd/1", pid);
+                return 1;
+            }
+            if (strcmp(rest1, "stderr") == 0) {
+                snprintf(out, out_cap, "/proc/%d/fd/2", pid);
+                return 1;
+            }
+            if (path_has_suspicious_self_component(rest1)) {
+                return -EACCES;
+            }
+        } else if (path_has_suspicious_self_component(after_root) &&
+                   (strstr(after_root, "..") != NULL)) {
+            /* Reject tricky traversal paths like `/tmp/../proc/self/fd/3`. */
+            return -EACCES;
+        }
+        return 0;
+    }
+
+    /* Relative path: block `self`/`thread-self`/`fd`/`std*` under `/proc` or `/dev`, or any `..` traversal into them. */
+    if (base_path &&
+        (strcmp(base_path, "/proc") == 0 || strncmp(base_path, "/proc/", 6) == 0 ||
+         strcmp(base_path, "/dev") == 0 || strncmp(base_path, "/dev/", 5) == 0 ||
+         strstr(raw_path, "..") != NULL)) {
+        if (path_has_suspicious_self_component(raw_path)) {
+            return -EACCES;
+        }
+    }
+    return 0;
+}
+
 static void dispatch_notif(const struct seccomp_notif *req) {
     pid_t pid = (pid_t)req->pid;
     uint64_t id = req->id;
@@ -1233,46 +1350,45 @@ static void dispatch_notif(const struct seccomp_notif *req) {
             if ((how.flags & WRITE_OPEN_MASK) == 0) {
                 /* Read-only `openat2`: execute directly in supervisor with copied `how` so
                  * read-only `.git` reads work with zero TOCTOU on tracee's `open_how`.
-                 * Rewrite tracee-relative `/proc/self`, `/proc/thread-self`, and `/dev/fd|std*`
-                 * paths to `/proc/<pid>/...` and block any indirect access to the supervisor's
-                 * own `/proc/<supervisor_pid>` namespace. */
+                 * Preserve `RESOLVE_IN_ROOT` / `RESOLVE_BENEATH` `dirfd` confinement, rewrite
+                 * normalized `/proc/self`, `/proc/thread-self`, and `/dev/fd|std*` paths to
+                 * `/proc/<pid>/...`, and fail closed if `read_fd_path` fails or resolves into
+                 * the supervisor's own `/proc/<supervisor_pid>` namespace. */
                 char raw_path[PATH_MAX];
                 rc = read_tracee_path(pid, id, a[1], raw_path, sizeof(raw_path));
                 if (rc < 0) { reply_notif(id, 0, rc, 0); break; }
-                char rewritten_path[PATH_MAX];
-                const char *open_path = raw_path;
-                if (strcmp(raw_path, "/proc/self") == 0 ||
-                    strncmp(raw_path, "/proc/self/", 11) == 0) {
-                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d%s", pid, raw_path + 10);
-                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
-                    open_path = rewritten_path;
-                } else if (strcmp(raw_path, "/proc/thread-self") == 0 ||
-                           strncmp(raw_path, "/proc/thread-self/", 18) == 0) {
-                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d%s", pid, raw_path + 17);
-                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
-                    open_path = rewritten_path;
-                } else if (strcmp(raw_path, "/dev/fd") == 0 ||
-                           strncmp(raw_path, "/dev/fd/", 8) == 0) {
-                    int n = snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd%s", pid, raw_path + 7);
-                    if (n < 0 || (size_t)n >= sizeof(rewritten_path)) { reply_notif(id, 0, -ENAMETOOLONG, 0); break; }
-                    open_path = rewritten_path;
-                } else if (strcmp(raw_path, "/dev/stdin") == 0) {
-                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/0", pid);
-                    open_path = rewritten_path;
-                } else if (strcmp(raw_path, "/dev/stdout") == 0) {
-                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/1", pid);
-                    open_path = rewritten_path;
-                } else if (strcmp(raw_path, "/dev/stderr") == 0) {
-                    snprintf(rewritten_path, sizeof(rewritten_path), "/proc/%d/fd/2", pid);
-                    open_path = rewritten_path;
-                }
+
+                bool confined_to_dirfd = (how.resolve & (RESOLVE_IN_ROOT | RESOLVE_BENEATH)) != 0;
                 int base_fd = -1;
-                if (open_path[0] == '/') {
+                if (raw_path[0] == '/' && !confined_to_dirfd) {
                     base_fd = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
                     if (base_fd < 0) { reply_notif(id, 0, -errno, 0); break; }
                 } else {
                     base_fd = open_tracee_base_fd(pid, id, (int)a[0], false);
                     if (base_fd < 0) { reply_notif(id, 0, base_fd, 0); break; }
+                }
+                char base_path[PATH_MAX];
+                if (read_fd_path(base_fd, base_path, sizeof(base_path)) < 0) {
+                    close(base_fd);
+                    reply_notif(id, 0, -EACCES, 0);
+                    break;
+                }
+                char rewritten_path[PATH_MAX];
+                const char *open_path = raw_path;
+                if (!confined_to_dirfd) {
+                    int rw = rewrite_ro_openat2_path(pid, raw_path, base_path, rewritten_path, sizeof(rewritten_path));
+                    if (rw < 0) {
+                        close(base_fd);
+                        reply_notif(id, 0, rw, 0);
+                        break;
+                    }
+                    if (rw > 0) {
+                        open_path = rewritten_path;
+                    }
+                } else if (path_has_suspicious_self_component(raw_path)) {
+                    close(base_fd);
+                    reply_notif(id, 0, -EACCES, 0);
+                    break;
                 }
                 struct open_how ro_how = how;
                 ro_how.flags = (ro_how.flags & ~(uint64_t)O_CLOEXEC) | O_CLOEXEC;
@@ -1281,15 +1397,18 @@ static void dispatch_notif(const struct seccomp_notif *req) {
                 close(base_fd);
                 if (opened_fd < 0) { reply_notif(id, 0, -saved_e, 0); break; }
                 char ro_final[PATH_MAX];
-                if (read_fd_path(opened_fd, ro_final, sizeof(ro_final)) == 0) {
-                    char sup_prefix[64];
-                    int sp_len = snprintf(sup_prefix, sizeof(sup_prefix), "/proc/%d", (int)getpid());
-                    if (sp_len > 0 && strncmp(ro_final, sup_prefix, (size_t)sp_len) == 0 &&
-                        (ro_final[sp_len] == '\0' || ro_final[sp_len] == '/')) {
-                        close(opened_fd);
-                        reply_notif(id, 0, -EACCES, 0);
-                        break;
-                    }
+                if (read_fd_path(opened_fd, ro_final, sizeof(ro_final)) < 0) {
+                    close(opened_fd);
+                    reply_notif(id, 0, -EACCES, 0);
+                    break;
+                }
+                char sup_prefix[64];
+                int sp_len = snprintf(sup_prefix, sizeof(sup_prefix), "/proc/%d", (int)getpid());
+                if (sp_len > 0 && strncmp(ro_final, sup_prefix, (size_t)sp_len) == 0 &&
+                    (ro_final[sp_len] == '\0' || ro_final[sp_len] == '/')) {
+                    close(opened_fd);
+                    reply_notif(id, 0, -EACCES, 0);
+                    break;
                 }
                 struct seccomp_notif_addfd addfd;
                 memset(&addfd, 0, sizeof(addfd));
@@ -1453,7 +1572,7 @@ static pthread_cond_t g_q_not_full = PTHREAD_COND_INITIALIZER;
 
 static void *worker_main(void *arg) {
     (void)arg;
-    set_worker_fs_ids();
+    bool fs_ids_ok = set_worker_fs_ids();
     for (;;) {
         struct seccomp_notif req;
         pthread_mutex_lock(&g_q_mu);
@@ -1470,6 +1589,10 @@ static void *worker_main(void *arg) {
         pthread_cond_signal(&g_q_not_full);
         pthread_mutex_unlock(&g_q_mu);
 
+        if (!fs_ids_ok) {
+            reply_notif(req.id, 0, -EACCES, 0);
+            continue;
+        }
         dispatch_notif(&req);
     }
 }
