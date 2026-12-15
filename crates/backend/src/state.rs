@@ -969,6 +969,8 @@ pub struct App {
     chat_models: Mutex<HashMap<String, String>>,
     /// Archived chats, as `project/chat`: kept, but out of the chat list.
     archived_chats: Mutex<BTreeSet<String>>,
+    /// Pinned chats, as `project/chat`: kept at the top of the sidebar.
+    pinned_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
     /// Custom user-assigned chat thread titles, keyed by `project/chat`.
@@ -1363,6 +1365,7 @@ impl App {
             mcp_caps: Arc::new(McpCapabilities::new()),
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
+            pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             chat_titles: Mutex::new(load_json_or_backup(&paths.chat_titles(), "chat_titles.json")),
             paths,
@@ -6095,6 +6098,45 @@ impl App {
         Ok(())
     }
 
+    /// A project's pinned chats.
+    pub fn pinned_chats(&self, project: &str) -> Vec<String> {
+        let prefix = format!("{project}/");
+        self.pinned_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    /// All pinned `(project_id, chat_id)` pairs across projects.
+    pub fn all_pinned_chats(&self) -> Vec<(String, String)> {
+        self.pinned_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|key| {
+                key.split_once('/')
+                    .map(|(p, c)| (p.to_string(), c.to_string()))
+            })
+            .collect()
+    }
+
+    /// Pins or unpins a chat thread at the top of the sidebar.
+    pub fn set_chat_pinned(&self, project: &str, chat: &str, pinned: bool) -> anyhow::Result<()> {
+        let mut chats = self.pinned_chats.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        let changed = if pinned { chats.insert(key) } else { chats.remove(&key) };
+        if changed {
+            let payload = serde_json::to_string(&*chats)?;
+            superviser_core::paths::write_private(
+                &self.paths.pinned_chats(),
+                payload.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Returns the custom user-assigned title for a chat thread, if any.
     pub fn chat_title(&self, project: &str, chat: &str) -> Option<String> {
         self.chat_titles
@@ -6236,6 +6278,7 @@ impl App {
         self.set_chat_model(project, chat, None)?;
         self.set_chat_title(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
+        self.set_chat_pinned(project, chat, false)?;
         self.set_chat_archived(project, chat, false)
     }
 
@@ -6488,6 +6531,20 @@ impl App {
                 )
             {
                 tracing::warn!("failed cleaning archived_chats during project delete: {e}");
+            }
+        }
+        {
+            let mut pinned = self.pinned_chats.lock().unwrap_or_else(|e| e.into_inner());
+            let before = pinned.len();
+            pinned.retain(|key| !key.starts_with(&format!("{id}/")));
+            if pinned.len() != before
+                && let Ok(payload) = serde_json::to_string(&*pinned)
+                && let Err(e) = superviser_core::paths::write_private(
+                    &self.paths.pinned_chats(),
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed cleaning pinned_chats during project delete: {e}");
             }
         }
         {
@@ -7604,6 +7661,35 @@ mod tests {
             .expect("child should exit after SIGKILL")
             .unwrap();
         assert!(!status.success());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_chats_persist_and_clear_on_forget() {
+        let dir = std::env::temp_dir().join(format!("superviser-pin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert!(app.all_pinned_chats().is_empty());
+
+        app.set_chat_pinned("proj-a", "chat-1", true).unwrap();
+        app.set_chat_pinned("proj-a", "chat-2", true).unwrap();
+        assert_eq!(app.pinned_chats("proj-a"), vec!["chat-1".to_string(), "chat-2".to_string()]);
+
+        // Reloading from disk preserves pinned chats.
+        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(
+            reloaded.all_pinned_chats(),
+            vec![
+                ("proj-a".to_string(), "chat-1".to_string()),
+                ("proj-a".to_string(), "chat-2".to_string()),
+            ]
+        );
+
+        reloaded.forget_chat("proj-a", "chat-1").unwrap();
+        assert_eq!(reloaded.pinned_chats("proj-a"), vec!["chat-2".to_string()]);
+        reloaded.set_chat_pinned("proj-a", "chat-2", false).unwrap();
+        assert!(reloaded.all_pinned_chats().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

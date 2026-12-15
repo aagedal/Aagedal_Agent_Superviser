@@ -125,6 +125,8 @@ impl ChatWindow {
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
         self.refresh_minimal_context();
+        self.refresh_edit_mode();
+        self.refresh_custom_agents();
         self.refresh_web_search();
         self.refresh_project_memory(cx);
         self.refresh_workspace_files(cx);
@@ -184,6 +186,7 @@ impl ChatWindow {
         self.save_current_thread_ui_state(cx);
         self.stash_busy_acp_blocks();
         self.done_sessions.remove(&session_id);
+        self.record_mru_session(&project_id, &session_id, session_engine);
         let engine_changed = self.engine != session_engine;
         if engine_changed {
             self.engine = session_engine;
@@ -1352,6 +1355,7 @@ impl ChatWindow {
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
         self.minimal_context_overrides.remove(&chat_id_for_cleanup);
+        self.edit_mode_overrides.remove(&chat_id_for_cleanup);
         self.web_search_overrides.remove(&chat_id_for_cleanup);
         self.web_search_provider_overrides.remove(&chat_id_for_cleanup);
         self.working_since_by_session.remove(&chat_id_for_cleanup);
@@ -1366,6 +1370,9 @@ impl ChatWindow {
         }
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
         self.archived.remove(&acp_cleanup_key);
+        self.pinned.remove(&acp_cleanup_key);
+        self.mru_sessions
+            .retain(|(p, s, _)| !(p == &acp_cleanup_key.0 && s == &acp_cleanup_key.1));
         self.acp_live_blocks.remove(&acp_cleanup_key);
         self.acp_bg_updates.remove(&acp_cleanup_key);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1736,6 +1743,9 @@ impl ChatWindow {
                 LocalSlashCommand::Mcp { arg } => self.handle_mcp_command(&arg, cx),
                 LocalSlashCommand::Import { arg } => self.handle_import_command(&arg, cx),
                 LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
+                LocalSlashCommand::Handoff { goal } => self.handoff_current_chat(&goal, window, cx),
+                LocalSlashCommand::EditMode { arg } => self.handle_edit_mode_command(&arg, cx),
+                LocalSlashCommand::Agent { arg } => self.handle_agent_command(&arg, window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
                     self.open_skill_editor(None, &name_hint, &goal_hint, window, cx);
@@ -1795,7 +1805,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/goal`, `/minimal`, `/context`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/goal`, `/minimal`, `/edit-mode`, `/handoff`, `/agent`, `/context`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -2141,6 +2151,24 @@ impl ChatWindow {
                 if is_cancelled() {
                     return Err("Stopped.".into());
                 }
+                let effective_prompt = if superviser_backend::agent::has_special_at_mentions(&effective_prompt) {
+                    let app_exp = app.clone();
+                    let pid_exp = pid_task.clone();
+                    let sid_exp = start_session.clone();
+                    let raw_exp = effective_prompt;
+                    tokio::task::spawn_blocking(move || {
+                        superviser_backend::agent::expand_special_at_mentions(
+                            &app_exp,
+                            &pid_exp,
+                            sid_exp.as_deref(),
+                            &raw_exp,
+                        )
+                    })
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    effective_prompt
+                };
                 // 1. For local engines, wait if already loading or load (unloading LRU models if confirmed).
                 if !engine.is_subscription() {
                     let mut waited = false;
@@ -2638,6 +2666,10 @@ impl ChatWindow {
                             this.minimal_context_overrides
                                 .insert(target_session.clone(), ov);
                         }
+                        if let Some(ov) = this.draft_edit_mode_override.take() {
+                            this.edit_mode_overrides
+                                .insert(target_session.clone(), ov);
+                        }
                         if let Some(ov) = this.draft_web_search_override.take() {
                             this.web_search_overrides
                                 .insert(target_session.clone(), ov);
@@ -2819,6 +2851,24 @@ impl ChatWindow {
         let turn_options = self.current_turn_options();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let effective_prompt = if superviser_backend::agent::has_special_at_mentions(&effective_prompt) {
+                let app_exp = app.clone();
+                let pid_exp = pid.clone();
+                let sid_exp = sid.clone();
+                let raw_exp = effective_prompt;
+                tokio::task::spawn_blocking(move || {
+                    superviser_backend::agent::expand_special_at_mentions(
+                        &app_exp,
+                        &pid_exp,
+                        Some(&sid_exp),
+                        &raw_exp,
+                    )
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                effective_prompt
+            };
             let res = superviser_backend::agent::send_with_options(
                 app,
                 &pid,
@@ -3572,6 +3622,341 @@ impl ChatWindow {
             .unwrap_or(self.cached_minimal_context_configured)
     }
 
+    pub(super) fn refresh_edit_mode(&mut self) {
+        let Some(pid) = self.selected_project.as_deref() else {
+            self.cached_edit_mode_configured = EditMode::Replace;
+            return;
+        };
+        let Some(proj) = self.backend.app.project(pid) else {
+            self.cached_edit_mode_configured = EditMode::Replace;
+            return;
+        };
+        self.cached_edit_mode_configured =
+            superviser_backend::agent::configured_edit_mode(proj.main());
+    }
+
+    pub(super) fn current_edit_mode_override(&self) -> Option<EditMode> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.edit_mode_overrides.get(sid).copied()
+        } else {
+            self.draft_edit_mode_override
+        }
+    }
+
+    pub(super) fn set_current_edit_mode_override(&mut self, mode: EditMode) {
+        if let Some(sid) = self.active_session.clone() {
+            self.edit_mode_overrides.insert(sid, mode);
+        } else {
+            self.draft_edit_mode_override = Some(mode);
+        }
+    }
+
+    pub(super) fn effective_edit_mode(&self) -> EditMode {
+        self.current_edit_mode_override()
+            .unwrap_or(self.cached_edit_mode_configured)
+    }
+
+    pub(super) fn toggle_edit_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.effective_edit_mode() {
+            EditMode::Replace => EditMode::Hashline,
+            EditMode::Hashline => EditMode::Replace,
+        };
+        self.set_current_edit_mode_override(next);
+        let msg = match next {
+            EditMode::Hashline => "Edit mode set to **Hashline** (content-hashed line-anchored editing with relocation guards).",
+            EditMode::Replace => "Edit mode set to **Replace** (default multi-strategy search/replace editing).",
+        };
+        self.blocks.push(ChatBlock::StatusNote {
+            text: msg.into(),
+            is_error: false,
+        });
+        if self.show_context_popover {
+            self.refresh_prompt_context_breakdown(cx);
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_edit_mode_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/edit-mode` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "" => self.toggle_edit_mode(cx),
+            "hashline" | "hash" => {
+                self.set_current_edit_mode_override(EditMode::Hashline);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Edit mode set to **Hashline** (content-hashed line-anchored editing).".into(),
+                    is_error: false,
+                });
+                if self.show_context_popover {
+                    self.refresh_prompt_context_breakdown(cx);
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "replace" | "default" => {
+                self.set_current_edit_mode_override(EditMode::Replace);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Edit mode set to **Replace** (default multi-strategy search/replace).".into(),
+                    is_error: false,
+                });
+                if self.show_context_popover {
+                    self.refresh_prompt_context_breakdown(cx);
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "status" => {
+                let cur = match self.effective_edit_mode() {
+                    EditMode::Hashline => "hashline",
+                    EditMode::Replace => "replace",
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Current edit mode: **{cur}**. Use `/edit-mode hashline` or `/edit-mode replace` to switch."),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            other => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Unknown edit mode `{other}`. Use `/edit-mode [replace | hashline | status]`."),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn refresh_custom_agents(&mut self) {
+        let Some(root) = self.project_root() else {
+            self.custom_agents.clear();
+            return;
+        };
+        self.custom_agents = superviser_backend::agent::discover_project_agents(&root);
+    }
+
+    pub(super) fn handle_agent_command(
+        &mut self,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_custom_agents();
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+            if self.custom_agents.is_empty() {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "No custom Markdown agents found. Add `.entropy/agents/<name>.md` (or `~/.config/entropy/agents/<name>.md` / `.claude/agents/<name>.md`) with YAML frontmatter and invoke with `/agent <name> <task>`.".into(),
+                    is_error: false,
+                });
+            } else {
+                let mut lines = vec!["**Available custom agents** (`/agent <name> <task>`):".to_string()];
+                for a in &self.custom_agents {
+                    lines.push(format!(
+                        "- `{}` ({}): {}",
+                        a.name,
+                        a.scope.label(),
+                        a.description
+                    ));
+                }
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: lines.join("\n"),
+                    is_error: false,
+                });
+            }
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let (name_raw, task) = match trimmed.split_once(char::is_whitespace) {
+            Some((n, t)) => (n.trim(), t.trim()),
+            None => (trimmed, ""),
+        };
+        let slug = skills::slugify(name_raw);
+        let Some(agent) = self
+            .custom_agents
+            .iter()
+            .find(|a| a.name == slug || a.name.eq_ignore_ascii_case(name_raw))
+            .cloned()
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!(
+                    "Custom agent `{name_raw}` not found. Run `/agent` to list discovered `.entropy/agents/*.md` roles."
+                ),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        if task.is_empty() {
+            self.composer.update(cx, |s, cx| {
+                s.set_value(format!("/agent {} ", agent.name), window, cx);
+            });
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        let Some(model_id) = (if let Some(provider) = self.engine.subscription() {
+            self.resolved_cloud_model(provider)
+                .map(|r| r.raw_model_id)
+                .or_else(|| self.provider_selected_model.get(&provider).cloned())
+        } else {
+            self.selected_model.clone()
+        }) else {
+            self.show_model_popover = true;
+            self.show_toast("Select or load a model first.".into(), None, cx);
+            cx.notify();
+            return;
+        };
+        let display = format!("/agent {} {task}", agent.name);
+        let prompt = superviser_backend::agent::format_custom_agent_prompt(&agent, task);
+        let images = self.pending_images.clone();
+        let referenced_threads = self.pending_referenced_threads.clone();
+        self.send_or_prompt_room(
+            display,
+            prompt,
+            images,
+            referenced_threads,
+            model_id,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handoff_current_chat(
+        &mut self,
+        next_goal: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/handoff` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        if self.busy || self.compacting {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Wait for the current turn to finish before handing off.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a conversation first before running `/handoff`.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        let Some(model_id) = self.selected_model.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select and load a model first to hand off this chat.".into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        if self.backend.app.loaded(&model_id).is_none() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Load the chat's model first to hand off this chat.".into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        self.compacting = true;
+        let my_chat = self.chat_gen;
+        let app = self.backend.app.clone();
+        let pid_task = pid.clone();
+        let sid_task = sid.clone();
+        let goal_owned = next_goal.trim().to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::handoff(
+                &app,
+                &pid_task,
+                &sid_task,
+                &model_id,
+                &goal_owned,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        self.show_toast("Distilling handoff brief into a clean linked thread…".into(), None, cx);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("Handoff was interrupted unexpectedly.".into()),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.chat_gen != my_chat {
+                    return;
+                }
+                this.compacting = false;
+                match result {
+                    Ok(handoff) => {
+                        let child_id = handoff.chat.id.clone();
+                        let prefill_goal = handoff.next_goal.clone();
+                        let fallback_note = if handoff.used_fallback {
+                            " (extractive fallback)"
+                        } else {
+                            ""
+                        };
+                        this.refresh_sessions(cx);
+                        this.open_session(pid.clone(), child_id, ChatEngine::Builtin, window, cx);
+                        if !prefill_goal.is_empty()
+                            && prefill_goal
+                                != "Continue the current work cleanly from the verified state below."
+                        {
+                            this.composer.update(cx, |s, cx| {
+                                s.set_value(prefill_goal, window, cx);
+                                s.focus(window, cx);
+                            });
+                        }
+                        this.show_toast(
+                            format!("Handed off into a clean linked thread{fallback_note}."),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("Handoff failed: {err}"),
+                            is_error: true,
+                        });
+                        this.scroll_if_following();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_prompt_context_breakdown(&mut self, cx: &mut Context<Self>) {
         if self.engine != ChatEngine::Builtin {
             self.prompt_context_breakdown = None;
@@ -3908,6 +4293,7 @@ impl ChatWindow {
             web_search: self.current_web_search_override(),
             web_search_provider: self.current_web_search_provider_override(),
             minimal_context: self.current_minimal_context_override(),
+            edit_mode: self.current_edit_mode_override(),
             goal: self.active_goal.clone(),
             worktree: None,
         }
@@ -4427,6 +4813,9 @@ pub(super) enum LocalSlashCommand {
     Mcp { arg: String },
     Import { arg: String },
     Compact,
+    Handoff { goal: String },
+    EditMode { arg: String },
+    Agent { arg: String },
     Fork,
     NewSkill { name_hint: String, goal_hint: String },
     Skills { open_always: bool },
@@ -4483,6 +4872,15 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "compact" | "summarize" => Some(LocalSlashCommand::Compact),
+        "handoff" => Some(LocalSlashCommand::Handoff {
+            goal: rest.to_string(),
+        }),
+        "edit-mode" | "editmode" => Some(LocalSlashCommand::EditMode {
+            arg: rest.to_string(),
+        }),
+        "agent" | "agents" => Some(LocalSlashCommand::Agent {
+            arg: rest.to_string(),
+        }),
         "fork" | "branch" => Some(LocalSlashCommand::Fork),
         "new-skill" | "create-skill" | "skill-create" => {
             let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
@@ -4620,6 +5018,24 @@ mod tests {
         );
         assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));
         assert_eq!(parse_local_slash_command("/summarize"), Some(LocalSlashCommand::Compact));
+        assert_eq!(
+            parse_local_slash_command("/handoff implement step 2"),
+            Some(LocalSlashCommand::Handoff {
+                goal: "implement step 2".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/edit-mode hashline"),
+            Some(LocalSlashCommand::EditMode {
+                arg: "hashline".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/agent reviewer audit diff"),
+            Some(LocalSlashCommand::Agent {
+                arg: "reviewer audit diff".into(),
+            })
+        );
         assert_eq!(parse_local_slash_command("/fork"), Some(LocalSlashCommand::Fork));
         assert_eq!(parse_local_slash_command("/branch"), Some(LocalSlashCommand::Fork));
         assert_eq!(

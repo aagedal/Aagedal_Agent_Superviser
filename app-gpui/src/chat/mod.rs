@@ -39,13 +39,14 @@ use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AcpReasoningConfig, AppEvent, ApprovalScope,
-    ChatEvent, ChatSearchHit, ChatWorktree, CloudModelFamily, CloudModelSelection, GOAL_MAX_STEPS,
-    JudgeStatus, LoadState, PrFailureAction, PrFixTarget, PrSuccessAction, PrWatchEvent,
-    PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher, PromptContextBreakdown,
-    RawCloudModel, ReasoningLevel, ReferencedThread, ResolvedCloudModel, StalePinWarning,
-    StartWatchRequest, TaskItem, TaskStatus, ThreadEvent, TurnMetrics, TurnOptions,
-    WebSearchConfig, WebSearchProviderKind, WorktreeMode, format_referenced_threads_prompt,
-    group_cloud_models, is_model_unavailable_error, resolve_cloud_model,
+    ChatEvent, ChatSearchHit, ChatWorktree, CloudModelFamily, CloudModelSelection, CustomAgent,
+    EditMode, GOAL_MAX_STEPS, JudgeStatus, LoadState, PrFailureAction, PrFixTarget,
+    PrSuccessAction, PrWatchEvent, PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus,
+    PrWatcher, PromptContextBreakdown, RawCloudModel, ReasoningLevel, ReferencedThread,
+    ResolvedCloudModel, StalePinWarning, StartWatchRequest, TaskItem, TaskStatus, ThreadEvent,
+    TurnMetrics, TurnOptions, WebSearchConfig, WebSearchProviderKind, WorktreeMode,
+    format_referenced_threads_prompt, group_cloud_models, is_model_unavailable_error,
+    resolve_cloud_model,
 };
 use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
@@ -138,6 +139,11 @@ pub struct ChatWindow {
     selected_model: Option<String>,
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
+    pinned: HashSet<(String, String)>,
+    sidebar_filter: SidebarFilter,
+    sidebar_width: f32,
+    sidebar_resizing: Option<(f32, f32)>,
+    mru_sessions: Vec<(String, String, ChatEngine)>,
     collapsed_projects: HashSet<String>,
     sidebar_group_by_project: bool,
     show_archived: bool,
@@ -237,6 +243,10 @@ pub struct ChatWindow {
     minimal_context_overrides: HashMap<String, bool>,
     draft_minimal_context_override: Option<bool>,
     cached_minimal_context_configured: bool,
+    edit_mode_overrides: HashMap<String, EditMode>,
+    draft_edit_mode_override: Option<EditMode>,
+    cached_edit_mode_configured: EditMode,
+    custom_agents: Vec<CustomAgent>,
     active_goal: Option<String>,
     prompt_context_breakdown: Option<PromptContextBreakdown>,
     prompt_breakdown_gen: u64,
@@ -358,6 +368,9 @@ pub struct ChatWindow {
     workspace_files_gen: u64,
     at_file_selected: usize,
     at_file_dismissed_token: Option<String>,
+    prompt_history_idx: Option<usize>,
+    prompt_history_draft: Option<String>,
+    prompt_history_applying: bool,
     // Follow-up queue (distinct from mid-turn steering)
     queued_followups: Vec<QueuedFollowup>,
     queue_paused: bool,
@@ -382,6 +395,8 @@ pub struct ChatWindow {
     diff_error: Option<String>,
     diff_expanded_files: HashSet<String>,
     diff_copied_path: Option<String>,
+    diff_confirm_discard: Option<String>,
+    diff_untruncated_files: HashSet<String>,
     diff_show_filter: bool,
     diff_filter_input: Entity<InputState>,
     _diff_filter_sub: Subscription,
@@ -878,17 +893,21 @@ impl ChatWindow {
                         }
                     }
                     if let Some((start_byte, token)) = this.active_at_query(cx) {
-                        let matches = this.at_file_matches(&token);
+                        let matches = this.at_mention_matches(&token);
                         if !matches.is_empty() {
                             let idx = this.at_file_selected.min(matches.len() - 1);
                             let chosen = matches[idx].clone();
-                            this.apply_at_file(start_byte, &chosen, window, cx);
+                            this.apply_at_mention(start_byte, chosen, window, cx);
                             return;
                         }
                     }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
+                    if !this.prompt_history_applying {
+                        this.prompt_history_idx = None;
+                        this.prompt_history_draft = None;
+                    }
                     this.show_slash_menu = false;
                     this.slash_selected = 0;
                     this.at_file_selected = 0;
@@ -1017,6 +1036,8 @@ impl ChatWindow {
                 .filter_map(|&p| backend.app.subscription_model(p).map(|m| (p, m)))
                 .collect();
 
+        let initial_pinned: HashSet<(String, String)> =
+            backend.app.all_pinned_chats().into_iter().collect();
         let mut this = Self {
             backend,
             focus_handle,
@@ -1061,6 +1082,11 @@ impl ChatWindow {
             selected_model,
             sessions: Vec::new(),
             archived: HashSet::new(),
+            pinned: initial_pinned,
+            sidebar_filter: SidebarFilter::All,
+            sidebar_width: 308.0,
+            sidebar_resizing: None,
+            mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
             sidebar_group_by_project,
             show_archived: false,
@@ -1162,6 +1188,10 @@ impl ChatWindow {
             minimal_context_overrides: HashMap::new(),
             draft_minimal_context_override: None,
             cached_minimal_context_configured: false,
+            edit_mode_overrides: HashMap::new(),
+            draft_edit_mode_override: None,
+            cached_edit_mode_configured: EditMode::Replace,
+            custom_agents: Vec::new(),
             active_goal: None,
             prompt_context_breakdown: None,
             prompt_breakdown_gen: 0,
@@ -1271,6 +1301,9 @@ impl ChatWindow {
             workspace_files_gen: 0,
             at_file_selected: 0,
             at_file_dismissed_token: None,
+            prompt_history_idx: None,
+            prompt_history_draft: None,
+            prompt_history_applying: false,
             queued_followups: Vec::new(),
             queue_paused: false,
             checkpoints: HashSet::new(),
@@ -1291,6 +1324,8 @@ impl ChatWindow {
             diff_error: None,
             diff_expanded_files: HashSet::new(),
             diff_copied_path: None,
+            diff_confirm_discard: None,
+            diff_untruncated_files: HashSet::new(),
             diff_show_filter: false,
             diff_filter_input,
             _diff_filter_sub: diff_filter_sub,
@@ -2381,11 +2416,16 @@ impl ChatWindow {
             hover_bg: p.hover,
             selected: false,
         };
+        let (appr_icon, appr_color) = match cur_approvals {
+            Approvals::Everything => (IconName::ShieldAlert, p.warn),
+            Approvals::Commands => (IconName::ShieldCheck, p.text.opacity(0.85)),
+            Approvals::Never => (IconName::Zap, p.accent),
+        };
         let appr_trigger = FooterPopoverTrigger {
             id: SharedString::from(format!("{id_prefix}-appr-trig")),
-            icon: None,
+            icon: Some(appr_icon),
             label: approvals_label.into(),
-            text_color: p.muted,
+            text_color: appr_color,
             hover_bg: p.hover,
             selected: false,
         };
@@ -3469,15 +3509,37 @@ impl ChatWindow {
             .iter()
             .find(|o| o.kind == "reject_once" || o.kind == "reject_always")
             .cloned();
+        let session_opt = pending
+            .options
+            .iter()
+            .find(|o| {
+                o.kind == "allow_always"
+                    && allow_opt.as_ref().is_none_or(|a| a.option_id != o.option_id)
+            })
+            .cloned();
         let extra_opts: Vec<PermissionOption> = pending
             .options
             .iter()
             .filter(|o| {
                 allow_opt.as_ref().is_none_or(|a| a.option_id != o.option_id)
                     && deny_opt.as_ref().is_none_or(|d| d.option_id != o.option_id)
+                    && session_opt.as_ref().is_none_or(|s| s.option_id != o.option_id)
             })
             .cloned()
             .collect();
+        let diff_snippet: Vec<(DiffKind, String)> = tc
+            .diff
+            .iter()
+            .filter(|l| matches!(l.kind, DiffKind::Add | DiffKind::Del))
+            .take(4)
+            .map(|l| (l.kind, l.text.clone()))
+            .collect();
+        let diff_snippet_more = tc
+            .diff
+            .iter()
+            .filter(|l| matches!(l.kind, DiffKind::Add | DiffKind::Del))
+            .count()
+            .saturating_sub(diff_snippet.len());
 
         let entity_more = cx.entity().downgrade();
         let req_for_more = req_id.clone();
@@ -3488,10 +3550,10 @@ impl ChatWindow {
                 .px_3p5()
                 .py_2p5()
                 .gap_2()
-                .rounded(px(12.0))
-                .bg(p.warn.opacity(0.10))
+                .rounded(crate::design::radius::XL)
+                .bg(p.warn.opacity(0.09))
                 .border_1()
-                .border_color(p.warn.opacity(0.6))
+                .border_color(p.warn.opacity(0.55))
                 .child(
                     h_flex()
                         .w_full()
@@ -3539,12 +3601,12 @@ impl ChatWindow {
                                                     .gap_1()
                                                     .px_1p5()
                                                     .py(px(1.0))
-                                                    .rounded(px(5.0))
+                                                    .rounded(crate::design::radius::XS)
                                                     .bg(p.panel)
                                                     .border_1()
                                                     .border_color(p.line)
                                                     .text_size(px(10.5))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .child(
                                                         div()
                                                             .text_color(p.good)
@@ -3564,15 +3626,54 @@ impl ChatWindow {
                                             .w_full()
                                             .px_2()
                                             .py_1()
-                                            .rounded(px(6.0))
+                                            .rounded(crate::design::radius::SM)
                                             .bg(p.bg.opacity(0.85))
                                             .border_1()
                                             .border_color(p.line)
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_xs()
                                             .text_color(p.text)
                                             .truncate()
                                             .child(thought_preview(&subject)),
+                                    )
+                                })
+                                .when(!diff_snippet.is_empty(), |col| {
+                                    col.child(
+                                        v_flex()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .gap(px(1.0))
+                                            .rounded(crate::design::radius::SM)
+                                            .bg(p.panel.opacity(0.85))
+                                            .border_1()
+                                            .border_color(p.line.opacity(0.8))
+                                            .font_family(crate::design::font::MONO)
+                                            .text_size(px(10.5))
+                                            .children(diff_snippet.into_iter().map(|(dk, line)| {
+                                                let (prefix, fg, bg) = match dk {
+                                                    DiffKind::Add => ("+", p.good, p.good.opacity(0.08)),
+                                                    DiffKind::Del => ("-", p.bad, p.bad.opacity(0.08)),
+                                                    _ => (" ", p.muted, hsla(0.0, 0.0, 0.0, 0.0)),
+                                                };
+                                                div()
+                                                    .w_full()
+                                                    .px_1()
+                                                    .rounded(crate::design::radius::XS)
+                                                    .bg(bg)
+                                                    .text_color(fg)
+                                                    .truncate()
+                                                    .child(format!("{prefix}{line}"))
+                                            }))
+                                            .when(diff_snippet_more > 0, |c| {
+                                                c.child(
+                                                    div()
+                                                        .px_1()
+                                                        .text_size(px(10.0))
+                                                        .text_color(p.muted)
+                                                        .child(format!("… +{diff_snippet_more} more changed line(s)")),
+                                                )
+                                            }),
                                     )
                                 })
                                 .child(
@@ -3589,135 +3690,293 @@ impl ChatWindow {
                                 ),
                         )
                         .child(
-                            h_flex()
+                            v_flex()
                                 .flex_shrink_0()
-                                .items_center()
-                                .gap_1p5()
+                                .items_end()
+                                .gap_1()
                                 .child(
-                                    Button::new("sticky-perm-view")
-                                        .small()
-                                        .ghost()
-                                        .label("View ↓")
-                                        .tooltip("Jump to the full diff or command in the transcript")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            for (gid, start, end) in this.work_group_ranges() {
-                                                if this.blocks[start..end].iter().any(|b| {
-                                                    matches!(b, ChatBlock::ToolCall(tc) if tc.id == block_id)
-                                                }) {
-                                                    this.expanded_work_groups.insert(gid);
-                                                }
-                                            }
-                                            for b in &mut this.blocks {
-                                                if let ChatBlock::ToolCall(tc) = b
-                                                    && tc.id == block_id
-                                                {
-                                                    tc.open = true;
-                                                }
-                                            }
-                                            this.jump_to_bottom();
-                                            let ent = cx.entity().downgrade();
-                                            window.defer(cx, move |_, cx| {
-                                                if let Some(v) = ent.upgrade() {
-                                                    v.update(cx, |this, _| {
-                                                        this.jump_to_bottom();
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("sticky-perm-view")
+                                                .small()
+                                                .ghost()
+                                                .label("View ↓")
+                                                .tooltip("Jump to the full diff or command in the transcript")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    for (gid, start, end) in this.work_group_ranges() {
+                                                        if this.blocks[start..end].iter().any(|b| {
+                                                            matches!(b, ChatBlock::ToolCall(tc) if tc.id == block_id)
+                                                        }) {
+                                                            this.expanded_work_groups.insert(gid);
+                                                        }
+                                                    }
+                                                    for b in &mut this.blocks {
+                                                        if let ChatBlock::ToolCall(tc) = b
+                                                            && tc.id == block_id
+                                                        {
+                                                            tc.open = true;
+                                                        }
+                                                    }
+                                                    this.jump_to_bottom();
+                                                    let ent = cx.entity().downgrade();
+                                                    window.defer(cx, move |_, cx| {
+                                                        if let Some(v) = ent.upgrade() {
+                                                            v.update(cx, |this, _| {
+                                                                this.jump_to_bottom();
+                                                            });
+                                                        }
                                                     });
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
-                                )
-                                .when_some(allow_opt, |row, opt| {
-                                    let req = req_id.clone();
-                                    row.child(
-                                        Button::new("sticky-perm-allow")
-                                            .primary()
-                                            .small()
-                                            .label("Allow")
-                                            .tooltip("Allow this once (⌘↵)")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.answer_permission(
-                                                    block_id,
-                                                    req.clone(),
-                                                    opt.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .when_some(deny_opt, |row, opt| {
-                                    let req = req_id.clone();
-                                    row.child(
-                                        Button::new("sticky-perm-deny")
-                                            .small()
-                                            .label("Deny")
-                                            .tooltip("Decline this request (⌘⇧⌫)")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.answer_permission(
-                                                    block_id,
-                                                    req.clone(),
-                                                    opt.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .when(!extra_opts.is_empty(), |row| {
-                                    row.child(
-                                        Popover::new("sticky-perm-more-pop")
-                                            .anchor(Anchor::BottomRight)
-                                            .arrow(true)
-                                            .trigger(FooterPopoverTrigger {
-                                                id: "sticky-perm-more-trig".into(),
-                                                icon: None,
-                                                label: "Always…".into(),
-                                                text_color: p.muted,
-                                                hover_bg: p.chip,
-                                                selected: false,
-                                            })
-                                            .content(move |_, _, cx| {
-                                                let pop_s = cx.entity().downgrade();
-                                                let ent = entity_more.clone();
-                                                let req_base = req_for_more.clone();
-                                                let opts = extra_opts.clone();
-                                                v_flex().w(px(230.0)).gap_1().children(
-                                                    opts.into_iter().enumerate().map(|(i, opt)| {
-                                                        let pop_i = pop_s.clone();
-                                                        let ent_i = ent.clone();
-                                                        let req_i = req_base.clone();
-                                                        let label = opt.label.clone();
-                                                        h_flex()
-                                                            .id(("sticky-perm-extra", i))
-                                                            .w_full()
-                                                            .cursor_pointer()
-                                                            .px_2()
-                                                            .py_1p5()
-                                                            .rounded(px(6.0))
-                                                            .hover(move |d| d.bg(p.chip))
-                                                            .text_xs()
-                                                            .text_color(p.text)
-                                                            .on_click(move |_, window, cx| {
-                                                                if let Some(pop) = pop_i.upgrade() {
-                                                                    pop.update(cx, |s, cx| {
-                                                                        s.dismiss(window, cx)
-                                                                    });
-                                                                }
-                                                                if let Some(v) = ent_i.upgrade() {
-                                                                    v.update(cx, |this, cx| {
-                                                                        this.answer_permission(
-                                                                            block_id,
-                                                                            req_i.clone(),
-                                                                            opt.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                }
-                                                            })
-                                                            .child(label)
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when_some(allow_opt, |row, opt| {
+                                            let req = req_id.clone();
+                                            row.child(
+                                                Button::new("sticky-perm-allow")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Allow")
+                                                    .tooltip("Allow this once (⌘↵)")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.answer_permission(
+                                                            block_id,
+                                                            req.clone(),
+                                                            opt.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when_some(session_opt, |row, opt| {
+                                            let req = req_id.clone();
+                                            let short_lbl = if opt.label.len() > 20 {
+                                                "Allow session".to_string()
+                                            } else {
+                                                opt.label.clone()
+                                            };
+                                            let tip = format!("{} (⌘⇧↵)", opt.label);
+                                            row.child(
+                                                Button::new("sticky-perm-session")
+                                                    .small()
+                                                    .label(short_lbl)
+                                                    .tooltip(tip)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.answer_permission(
+                                                            block_id,
+                                                            req.clone(),
+                                                            opt.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when_some(deny_opt, |row, opt| {
+                                            let req = req_id.clone();
+                                            row.child(
+                                                Button::new("sticky-perm-deny")
+                                                    .small()
+                                                    .ghost()
+                                                    .label("Deny")
+                                                    .tooltip("Decline this request (⌘⇧⌫)")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.answer_permission(
+                                                            block_id,
+                                                            req.clone(),
+                                                            opt.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            )
+                                        })
+                                        .when(!extra_opts.is_empty(), |row| {
+                                            row.child(
+                                                Popover::new("sticky-perm-more-pop")
+                                                    .anchor(Anchor::BottomRight)
+                                                    .arrow(true)
+                                                    .trigger(FooterPopoverTrigger {
+                                                        id: "sticky-perm-more-trig".into(),
+                                                        icon: None,
+                                                        label: "More…".into(),
+                                                        text_color: p.muted,
+                                                        hover_bg: p.chip,
+                                                        selected: false,
+                                                    })
+                                                    .content(move |_, _, cx| {
+                                                        let pop_s = cx.entity().downgrade();
+                                                        let ent = entity_more.clone();
+                                                        let req_base = req_for_more.clone();
+                                                        let opts = extra_opts.clone();
+                                                        v_flex().w(px(230.0)).gap_1().children(
+                                                            opts.into_iter().enumerate().map(|(i, opt)| {
+                                                                let pop_i = pop_s.clone();
+                                                                let ent_i = ent.clone();
+                                                                let req_i = req_base.clone();
+                                                                let label = opt.label.clone();
+                                                                h_flex()
+                                                                    .id(("sticky-perm-extra", i))
+                                                                    .w_full()
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py_1p5()
+                                                                    .rounded(crate::design::radius::SM)
+                                                                    .hover(move |d| d.bg(p.chip))
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .on_click(move |_, window, cx| {
+                                                                        if let Some(pop) = pop_i.upgrade() {
+                                                                            pop.update(cx, |s, cx| {
+                                                                                s.dismiss(window, cx)
+                                                                            });
+                                                                        }
+                                                                        if let Some(v) = ent_i.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                this.answer_permission(
+                                                                                    block_id,
+                                                                                    req_i.clone(),
+                                                                                    opt.clone(),
+                                                                                    cx,
+                                                                                );
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .child(label)
+                                                            }),
+                                                        )
                                                     }),
-                                                )
-                                            }),
-                                    )
-                                }),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .child(crate::ui::kbd_badge("⌘↵", p))
+                                        .child("Allow")
+                                        .child(crate::ui::kbd_badge("⌘⇧↵", p))
+                                        .child("Session")
+                                        .child(crate::ui::kbd_badge("⌘⇧⌫", p))
+                                        .child("Deny"),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    /// Structured Plan Mode approval bar rendered directly above the composer once a read-only
+    /// Plan turn finishes, letting the user transition straight to Build mode with one click.
+    fn render_plan_approval_bar(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.engine != ChatEngine::Builtin
+            || !self.chat_mode.is_plan()
+            || self.busy
+            || self.compacting
+            || self.creating_session
+            || self.sending_pre_turn
+            || self.blocks.iter().any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()))
+        {
+            return None;
+        }
+        let last_is_assistant = self.blocks.iter().rev().find_map(|b| match b {
+            ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => Some(true),
+            ChatBlock::User { .. } => Some(false),
+            _ => None,
+        }) == Some(true);
+        if !last_is_assistant {
+            return None;
+        }
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        Some(
+            h_flex()
+                .w_full()
+                .px_3p5()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .rounded(crate::design::radius::LG)
+                .bg(p.panel)
+                .shadow(crate::design::shadow::notice(p.warn, is_dark))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Sparkles)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(p.warn),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Plan ready to execute"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child("Approve to switch into Build mode and start implementing, or reply below to refine."),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Button::new("plan-revise-btn")
+                                .small()
+                                .ghost()
+                                .label("Revise")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.focus_composer(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("plan-approve-build-btn")
+                                .primary()
+                                .small()
+                                .icon(IconName::Play)
+                                .label("Approve & Build")
+                                .tooltip("Switch to Build mode and start implementing this plan")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_chat_mode(ChatMode::Build, cx);
+                                    let Some(model_id) = this.selected_model.clone() else {
+                                        this.show_model_popover = true;
+                                        this.show_toast("Select or load a local model first.".into(), None, cx);
+                                        cx.notify();
+                                        return;
+                                    };
+                                    let prompt = "Approved. Proceed with implementing the plan.".to_string();
+                                    this.send_or_prompt_room(
+                                        prompt.clone(),
+                                        prompt,
+                                        Vec::new(),
+                                        Vec::new(),
+                                        model_id,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                })),
                         ),
                 ),
         )
@@ -3830,7 +4089,7 @@ impl ChatWindow {
         let dictating_busy = self.dictating_busy;
         let dictating_starting = self.dictating_starting && !is_dictating;
         let has_model_for_send = self.engine.is_subscription() || self.selected_model.is_some();
-        let build_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let build_color = p.info;
         let card_shadow = if is_dictating {
             crate::design::shadow::frame_accent(p.bad, centered, is_dark)
         } else if dictating_busy {
@@ -3925,6 +4184,13 @@ impl ChatWindow {
             && let Some(approval_card) = self.render_sticky_approval_dock(steer_supported, p, cx)
         {
             dock = dock.child(approval_card);
+        }
+
+        // Structured Plan-to-Build approval bar once a read-only Plan turn finishes.
+        if !centered
+            && let Some(plan_bar) = self.render_plan_approval_bar(p, cx)
+        {
+            dock = dock.child(plan_bar);
         }
 
         // Slash autocomplete, @file autocomplete, follow-up queue, skills, memory, trust banner
@@ -5998,12 +6264,22 @@ impl Render for ChatWindow {
             archived_expanded,
             search_empty,
             group_by_project,
+            rendered_pinned_sessions,
             rendered_active_sessions,
             rendered_archived_sessions,
         ) = if self.sidebar_collapsed {
-            (false, 0usize, false, true, false, Vec::new(), Vec::new())
+            (false, 0usize, false, true, false, Vec::new(), Vec::new(), Vec::new())
         } else {
-        let (active_sessions, archived_sessions) = self.filtered_sessions(cx);
+        let (all_active_sessions, archived_sessions) = self.filtered_sessions(cx);
+        let mut pinned_sessions: Vec<(SessionMeta, usize)> = Vec::new();
+        let mut active_sessions: Vec<(SessionMeta, usize)> = Vec::new();
+        for (s, depth) in all_active_sessions {
+            if self.is_pinned(&s.project_id, &s.id) {
+                pinned_sessions.push((s, 0));
+            } else {
+                active_sessions.push((s, depth));
+            }
+        }
         let active_subagents = self.backend.app.subagents.active_count_by_session();
         let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
@@ -6013,8 +6289,10 @@ impl Render for ChatWindow {
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let group_by_project =
-            self.sidebar_group_by_project && search_empty && self.filter_project.is_none();
+        let group_by_project = self.sidebar_group_by_project
+            && search_empty
+            && self.filter_project.is_none()
+            && self.sidebar_filter == SidebarFilter::All;
         let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let draft_model = if self.engine.is_subscription() {
             self.selected_model_name()
@@ -6023,6 +6301,26 @@ impl Render for ChatWindow {
                 .as_deref()
                 .map(|id| self.model_name(id))
         };
+        let rendered_pinned_sessions: Vec<gpui_kit::AnyElement> = pinned_sessions
+            .iter()
+            .enumerate()
+            .map(|(i, (s, depth))| {
+                self.render_session_row(
+                    20_000 + i,
+                    s,
+                    *depth,
+                    false,
+                    true,
+                    any_subscription_session,
+                    &active_subagents,
+                    &active_pr_watches,
+                    p,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
 
         let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if group_by_project {
             // Order projects by most-recently-active chat, then append any remaining configured projects.
@@ -6336,11 +6634,12 @@ impl Render for ChatWindow {
             Vec::new()
         };
         (
-            active_sessions.is_empty(),
+            active_sessions.is_empty() && pinned_sessions.is_empty(),
             archived_count,
             archived_expanded,
             search_empty,
             group_by_project,
+            rendered_pinned_sessions,
             rendered_active_sessions,
             rendered_archived_sessions,
         )
@@ -6424,7 +6723,21 @@ impl Render for ChatWindow {
             };
             sub_w + drawer_w
         };
-        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { 308.0 };
+        let sidebar_w = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.sidebar_width.clamp(240.0, 420.0)
+        };
+        let sidebar_active_count = self
+            .sessions
+            .iter()
+            .filter(|s| !self.is_archived(&s.project_id, &s.id) && self.session_is_active_work(s))
+            .count();
+        let sidebar_attention_count = self
+            .sessions
+            .iter()
+            .filter(|s| !self.is_archived(&s.project_id, &s.id) && self.session_needs_attention(s))
+            .count();
         let info_panel_fits = proj.is_some()
             && !full_sub
             && info_panel::info_panel_fits_width(viewport_w, sidebar_w, right_drawers_w);
@@ -6438,8 +6751,25 @@ impl Render for ChatWindow {
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
-            .when(self.diff_resizing.is_some(), |d| d.cursor_col_resize())
+            .when(
+                self.diff_resizing.is_some() || self.sidebar_resizing.is_some(),
+                |d| d.cursor_col_resize(),
+            )
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                if let Some((start_x, start_w)) = this.sidebar_resizing {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.sidebar_resizing = None;
+                        cx.notify();
+                        return;
+                    }
+                    let delta = ev.position.x.as_f32() - start_x;
+                    let next = (start_w + delta).clamp(240.0, 420.0);
+                    if (next - this.sidebar_width).abs() >= 0.5 {
+                        this.sidebar_width = next;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let Some((start_x, start_w)) = this.diff_resizing else {
                     return;
                 };
@@ -6460,7 +6790,9 @@ impl Render for ChatWindow {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.diff_resizing.take().is_some() {
+                    let changed = this.diff_resizing.take().is_some()
+                        || this.sidebar_resizing.take().is_some();
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -6468,7 +6800,9 @@ impl Render for ChatWindow {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.diff_resizing.take().is_some() {
+                    let changed = this.diff_resizing.take().is_some()
+                        || this.sidebar_resizing.take().is_some();
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -6706,9 +7040,85 @@ impl Render for ChatWindow {
             // Full-height recessed sidebar rising directly behind the macOS traffic lights
             // (collapsible via ⌘B or the header sidebar toggle).
             .when(!self.sidebar_collapsed, |root| {
+                let cur_filter = self.sidebar_filter;
+                let filter_pill = |id: &'static str,
+                                   label: &'static str,
+                                   badge: Option<(usize, bool)>,
+                                   target: SidebarFilter| {
+                    let active = cur_filter == target;
+                    h_flex()
+                        .id(id)
+                        .flex_1()
+                        .h(px(22.0))
+                        .px_1p5()
+                        .gap_1()
+                        .items_center()
+                        .justify_center()
+                        .rounded(crate::design::radius::XS)
+                        .cursor_pointer()
+                        .bg(if active {
+                            if is_dark { p.surface_subtle } else { p.panel }
+                        } else {
+                            hsla(0.0, 0.0, 0.0, 0.0)
+                        })
+                        .when(!active, |el| el.hover(move |d| d.bg(p.hover)))
+                        .text_size(px(11.0))
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::MEDIUM
+                        })
+                        .text_color(if active { p.text } else { p.muted })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.sidebar_filter != target {
+                                this.sidebar_filter = target;
+                                cx.notify();
+                            }
+                        }))
+                        .child(label)
+                        .when_some(badge.filter(|(n, _)| *n > 0), |row, (n, warn_tone)| {
+                            row.child(
+                                div()
+                                    .px_1()
+                                    .rounded(crate::design::radius::XS)
+                                    .bg(if warn_tone {
+                                        p.warn.opacity(0.20)
+                                    } else {
+                                        p.accent.opacity(0.16)
+                                    })
+                                    .text_size(px(9.5))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if warn_tone { p.warn } else { p.accent })
+                                    .child(n.to_string()),
+                            )
+                        })
+                };
+                let sidebar_filter_strip = h_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(px(2.0))
+                    .gap(px(2.0))
+                    .items_center()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.chip)
+                    .border_1()
+                    .border_color(p.line.opacity(0.75))
+                    .child(filter_pill("sidebar-filter-all", "All", None, SidebarFilter::All))
+                    .child(filter_pill(
+                        "sidebar-filter-active",
+                        "Active",
+                        Some((sidebar_active_count, false)),
+                        SidebarFilter::Active,
+                    ))
+                    .child(filter_pill(
+                        "sidebar-filter-attention",
+                        "Attention",
+                        Some((sidebar_attention_count, true)),
+                        SidebarFilter::Attention,
+                    ));
                 root.child(
                 v_flex()
-                    .w(px(308.0))
+                    .w(px(sidebar_w))
                     .flex_shrink_0()
                     .h_full()
                     // Top 44px draggable strip hosting the Chat/Server mode switcher at the
@@ -7000,6 +7410,7 @@ impl Render for ChatWindow {
                                     )
                             }),
                     )
+                    .child(sidebar_filter_strip)
                     .child(
                         div()
                             .id("chat-list")
@@ -7141,7 +7552,55 @@ impl Render for ChatWindow {
                                             },
                                         )
                                     })
+                                    .when(!rendered_pinned_sessions.is_empty(), |col| {
+                                        col.child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_0p5()
+                                                .pb_1p5()
+                                                .mb_1()
+                                                .border_b_1()
+                                                .border_color(p.line.opacity(0.6))
+                                                .child(
+                                                    h_flex()
+                                                        .px_1p5()
+                                                        .py(px(2.0))
+                                                        .gap_1()
+                                                        .items_center()
+                                                        .child(
+                                                            Icon::new(IconName::Pin)
+                                                                .size(px(10.0))
+                                                                .text_color(p.muted.opacity(0.8)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                .text_color(p.muted.opacity(0.85))
+                                                                .child("PINNED"),
+                                                        ),
+                                                )
+                                                .children(rendered_pinned_sessions),
+                                        )
+                                    })
                                     .children(rendered_active_sessions)
+                                    .when(
+                                        active_sessions_empty && self.sidebar_filter != SidebarFilter::All,
+                                        |col| {
+                                            col.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_3()
+                                                    .text_xs()
+                                                    .text_color(p.muted)
+                                                    .child(match self.sidebar_filter {
+                                                        SidebarFilter::Active => "No active threads right now.",
+                                                        SidebarFilter::Attention => "All clear — no threads need attention.",
+                                                        SidebarFilter::All => "No chats yet.",
+                                                    }),
+                                            )
+                                        },
+                                    )
                                     .when(
                                         active_sessions_empty && !search_empty,
                                         |col| {
@@ -7306,6 +7765,39 @@ impl Render for ChatWindow {
                             ),
                     ),
                     ),
+                )
+                .child(
+                    div()
+                        .id("sidebar-resize-handle")
+                        .w(px(4.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .bg(if self.sidebar_resizing.is_some() {
+                            p.accent.opacity(0.45)
+                        } else {
+                            hsla(0.0, 0.0, 0.0, 0.0)
+                        })
+                        .hover(move |d| d.bg(p.accent.opacity(0.28)))
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Drag to resize sidebar (double-click to reset)")
+                                .build(w, cx)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.sidebar_width = 308.0;
+                                    this.sidebar_resizing = None;
+                                } else {
+                                    this.sidebar_resizing =
+                                        Some((ev.position.x.as_f32(), this.sidebar_width));
+                                }
+                                cx.notify();
+                            }),
+                        ),
                 )
             })
             // Main chat column: elevated paper plane flush to top/right/bottom,
@@ -8364,9 +8856,7 @@ impl Render for ChatWindow {
                                     .into_any_element()
                             })
                         }).flatten();
-                        let show_working_line = self.busy
-                            || self.compacting
-                            || (!self.auto_scroll && !is_empty);
+                        let show_working_line = self.busy || self.compacting;
 
                         h_flex()
                             .flex_1()
@@ -8557,6 +9047,59 @@ impl Render for ChatWindow {
                                                 })
                                                 .when(!centered_empty, |wrap| {
                                                     wrap.vertical_scrollbar(&self.scroll_handle)
+                                                })
+                                                .when(!centered_empty && !self.auto_scroll && !is_empty, |wrap| {
+                                                    let is_busy_now = self.busy || self.compacting;
+                                                    wrap.child(
+                                                        div()
+                                                            .absolute()
+                                                            .bottom(px(14.0))
+                                                            .left_0()
+                                                            .right_0()
+                                                            .flex()
+                                                            .justify_center()
+                                                            .child(
+                                                                h_flex()
+                                                                    .id("jump-bottom-floating")
+                                                                    .cursor_pointer()
+                                                                    .px_3()
+                                                                    .py_1p5()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .rounded_full()
+                                                                    .bg(p.panel)
+                                                                    .shadow(crate::design::shadow::popover(is_dark))
+                                                                    .hover(move |d| d.bg(p.surface_subtle))
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        this.jump_to_bottom();
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .when(is_busy_now, |pill| {
+                                                                        pill.child(
+                                                                            div()
+                                                                                .size(px(6.5))
+                                                                                .rounded_full()
+                                                                                .bg(p.accent),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(IconName::ArrowDown)
+                                                                            .size(px(12.0))
+                                                                            .text_color(p.text),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(p.text)
+                                                                            .child(if is_busy_now {
+                                                                                "Follow output"
+                                                                            } else {
+                                                                                "Jump to bottom"
+                                                                            }),
+                                                                    ),
+                                                            ),
+                                                    )
                                                 }),
                                         )
                                     })
@@ -8606,19 +9149,7 @@ impl Render for ChatWindow {
                                                                     .child(working_text),
                                                             )
                                                         }),
-                                                )
-                                                .when(!self.auto_scroll && !is_empty, |row| {
-                                                    row.child(
-                                                        Button::new("jump-bottom")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("↓ Jump to bottom")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.jump_to_bottom();
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                }),
+                                                ),
                                         )
                                     })
                                     // Docked bottom composer (when thread has messages or a subagent full-view is active)

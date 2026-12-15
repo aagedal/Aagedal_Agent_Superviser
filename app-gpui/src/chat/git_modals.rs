@@ -4829,13 +4829,14 @@ impl ChatWindow {
             (
                 "Navigation & Layout",
                 &[
-                    ("⌘K", "Command Palette (jump to threads, projects, models & actions)"),
+                    ("⌘K", "Command Palette (> commands, # threads, @ projects, ! models)"),
+                    ("Ctrl+Tab / Ctrl+⇧Tab", "MRU quick-switch between recent threads"),
                     ("⌘N / ⌘⇧N", "Quick new chat in current project / choose project"),
-                    ("⌘B", "Show or hide sidebar"),
+                    ("⌘B", "Show or hide sidebar (drag edge to resize)"),
                     ("⌘F", "Search threads in sidebar"),
                     ("⌘L", "Focus message composer"),
                     ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next visible chat"),
-                    ("↑ / ↓  (in chat list)", "Move between chats (↵ open, a archive, r rename)"),
+                    ("↑ / ↓  (in chat list)", "Move between chats (↵ open, p pin, a archive, r rename)"),
                     ("⌘I / ⌘⇧D / ⌘⇧J", "Toggle Inspector / Diff Review / Desk drawer"),
                     ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter / model selector / reasoning effort"),
                     ("⌘, / ⌘⇧L", "Open Settings / open Learn"),
@@ -4845,8 +4846,9 @@ impl ChatWindow {
                 "Composer, Modes & Approvals",
                 &[
                     ("↵ / ⇧↵", "Send message / Insert a new line"),
+                    ("↑ / ↓  (empty composer)", "Cycle previous prompts in this thread"),
                     ("⇧Tab", "Cycle Build / Plan / Desk mode (Local harness)"),
-                    ("↑ / ↓ / Tab / ↵", "Navigate / commands & @file workspace autocomplete"),
+                    ("↑ / ↓ / Tab / ↵", "Navigate / commands & @diff / @problems / @thread / @file"),
                     ("↵  (while busy)", "Steer mid-turn (Local) or queue follow-up (Cloud/ACP)"),
                     ("⌥↵  (while busy)", "Queue follow-up message for after this turn"),
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),

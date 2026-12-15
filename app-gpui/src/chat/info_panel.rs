@@ -500,12 +500,6 @@ impl ChatWindow {
                     .overflow_y_scroll()
                     .rounded(crate::design::radius::XL)
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(if is_dark {
-                        p.line.opacity(0.95)
-                    } else {
-                        p.line
-                    })
                     .shadow(crate::design::shadow::frame(is_dark))
                     .child(
                         v_flex()
@@ -1407,7 +1401,7 @@ impl ChatWindow {
         snapshot: Option<&git::PrSnapshot>,
         active_watch: Option<&PrWatchRecord>,
         p: crate::theme::Palette,
-        is_dark: bool,
+        _is_dark: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let is_draft = pr.state.eq_ignore_ascii_case("DRAFT")
@@ -1478,7 +1472,7 @@ impl ChatWindow {
             )
         };
 
-        let detail_link_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let detail_link_color = p.info;
         let ent_pop = cx.entity().clone();
         let is_watching = active_watch.is_some();
 

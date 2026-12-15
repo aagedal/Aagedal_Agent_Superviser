@@ -28,11 +28,14 @@ pub(super) enum PaletteAction {
     ToggleSkills,
     ToggleMemory,
     CopyLastReply,
+    PinCurrentChat,
     ArchiveCurrentChat,
     RenameCurrentChat,
     UndoCheckpoint,
     RedoCheckpoint,
     CompactContext,
+    HandoffThread,
+    ToggleEditMode,
     OpenTranscriptFind,
     ToggleAllTools,
     ToggleAllThinking,
@@ -116,7 +119,19 @@ impl ChatWindow {
     }
 
     pub(super) fn command_palette_entries(&self, cx: &App) -> Vec<PaletteEntry> {
-        let query = self.command_palette_search.read(cx).value().trim().to_string();
+        let raw_query = self.command_palette_search.read(cx).value().trim().to_string();
+        let (scope_filter, query) = if let Some(rest) = raw_query.strip_prefix('>') {
+            (Some("Action"), rest.trim().to_string())
+        } else if let Some(rest) = raw_query.strip_prefix('#') {
+            (Some("Thread"), rest.trim().to_string())
+        } else if let Some(rest) = raw_query.strip_prefix('@') {
+            (Some("Project"), rest.trim().to_string())
+        } else if let Some(rest) = raw_query.strip_prefix('!') {
+            (Some("Model"), rest.trim().to_string())
+        } else {
+            (None, raw_query)
+        };
+        let include_cat = |cat: &'static str| scope_filter.is_none_or(|s| s == cat);
         let mut entries: Vec<PaletteEntry> = Vec::new();
 
         let mut push_action = |title: &str,
@@ -126,6 +141,9 @@ impl ChatWindow {
                                keywords: &str,
                                action: PaletteAction,
                                base_priority: i32| {
+            if !include_cat("Action") {
+                return;
+            }
             let search_text = format!("{title} {} {keywords}", subtitle.unwrap_or(""));
             if let Some(s) = fuzzy_score(&search_text, &query) {
                 entries.push(PaletteEntry {
@@ -282,6 +300,16 @@ impl ChatWindow {
             }
         }
         if let (Some(pid), Some(sid)) = (self.selected_project.as_deref(), self.active_session.as_deref()) {
+            let pinned_now = self.is_pinned(pid, sid);
+            push_action(
+                if pinned_now { "Unpin current thread" } else { "Pin current thread" },
+                Some("Keep this thread pinned at the top of the sidebar"),
+                None,
+                if pinned_now { IconName::PinOff } else { IconName::Pin },
+                "pin unpin star favorite sidebar",
+                PaletteAction::PinCurrentChat,
+                853,
+            );
             push_action(
                 "Rename current thread",
                 Some("Give this conversation a custom title"),
@@ -354,7 +382,29 @@ impl ChatWindow {
                     PaletteAction::CompactContext,
                     825,
                 );
+                push_action(
+                    "Handoff to clean linked thread",
+                    Some("Distill a crisp brief into a fresh child thread (/handoff)"),
+                    None,
+                    IconName::GitBranch,
+                    "handoff clean child context kv cache",
+                    PaletteAction::HandoffThread,
+                    824,
+                );
             }
+            let next_edit_lbl = match self.effective_edit_mode() {
+                EditMode::Replace => "Switch edit mode → Hashline",
+                EditMode::Hashline => "Switch edit mode → Replace (default)",
+            };
+            push_action(
+                next_edit_lbl,
+                Some("Toggle content-hashed line-anchored editing (/edit-mode)"),
+                None,
+                IconName::FilePen,
+                "edit-mode hashline replace anchor",
+                PaletteAction::ToggleEditMode,
+                822,
+            );
         }
         push_action(
             "Expand / collapse all tool cards",
@@ -422,7 +472,8 @@ impl ChatWindow {
 
         // Threads across all projects (active first; archived included when searching).
         let mut thread_count = 0usize;
-        let max_threads = if query.is_empty() { 10 } else { 24 };
+        let max_threads = if query.is_empty() && scope_filter.is_none() { 10 } else { 24 };
+        if include_cat("Thread") {
         for s in &self.sessions {
             let archived = self.is_archived(&s.project_id, &s.id);
             if archived && query.is_empty() {
@@ -482,13 +533,14 @@ impl ChatWindow {
                 },
             });
             thread_count += 1;
-            if query.is_empty() && thread_count >= max_threads {
+            if query.is_empty() && scope_filter.is_none() && thread_count >= max_threads {
                 break;
             }
         }
+        }
 
-        // Projects (always searchable, shown when querying or when few threads).
-        if !query.is_empty() {
+        // Projects (always searchable, shown when querying or scoped with `@`).
+        if include_cat("Project") && (!query.is_empty() || scope_filter == Some("Project")) {
             let projects = self.ordered_projects("");
             for pr in projects {
                 let hay = format!("{} {}", pr.name, pr.main().display());
@@ -506,8 +558,10 @@ impl ChatWindow {
                     });
                 }
             }
+        }
 
-            // Installed local models
+        // Installed local models (shown when querying or scoped with `!`).
+        if include_cat("Model") && (!query.is_empty() || scope_filter == Some("Model")) {
             let loaded = self.backend.app.models();
             for m in self.backend.app.installed() {
                 if self.backend.app.fit(&m.model).is_none() {
@@ -531,7 +585,28 @@ impl ChatWindow {
             }
         }
 
-        entries.sort_by_key(|a| std::cmp::Reverse(a.score));
+        // Group visually by category when browsing without a query so section headers stay clean.
+        if query.is_empty() && scope_filter.is_none() {
+            entries.sort_by(|a, b| {
+                let cat_rank = |e: &PaletteEntry| -> u8 {
+                    if e.badge.is_some_and(|(_, warn)| warn) {
+                        0
+                    } else {
+                        match e.category {
+                            "Thread" => 1,
+                            "Action" => 2,
+                            "Project" => 3,
+                            _ => 4,
+                        }
+                    }
+                };
+                cat_rank(a)
+                    .cmp(&cat_rank(b))
+                    .then_with(|| b.score.cmp(&a.score))
+            });
+        } else {
+            entries.sort_by_key(|a| std::cmp::Reverse(a.score));
+        }
         entries.truncate(30);
         entries
     }
@@ -601,6 +676,13 @@ impl ChatWindow {
             PaletteAction::CopyLastReply => {
                 self.copy_last_assistant_reply(window, cx);
             }
+            PaletteAction::PinCurrentChat => {
+                if let (Some(pid), Some(sid)) =
+                    (self.selected_project.clone(), self.active_session.clone())
+                {
+                    self.toggle_pin_chat(pid, sid, cx);
+                }
+            }
             PaletteAction::ArchiveCurrentChat => {
                 if let (Some(pid), Some(sid)) =
                     (self.selected_project.clone(), self.active_session.clone())
@@ -626,6 +708,14 @@ impl ChatWindow {
             }
             PaletteAction::CompactContext => {
                 self.compact_current_chat(window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::HandoffThread => {
+                self.handoff_current_chat("", window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleEditMode => {
+                self.toggle_edit_mode(cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::OpenTranscriptFind => self.toggle_transcript_find(window, cx),
@@ -758,11 +848,41 @@ impl ChatWindow {
                                     .child("No matching commands, threads, projects, or models."),
                             )
                         })
-                        .children(entries.into_iter().enumerate().map(|(idx, entry)| {
-                                    let is_sel = idx == selected;
-                                    let action = entry.action.clone();
-                                    let title: SharedString = entry.title.into();
-                                    let cat: SharedString = entry.category.into();
+                        .children({
+                            let mut rendered_rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                            let mut last_section: Option<&'static str> = None;
+                            for (idx, entry) in entries.into_iter().enumerate() {
+                                let section_lbl: &'static str =
+                                    if entry.badge.is_some_and(|(_, warn)| warn) {
+                                        "NEEDS ATTENTION"
+                                    } else {
+                                        match entry.category {
+                                            "Thread" => "THREADS",
+                                            "Action" => "COMMANDS",
+                                            "Project" => "PROJECTS",
+                                            "Model" => "MODELS",
+                                            _ => "OTHER",
+                                        }
+                                    };
+                                if last_section != Some(section_lbl) {
+                                    last_section = Some(section_lbl);
+                                    rendered_rows.push(
+                                        div()
+                                            .px_2p5()
+                                            .pt(if idx == 0 { px(2.0) } else { px(8.0) })
+                                            .pb(px(2.0))
+                                            .text_size(px(10.0))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.muted.opacity(0.85))
+                                            .child(section_lbl)
+                                            .into_any_element(),
+                                    );
+                                }
+                                let is_sel = idx == selected;
+                                let action = entry.action.clone();
+                                let title: SharedString = entry.title.into();
+                                let cat: SharedString = entry.category.into();
+                                rendered_rows.push(
                                     h_flex()
                                         .id(("cmd-palette-row", idx))
                                         .w_full()
@@ -779,8 +899,6 @@ impl ChatWindow {
                                         })
                                         .hover(|d| d.bg(p.hover))
                                         .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
-                                            // Only move selection on real pointer movement (> 2px) so
-                                            // keyboard ↑/↓ scrolling doesn't snap back under a stationary cursor.
                                             let moved = this.command_palette_last_mouse.is_none_or(|prev| {
                                                 let dx = (f32::from(ev.position.x) - f32::from(prev.x)).abs();
                                                 let dy = (f32::from(ev.position.y) - f32::from(prev.y)).abs();
@@ -863,7 +981,11 @@ impl ChatWindow {
                                         .when_some(entry.shortcut, |row, keys| {
                                             row.child(crate::ui::kbd_badge(keys, p))
                                         })
-                                })),
+                                        .into_any_element(),
+                                );
+                            }
+                            rendered_rows
+                        }),
                 )
                 // Footer hint
                 .child(
@@ -880,7 +1002,7 @@ impl ChatWindow {
                         .text_size(px(10.5))
                         .text_color(p.muted)
                         .child("↑↓ navigate · ↵ run · Esc close")
-                        .child("Threads, projects, models & commands"),
+                        .child("> commands · # threads · @ projects · ! models"),
                 ),
         )
     }

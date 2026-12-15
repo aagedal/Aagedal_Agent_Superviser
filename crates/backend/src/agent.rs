@@ -16,20 +16,21 @@ use superviser_core::sandbox::container::{self, ShellVm};
 use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
-    ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner,
-    CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EntropyConfig, EventSink, HarnessEvent,
-    HookRunner, ImportSource, LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig,
-    MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig,
-    McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PendingMcpProvider,
-    PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport, RuntimeProfile,
-    SandboxMode, SessionManager, SubagentBudget, SubagentCapabilities, SubagentEvent,
-    SubagentHandler, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
-    ToolCall, ToolProvider, TurnConfig, WebFetchProvider, WebSearchConfig, WebSearchProvider,
-    WebSearchProviderKind, Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore,
-    apply_imports_to_config, authorize_mcp_oauth, collect_config_secret_env_vars, compact_chat,
-    config_sha256_hex, detect_post_edit_check, discover_imports, distill_project_memory,
-    execute_skill_import, is_lsp_post_edit_mode, parse_skill_import_args, probe_host_memory,
-    resolve_post_edit_check, run_process, run_process_streaming,
+    ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner, CustomAgent,
+    CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EditMode, EntropyConfig, EventSink,
+    HandoffResult, HarnessEvent, HookRunner, ImportSource, LearnMemoryResult, LoadedConfig,
+    LspManager, LspServerConfig, MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome,
+    McpManager, McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper,
+    PendingMcpProvider, PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport,
+    RequestOverrides, RuntimeProfile, SandboxMode, SessionManager, SubagentBudget,
+    SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
+    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
+    WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace, WorkspaceFolder,
+    WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config, authorize_mcp_oauth,
+    collect_config_direct_secrets, collect_config_secret_env_vars, compact_chat, config_sha256_hex,
+    detect_post_edit_check, discover_agents, discover_imports, distill_project_memory,
+    execute_skill_import, handoff_chat, is_lsp_post_edit_mode, parse_skill_import_args,
+    probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
@@ -73,6 +74,9 @@ pub struct TurnOptions {
     /// When `None`, falls back to `minimal_context` in global or trusted `.entropy/config.toml`.
     /// Never overrides Superviser's project sandbox, guard, Plan/Desk mode, or approval policy.
     pub minimal_context: Option<bool>,
+    /// Optional per-chat override for Entropy's edit strategy (`Replace` vs opt-in `Hashline`).
+    /// When `None`, falls back to `edit_mode` in global or project `.entropy/config.toml`.
+    pub edit_mode: Option<EditMode>,
     /// Optional autonomous `/goal` objective to persist on the chat before starting the turn.
     pub goal: Option<String>,
     /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
@@ -210,6 +214,250 @@ pub fn configured_minimal_context(project_root: &Path) -> bool {
         == Some(true)
 }
 
+/// Returns the configured Entropy edit mode (`Replace` by default, or opt-in `Hashline`).
+pub fn configured_edit_mode(project_root: &Path) -> EditMode {
+    load_project_entropy_config(project_root)
+        .config
+        .edit_mode
+        .unwrap_or(EditMode::Replace)
+}
+
+/// Discovers global and project custom Markdown specialist agents (`.entropy/agents/*.md`,
+/// `.claude/agents/*.md`, `~/.config/entropy/agents/*.md`, `~/.claude/agents/*.md`), enforcing
+/// Entropy's workspace-trust rules so untrusted repos cannot elevate permissions or endpoints.
+pub fn discover_project_agents(project_root: &Path) -> Vec<CustomAgent> {
+    let trusted = matches!(
+        workspace_trust_status(project_root),
+        WorkspaceTrustStatus::Trusted { .. }
+    );
+    discover_agents(Some(project_root), trusted)
+}
+
+/// Formats a specialist `/agent <name> <task>` invocation into a structured prompt sent through
+/// the active chat turn (preserving Superviser's sandbox, guard, and approval policies).
+pub fn format_custom_agent_prompt(agent: &CustomAgent, task: &str) -> String {
+    let trimmed = task.trim();
+    let mode_label = match agent.mode {
+        SubagentMode::ReadOnly => "read_only",
+        SubagentMode::Verify => "verify",
+        SubagentMode::Worktree => "worktree",
+    };
+    let mut out = format!(
+        "Adopt the specialist role `{}` ({mode_label} mode).\n\n## Role Instructions\n{}",
+        agent.name,
+        agent.instructions.trim()
+    );
+    if !trimmed.is_empty() {
+        out.push_str("\n\n## Task\n");
+        out.push_str(trimmed);
+    }
+    out
+}
+
+const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
+const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
+const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
+const AT_MENTION_GIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_safe_git_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !raw.starts_with('-')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
+}
+
+fn run_bounded_git_mention_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
+    use std::io::Read as _;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .current_dir(workspace_root)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(MAX_AT_MENTION_GIT_STDOUT_BYTES)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + AT_MENTION_GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(
+                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !status.is_some_and(|st| st.success()) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some("(empty)".to_string());
+    }
+    Some(entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+}
+
+/// Fast zero-subprocess check for Entropy v0.13 special `@` context mentions
+/// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+pub fn has_special_at_mentions(text: &str) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        let lower = rest.to_ascii_lowercase();
+        if matches!(lower.as_str(), "diff" | "staged" | "problems") {
+            return true;
+        }
+        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
+            && is_safe_git_ref(git_ref)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) into
+/// bounded `<context source="...">` blocks using hardened Git invocations and cached LSP
+/// diagnostics. Returns `text` unchanged with zero subprocesses when none are present.
+pub fn expand_special_at_mentions(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    text: &str,
+) -> String {
+    if !has_special_at_mentions(text) {
+        return text.to_string();
+    }
+    let Some(root) = app
+        .effective_chat_root(project_id, chat_id)
+        .or_else(|| app.project(project_id).map(|p| p.main().to_path_buf()))
+    else {
+        return text.to_string();
+    };
+    let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+    let lsp = app.chats.cached_lsp_manager(project_id, &canon_root);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for raw_tok in text.split_whitespace() {
+        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
+        let Some(rest) = tok.strip_prefix('@') else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let lower = rest.to_ascii_lowercase();
+        let entry: Option<(String, String)> = if lower == "diff" {
+            if !seen.insert("diff".into()) {
+                continue;
+            }
+            let body = run_bounded_git_mention_cmd(
+                &canon_root,
+                &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff unavailable)".into());
+            Some(("@diff (git diff)".into(), body))
+        } else if lower == "staged" {
+            if !seen.insert("staged".into()) {
+                continue;
+            }
+            let body = run_bounded_git_mention_cmd(
+                &canon_root,
+                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
+            )
+            .unwrap_or_else(|| "(git diff --cached unavailable)".into());
+            Some(("@staged (git diff --cached)".into(), body))
+        } else if lower == "problems" {
+            if !seen.insert("problems".into()) {
+                continue;
+            }
+            let body = lsp
+                .as_deref()
+                .and_then(|mgr| mgr.cached_diagnostics_summary())
+                .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
+            Some((
+                "@problems (LSP diagnostics)".into(),
+                entropy::clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
+            ))
+        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
+            if !is_safe_git_ref(git_ref) {
+                continue;
+            }
+            let key = format!("git:{git_ref}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let body = run_bounded_git_mention_cmd(
+                &canon_root,
+                &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", git_ref],
+            )
+            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            Some((format!("@git:{git_ref}"), body))
+        } else {
+            None
+        };
+
+        if let Some((label, body)) = entry {
+            let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
+            if rem < 128 {
+                break;
+            }
+            let clipped = entropy::clip(&body, rem);
+            total_chars = total_chars.saturating_add(clipped.len());
+            blocks.push((label, clipped));
+        }
+    }
+
+    if blocks.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (label, body) in blocks {
+        out.push_str(&format!("\n\n<context source=\"{label}\">\n{body}\n</context>"));
+    }
+    out
+}
+
 /// Updates or clears the persisted autonomous `/goal` objective for an idle built-in chat.
 ///
 /// Acquires the chat's turn lock around load+save so concurrent automations, PR watch triggers,
@@ -306,12 +554,25 @@ pub fn estimate_prompt_context_breakdown(
     }))
     .collect();
 
+    let want_persistent_shell = project.isolation == Isolation::MacosSandbox
+        && options
+            .persistent_shell
+            .unwrap_or(entropy_cfg.persistent_shell == Some(true));
+    let edit_mode = options
+        .edit_mode
+        .or(entropy_cfg.edit_mode)
+        .unwrap_or(EditMode::Replace);
+
     let mut prompt_cfg = PromptConfig::new(&project.name, main.clone());
     match project.isolation {
         Isolation::MacosSandbox => {
             prompt_cfg.related = ws_folders[1..].to_vec();
             prompt_cfg.environment = "a macOS Seatbelt sandbox".into();
-            prompt_cfg.shell_label = "zsh on macOS".into();
+            prompt_cfg.shell_label = if want_persistent_shell {
+                "zsh on macOS (persistent cwd/env)".into()
+            } else {
+                "zsh on macOS".into()
+            };
         }
         Isolation::LinuxVm => {
             let (vm_main, vm_rel_paths) = container::vm_paths(&related);
@@ -356,12 +617,28 @@ pub fn estimate_prompt_context_breakdown(
     let mut system_prompt = pb.system_prompt;
     let dummy_runner: Option<Arc<dyn CommandRunner>> = commands
         .then(|| Arc::new(entropy::LocalShellRunner::new(&main)) as Arc<dyn CommandRunner>);
-    let ws = Workspace::new(&ws_folders, dummy_runner, edits)
+    let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), edits)
         .ok()?
-        .with_bash_only(minimal_context);
+        .with_bash_only(minimal_context)
+        .with_edit_mode(edit_mode);
+    if !minimal_context
+        && project.isolation == Isolation::MacosSandbox
+        && let Some(lsp_mgr) = app.chats.cached_lsp_manager(&project.id, &main)
+    {
+        ws = ws.with_lsp(lsp_mgr);
+    }
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     if !minimal_context {
+        if !options.plan_mode
+            && !entropy_cfg.tools.is_empty()
+            && let Some(r) = dummy_runner
+        {
+            extra_tools.push(Arc::new(CustomToolRegistry::new(
+                entropy_cfg.tools.clone(),
+                r,
+            )));
+        }
         system_prompt.push_str(
             "\n\n## Visuals\n\
              When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
@@ -490,6 +767,25 @@ pub fn estimate_prompt_context_breakdown(
         &global_custom_prompt,
         &project.custom_system_prompt,
     );
+    if options.plan_mode {
+        system_prompt.push_str(
+            "\n\n## Plan Mode (Read-Only)\n\
+             You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
+             actionable implementation plan (exact files, symbols, steps, and edge cases). \
+             Do not attempt to edit files or run shell commands.",
+        );
+    } else if options.desk_mode {
+        system_prompt.push_str(
+            "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
+             You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
+             inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
+             jargon.",
+        );
+    } else if !minimal_context && project.is_git_repo() && main.join("meetings").is_dir() {
+        system_prompt.push_str(
+            "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
+        );
+    }
     let system_prompt_tokens = entropy::context::estimate_value_tokens(&json!({
         "role": "system",
         "content": system_prompt,
@@ -506,8 +802,10 @@ pub fn estimate_prompt_context_breakdown(
             parent_model_alias: model_alias.unwrap_or_default().to_string(),
             folders: ws_folders.clone(),
             subagent_cfg: entropy_cfg.subagent.clone(),
+            parent_first_step_effort: entropy_cfg.first_step_effort,
             parent_reasoning_summary: entropy_cfg.reasoning_summary,
             parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+            parent_request_overrides: entropy_cfg.top_level_request_overrides(),
             capabilities: SubagentCapabilities {
                 runner: None,
                 sandbox: SandboxMode::Off,
@@ -515,6 +813,7 @@ pub fn estimate_prompt_context_breakdown(
                 allow_worktree: false,
                 rules: entropy_cfg.permissions.clone(),
                 secret_env_vars: Vec::new(),
+                direct_secrets: Vec::new(),
             },
             lsp: None,
         }) as Arc<dyn SubagentHandler>
@@ -1106,6 +1405,20 @@ impl Chats {
         Some(mgr)
     }
 
+    /// Returns an already-cached [`LspManager`] for `(project_id, root)` without spawning servers.
+    pub(crate) fn cached_lsp_manager(
+        &self,
+        project_id: &str,
+        root: &Path,
+    ) -> Option<Arc<LspManager>> {
+        let key = (project_id.to_string(), root.to_path_buf());
+        self.lsp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map(|(_, mgr)| mgr.clone())
+    }
+
     /// Returns (or connects and caches) a warm [`McpManager`] for `(project_id, root)` when at
     /// least one eligible MCP server is configured.
     pub(crate) async fn mcp_manager_for(
@@ -1660,7 +1973,10 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
         chat_id: chat_id.to_string(),
     };
 
-    let loaded_cfg = load_project_entropy_config(project.main());
+    let effective_root = app
+        .effective_chat_root(&project.id, Some(chat_id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let loaded_cfg = load_project_entropy_config(&effective_root);
     let endpoint = apply_entropy_endpoint_config(
         ModelEndpoint::new(
             format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
@@ -1694,6 +2010,97 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     Ok(summary)
 }
 
+/// Distills an idle chat into a clean, goal-directed handoff brief and creates a fresh linked
+/// child chat (`parent_id = chat_id`) with a clean context window and KV cache (`/handoff [goal]`).
+pub async fn handoff(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+    model: &str,
+    next_goal: &str,
+) -> anyhow::Result<HandoffResult> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let (loaded_model, context_window) = app
+        .loaded(model)
+        .context("Load a model first to hand off this chat.")?;
+    let guard = app.guard_url().context("the guard is not running")?;
+    let session = app.chats.session_for(chat_id);
+    let (mut stopped, steer_rx, follow_up_rx) = session
+        .begin_turn(chat_id, &project.id)
+        .map_err(|_| anyhow::anyhow!("Wait for the current turn to finish before handing off."))?;
+    drop(steer_rx);
+    drop(follow_up_rx);
+    app.chats
+        .active_turns
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(chat_id.to_string(), project.id.clone());
+    struct HandoffTurnGuard<'a> {
+        app: &'a App,
+        session: Arc<SessionManager>,
+        chat_id: String,
+    }
+    impl Drop for HandoffTurnGuard<'_> {
+        fn drop(&mut self) {
+            self.app
+                .chats
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.chat_id);
+            self.session.end_turn(&self.chat_id);
+            self.app.bus.emit(AppEvent::Chat(ChatEvent::State {
+                chat: self.chat_id.clone(),
+                busy: false,
+                error: None,
+            }));
+        }
+    }
+    app.bus.emit(AppEvent::Chat(ChatEvent::State {
+        chat: chat_id.to_string(),
+        busy: true,
+        error: None,
+    }));
+    let _handoff_guard = HandoffTurnGuard {
+        app,
+        session: session.clone(),
+        chat_id: chat_id.to_string(),
+    };
+
+    let effective_root = app
+        .effective_chat_root(&project.id, Some(chat_id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let loaded_cfg = load_project_entropy_config(&effective_root);
+    let endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
+            secrets::local_api_key(&app.paths)?,
+            loaded_model.alias,
+            context_window,
+        ),
+        &loaded_cfg.config,
+    );
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let source = store.load(&project.id, chat_id)?;
+    let result = tokio::select! {
+        res = handoff_chat(&store, &endpoint, &source, next_goal) => res?,
+        _ = stopped.wait_for(|&s| s) => {
+            bail!("Handoff cancelled.");
+        }
+    };
+    if session.is_deleted(chat_id) {
+        let _ = Chat::delete_in(&app.paths.data, &project.id, &result.chat.id);
+        bail!("Source chat was deleted while handing off.");
+    }
+    if let Some(m) = app.chat_model(&project.id, chat_id) {
+        let _ = app.set_chat_model(&project.id, &result.chat.id, Some(m));
+    }
+    if let Some(wt) = app.chat_worktree(&project.id, chat_id) {
+        let _ = app.set_chat_worktree(&project.id, &result.chat.id, Some(wt));
+    }
+    Ok(result)
+}
+
 /// Distills durable, project-specific lessons from `chat_id` into `<project>/.entropy/MEMORY.md`
 /// while strictly deduplicating and enforcing Entropy's 3,000-char cap (`/learn [focus]`).
 pub async fn learn_project_memory(
@@ -1711,7 +2118,10 @@ pub async fn learn_project_memory(
         .loaded(model)
         .context("Load a model first to distill lessons with `/learn`.")?;
     let guard = app.guard_url().context("the guard is not running")?;
-    let loaded_cfg = load_project_entropy_config(project.main());
+    let effective_root = app
+        .effective_chat_root(&project.id, Some(chat_id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let loaded_cfg = load_project_entropy_config(&effective_root);
     let endpoint = apply_entropy_endpoint_config(
         ModelEndpoint::new(
             format!("{}{}/v1/chat/completions", guard.trim_end_matches("/v1"), project.guard_path()),
@@ -1723,7 +2133,7 @@ pub async fn learn_project_memory(
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let chat = store.load(&project.id, chat_id)?;
-    distill_project_memory(&endpoint, &chat, project.main(), focus).await
+    distill_project_memory(&endpoint, &chat, &effective_root, focus).await
 }
 
 /// Filters configured MCP servers against a project's isolation, network, and `mcp_off` rules.
@@ -2562,14 +2972,21 @@ async fn run_project_turn(
     read_tracker.set_dedup_window(runtime_profile.read_dedup_window);
 
     let extra_secret_vars = collect_config_secret_env_vars(&entropy_cfg);
+    let extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
+    let edit_mode = options
+        .edit_mode
+        .or(entropy_cfg.edit_mode)
+        .unwrap_or(EditMode::Replace);
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_bash_only(minimal_context)
+        .with_edit_mode(edit_mode)
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_secret_env_vars(extra_secret_vars.clone())
+        .with_direct_secrets(extra_direct_secrets.clone())
         .with_allowed_read_files(prompt_cfg.skills.iter().map(|s| s.path.clone()));
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
@@ -2628,6 +3045,7 @@ async fn run_project_turn(
         allow_worktree: edits && !options.plan_mode && project.isolation == Isolation::MacosSandbox,
         rules: approval_rules.clone(),
         secret_env_vars: extra_secret_vars,
+        direct_secrets: extra_direct_secrets,
     };
 
     let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
@@ -2637,8 +3055,10 @@ async fn run_project_turn(
             parent_model_alias: model_alias.to_string(),
             folders: ws_folders.clone(),
             subagent_cfg: entropy_cfg.subagent.clone(),
+            parent_first_step_effort: entropy_cfg.first_step_effort,
             parent_reasoning_summary: entropy_cfg.reasoning_summary,
             parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+            parent_request_overrides: entropy_cfg.top_level_request_overrides(),
             capabilities: subagent_caps,
             lsp: lsp.clone(),
         }) as Arc<dyn SubagentHandler>
@@ -3191,8 +3611,10 @@ struct BackendSubagentHandler {
     parent_model_alias: String,
     folders: Vec<WorkspaceFolder>,
     subagent_cfg: entropy::SubagentConfig,
+    parent_first_step_effort: Option<ReasoningEffort>,
     parent_reasoning_summary: Option<entropy::ReasoningSummary>,
     parent_stream_idle_timeout_secs: Option<u64>,
+    parent_request_overrides: RequestOverrides,
     capabilities: SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
 }
@@ -3215,8 +3637,10 @@ impl SubagentHandler for BackendSubagentHandler {
             &self.parent_model_alias,
             &self.folders,
             &self.subagent_cfg,
+            self.parent_first_step_effort,
             self.parent_reasoning_summary,
             self.parent_stream_idle_timeout_secs,
+            &self.parent_request_overrides,
             &self.capabilities,
             self.lsp.clone(),
             call,
@@ -3728,8 +4152,10 @@ async fn run_subagent(
     parent_model_alias: &str,
     folders: &[WorkspaceFolder],
     subagent_cfg: &entropy::SubagentConfig,
+    parent_first_step_effort: Option<ReasoningEffort>,
     parent_reasoning_summary: Option<entropy::ReasoningSummary>,
     parent_stream_idle_timeout_secs: Option<u64>,
+    parent_request_overrides: &RequestOverrides,
     capabilities: &SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
     call: ToolCall,
@@ -3779,11 +4205,17 @@ async fn run_subagent(
             .map(|id| to_entropy_reasoning(app.model_reasoning(id)))
             .unwrap_or(ReasoningEffort::Auto)
     });
+    if let Some(first) = parent_first_step_effort {
+        endpoint = endpoint.with_first_step_effort(first);
+    }
     if let Some(summary) = parent_reasoning_summary {
         endpoint = endpoint.with_reasoning_summary(summary);
     }
     if let Some(timeout_secs) = parent_stream_idle_timeout_secs {
         endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
+    }
+    if !parent_request_overrides.is_empty() {
+        endpoint = endpoint.with_request_overrides(parent_request_overrides.clone());
     }
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -4987,5 +5419,43 @@ background = false
             assert!(entropy::GOAL_MAX_STEPS >= MAX_STEPS);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn special_at_mentions_detect_and_reject_unsafe_git_refs() {
+        assert!(has_special_at_mentions("Please review @diff."));
+        assert!(has_special_at_mentions("Check @staged, thanks"));
+        assert!(has_special_at_mentions("Fix @problems!"));
+        assert!(has_special_at_mentions("Inspect @git:HEAD~1"));
+        assert!(has_special_at_mentions("Compare @GIT:main"));
+        assert!(!has_special_at_mentions("Just a normal @src/main.rs mention"));
+        assert!(!has_special_at_mentions("Ignore @git:--exec=id"));
+        assert!(!has_special_at_mentions("Ignore @git:a..b"));
+        assert!(!has_special_at_mentions("email@example.com"));
+        assert!(is_safe_git_ref("HEAD"));
+        assert!(is_safe_git_ref("origin/main~2"));
+        assert!(!is_safe_git_ref("-flag"));
+        assert!(!is_safe_git_ref("foo..bar"));
+        assert!(!is_safe_git_ref("bad ref"));
+    }
+
+    #[test]
+    fn custom_agent_prompt_includes_role_and_task() {
+        let agent = CustomAgent {
+            name: "security-auditor".into(),
+            description: "Audits diffs".into(),
+            instructions: "Check auth and path traversal.".into(),
+            mode: SubagentMode::ReadOnly,
+            profile: None,
+            model: None,
+            max_steps: Some(8),
+            scope: entropy::AgentScope::Project,
+            path: PathBuf::from(".entropy/agents/security-auditor.md"),
+        };
+        let prompt = format_custom_agent_prompt(&agent, "Review crates/guard");
+        assert!(prompt.contains("security-auditor"));
+        assert!(prompt.contains("read_only"));
+        assert!(prompt.contains("Check auth and path traversal."));
+        assert!(prompt.contains("Review crates/guard"));
     }
 }

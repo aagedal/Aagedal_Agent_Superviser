@@ -637,7 +637,7 @@ impl ChatWindow {
             .into(),
         };
 
-        let input_color: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let input_color = p.info;
         let image_color: Hsla = rgb(if is_dark { 0xf59e0b } else { 0xd97706 }).into();
         let output_color: Hsla = rgb(if is_dark { 0x4ade80 } else { 0x16a34a }).into();
         let thinking_color: Hsla = rgb(if is_dark { 0xc084fc } else { 0x9333ea }).into();
@@ -1318,7 +1318,9 @@ impl ChatWindow {
                     })
                     .when(can_compact, |col| {
                         let view_c = view_for_compact.clone();
+                        let view_h = view_for_compact.clone();
                         let pop_c = pop_state.clone();
+                        let pop_h = pop_state.clone();
                         col.child(
                             h_flex()
                                 .justify_between()
@@ -1329,24 +1331,47 @@ impl ChatWindow {
                                     div()
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child("Free space by summarizing older turns:"),
+                                        .child("Free context space:"),
                                 )
                                 .child(
-                                    Button::new("ctx-pop-compact")
-                                        .small()
-                                        .disabled(compacting)
-                                        .label(if compacting { "Compacting…" } else { "Compact" })
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(pop) = pop_c.upgrade() {
-                                                pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                            }
-                                            if let Some(v) = view_c.upgrade() {
-                                                v.update(cx, |this, cx| {
-                                                    this.show_context_popover = false;
-                                                    this.compact_current_chat(window, cx);
-                                                });
-                                            }
-                                        }),
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("ctx-pop-handoff")
+                                                .small()
+                                                .ghost()
+                                                .disabled(compacting)
+                                                .label("Handoff…")
+                                                .tooltip("Distill into a clean linked child thread (/handoff)")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(pop) = pop_h.upgrade() {
+                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                    if let Some(v) = view_h.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.show_context_popover = false;
+                                                            this.handoff_current_chat("", window, cx);
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("ctx-pop-compact")
+                                                .small()
+                                                .disabled(compacting)
+                                                .label(if compacting { "Compacting…" } else { "Compact" })
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(pop) = pop_c.upgrade() {
+                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                    if let Some(v) = view_c.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.show_context_popover = false;
+                                                            this.compact_current_chat(window, cx);
+                                                        });
+                                                    }
+                                                }),
+                                        ),
                                 ),
                         )
                     })

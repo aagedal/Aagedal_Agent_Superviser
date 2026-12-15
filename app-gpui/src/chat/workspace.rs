@@ -2,8 +2,18 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) enum AtMentionItem {
+    Context {
+        token: &'static str,
+        desc: &'static str,
+    },
+    Thread(ReferencedThread),
+    File(String),
+}
+
 impl ChatWindow {
-    // --- @file fuzzy workspace autocomplete ---
+    // --- @file / @context / @thread fuzzy workspace autocomplete ---
 
     pub(super) fn refresh_workspace_files(&mut self, cx: &mut Context<Self>) {
         self.workspace_files_gen += 1;
@@ -50,7 +60,7 @@ impl ChatWindow {
         if self.skill_editor.is_some()
             || self.show_skills_panel
             || self.active_slash_query(cx).is_some()
-            || self.workspace_files.is_empty()
+            || self.selected_project.is_none()
         {
             return None;
         }
@@ -62,23 +72,109 @@ impl ChatWindow {
         Some((start, token))
     }
 
-    pub(super) fn at_file_matches(&self, token: &str) -> Vec<String> {
-        let q = token.strip_prefix('@').unwrap_or(token);
-        entropy::files::match_files(&self.workspace_files, q, 8)
+    pub(super) fn at_mention_matches(&self, token: &str) -> Vec<AtMentionItem> {
+        let q = token.strip_prefix('@').unwrap_or(token).trim();
+        let q_lower = q.to_ascii_lowercase();
+        let mut out: Vec<AtMentionItem> = Vec::new();
+
+        const SPECIAL_CONTEXTS: &[(&str, &str)] = &[
+            ("diff", "Unstaged working-tree git diff"),
+            ("staged", "Staged git diff (--cached)"),
+            ("problems", "Cached LSP diagnostics & errors"),
+            ("git:HEAD", "Latest commit patch (or @git:<ref>)"),
+        ];
+        for &(tok, desc) in SPECIAL_CONTEXTS {
+            if q_lower.is_empty()
+                || tok.to_ascii_lowercase().contains(&q_lower)
+                || desc.to_ascii_lowercase().contains(&q_lower)
+            {
+                out.push(AtMentionItem::Context { token: tok, desc });
+            }
+        }
+
+        // Workspace files (fuzzy match via entropy)
+        if !self.workspace_files.is_empty() {
+            let file_limit = if q_lower.is_empty() { 5 } else { 7 };
+            for path in entropy::files::match_files(&self.workspace_files, q, file_limit) {
+                out.push(AtMentionItem::File(path));
+            }
+        }
+
+        // Recent threads for cross-thread `@thread` referencing
+        let thread_q = q_lower
+            .strip_prefix("thread:")
+            .or_else(|| q_lower.strip_prefix("thread"))
+            .map(str::trim)
+            .unwrap_or(q_lower.as_str());
+        let include_threads = q_lower.is_empty()
+            || q_lower.starts_with("thread")
+            || out.len() < 8;
+        if include_threads {
+            let mut added_threads = 0usize;
+            for s in &self.sessions {
+                if added_threads >= 3 {
+                    break;
+                }
+                if self.is_archived(&s.project_id, &s.id) {
+                    continue;
+                }
+                if self.active_session.as_deref() == Some(s.id.as_str())
+                    && self.selected_project.as_deref() == Some(s.project_id.as_str())
+                {
+                    continue;
+                }
+                let title = self.display_session_title(s);
+                let hay = format!("{} {}", title, s.project_name).to_ascii_lowercase();
+                if !thread_q.is_empty() && !hay.contains(thread_q) {
+                    continue;
+                }
+                out.push(AtMentionItem::Thread(ReferencedThread {
+                    project_id: s.project_id.clone(),
+                    project_name: s.project_name.clone(),
+                    session_id: s.id.clone(),
+                    title,
+                    harness: s.engine.harness_key().to_string(),
+                    worktree_branch: s.worktree_branch.clone(),
+                }));
+                added_threads += 1;
+            }
+        }
+
+        out.truncate(10);
+        out
     }
 
-    pub(super) fn apply_at_file(
+    pub(super) fn apply_at_mention(
         &mut self,
         start_byte: usize,
-        path: &str,
+        item: AtMentionItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let current = self.composer.read(cx).value().to_string();
-        if start_byte <= current.len() && current.is_char_boundary(start_byte) {
-            let replaced = format!("{}@{} ", &current[..start_byte], path);
-            self.composer
-                .update(cx, |s, cx| s.set_value(replaced, window, cx));
+        match item {
+            AtMentionItem::Context { token, .. } => {
+                if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+                    let replaced = format!("{}@{} ", &current[..start_byte], token);
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(replaced, window, cx));
+                }
+            }
+            AtMentionItem::File(path) => {
+                if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+                    let replaced = format!("{}@{} ", &current[..start_byte], path);
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(replaced, window, cx));
+                }
+            }
+            AtMentionItem::Thread(thread) => {
+                if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+                    let trimmed_prefix = current[..start_byte].to_string();
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(trimmed_prefix, window, cx));
+                }
+                self.attach_referenced_thread(thread, cx);
+            }
         }
         self.at_file_selected = 0;
         self.at_file_dismissed_token = None;
@@ -93,10 +189,11 @@ impl ChatWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
-        let matches = self.at_file_matches(token);
+        let matches = self.at_mention_matches(token);
         if matches.is_empty() {
             return None;
         }
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
         let selected = self.at_file_selected.min(matches.len().saturating_sub(1));
         Some(
             v_flex()
@@ -105,10 +202,9 @@ impl ChatWindow {
                 .mb_1()
                 .p_1p5()
                 .gap_0p5()
-                .rounded(px(8.0))
+                .rounded(crate::design::radius::LG)
                 .bg(p.panel)
-                .border_1()
-                .border_color(p.line)
+                .shadow(crate::design::shadow::popover(is_dark))
                 .child(
                     h_flex()
                         .px_2()
@@ -119,7 +215,7 @@ impl ChatWindow {
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(p.muted)
-                                .child("Reference workspace file"),
+                                .child("Reference context, file, or thread"),
                         )
                         .child(
                             div()
@@ -128,27 +224,80 @@ impl ChatWindow {
                                 .child("↑/↓ select · Tab/↵ insert · Esc dismiss"),
                         ),
                 )
-                .children(matches.into_iter().enumerate().map(|(i, path)| {
+                .children(matches.into_iter().enumerate().map(|(i, item)| {
                     let is_sel = i == selected;
-                    let chosen = path.clone();
+                    let chosen = item.clone();
+                    let (badge, primary, secondary, is_mono) = match &item {
+                        AtMentionItem::Context { token, desc } => (
+                            "Context",
+                            format!("@{token}"),
+                            Some((*desc).to_string()),
+                            true,
+                        ),
+                        AtMentionItem::File(path) => (
+                            "File",
+                            format!("@{path}"),
+                            None,
+                            true,
+                        ),
+                        AtMentionItem::Thread(t) => (
+                            "Thread",
+                            t.title.clone(),
+                            Some(t.project_name.clone()),
+                            false,
+                        ),
+                    };
                     h_flex()
                         .id(("at-file-item", i))
                         .cursor_pointer()
                         .px_2()
                         .py_1()
-                        .rounded(px(5.0))
-                        .bg(if is_sel { p.accent.opacity(0.16) } else { p.panel })
+                        .gap_2()
+                        .items_center()
+                        .rounded(crate::design::radius::SM)
+                        .bg(if is_sel { p.accent.opacity(0.14) } else { p.panel })
+                        .hover(move |d| d.bg(p.hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_at_file(start_byte, &chosen, window, cx);
+                            this.apply_at_mention(start_byte, chosen.clone(), window, cx);
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(crate::design::radius::XS)
+                                .bg(p.chip)
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.muted)
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(secondary.is_none(), |d| d.flex_1())
                                 .text_xs()
-                                .font_family("Menlo")
+                                .when(is_mono, |d| d.font_family(crate::design::font::MONO))
+                                .font_weight(if is_sel {
+                                    gpui_kit::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui_kit::FontWeight::MEDIUM
+                                })
                                 .text_color(if is_sel { p.accent } else { p.text })
                                 .truncate()
-                                .child(format!("@{path}")),
+                                .child(primary),
                         )
+                        .when_some(secondary, |row, desc| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                        })
                 })),
         )
     }
@@ -754,7 +903,11 @@ impl ChatWindow {
     }
 
     pub(super) fn active_drawer_width_bounds(&self, viewport_w: f32) -> (f32, f32) {
-        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { 308.0 };
+        let sidebar_w = if self.sidebar_collapsed {
+            0.0
+        } else {
+            self.sidebar_width
+        };
         Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w)
     }
 
@@ -785,11 +938,16 @@ impl ChatWindow {
             .any(|f| self.diff_expanded_files.contains(&f.path));
         let visible_paths_for_toggle: Vec<String> =
             visible_files.iter().map(|f| f.path.clone()).collect();
+        let full_patch_for_copy: String = visible_files
+            .iter()
+            .map(|f| f.patch.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let (min_w, max_w) =
             self.active_drawer_width_bounds(window.viewport_size().width.as_f32());
         let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
         let is_resizing = self.diff_resizing.is_some();
-        let modified_blue: Hsla = rgb(if is_dark { 0x60a5fa } else { 0x2563eb }).into();
+        let modified_blue = p.info;
         let ed_lbl = self.effective_editor_label();
 
         h_flex()
@@ -933,7 +1091,7 @@ impl ChatWindow {
                                                         .flex_shrink_0()
                                                         .gap_1()
                                                         .items_center()
-                                                        .font_family("Menlo")
+                                                        .font_family(crate::design::font::MONO)
                                                         .text_xs()
                                                         .child(
                                                             div()
@@ -962,7 +1120,35 @@ impl ChatWindow {
                                             .when(total_files > 0, |row| {
                                                 let filter_active =
                                                     self.diff_show_filter || !filter_query.is_empty();
-                                                row.child({
+                                                let patch_copy = full_patch_for_copy.clone();
+                                                row.child(
+                                                    Button::new("diff-review-ai")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Sparkles)
+                                                        .tooltip("Draft a code review prompt for @diff in composer")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            let prompt = "Please review @diff for bugs, edge cases, security issues, and regressions.";
+                                                            this.composer.update(cx, |s, cx| {
+                                                                s.set_value(prompt, window, cx);
+                                                                s.focus(window, cx);
+                                                            });
+                                                            this.show_toast("Review prompt ready in composer — press Enter to send.".into(), None, cx);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("diff-copy-all-patch")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .icon(IconName::Copy)
+                                                        .tooltip("Copy full unified diff to clipboard")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(patch_copy.clone()));
+                                                            this.show_toast("Copied unified diff to clipboard.".into(), None, cx);
+                                                        })),
+                                                )
+                                                .child({
                                                     let btn = Button::new("diff-toggle-filter")
                                                         .xsmall()
                                                         .icon(IconName::Search);
@@ -1223,7 +1409,7 @@ impl ChatWindow {
                     .id(("diff-file-path", fi))
                     .flex_1()
                     .min_w_0()
-                    .font_family("Menlo")
+                    .font_family(crate::design::font::MONO)
                     .text_size(px(11.5))
                     .font_weight(if expanded {
                         gpui_kit::FontWeight::MEDIUM
@@ -1276,7 +1462,7 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .gap_1p5()
                     .items_center()
-                    .font_family("Menlo")
+                    .font_family(crate::design::font::MONO)
                     .text_size(px(11.0))
                     .child(
                         div()
@@ -1306,6 +1492,14 @@ impl ChatWindow {
         let p_open = file.path.clone();
         let p_ed = file.path.clone();
         let p_finder = file.path.clone();
+        let p_ask = file.path.clone();
+        let p_discard = file.path.clone();
+        let p_discard_confirm = file.path.clone();
+        let p_hunk_base = file.path.clone();
+        let p_expand_lines = file.path.clone();
+        let is_confirming_discard =
+            self.diff_confirm_discard.as_deref() == Some(file.path.as_str());
+        let can_discard = self.diff_scope == DiffScope::WorkingTree;
         let diff_runs_code = self
             .selected_project
             .as_deref()
@@ -1318,60 +1512,151 @@ impl ChatWindow {
             .py(px(3.0))
             .gap_1()
             .items_center()
-            .justify_end()
+            .justify_between()
             .bg(p.bg.opacity(0.55))
             .border_b_1()
             .border_color(p.line.opacity(0.45))
-            .child(self.render_open_file_button(
-                format!("diff-file-open-{fi}"),
-                p_open,
-                diff_runs_code,
-                ed_lbl.clone(),
-                p,
-                cx,
-            ))
-            .when_some(ed_lbl, |row, ed| {
-                row.child(
-                    Button::new(("diff-file-ed", fi))
-                        .xsmall()
-                        .ghost()
-                        .label(ed.clone())
-                        .tooltip(format!("Open in default code editor ({ed})"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.open_project_file(p_ed.clone(), "editor", cx);
-                        })),
-                )
-            })
             .child(
-                Button::new(("diff-file-finder", fi))
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::FolderOpen)
-                    .tooltip("Reveal in Finder")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_project_file(p_finder.clone(), "finder", cx);
-                    })),
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        Button::new(("diff-file-ask", fi))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::MessageSquareDiff)
+                            .label("Ask")
+                            .tooltip("Reference this file in the composer to ask or request changes")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let cur = this.composer.read(cx).value().to_string();
+                                let mention = format!("@{p_ask} ");
+                                let next = if cur.trim().is_empty() {
+                                    mention
+                                } else if cur.ends_with(char::is_whitespace) {
+                                    format!("{cur}{mention}")
+                                } else {
+                                    format!("{cur} {mention}")
+                                };
+                                this.composer.update(cx, |s, cx| {
+                                    s.set_value(next, window, cx);
+                                    s.focus(window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .when(can_discard && !is_confirming_discard, |row| {
+                        row.child(
+                            Button::new(("diff-file-revert", fi))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::RotateCcw)
+                                .label("Revert")
+                                .tooltip("Discard uncommitted changes to this file")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.diff_confirm_discard = Some(p_discard.clone());
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(can_discard && is_confirming_discard, |row| {
+                        row.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("diff-file-revert-yes", fi))
+                                        .xsmall()
+                                        .danger()
+                                        .label("Discard file?")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.diff_confirm_discard = None;
+                                            this.discard_diff_drawer_file(
+                                                p_discard_confirm.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("diff-file-revert-no", fi))
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.diff_confirm_discard = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(self.render_open_file_button(
+                        format!("diff-file-open-{fi}"),
+                        p_open,
+                        diff_runs_code,
+                        ed_lbl.clone(),
+                        p,
+                        cx,
+                    ))
+                    .when_some(ed_lbl, |row, ed| {
+                        row.child(
+                            Button::new(("diff-file-ed", fi))
+                                .xsmall()
+                                .ghost()
+                                .label(ed.clone())
+                                .tooltip(format!("Open in default code editor ({ed})"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_project_file(p_ed.clone(), "editor", cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(("diff-file-finder", fi))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Reveal in Finder")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_project_file(p_finder.clone(), "finder", cx);
+                            })),
+                    ),
             );
 
         const MAX_PATCH_LINES_PER_FILE: usize = 400;
+        let show_all_lines = self.diff_untruncated_files.contains(&file.path);
         let parsed_rows = parse_file_patch(&file.patch);
         let total_rows = parsed_rows.len();
+        let row_limit = if show_all_lines {
+            total_rows
+        } else {
+            MAX_PATCH_LINES_PER_FILE
+        };
         let added_bg = p.good.opacity(if is_dark { 0.13 } else { 0.11 });
         let removed_bg = p.bad.opacity(if is_dark { 0.14 } else { 0.11 });
         let hunk_bg = p.bg.opacity(if is_dark { 0.65 } else { 0.7 });
 
         let mut diff_lines: Vec<gpui_kit::AnyElement> = parsed_rows
             .into_iter()
-            .take(MAX_PATCH_LINES_PER_FILE)
-            .map(|row| match row {
+            .take(row_limit)
+            .enumerate()
+            .map(|(ri, row)| match row {
                 ParsedDiffRow::HunkSeparator {
                     skipped_lines,
                     is_first,
                     context,
                     header,
                 } => {
+                    let hunk_header_for_comment = header.clone();
+                    let path_for_comment = p_hunk_base.clone();
                     let label = match skipped_lines {
                         Some(n) if n > 0 => format!(
                             "{} {n} unmodified line{}",
@@ -1386,30 +1671,62 @@ impl ChatWindow {
                         .py(px(3.0))
                         .gap_2()
                         .items_center()
+                        .justify_between()
                         .bg(hunk_bg)
                         .border_t_1()
                         .border_b_1()
                         .border_color(p.line.opacity(0.45))
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .font_family("Menlo")
-                                .text_size(px(10.5))
-                                .text_color(p.muted)
-                                .child(label),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(crate::design::font::MONO)
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child(label),
+                                )
+                                .when_some(context, |bar, ctx| {
+                                    bar.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(crate::design::font::MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted.opacity(0.75))
+                                            .truncate()
+                                            .child(ctx),
+                                    )
+                                }),
                         )
-                        .when_some(context, |bar, ctx| {
-                            bar.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted.opacity(0.75))
-                                    .truncate()
-                                    .child(ctx),
-                            )
-                        })
+                        .child(
+                            Button::new(("diff-hunk-comment", fi * 10_000 + ri))
+                                .xsmall()
+                                .ghost()
+                                .label("Comment")
+                                .tooltip("Comment on this hunk in chat")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let snippet = format!(
+                                        "Regarding @{path_for_comment} (`{hunk_header_for_comment}`): "
+                                    );
+                                    let cur = this.composer.read(cx).value().to_string();
+                                    let next = if cur.trim().is_empty() {
+                                        snippet
+                                    } else {
+                                        format!("{cur}\n{snippet}")
+                                    };
+                                    this.composer.update(cx, |s, cx| {
+                                        s.set_value(next, window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                })),
+                        )
                         .into_any_element()
                 }
                 ParsedDiffRow::Line {
@@ -1445,7 +1762,7 @@ impl ChatWindow {
                                 .pr_2()
                                 .py(px(0.5))
                                 .text_right()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_size(px(10.5))
                                 .line_height(px(16.5))
                                 .text_color(gutter_col)
@@ -1457,7 +1774,7 @@ impl ChatWindow {
                                 .min_w_0()
                                 .pr_2p5()
                                 .py(px(0.5))
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_size(px(11.0))
                                 .line_height(px(16.5))
                                 .text_color(p.text)
@@ -1469,7 +1786,7 @@ impl ChatWindow {
                     .w_full()
                     .px_3()
                     .py_1()
-                    .font_family("Menlo")
+                    .font_family(crate::design::font::MONO)
                     .text_size(px(10.5))
                     .text_color(p.muted)
                     .child(note)
@@ -1478,18 +1795,42 @@ impl ChatWindow {
             .collect();
 
         if total_rows > MAX_PATCH_LINES_PER_FILE {
+            let remaining = total_rows - MAX_PATCH_LINES_PER_FILE;
             diff_lines.push(
-                div()
+                h_flex()
                     .w_full()
                     .px_3()
                     .py_1p5()
+                    .justify_between()
+                    .items_center()
                     .bg(hunk_bg)
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child(format!(
-                        "… {} more lines truncated (open in editor to view full file)",
-                        total_rows - MAX_PATCH_LINES_PER_FILE
-                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(if show_all_lines {
+                                format!("Showing all {total_rows} lines")
+                            } else {
+                                format!("… {remaining} more lines hidden")
+                            }),
+                    )
+                    .child(
+                        Button::new(("diff-show-all-lines", fi))
+                            .xsmall()
+                            .ghost()
+                            .label(if show_all_lines {
+                                "Collapse to 400 lines"
+                            } else {
+                                "Show all lines"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.diff_untruncated_files.remove(&p_expand_lines) {
+                                    this.diff_untruncated_files.insert(p_expand_lines.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .into_any_element(),
             );
         }
@@ -1504,6 +1845,38 @@ impl ChatWindow {
                 .children(diff_lines),
         );
         section
+    }
+
+    fn discard_diff_drawer_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let path_for_task = rel_path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::discard_file(&root, &path_for_task)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    this.diff_expanded_files.remove(&rel_path);
+                    this.diff_untruncated_files.remove(&rel_path);
+                    this.refresh_git(true, cx);
+                    this.refresh_diff_drawer(cx);
+                    this.show_toast(format!("Reverted {rel_path}."), None, cx);
+                }
+                Err(err) => {
+                    this.show_toast(format!("Revert failed: {err}"), None, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // --- Opening highlighted project files (default app, default code editor, Finder) ---

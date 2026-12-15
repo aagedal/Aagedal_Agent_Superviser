@@ -91,6 +91,16 @@ pub fn window_drag_strip(
         ))
 }
 
+/// Platform-appropriate monospace font stack (Menlo on macOS, monospace on Linux, Consolas on Windows).
+pub mod font {
+    #[cfg(target_os = "macos")]
+    pub const MONO: &str = "Menlo";
+    #[cfg(target_os = "windows")]
+    pub const MONO: &str = "Consolas";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub const MONO: &str = "monospace";
+}
+
 /// Geometry radii scaled off a single base radius (`R = 8px`).
 #[allow(dead_code)]
 pub mod radius {
