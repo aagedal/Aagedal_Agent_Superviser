@@ -20,16 +20,17 @@ use entropy::{
     CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EntropyConfig, EventSink, HarnessEvent,
     HookRunner, ImportSource, LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig,
     MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig,
-    McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PersistentShellRunner,
-    PromptConfig, ReasoningEffort, ReconcileReport, RuntimeProfile, SandboxMode, SessionManager,
-    SubagentBudget, SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode,
-    SubagentObserver, SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig,
-    WebFetchProvider, WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace,
-    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config,
-    authorize_mcp_oauth, collect_config_secret_env_vars, compact_chat, config_sha256_hex,
-    detect_post_edit_check, discover_imports, distill_project_memory, execute_skill_import,
-    is_lsp_post_edit_mode, parse_skill_import_args, probe_host_memory, resolve_post_edit_check,
-    run_process, run_process_streaming, run_subagent_loop_with_capabilities, run_turn,
+    McpServerStatus, ModelEndpoint, OutputCallback, PathMapper, PendingMcpProvider,
+    PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport, RuntimeProfile,
+    SandboxMode, SessionManager, SubagentBudget, SubagentCapabilities, SubagentEvent,
+    SubagentHandler, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
+    ToolCall, ToolProvider, TurnConfig, WebFetchProvider, WebSearchConfig, WebSearchProvider,
+    WebSearchProviderKind, Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore,
+    apply_imports_to_config, authorize_mcp_oauth, collect_config_secret_env_vars, compact_chat,
+    config_sha256_hex, detect_post_edit_check, discover_imports, distill_project_memory,
+    execute_skill_import, is_lsp_post_edit_mode, parse_skill_import_args, probe_host_memory,
+    resolve_post_edit_check, run_process, run_process_streaming,
+    run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
@@ -68,6 +69,12 @@ pub struct TurnOptions {
     pub web_search: Option<bool>,
     /// Optional per-chat provider override for `web_search` (switched via `/web-search <provider>`).
     pub web_search_provider: Option<WebSearchProviderKind>,
+    /// Optional per-chat override for Entropy's opt-in minimal context (bash-only) mode.
+    /// When `None`, falls back to `minimal_context` in global or trusted `.entropy/config.toml`.
+    /// Never overrides Superviser's project sandbox, guard, Plan/Desk mode, or approval policy.
+    pub minimal_context: Option<bool>,
+    /// Optional autonomous `/goal` objective to persist on the chat before starting the turn.
+    pub goal: Option<String>,
     /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
     pub worktree: Option<crate::ChatWorktree>,
 }
@@ -91,7 +98,46 @@ fn to_entropy_reasoning(level: ReasoningLevel) -> ReasoningEffort {
         ReasoningLevel::Off => ReasoningEffort::Off,
         ReasoningLevel::Low => ReasoningEffort::Low,
         ReasoningLevel::Medium => ReasoningEffort::Medium,
-        ReasoningLevel::High | ReasoningLevel::Max => ReasoningEffort::High,
+        ReasoningLevel::High => ReasoningEffort::High,
+        ReasoningLevel::Max => ReasoningEffort::XHigh,
+    }
+}
+
+/// Resolves whether Entropy's bash-only minimal context mode may activate for a turn.
+///
+/// Minimal context mode is gated off in read-only Plan mode, Desk mode (which requires document
+/// and meeting tools), and projects where shell commands are disabled.
+fn effective_minimal_context(
+    want_minimal: bool,
+    commands_allowed: bool,
+    plan_mode: bool,
+    desk_mode: bool,
+) -> bool {
+    want_minimal && commands_allowed && !plan_mode && !desk_mode
+}
+
+/// Component-level token breakdown of the built-in Entropy harness's system prompt and tools
+/// (computed via `entropy::prompt::build_breakdown`), surfaced in the Context popover & `/context`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptContextBreakdown {
+    pub system_prompt_tokens: u64,
+    pub instructions_tokens: u64,
+    pub memory_tokens: u64,
+    pub skills_tokens: u64,
+    pub goal_tokens: u64,
+    pub tools_tokens: u64,
+    pub tool_count: usize,
+    pub minimal_context: bool,
+}
+
+impl PromptContextBreakdown {
+    pub fn total_tokens(&self) -> u64 {
+        self.system_prompt_tokens
+            .saturating_add(self.instructions_tokens)
+            .saturating_add(self.memory_tokens)
+            .saturating_add(self.skills_tokens)
+            .saturating_add(self.goal_tokens)
+            .saturating_add(self.tools_tokens)
     }
 }
 
@@ -154,6 +200,358 @@ pub fn configured_persistent_shell(project_root: &Path) -> bool {
         .config
         .persistent_shell
         == Some(true)
+}
+
+/// Returns `true` when `minimal_context = true` is enabled in global or trusted project config.
+pub fn configured_minimal_context(project_root: &Path) -> bool {
+    load_project_entropy_config(project_root)
+        .config
+        .minimal_context
+        == Some(true)
+}
+
+/// Updates or clears the persisted autonomous `/goal` objective for an idle built-in chat.
+///
+/// Acquires the chat's turn lock around load+save so concurrent automations, PR watch triggers,
+/// or thread wakes cannot race and get overwritten on disk.
+pub fn set_chat_goal(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+    goal: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let session = app.chats.session_for(chat_id);
+    let (_stopped, _steer_rx, _follow_up_rx) = session
+        .begin_turn(chat_id, project_id)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Stop or wait for the current turn to finish before changing the active goal."
+            )
+        })?;
+    struct GoalTurnGuard {
+        session: Arc<SessionManager>,
+        chat_id: String,
+    }
+    impl Drop for GoalTurnGuard {
+        fn drop(&mut self) {
+            self.session.end_turn(&self.chat_id);
+        }
+    }
+    let _turn_guard = GoalTurnGuard {
+        session,
+        chat_id: chat_id.to_string(),
+    };
+
+    let normalized = goal
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let mut chat = store.load(project_id, chat_id)?;
+    chat.goal = normalized.clone();
+    store.save(&mut chat)?;
+    app.bus.emit(AppEvent::Chat(ChatEvent::Goal {
+        chat: chat.id,
+        goal: normalized.clone(),
+    }));
+    Ok(normalized)
+}
+
+/// Estimates component-level prompt and tool-schema token overhead for the built-in Entropy
+/// harness using `entropy::prompt::build_breakdown` without spawning any sandbox or MCP subprocesses.
+pub fn estimate_prompt_context_breakdown(
+    app: &Arc<App>,
+    project_id: &str,
+    chat_id: Option<&str>,
+    model_alias: Option<&str>,
+    options: &TurnOptions,
+    active_goal: Option<&str>,
+) -> Option<PromptContextBreakdown> {
+    let project = app.project(project_id)?;
+    let effective_main = app
+        .effective_chat_root(&project.id, chat_id)
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let main = std::fs::canonicalize(&effective_main).ok()?;
+    let loaded_cfg = load_project_entropy_config(&main);
+    let project_trusted = matches!(loaded_cfg.trust, WorkspaceTrustStatus::Trusted { .. });
+    let entropy_cfg = loaded_cfg.config;
+
+    let related: Vec<Folder> = project
+        .related()
+        .iter()
+        .filter_map(|f| {
+            Some(Folder {
+                path: std::fs::canonicalize(&f.path).ok()?,
+                writable: f.writable,
+            })
+        })
+        .collect();
+    let (commands, edits, allow_subagents) = (
+        !options.plan_mode && project.allows("commands"),
+        !options.plan_mode && project.allows("edits"),
+        project.allows("subagents"),
+    );
+    let want_minimal = options
+        .minimal_context
+        .unwrap_or(entropy_cfg.minimal_context == Some(true));
+    let minimal_context =
+        effective_minimal_context(want_minimal, commands, options.plan_mode, options.desk_mode);
+
+    let ws_folders: Vec<WorkspaceFolder> = std::iter::once(WorkspaceFolder {
+        path: main.clone(),
+        writable: true,
+    })
+    .chain(related.iter().map(|f| WorkspaceFolder {
+        path: f.path.clone(),
+        writable: f.writable,
+    }))
+    .collect();
+
+    let mut prompt_cfg = PromptConfig::new(&project.name, main.clone());
+    match project.isolation {
+        Isolation::MacosSandbox => {
+            prompt_cfg.related = ws_folders[1..].to_vec();
+            prompt_cfg.environment = "a macOS Seatbelt sandbox".into();
+            prompt_cfg.shell_label = "zsh on macOS".into();
+        }
+        Isolation::LinuxVm => {
+            let (vm_main, vm_rel_paths) = container::vm_paths(&related);
+            prompt_cfg.display_main = vm_main;
+            prompt_cfg.display_related = related
+                .iter()
+                .zip(vm_rel_paths)
+                .map(|(f, vm_p)| (vm_p, f.writable))
+                .collect();
+            prompt_cfg.environment = "an isolated Linux VM".into();
+            prompt_cfg.shell_label = "bash in Linux VM".into();
+        }
+    }
+    prompt_cfg.commands = commands;
+    prompt_cfg.edits = edits;
+    prompt_cfg.subagents = allow_subagents && !minimal_context;
+    prompt_cfg.internet = project.network == Network::Internet;
+    prompt_cfg.trust_project_prompts = project_trusted;
+    prompt_cfg.skills = if minimal_context {
+        Vec::new()
+    } else {
+        crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted)
+    };
+    prompt_cfg.goal = active_goal
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string);
+    prompt_cfg.model = model_alias
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    prompt_cfg.minimal_context = minimal_context;
+
+    let pb = entropy::prompt::build_breakdown(&prompt_cfg);
+    let est_str = |s: &str| -> u64 {
+        if s.is_empty() {
+            0
+        } else {
+            entropy::context::estimate_value_tokens(&Value::String(s.to_string()))
+        }
+    };
+    let mut system_prompt = pb.system_prompt;
+    let dummy_runner: Option<Arc<dyn CommandRunner>> = commands
+        .then(|| Arc::new(entropy::LocalShellRunner::new(&main)) as Arc<dyn CommandRunner>);
+    let ws = Workspace::new(&ws_folders, dummy_runner, edits)
+        .ok()?
+        .with_bash_only(minimal_context);
+
+    let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    if !minimal_context {
+        system_prompt.push_str(
+            "\n\n## Visuals\n\
+             When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
+             Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
+             `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
+        );
+        if project.network == Network::Internet && project.allows("web") {
+            if entropy_cfg.web_fetch != Some(false) {
+                extra_tools.push(Arc::new(WebFetchProvider::default()));
+            }
+            let web_search_cfg = effective_web_search_config(
+                &entropy_cfg.web_search,
+                options.web_search,
+                options.web_search_provider,
+            );
+            if web_search_cfg.is_enabled() {
+                extra_tools.push(Arc::new(WebSearchProvider::from_config(
+                    &web_search_cfg,
+                    DEFAULT_WEB_SEARCH_MAX_CHARS,
+                )));
+            }
+        }
+        if !options.plan_mode
+            && !effective_mcp_servers(&project, &entropy_cfg).is_empty()
+            && let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main)
+        {
+            extra_tools.push(mgr as Arc<dyn ToolProvider>);
+        }
+        let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+        if project.allows("knowledge") && app.knowledge.has_active_libraries() {
+            let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new_with_counter(
+                app.knowledge.clone(),
+                citation_counter.clone(),
+            ));
+            system_prompt.push_str(&provider.prompt_guidance());
+            extra_tools.push(provider as Arc<dyn ToolProvider>);
+        }
+        if project.allows("documents") {
+            let mut docs_project = project.clone();
+            if !docs_project.folders.is_empty() {
+                docs_project.folders[0].path = main.clone();
+            }
+            let provider = Arc::new(crate::docs::DocsToolProvider::new(
+                docs_project,
+                app.bus.clone(),
+                !edits,
+                citation_counter,
+            ));
+            system_prompt.push_str(&provider.prompt_guidance());
+            extra_tools.push(provider as Arc<dyn ToolProvider>);
+        }
+        if project.allows("audio")
+            && (app.speech.has_installed_model()
+                || app.speech.is_recording()
+                || crate::speech::has_project_meetings(&main))
+        {
+            let mut speech_project = project.clone();
+            if !speech_project.folders.is_empty() {
+                speech_project.folders[0].path = main.clone();
+            }
+            let provider = Arc::new(crate::speech::SpeechToolProvider::new(
+                app.speech.clone(),
+                speech_project,
+                !edits,
+            ));
+            system_prompt.push_str(&provider.prompt_guidance());
+            extra_tools.push(provider as Arc<dyn ToolProvider>);
+        }
+        if !options.plan_mode
+            && !options.desk_mode
+            && project.allows("pr")
+            && crate::git::gh_available()
+            && main.ancestors().any(|p| p.join(".git").exists())
+        {
+            let sid = chat_id.unwrap_or_default().to_string();
+            let wt_path = chat_id.and_then(|cid| app.chat_worktree(&project.id, cid).map(|w| w.path));
+            let provider = Arc::new(crate::pr_watch::PrWatchToolProvider::new(
+                app,
+                crate::pr_watch::PrToolContext {
+                    project_id: project.id.clone(),
+                    session_id: sid.clone(),
+                    harness: crate::pr_watch::PrWatchHarness::Builtin,
+                    model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
+                    root: main.clone(),
+                    worktree_path: wt_path,
+                    from_mcp: false,
+                },
+            ));
+            system_prompt.push_str(&provider.prompt_guidance());
+            extra_tools.push(provider as Arc<dyn ToolProvider>);
+        }
+        let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
+            app,
+            crate::threads::ThreadToolContext {
+                project_id: project.id.clone(),
+                session_id: chat_id.unwrap_or_default().to_string(),
+                harness: "builtin".into(),
+                model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
+                from_mcp: false,
+                trusted_host_client: true,
+                read_only: options.plan_mode,
+            },
+        ));
+        system_prompt.push_str(&thread_provider.prompt_guidance());
+        extra_tools.push(thread_provider as Arc<dyn ToolProvider>);
+
+        let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
+            app,
+            crate::automations::AutomationToolContext {
+                project_id: project.id.clone(),
+                session_id: chat_id.unwrap_or_default().to_string(),
+                harness: "builtin".into(),
+                model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
+                from_mcp: false,
+                trusted_host_client: true,
+                read_only: options.plan_mode,
+            },
+        ));
+        system_prompt.push_str(&automation_provider.prompt_guidance());
+        extra_tools.push(automation_provider as Arc<dyn ToolProvider>);
+    }
+
+    let global_custom_prompt = app.custom_system_prompt();
+    append_custom_system_prompts(
+        &mut system_prompt,
+        &global_custom_prompt,
+        &project.custom_system_prompt,
+    );
+    let system_prompt_tokens = entropy::context::estimate_value_tokens(&json!({
+        "role": "system",
+        "content": system_prompt,
+    }));
+    let instructions_tokens = est_str(&pb.project_instructions);
+    let memory_tokens = est_str(&pb.memory);
+    let skills_tokens = est_str(&pb.skills);
+    let goal_tokens = est_str(&pb.goal);
+
+    let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
+        Arc::new(BackendSubagentHandler {
+            app: Arc::clone(app),
+            project: project.clone(),
+            parent_model_alias: model_alias.unwrap_or_default().to_string(),
+            folders: ws_folders.clone(),
+            subagent_cfg: entropy_cfg.subagent.clone(),
+            parent_reasoning_summary: entropy_cfg.reasoning_summary,
+            parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+            capabilities: SubagentCapabilities {
+                runner: None,
+                sandbox: SandboxMode::Off,
+                sandbox_writable_paths: Vec::new(),
+                allow_worktree: false,
+                rules: entropy_cfg.permissions.clone(),
+                secret_env_vars: Vec::new(),
+            },
+            lsp: None,
+        }) as Arc<dyn SubagentHandler>
+    });
+
+    let turn_cfg = TurnConfig {
+        store: ChatStore::in_data_dir(&app.paths.data),
+        endpoint: ModelEndpoint::new(String::new(), String::new(), String::new(), 64_000),
+        system_prompt: String::new(),
+        workspace: ws,
+        approvals: ApprovalPolicy::Commands,
+        approval_rules: entropy_cfg.permissions,
+        non_interactive: false,
+        subagents,
+        extra_tools,
+        hooks: None,
+        compaction: entropy_cfg.compaction,
+        minimal_context,
+        max_steps: MAX_STEPS,
+    };
+    let tool_defs = turn_cfg.tool_definitions();
+    let tool_count = tool_defs.len();
+    let tools_tokens: u64 = tool_defs
+        .iter()
+        .map(entropy::context::estimate_value_tokens)
+        .sum();
+
+    Some(PromptContextBreakdown {
+        system_prompt_tokens,
+        instructions_tokens,
+        memory_tokens,
+        skills_tokens,
+        goal_tokens,
+        tools_tokens,
+        tool_count,
+        minimal_context,
+    })
 }
 
 /// Returns the resolved `[web_search]` configuration from global or trusted project Entropy config.
@@ -763,6 +1161,69 @@ impl Chats {
         Some(mgr)
     }
 
+    /// Returns a warm cached [`McpManager`] for `(project_id, root)` without triggering connections.
+    pub(crate) fn cached_mcp_manager(
+        &self,
+        project_id: &str,
+        root: &Path,
+    ) -> Option<Arc<McpManager>> {
+        let key = (project_id.to_string(), root.to_path_buf());
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .managers
+            .get(&key)
+            .map(|(_, mgr)| mgr.clone())
+    }
+
+    /// Returns a [`ToolProvider`] for configured MCP servers without blocking turn startup:
+    /// - Reuses a warm cached [`McpManager`] immediately when its config fingerprint matches.
+    /// - Otherwise returns a [`PendingMcpProvider`] immediately and connects in the background so
+    ///   the first LLM request starts with zero startup latency while any early MCP tool call waits
+    ///   cleanly until servers connect.
+    pub(crate) fn mcp_provider_or_pending(
+        &self,
+        app: &Arc<App>,
+        project_id: &str,
+        root: &Path,
+        servers: &BTreeMap<String, McpServerConfig>,
+    ) -> Option<Arc<dyn ToolProvider>> {
+        let key = (project_id.to_string(), root.to_path_buf());
+        if servers.is_empty() {
+            self.mcp_managers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bump_root(project_id, root);
+            return None;
+        }
+        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
+        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        {
+            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((fp, existing)) = state.managers.get(&key)
+                && fp == &fingerprint
+            {
+                return Some(existing.clone() as Arc<dyn ToolProvider>);
+            }
+        }
+        let server_names: Vec<String> = servers.keys().cloned().collect();
+        let (tx, rx) = watch::channel(None);
+        let app_c = Arc::clone(app);
+        let pid = project_id.to_string();
+        let root_c = root.to_path_buf();
+        let servers_c = servers.clone();
+        tokio::spawn(async move {
+            if let Some(mgr) = app_c
+                .chats
+                .mcp_manager_for(&pid, &root_c, &servers_c, false)
+                .await
+            {
+                let _ = tx.send(Some(mgr));
+            }
+        });
+        Some(Arc::new(PendingMcpProvider::new(server_names, rx)) as Arc<dyn ToolProvider>)
+    }
+
     /// Drops any cached [`McpManager`] for `project_id` so the next turn or `/mcp` check reconnects.
     pub fn invalidate_mcp_project(&self, project_id: &str) {
         self.mcp_managers.lock().unwrap().bump_project(project_id);
@@ -1048,6 +1509,19 @@ pub fn send_with_options(
     // so UI turns never stall on `git add -A` / `git write-tree`.
     let turn_msg_index = chat.messages.len();
 
+    let goal_updated = if let Some(raw_goal) = options
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        && chat.goal.as_deref() != Some(raw_goal)
+    {
+        chat.goal = Some(raw_goal.to_string());
+        true
+    } else {
+        false
+    };
+
     chat.messages.push(message.clone());
     if let Err(e) = store.save(&mut chat) {
         if created_new_with_worktree {
@@ -1059,6 +1533,12 @@ pub fn send_with_options(
         return Err(e);
     }
     let id = chat.id.clone();
+    if goal_updated {
+        app.bus.emit(AppEvent::Chat(ChatEvent::Goal {
+            chat: id.clone(),
+            goal: chat.goal.clone(),
+        }));
+    }
     app.bus.emit(AppEvent::Chat(ChatEvent::State {
         chat: id.clone(),
         busy: true,
@@ -2022,12 +2502,40 @@ async fn run_project_turn(
         }
     };
 
+    let want_minimal = options
+        .minimal_context
+        .unwrap_or(entropy_cfg.minimal_context == Some(true));
+    let minimal_context =
+        effective_minimal_context(want_minimal, commands, options.plan_mode, options.desk_mode);
+    if options.minimal_context == Some(true) && !minimal_context {
+        let why = if options.plan_mode {
+            "Plan mode is read-only"
+        } else if options.desk_mode {
+            "Desk mode requires document and meeting tools"
+        } else {
+            "shell commands are disabled for this project"
+        };
+        app.bus.emit(AppEvent::Chat(ChatEvent::Notice {
+            chat: chat.id.clone(),
+            text: format!(
+                "Minimal context (bash-only) mode was skipped for this turn because {why}."
+            ),
+        }));
+    }
+
     prompt_cfg.commands = commands;
     prompt_cfg.edits = edits;
-    prompt_cfg.subagents = allow_subagents;
+    prompt_cfg.subagents = allow_subagents && !minimal_context;
     prompt_cfg.internet = project.network == Network::Internet;
     prompt_cfg.trust_project_prompts = project_trusted;
-    prompt_cfg.skills = crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted);
+    prompt_cfg.skills = if minimal_context {
+        Vec::new()
+    } else {
+        crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted)
+    };
+    prompt_cfg.goal = chat.goal.clone();
+    prompt_cfg.model = Some(model_alias.to_string());
+    prompt_cfg.minimal_context = minimal_context;
 
     if *stopped.borrow() || session.is_deleted(&chat.id) {
         return Ok(());
@@ -2057,6 +2565,7 @@ async fn run_project_turn(
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
+        .with_bash_only(minimal_context)
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
@@ -2070,22 +2579,25 @@ async fn run_project_turn(
         .post_edit_check
         .as_deref()
         .or(entropy_cfg.post_edit_check.as_deref());
-    let lsp_mode = is_lsp_post_edit_mode(configured_check);
-    let lsp = if project.isolation == Isolation::MacosSandbox {
+    let lsp_mode = !minimal_context && is_lsp_post_edit_mode(configured_check);
+    let lsp = if !minimal_context && project.isolation == Isolation::MacosSandbox {
         app.chats
             .lsp_manager_for(&project.id, &main, &entropy_cfg.lsp, lsp_mode)
-    } else {
+    } else if project.isolation != Isolation::MacosSandbox {
         app.chats
             .lsp_managers
             .lock()
             .unwrap()
             .retain(|(pid, _), _| pid != &project.id);
         None
+    } else {
+        None
     };
     if let Some(lsp_mgr) = lsp.clone() {
         workspace = workspace.with_lsp(lsp_mgr);
     }
     if edits
+        && !minimal_context
         && !options.desk_mode
         && !lsp_mode
         && runner_for_extras.is_some()
@@ -2118,7 +2630,7 @@ async fn run_project_turn(
         secret_env_vars: extra_secret_vars,
     };
 
-    let subagents: Option<Arc<dyn SubagentHandler>> = allow_subagents.then(|| {
+    let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
         Arc::new(BackendSubagentHandler {
             app: app.clone(),
             project: project.clone(),
@@ -2132,6 +2644,7 @@ async fn run_project_turn(
         }) as Arc<dyn SubagentHandler>
     });
 
+    // Superviser's own project approval policy remains authoritative even in minimal_context mode.
     let approvals = match project.approvals {
         Approvals::Commands => ApprovalPolicy::Commands,
         Approvals::Everything => ApprovalPolicy::Everything,
@@ -2143,7 +2656,7 @@ async fn run_project_turn(
     if !options.plan_mode
         && let Some(extra_runner) = runner_for_extras
     {
-        if !entropy_cfg.tools.is_empty() {
+        if !minimal_context && !entropy_cfg.tools.is_empty() {
             extra_tools.push(Arc::new(CustomToolRegistry::new(
                 entropy_cfg.tools.clone(),
                 extra_runner.clone(),
@@ -2156,7 +2669,7 @@ async fn run_project_turn(
 
     // Opt-in zero-idle-cost `web_fetch` & `web_search` tools: exposed only when internet access
     // and the `web` tool group are enabled for this project (0 schema tokens when offline/off).
-    if project.network == Network::Internet && project.allows("web") {
+    if !minimal_context && project.network == Network::Internet && project.allows("web") {
         if entropy_cfg.web_fetch != Some(false) {
             let mut fetch = WebFetchProvider::default();
             if let Some((fc_url, fc_key)) = entropy_cfg.web_search.firecrawl_scrape_target() {
@@ -2178,22 +2691,25 @@ async fn run_project_turn(
     }
 
     // Configured Entropy MCP servers (global or SHA-256-trusted project `.entropy/config.toml`),
-    // gated by Plan mode, project `mcp_off`, network policy, and isolation mode.
-    if !options.plan_mode {
+    // gated by Plan mode, minimal context mode, project `mcp_off`, network policy, and isolation.
+    // Uses `PendingMcpProvider` when cold so turns start streaming immediately without waiting on
+    // slow MCP server handshakes.
+    if !options.plan_mode && !minimal_context {
         let mcp_servers = effective_mcp_servers(project, &entropy_cfg);
-        if let Some(mcp_mgr) = app
-            .chats
-            .mcp_manager_for(&project.id, &main, &mcp_servers, false)
-            .await
+        if let Some(mcp_provider) =
+            app.chats
+                .mcp_provider_or_pending(app, &project.id, &main, &mcp_servers)
         {
-            extra_tools.push(mcp_mgr as Arc<dyn ToolProvider>);
+            extra_tools.push(mcp_provider);
         }
     }
 
     let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
 
     // Offline Kiwix knowledge tools are strictly read-only, so keep them available even in Plan mode.
-    let knowledge_provider = if project.allows("knowledge") && app.knowledge.has_active_libraries()
+    let knowledge_provider = if !minimal_context
+        && project.allows("knowledge")
+        && app.knowledge.has_active_libraries()
     {
         let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new_with_counter(
             app.knowledge.clone(),
@@ -2209,7 +2725,7 @@ async fn run_project_turn(
     // interactive GPUI presentations, and DOCX export (read-only when Plan mode or `edits` is off).
     // Root at `main` (the chat's linked Git worktree when active) so worktree documents & decks
     // stay isolated from the main checkout.
-    let docs_provider = if project.allows("documents") {
+    let docs_provider = if !minimal_context && project.allows("documents") {
         let mut docs_project = project.clone();
         if !docs_project.folders.is_empty() {
             docs_project.folders[0].path = main.clone();
@@ -2229,7 +2745,8 @@ async fn run_project_turn(
     // Local speech transcription & meeting transcript tools: registered with zero idle cost only
     // when the project allows `"audio"` and a Whisper/Parakeet model is installed (or meetings exist).
     // Root at `main` (the chat's linked Git worktree when active) so worktree transcripts stay isolated.
-    let speech_provider = if project.allows("audio")
+    let speech_provider = if !minimal_context
+        && project.allows("audio")
         && (app.speech.has_installed_model()
             || app.speech.is_recording()
             || crate::speech::has_project_meetings(&main))
@@ -2251,8 +2768,9 @@ async fn run_project_turn(
 
     // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
     // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
-    // and the working directory belongs to a Git repository (omitted in Plan and Desk modes).
-    let pr_provider = if !options.plan_mode
+    // and the working directory belongs to a Git repository (omitted in Plan, Desk, and Minimal modes).
+    let pr_provider = if !minimal_context
+        && !options.plan_mode
         && !options.desk_mode
         && project.allows("pr")
         && crate::git::gh_available()
@@ -2278,42 +2796,50 @@ async fn run_project_turn(
     };
 
     // Host-side inter-thread reading, messaging, and creation tools (read-only in Plan mode).
-    let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
-        app,
-        crate::threads::ThreadToolContext {
-            project_id: project.id.clone(),
-            session_id: chat.id.clone(),
-            harness: "builtin".into(),
-            model_id: app.chat_model(&project.id, &chat.id),
-            from_mcp: false,
-            trusted_host_client: true,
-            read_only: options.plan_mode,
-        },
-    ));
-    extra_tools.push(thread_provider.clone() as Arc<dyn ToolProvider>);
+    let thread_provider = (!minimal_context).then(|| {
+        let provider = Arc::new(crate::threads::ThreadToolProvider::new(
+            app,
+            crate::threads::ThreadToolContext {
+                project_id: project.id.clone(),
+                session_id: chat.id.clone(),
+                harness: "builtin".into(),
+                model_id: app.chat_model(&project.id, &chat.id),
+                from_mcp: false,
+                trusted_host_client: true,
+                read_only: options.plan_mode,
+            },
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        provider
+    });
 
     // Host-side scheduled automations management tools (read-only in Plan mode).
-    let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
-        app,
-        crate::automations::AutomationToolContext {
-            project_id: project.id.clone(),
-            session_id: chat.id.clone(),
-            harness: "builtin".into(),
-            model_id: app.chat_model(&project.id, &chat.id),
-            from_mcp: false,
-            trusted_host_client: true,
-            read_only: options.plan_mode,
-        },
-    ));
-    extra_tools.push(automation_provider.clone() as Arc<dyn ToolProvider>);
+    let automation_provider = (!minimal_context).then(|| {
+        let provider = Arc::new(crate::automations::AutomationToolProvider::new(
+            app,
+            crate::automations::AutomationToolContext {
+                project_id: project.id.clone(),
+                session_id: chat.id.clone(),
+                harness: "builtin".into(),
+                model_id: app.chat_model(&project.id, &chat.id),
+                from_mcp: false,
+                trusted_host_client: true,
+                read_only: options.plan_mode,
+            },
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        provider
+    });
 
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
-    system_prompt.push_str(
-        "\n\n## Visuals\n\
-         When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
-         Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
-         `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
-    );
+    if !minimal_context {
+        system_prompt.push_str(
+            "\n\n## Visuals\n\
+             When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
+             Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
+             `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
+        );
+    }
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
@@ -2326,8 +2852,12 @@ async fn run_project_turn(
     if let Some(pp) = &pr_provider {
         system_prompt.push_str(&pp.prompt_guidance());
     }
-    system_prompt.push_str(&thread_provider.prompt_guidance());
-    system_prompt.push_str(&automation_provider.prompt_guidance());
+    if let Some(tp) = &thread_provider {
+        system_prompt.push_str(&tp.prompt_guidance());
+    }
+    if let Some(ap) = &automation_provider {
+        system_prompt.push_str(&ap.prompt_guidance());
+    }
     let global_custom_prompt = app.custom_system_prompt();
     append_custom_system_prompts(
         &mut system_prompt,
@@ -2353,7 +2883,7 @@ async fn run_project_turn(
                 " Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
             );
         }
-    } else if project.is_git_repo() && main.join("meetings").is_dir() {
+    } else if !minimal_context && project.is_git_repo() && main.join("meetings").is_dir() {
         system_prompt.push_str(
             "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
         );
@@ -2375,10 +2905,19 @@ async fn run_project_turn(
         extra_tools,
         hooks,
         compaction: entropy_cfg.compaction.clone(),
+        minimal_context,
         max_steps: MAX_STEPS,
     };
     let turn_start_len = chat.messages.len();
+    let initial_goal = chat.goal.clone();
     let result = run_turn(&session, sink, cfg, chat, stopped, steer_rx, follow_up_rx).await;
+
+    if !session.is_deleted(&chat.id) && chat.goal != initial_goal {
+        app.bus.emit(AppEvent::Chat(ChatEvent::Goal {
+            chat: chat.id.clone(),
+            goal: chat.goal.clone(),
+        }));
+    }
 
     if !session.is_deleted(&chat.id) {
         let mut sources = Vec::new();
@@ -3639,6 +4178,16 @@ mod tests {
         assert_eq!(to_entropy_reasoning(ReasoningLevel::Low), ReasoningEffort::Low);
         assert_eq!(to_entropy_reasoning(ReasoningLevel::Medium), ReasoningEffort::Medium);
         assert_eq!(to_entropy_reasoning(ReasoningLevel::High), ReasoningEffort::High);
+        assert_eq!(to_entropy_reasoning(ReasoningLevel::Max), ReasoningEffort::XHigh);
+    }
+
+    #[test]
+    fn minimal_context_gates_off_plan_desk_and_no_commands() {
+        assert!(effective_minimal_context(true, true, false, false));
+        assert!(!effective_minimal_context(false, true, false, false));
+        assert!(!effective_minimal_context(true, false, false, false));
+        assert!(!effective_minimal_context(true, true, true, false));
+        assert!(!effective_minimal_context(true, true, false, true));
     }
 
     #[test]
@@ -3938,9 +4487,9 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_project_config_gates_persistent_shell_and_timeout_while_allowing_compaction() {
+    fn untrusted_project_config_gates_sensitive_fields_while_allowing_safe_defaults() {
         let root = std::env::temp_dir().join(format!(
-            "superviser-entropy-v07-trust-{}",
+            "superviser-entropy-v12-trust-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
@@ -3949,6 +4498,7 @@ mod tests {
             root.join(".entropy/config.toml"),
             r#"
 persistent_shell = true
+minimal_context = true
 stream_idle_timeout_secs = 99999
 
 [compaction]
@@ -3961,8 +4511,10 @@ background = false
         let loaded = EntropyConfig::load_with_trust(Some(&root), None, false);
         assert!(loaded.trust.is_untrusted());
         assert_ne!(loaded.config.persistent_shell, Some(true));
+        assert_ne!(loaded.config.minimal_context, Some(true));
         assert_ne!(loaded.config.stream_idle_timeout_secs, Some(99999));
-        assert_eq!(loaded.config.compaction.buffer.as_deref(), Some("20%"));
+        // Entropy v0.12 gates `compaction.buffer` behind workspace trust while allowing `background = false`.
+        assert_ne!(loaded.config.compaction.buffer.as_deref(), Some("20%"));
         assert_eq!(loaded.config.compaction.background, Some(false));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -4357,5 +4909,83 @@ background = false
         };
         let cmd = runner.build_command("echo hello").expect("build_command should succeed");
         assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
+    }
+
+    #[test]
+    fn set_chat_goal_persists_emits_event_and_blocks_while_busy() {
+        let dir = std::env::temp_dir().join(format!("superviser-goal-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let paths = superviser_core::paths::Paths::at(&dir);
+        let app = Arc::new(App::new_with_paths(paths, false).unwrap());
+        let project = Project::new(proj_dir.clone());
+        app.settings.lock().unwrap().projects.push(project.clone());
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut chat = Chat::new(&project.id);
+        chat.messages.push(json!({ "role": "user", "content": "hi" }));
+        store.save(&mut chat).unwrap();
+
+        let mut rx = app.bus.subscribe();
+        let set = set_chat_goal(&app, &project.id, &chat.id, Some("  Ship v0.12.0  ".into()))
+            .unwrap();
+        assert_eq!(set.as_deref(), Some("Ship v0.12.0"));
+        let reloaded = store.load(&project.id, &chat.id).unwrap();
+        assert_eq!(reloaded.goal.as_deref(), Some("Ship v0.12.0"));
+        match rx.try_recv().map(|e| (*e).clone()) {
+            Ok(AppEvent::Chat(ChatEvent::Goal { chat: cid, goal })) => {
+                assert_eq!(cid, chat.id);
+                assert_eq!(goal.as_deref(), Some("Ship v0.12.0"));
+            }
+            other => panic!("expected ChatEvent::Goal, got {other:?}"),
+        }
+
+        // Busy turn must reject mutating the goal.
+        let session = app.chats.session_for(&chat.id);
+        let (_stopped, _steer_rx, _fu_rx) = session.begin_turn(&chat.id, &project.id).unwrap();
+        let err = set_chat_goal(&app, &project.id, &chat.id, None).unwrap_err();
+        assert!(err.to_string().contains("current turn"), "{err:#}");
+        session.end_turn(&chat.id);
+
+        // Clearing goal persists `None`.
+        let cleared = set_chat_goal(&app, &project.id, &chat.id, None).unwrap();
+        assert!(cleared.is_none());
+        assert!(store.load(&project.id, &chat.id).unwrap().goal.is_none());
+
+        // Prompt context breakdown reflects goal + minimal_context mode accurately.
+        let full_bd = estimate_prompt_context_breakdown(
+            &app,
+            &project.id,
+            Some(&chat.id),
+            Some("qwen4-35b"),
+            &TurnOptions::default(),
+            Some("Ship v0.12.0"),
+        )
+        .expect("full breakdown");
+        assert!(!full_bd.minimal_context);
+        assert!(full_bd.system_prompt_tokens > 0);
+        assert!(full_bd.goal_tokens > 0);
+        assert!(full_bd.tool_count >= 5);
+
+        let minimal_bd = estimate_prompt_context_breakdown(
+            &app,
+            &project.id,
+            Some(&chat.id),
+            Some("qwen4-35b"),
+            &TurnOptions {
+                minimal_context: Some(true),
+                ..TurnOptions::default()
+            },
+            Some("Ship v0.12.0"),
+        )
+        .expect("minimal breakdown");
+        assert!(minimal_bd.minimal_context);
+        assert_eq!(minimal_bd.tool_count, 1);
+        assert!(minimal_bd.tools_tokens < full_bd.tools_tokens);
+
+        const {
+            assert!(entropy::GOAL_MAX_STEPS >= MAX_STEPS);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

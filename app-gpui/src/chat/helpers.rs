@@ -155,7 +155,30 @@ pub(super) fn tool_subject(kind: &str, raw: &Value, main: Option<&str>) -> Strin
             .unwrap_or(title)
             .to_string(),
         "fetch" => input["url"].as_str().unwrap_or(title).to_string(),
-        "read" | "edit" | "delete" | "move" => input["path"]
+        "read" => {
+            if let Some(paths) = input.get("paths").and_then(Value::as_array) {
+                let items: Vec<String> = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(relative)
+                    .collect();
+                if !items.is_empty() {
+                    return if items.len() <= 2 {
+                        items.join(", ")
+                    } else {
+                        format!("{}, {} +{}", items[0], items[1], items.len() - 2)
+                    };
+                }
+            }
+            input["path"]
+                .as_str()
+                .or_else(|| input["filePath"].as_str())
+                .or(where_path)
+                .map(relative)
+                .unwrap_or_else(|| title.to_string())
+        }
+        "edit" | "delete" | "move" => input["path"]
             .as_str()
             .or_else(|| input["filePath"].as_str())
             .or(where_path)
@@ -1307,6 +1330,23 @@ mod work_group_tests {
         assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "beta2"));
         assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "delta"));
         assert!(lines.iter().any(|l| l.kind == DiffKind::Same && l.text == "alpha"));
+    }
+
+    #[test]
+    fn summarizes_batched_read_paths() {
+        let two = serde_json::json!({
+            "kind": "read",
+            "title": "read",
+            "rawInput": { "paths": ["/tmp/proj/src/a.rs", "src/b.rs"] }
+        });
+        assert_eq!(tool_subject("read", &two, Some("/tmp/proj")), "src/a.rs, src/b.rs");
+
+        let four = serde_json::json!({
+            "kind": "read",
+            "title": "read",
+            "rawInput": { "paths": ["a.rs", "b.rs", "c.rs", "d.rs"] }
+        });
+        assert_eq!(tool_subject("read", &four, Some("/tmp/proj")), "a.rs, b.rs +2");
     }
 
     #[test]

@@ -39,13 +39,13 @@ use superviser_backend::skills::{self, Skill, SkillScope};
 use superviser_backend::subagents::{self, SubagentRecord, SubagentState};
 use superviser_backend::{
     AcpBackend, AcpEvent, AcpModelOption, AcpReasoningConfig, AppEvent, ApprovalScope,
-    ChatEvent, ChatSearchHit, ChatWorktree, CloudModelFamily, CloudModelSelection, JudgeStatus,
-    LoadState, PrFailureAction, PrFixTarget, PrSuccessAction, PrWatchEvent, PrWatchHarness,
-    PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher, RawCloudModel, ReasoningLevel,
-    ReferencedThread, ResolvedCloudModel, StalePinWarning, StartWatchRequest, TaskItem, TaskStatus,
-    ThreadEvent, TurnMetrics, TurnOptions, WebSearchConfig, WebSearchProviderKind, WorktreeMode,
-    format_referenced_threads_prompt, group_cloud_models, is_model_unavailable_error,
-    resolve_cloud_model,
+    ChatEvent, ChatSearchHit, ChatWorktree, CloudModelFamily, CloudModelSelection, GOAL_MAX_STEPS,
+    JudgeStatus, LoadState, PrFailureAction, PrFixTarget, PrSuccessAction, PrWatchEvent,
+    PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatcher, PromptContextBreakdown,
+    RawCloudModel, ReasoningLevel, ReferencedThread, ResolvedCloudModel, StalePinWarning,
+    StartWatchRequest, TaskItem, TaskStatus, ThreadEvent, TurnMetrics, TurnOptions,
+    WebSearchConfig, WebSearchProviderKind, WorktreeMode, format_referenced_threads_prompt,
+    group_cloud_models, is_model_unavailable_error, resolve_cloud_model,
 };
 use superviser_core::project::{Approvals, Project, ProjectJudge};
 use superviser_core::providers::{
@@ -234,6 +234,12 @@ pub struct ChatWindow {
     persistent_shell_overrides: HashMap<String, bool>,
     draft_persistent_shell_override: Option<bool>,
     cached_persistent_shell_configured: bool,
+    minimal_context_overrides: HashMap<String, bool>,
+    draft_minimal_context_override: Option<bool>,
+    cached_minimal_context_configured: bool,
+    active_goal: Option<String>,
+    prompt_context_breakdown: Option<PromptContextBreakdown>,
+    prompt_breakdown_gen: u64,
     web_search_overrides: HashMap<String, bool>,
     draft_web_search_override: Option<bool>,
     web_search_provider_overrides: HashMap<String, WebSearchProviderKind>,
@@ -1153,6 +1159,12 @@ impl ChatWindow {
             persistent_shell_overrides: HashMap::new(),
             draft_persistent_shell_override: None,
             cached_persistent_shell_configured: false,
+            minimal_context_overrides: HashMap::new(),
+            draft_minimal_context_override: None,
+            cached_minimal_context_configured: false,
+            active_goal: None,
+            prompt_context_breakdown: None,
+            prompt_breakdown_gen: 0,
             web_search_overrides: HashMap::new(),
             draft_web_search_override: None,
             web_search_provider_overrides: HashMap::new(),
@@ -1343,6 +1355,7 @@ impl ChatWindow {
         self.refresh_skills();
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
+        self.refresh_minimal_context();
         self.refresh_web_search();
         self.refresh_project_memory(cx);
         self.probe_subscription_providers(cx);
@@ -1885,6 +1898,7 @@ impl ChatWindow {
                     match result {
                         Ok(_) => {
                             this.refresh_persistent_shell();
+                            this.refresh_minimal_context();
                             this.refresh_isolation_choices(cx);
                         }
                         Err(err) => {
@@ -3847,6 +3861,58 @@ impl ChatWindow {
 
         let mut dock = v_flex().w_full().flex_shrink_0().gap_2();
 
+        // Active autonomous `/goal` strip above the docked composer.
+        if !centered
+            && is_builtin
+            && let Some(goal_text) = self.active_goal.as_deref()
+        {
+            let busy_goal = self.busy || self.creating_session || self.sending_pre_turn;
+            dock = dock.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.accent.opacity(0.45))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Tag::secondary()
+                                    .small()
+                                    .child(format!("Goal · ≤{GOAL_MAX_STEPS} steps")),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(goal_text.to_string()),
+                            ),
+                    )
+                    .child(
+                        Button::new("clear-active-goal")
+                            .ghost()
+                            .xsmall()
+                            .disabled(busy_goal)
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_active_goal(cx);
+                            })),
+                    ),
+            );
+        }
+
         // Collapsible shared task checklist above the docked composer (hidden when Tasks are
         // displayed in the floating right-side info panel to avoid duplication).
         if !centered && show_tasks_strip && !self.tasks.is_empty() {
@@ -3900,6 +3966,45 @@ impl ChatWindow {
             .bg(card_bg)
             .shadow(card_shadow)
             .overflow_hidden()
+            // Active minimal context (bash-only) indicator inside top of card
+            .when(
+                is_builtin
+                    && !self.chat_mode.is_plan()
+                    && !self.chat_mode.is_desk()
+                    && self.minimal_context_enabled(),
+                |card| {
+                    card.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_3p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .bg(p.chip.opacity(0.6))
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.7))
+                            .child(Tag::warning().small().child("Minimal · bash-only"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child("Minimal Step-0 prompt & single bash tool (sandbox, guard & approvals active)"),
+                            )
+                            .child(
+                                Button::new("disable-minimal-context")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Off")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_minimal_context(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
             // Active skill pill inside top of card
             .when_some(self.active_skill.as_ref(), |card, skill| {
                 card.child(

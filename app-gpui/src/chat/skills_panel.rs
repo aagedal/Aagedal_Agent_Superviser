@@ -458,6 +458,123 @@ impl ChatWindow {
                                 }),
                         )
                         .into_any_element(),
+                    SlashMenuItem::Goal => {
+                        let desc = if let Some(goal) = self.active_goal.as_deref() {
+                            format!("Active goal: {goal} · `/goal clear` to exit")
+                        } else {
+                            format!(
+                                "Start autonomous Goal mode (`/goal <objective>`, up to {GOAL_MAX_STEPS} steps)"
+                            )
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Goal, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if self.active_goal.is_some() {
+                                        p.accent
+                                    } else {
+                                        p.text
+                                    })
+                                    .child("/goal"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
+                    SlashMenuItem::Minimal => {
+                        let min_on = self.minimal_context_enabled();
+                        let desc = if min_on {
+                            "Bash-only minimal context ON · `/minimal off` to restore full toolset"
+                        } else {
+                            "Toggle bash-only minimal context mode (minimal Step-0 prompt & tool tokens)"
+                        };
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Minimal, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if min_on { p.warn } else { p.text })
+                                    .child("/minimal"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
+                    SlashMenuItem::Context => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Context, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/context"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .truncate()
+                                .child("Open visual context & prompt/tool token breakdown"),
+                        )
+                        .into_any_element(),
                     SlashMenuItem::Check => {
                         let (check_on, check_cmd) = self.post_edit_check_state();
                         let desc = match (check_on, check_cmd.as_deref()) {
@@ -2024,6 +2141,7 @@ impl ChatWindow {
                 self.refresh_skills();
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
+                self.refresh_minimal_context();
                 self.refresh_web_search();
                 self.blocks.push(ChatBlock::StatusNote {
                     text: "Trusted this project's `.entropy/config.toml` (SHA-256 pinned in `~/.config/entropy/trusted-workspaces.json`). Superviser's sandbox, guard, and project settings remain enforced.".into(),
@@ -2066,6 +2184,7 @@ impl ChatWindow {
                         self.refresh_skills();
                         self.refresh_post_edit_check();
                         self.refresh_persistent_shell();
+                        self.refresh_minimal_context();
                         self.refresh_web_search();
                         self.blocks.push(ChatBlock::StatusNote {
                             text: if removed {

@@ -658,7 +658,7 @@ pub const WORKSPACE_TRUST_CONCEPT: ConceptGuide = ConceptGuide {
     summary: "Repo-local `.entropy/config.toml` files can declare hooks, custom tools, MCP servers, and system prompt overrides — so Agent Superviser blocks those sensitive settings until you explicitly approve the file's SHA-256 hash.",
     details: &[
         "Tamper-evident pinning: trusting a project stores its exact `.entropy/config.toml` SHA-256 digest in `~/.config/entropy/trusted-workspaces.json` (`0o600`). If a `git pull` or commit changes the file, sensitive fields automatically re-gate until you re-trust.",
-        "Safe defaults still work: harmless preferences (like `[compaction]` buffer settings) apply immediately while executable or security-sensitive fields (`[mcp.*]`, `[lsp.*]`, `[[hooks]]`, `[[tools]]`, `post_edit_check`, `persistent_shell`, `.entropy/SYSTEM.md`) stay gated.",
+        "Safe defaults still work: harmless display preferences (such as `show_thinking`, `expand_tools`, or disabling background compaction) apply immediately while executable or security-sensitive fields (`[mcp.*]`, `[lsp.*]`, `[[hooks]]`, `[[tools]]`, `post_edit_check`, `persistent_shell`, `minimal_context`, `[compaction]` buffer/background overrides, `.entropy/SYSTEM.md`) stay gated.",
         "Superviser stays authoritative: even after `/trust allow`, Agent Superviser's own project sandbox, network policy, blocked programs, and guard proxy always stay enforced.",
     ],
     tip: Some("Tip: Use `/trust status`, `/trust allow`, or `/trust revoke` in Chat — or click Trust & Save on the inline warning banner."),

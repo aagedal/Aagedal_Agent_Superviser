@@ -297,6 +297,25 @@ impl ChatWindow {
             {
                 items.push(SlashMenuItem::Desk);
             }
+            if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "goal".contains(&q)
+                    || "autonomous".contains(&q)
+                    || "objective".contains(&q))
+            {
+                items.push(SlashMenuItem::Goal);
+            }
+            if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "minimal".contains(&q)
+                    || "bash-only".contains(&q)
+                    || "lean".contains(&q))
+            {
+                items.push(SlashMenuItem::Minimal);
+            }
+            if q.is_empty() || "context".contains(&q) || "tokens".contains(&q) {
+                items.push(SlashMenuItem::Context);
+            }
             if q.is_empty() || "check".contains(&q) || "verify".contains(&q) || "lsp".contains(&q) {
                 items.push(SlashMenuItem::Check);
             }
@@ -409,6 +428,23 @@ impl ChatWindow {
             }
             SlashMenuItem::Desk => {
                 self.toggle_desk_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Goal => {
+                if self.active_goal.is_some() {
+                    self.handle_goal_command("status", window, cx);
+                } else {
+                    self.composer
+                        .update(cx, |state, cx| state.set_value("/goal ", window, cx));
+                }
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Minimal => {
+                self.toggle_minimal_context(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Context => {
+                self.handle_context_command(cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Check => {

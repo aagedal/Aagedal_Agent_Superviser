@@ -2,6 +2,13 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [Unreleased]
+
+### Built-in Entropy (`v0.12.0`) Harness Upgrade
+- **Upgraded Entropy harness (`v0.11.1` → `v0.12.0`)**: Updates the embedded `entropy` crate and `EMBEDDED_VERSION` to `0.12.0`, bringing batched multi-file `read(paths: [...])` (with multi-path summaries in chat), extended `ReasoningEffort::XHigh` (mapped from `ReasoningLevel::Max` across Entropy and the guard proxy), `PromptConfig.model` identity injection, hardened workspace trust gating (including `minimal_context` and `[compaction]` buffer/background overrides), and core engine/MCP/LSP/sandbox performance and security optimizations.
+- **Autonomous `/goal` mode & visual `/context` prompt breakdown**: Wires Entropy's persisted `chat.goal` (`GOAL_MAX_STEPS = 250` with completion/blocker verification nudges), `/goal [status | clear | <objective>]` slash command, active-goal strip above the composer, and `PromptBreakdown`-backed `/context` prompt & tool-schema token accounting in the Context popover.
+- **Minimal context (`/minimal`) mode & non-blocking MCP startup**: Adds opt-in bash-only minimal context mode (`/minimal [on | off | status]` with an in-composer indicator strip, gated off in Plan/Desk modes and when commands are disabled while keeping Superviser's sandbox, guard, and project approvals authoritative) and wires `PendingMcpProvider` so cold MCP server handshakes never block turn startup.
+
 ## [0.5.0] - 2026-12-14
 
 ### Built-in Entropy (`v0.11.1`) Harness Upgrade & Sidecar Updater

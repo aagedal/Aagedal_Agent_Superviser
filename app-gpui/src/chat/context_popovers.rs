@@ -724,6 +724,9 @@ impl ChatWindow {
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
         let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
             .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
+        let prompt_breakdown = (self.show_context_popover && self.engine == ChatEngine::Builtin)
+            .then(|| self.prompt_context_breakdown.clone())
+            .flatten();
         let view = cx.entity().downgrade();
         let view_for_open = view.clone();
 
@@ -739,6 +742,7 @@ impl ChatWindow {
                         if open {
                             this.show_model_popover = false;
                             this.show_reasoning_popover = false;
+                            this.refresh_prompt_context_breakdown(cx);
                         } else {
                             this.clear_all_explainers();
                         }
@@ -1154,6 +1158,75 @@ impl ChatWindow {
                                         .text_size(px(10.5))
                                         .text_color(p.muted)
                                         .child(format!("Runtime profile: {summary}")),
+                                )
+                            })
+                            .when_some(prompt_breakdown.clone(), |col, pb| {
+                                let mut parts = vec![format!(
+                                    "System {}",
+                                    format_tokens(pb.system_prompt_tokens)
+                                )];
+                                if pb.instructions_tokens > 0 {
+                                    parts.push(format!(
+                                        "Rules {}",
+                                        format_tokens(pb.instructions_tokens)
+                                    ));
+                                }
+                                if pb.memory_tokens > 0 {
+                                    parts.push(format!("Memory {}", format_tokens(pb.memory_tokens)));
+                                }
+                                if pb.skills_tokens > 0 {
+                                    parts.push(format!("Skills {}", format_tokens(pb.skills_tokens)));
+                                }
+                                if pb.goal_tokens > 0 {
+                                    parts.push(format!("Goal {}", format_tokens(pb.goal_tokens)));
+                                }
+                                parts.push(format!(
+                                    "Tools ({}) {}",
+                                    pb.tool_count,
+                                    format_tokens(pb.tools_tokens)
+                                ));
+                                let mode_tag = if pb.minimal_context {
+                                    " · bash-only minimal"
+                                } else {
+                                    ""
+                                };
+                                col.child(
+                                    v_flex()
+                                        .mt_0p5()
+                                        .px_2()
+                                        .py_1()
+                                        .gap(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.chip.opacity(0.45))
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child(format!(
+                                                            "Harness overhead{mode_tag}"
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.muted)
+                                                        .child(format!(
+                                                            "~{} tok",
+                                                            format_tokens(pb.total_tokens())
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(parts.join(" · ")),
+                                        ),
                                 )
                             }),
                     )
