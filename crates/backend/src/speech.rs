@@ -684,7 +684,8 @@ impl SpeechManager {
 
             match res {
                 Ok(_) => {
-                    app_clone.speech.rescan_models();
+                    let app_rescan = app_clone.clone();
+                    let _ = tokio::task::spawn_blocking(move || app_rescan.speech.rescan_models()).await;
                     if spec.id != SILERO_VAD_ID {
                         let _ = app_clone.speech.update_settings(|s| {
                             if s.active_model_id.is_none() {
@@ -718,7 +719,10 @@ impl SpeechManager {
                 *guard = None;
             }
         }
-        delete_speech_files(spec, &self.models_dir())?;
+        let models_dir = self.models_dir();
+        tokio::task::spawn_blocking(move || delete_speech_files(spec, &models_dir))
+            .await
+            .context("speech model deletion task panicked")??;
         self.rescan_models();
         let _ = self.update_settings(|s| {
             if s.active_model_id.as_deref() == Some(model_id) {

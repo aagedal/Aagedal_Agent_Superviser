@@ -2524,14 +2524,15 @@ pub async fn execute_pr_tool(
                                 && !current_branch.is_empty()
                                 && current_branch != w.base_ref
                         });
-                    let allowed_by_user = app.mcp_caps.consume_approval(
-                        &ctx.project_id,
-                        &ctx.session_id,
-                        TOOL_PR_PUSH_FIX,
-                        Some(&ctx.project_id),
-                        true,
-                    );
-                    if !allowed_by_watch && !allowed_by_user {
+                    let authorized = allowed_by_watch
+                        || app.mcp_caps.consume_approval(
+                            &ctx.project_id,
+                            &ctx.session_id,
+                            TOOL_PR_PUSH_FIX,
+                            Some(&ctx.project_id),
+                            true,
+                        );
+                    if !authorized {
                         return (
                             "Refusing `pr_push_fix` over MCP without explicit opt-in: enable `Auto-push agent fixes` on the active PR watch for this branch (or approve the host permission prompt)."
                                 .into(),
@@ -2625,14 +2626,15 @@ pub async fn execute_pr_tool(
                                 && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
                                 && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
                         });
-                    let allowed_by_user = app.mcp_caps.consume_approval(
-                        &ctx.project_id,
-                        &ctx.session_id,
-                        TOOL_PR_MERGE,
-                        Some(&ctx.project_id),
-                        true,
-                    );
-                    if !allowed_by_watch && !allowed_by_user {
+                    let authorized = allowed_by_watch
+                        || app.mcp_caps.consume_approval(
+                            &ctx.project_id,
+                            &ctx.session_id,
+                            TOOL_PR_MERGE,
+                            Some(&ctx.project_id),
+                            true,
+                        );
+                    if !authorized {
                         return (
                             format!(
                                 "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or approve the host permission prompt).",

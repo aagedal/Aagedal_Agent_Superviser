@@ -1921,7 +1921,7 @@ async fn run_project_turn(
                 } else {
                     format!("chat-{}", project.id)
                 };
-                let profile = seatbelt::write_project_profile_with_options(
+                let profile = seatbelt::write_project_profile_with_key_access(
                     &app.paths,
                     &main,
                     &related,
@@ -1929,6 +1929,7 @@ async fn run_project_turn(
                     &project.blocked_programs,
                     project.allow_common_dirs,
                     &[],
+                    seatbelt::GuardKeyAccess::None,
                     &profile_stem,
                 )?;
                 let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {

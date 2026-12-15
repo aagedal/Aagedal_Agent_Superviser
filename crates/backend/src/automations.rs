@@ -2417,6 +2417,14 @@ impl ToolProvider for AutomationToolProvider {
         }
     }
 
+    fn needs_approval_for_args(&self, name: &str, arguments: &str, policy: ApprovalPolicy) -> bool {
+        let Some(app) = self.app.upgrade() else {
+            return true;
+        };
+        let parsed: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+        automation_tool_needs_approval(&app, &self.ctx.project_id, name, &parsed, policy)
+    }
+
     fn run(
         &self,
         name: &str,

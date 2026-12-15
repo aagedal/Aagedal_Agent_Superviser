@@ -1221,9 +1221,10 @@ pub(crate) fn check_repo_git_config_safe(root: &Path) -> anyhow::Result<()> {
                 || (section_base == "remote"
                     && matches!(
                         key.as_str(),
-                        "uploadpack" | "receivepack" | "push" | "pushurl"
+                        "uploadpack" | "receivepack" | "push" | "pushurl" | "proxy" | "proxyauthmethod"
                     ))
-                || (section_base == "url" && key == "pushinsteadof")
+                || (section_base == "url"
+                    && matches!(key.as_str(), "insteadof" | "pushinsteadof"))
                 || (section_base == "push" && key == "default")
                 || (section_base == "http"
                     && matches!(key.as_str(), "proxy" | "extraheader" | "sslverify"))

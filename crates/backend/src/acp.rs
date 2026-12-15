@@ -923,16 +923,40 @@ impl Engines {
         }
     }
 
+    /// Removes a dead/exited engine entry matching `engine_id` so stale entries don't linger.
+    pub(crate) fn prune_dead_engine(&self, engine_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running.retain(|_, e| e.engine_id != engine_id);
+    }
+
     /// Stops every engine (when the app quits), waiting for their VMs to stop.
     pub fn stop_all(&self) {
         let engines: Vec<Arc<Engine>> = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.global_gen = state.global_gen.wrapping_add(1);
             state.running.drain().map(|(_, e)| e).collect()
         };
         let stopping: Vec<_> = engines.into_iter().filter_map(|engine| engine.stop()).collect();
         for vm in stopping {
             let _ = vm.join();
+        }
+    }
+
+    /// Async-safe wrapper around [`Self::stop_all`] that awaits VM shutdown off Tokio workers.
+    pub async fn stop_all_async(&self) {
+        let engines: Vec<Arc<Engine>> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.global_gen = state.global_gen.wrapping_add(1);
+            state.running.drain().map(|(_, e)| e).collect()
+        };
+        let stopping: Vec<_> = engines.into_iter().filter_map(|engine| engine.stop()).collect();
+        if !stopping.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || {
+                for vm in stopping {
+                    let _ = vm.join();
+                }
+            })
+            .await;
         }
     }
 }
@@ -1181,7 +1205,7 @@ impl Launch {
             }
             AcpBackend::Entropy => {
                 let guard = app.guard_url().context("the guard is not running")?;
-                let api_key = secrets::local_api_key(&app.paths)?;
+                let api_key = secrets::project_api_key(&app.paths, &project.id)?;
                 let sidecar = entropy_runtime::resolve_entropy_sidecar(Some(&app.paths)).context(
                     "No updated Entropy sidecar is installed; use the built-in embedded Entropy harness or check for updates in Settings.",
                 )?;
@@ -1210,7 +1234,7 @@ impl Launch {
             }
             AcpBackend::OpenCode => {
                 let guard = app.guard_url().context("the guard is not running")?;
-                let api_key = secrets::local_api_key(&app.paths)?;
+                let api_key = secrets::project_api_key(&app.paths, &project.id)?;
                 let models = app
                     .installed()
                     .into_iter()
@@ -1225,21 +1249,23 @@ impl Launch {
                 let setup = match project.isolation {
                     Isolation::MacosSandbox => opencode::Setup {
                         base_url: format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path()),
-                        api_key_file: app.paths.local_api_key(),
+                        api_key_file: app.paths.project_api_key(&project.id),
                         models,
                         default_model: None,
                     },
                     Isolation::LinuxVm => container::provider_setup(&project.guard_path(), models, None),
                 };
                 let mut config = project.opencode_config(&opencode::mcp_servers());
-                if project.approvals != superviser_core::project::Approvals::Never
-                    && let Some(perm) = config
-                        .as_object_mut()
-                        .and_then(|obj| {
-                            obj.entry("permission")
-                                .or_insert_with(|| json!({}))
-                                .as_object_mut()
-                        })
+                // Always prompt the host for host-privileged MCP mutations even under
+                // `Approvals::Never` because sandboxed OpenCode is not a trusted host client and
+                // host-side `mcp_caps` enforces explicit user approval.
+                if let Some(perm) = config
+                    .as_object_mut()
+                    .and_then(|obj| {
+                        obj.entry("permission")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    })
                 {
                     for key in [
                         "superviser-pr_pr_push_fix",
@@ -1361,7 +1387,7 @@ impl Launch {
                     "No updated Entropy sidecar is installed; check for updates in Settings → Models.",
                 )?;
                 let guard = app.guard_url().context("the guard is not running")?;
-                let api_key = secrets::local_api_key(&app.paths)?;
+                let api_key = secrets::project_api_key(&app.paths, &project.id)?;
                 let base_url = format!("{}{}/v1", guard.trim_end_matches("/v1"), project.guard_path());
                 let mut cmd = std::process::Command::new(&sidecar.path);
                 cmd.args(build_entropy_sidecar_args(
@@ -1393,7 +1419,9 @@ impl Launch {
                         .context("OpenCode isn't bundled with this build and isn't installed")?;
                     let profile_stem =
                         acp_seatbelt_profile_stem(&project.id, self.worktree_root.as_deref());
-                    let profile = seatbelt::write_project_profile_with_options(
+                    let _ = secrets::project_api_key(&app.paths, &project.id)?;
+                    let scoped_key = app.paths.project_api_key(&project.id);
+                    let profile = seatbelt::write_project_profile_with_key_access(
                         &app.paths,
                         &self.main,
                         &self.related,
@@ -1401,6 +1429,7 @@ impl Launch {
                         &project.blocked_programs,
                         project.allow_common_dirs,
                         &[],
+                        seatbelt::GuardKeyAccess::Scoped(&scoped_key),
                         &profile_stem,
                     )?;
                     let mut command = seatbelt::sandboxed(&profile, &self.main, &binary, &["acp"]);
@@ -1585,6 +1614,10 @@ impl Engine {
                 }
             }
             reader.alive.store(false, Ordering::SeqCst);
+            if let Some(app) = reader.app.as_ref().and_then(Weak::upgrade) {
+                app.mcp_caps.revoke_engine(reader.engine_id);
+                app.engines.prune_dead_engine(reader.engine_id);
+            }
             if reader.vm.is_some() {
                 let _ = reader.stop();
             }
@@ -1701,30 +1734,33 @@ impl Engine {
         }
         let pid = self.pid.swap(0, Ordering::SeqCst);
         if pid != 0 {
-            let pgid = format!("-{pid}");
-            let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
-            // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM,
-            // but stop immediately once `child.wait()` reaps it so a recycled PID is never hit.
-            let reaped = self.reaped.clone();
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_millis(1500);
-                while Instant::now() < deadline {
+            #[cfg(unix)]
+            {
+                let pgid = format!("-{pid}");
+                let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
+                // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM,
+                // but stop immediately once `child.wait()` reaps it so a recycled PID is never hit.
+                let reaped = self.reaped.clone();
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_millis(1500);
+                    while Instant::now() < deadline {
+                        if reaped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     if reaped.load(Ordering::SeqCst) {
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if reaped.load(Ordering::SeqCst) {
-                    return;
-                }
-                let alive = std::process::Command::new("/bin/kill")
-                    .args(["-0", &pid.to_string()])
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if alive && !reaped.load(Ordering::SeqCst) {
-                    let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
-                }
-            });
+                    let alive = std::process::Command::new("/bin/kill")
+                        .args(["-0", &pid.to_string()])
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if alive && !reaped.load(Ordering::SeqCst) {
+                        let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
+                    }
+                });
+            }
         }
         let (container, name) = self.vm.clone()?;
         Some(std::thread::spawn(move || container::stop(&container, &name)))
@@ -2154,12 +2190,13 @@ impl Engine {
         let decision = if explicit_tool_name.is_some()
             && let Some(thread_tool) = strip_superviser_threads_prefix(&normalized.canonical_name)
         {
+            let thread_tool_lower = thread_tool.to_ascii_lowercase();
             let parsed_args: Value = serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
             if crate::threads::thread_tool_needs_approval(
                 app,
                 &self.project,
                 &session,
-                thread_tool,
+                &thread_tool_lower,
                 &parsed_args,
                 policy,
             ) {
@@ -2170,11 +2207,12 @@ impl Engine {
         } else if explicit_tool_name.is_some()
             && let Some(auto_tool) = strip_superviser_automations_prefix(&normalized.canonical_name)
         {
+            let auto_tool_lower = auto_tool.to_ascii_lowercase();
             let parsed_args: Value = serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
             if crate::automations::automation_tool_needs_approval(
                 app,
                 &self.project,
-                auto_tool,
+                &auto_tool_lower,
                 &parsed_args,
                 policy,
             ) {
@@ -2231,7 +2269,8 @@ impl Engine {
                     if let Some((mcp_tool, target_proj)) =
                         extract_mcp_approval_target(tool_call, &self.project, Some(app))
                     {
-                        app.mcp_caps.record_approval(
+                        app.mcp_caps.record_approval_for_engine(
+                            Some(self.engine_id),
                             &self.project,
                             &session,
                             &mcp_tool,
@@ -2323,7 +2362,7 @@ impl Engine {
         let mut issued_tokens = Vec::new();
         if project.allows("knowledge")
             && app.knowledge.has_active_libraries()
-            && let Ok(api_key) = secrets::local_api_key(&app.paths)
+            && let Ok(api_key) = secrets::project_api_key(&app.paths, &project.id)
             && let Some(url) = app.knowledge_mcp_url(Some(&project.id), self.vm.is_some())
         {
             servers.push(json!({
@@ -2911,7 +2950,8 @@ impl Engine {
             && ask.allow_option_ids.iter().any(|id| id == chosen)
             && let Some(app) = self.app.as_ref().and_then(Weak::upgrade)
         {
-            app.mcp_caps.record_approval(
+            app.mcp_caps.record_approval_for_engine(
+                Some(self.engine_id),
                 &self.project,
                 &ask.session,
                 mcp_tool,
@@ -2961,6 +3001,7 @@ fn extract_mcp_approval_target(
         .filter(|s| !s.is_empty())?;
     let normalized = normalize_acp_tool_call(tool_call);
     if let Some(thread_tool) = strip_superviser_threads_prefix(explicit_name) {
+        let thread_tool_lower = thread_tool.to_ascii_lowercase();
         let parsed: Value =
             serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
         let target_proj = parsed
@@ -2970,37 +3011,38 @@ fn extract_mcp_approval_target(
             .filter(|s| !s.is_empty())
             .unwrap_or(caller_project_id)
             .to_string();
-        return Some((thread_tool.to_string(), Some(target_proj)));
+        return Some((thread_tool_lower, Some(target_proj)));
     }
-    if let Some(auto_tool) = strip_superviser_automations_prefix(explicit_name)
-        && matches!(
-            auto_tool,
+    if let Some(auto_tool) = strip_superviser_automations_prefix(explicit_name) {
+        let auto_tool_lower = auto_tool.to_ascii_lowercase();
+        if matches!(
+            auto_tool_lower.as_str(),
             "automation_create" | "automation_update" | "automation_delete" | "automation_run_now"
-        )
-    {
-        let parsed: Value =
-            serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
-        let target_proj = if auto_tool == "automation_create" {
-            parsed
-                .get("project_id")
+        ) {
+            let parsed: Value =
+                serde_json::from_str(&normalized.args_json).unwrap_or_else(|_| json!({}));
+            let target_proj = if auto_tool_lower == "automation_create" {
+                parsed
+                    .get("project_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(caller_project_id)
+                    .to_string()
+            } else if let Some(id) = parsed
+                .get("id")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(caller_project_id)
-                .to_string()
-        } else if let Some(id) = parsed
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            app.and_then(|a| a.automations.get(id))
-                .map(|r| r.project_id)
-                .unwrap_or_else(|| caller_project_id.to_string())
-        } else {
-            caller_project_id.to_string()
-        };
-        return Some((auto_tool.to_string(), Some(target_proj)));
+            {
+                app.and_then(|a| a.automations.get(id))
+                    .map(|r| r.project_id)
+                    .unwrap_or_else(|| caller_project_id.to_string())
+            } else {
+                caller_project_id.to_string()
+            };
+            return Some((auto_tool_lower, Some(target_proj)));
+        }
     }
     let lower = explicit_name.to_ascii_lowercase();
     if let Some(pr_tool) = strip_superviser_pr_prefix(&lower)
