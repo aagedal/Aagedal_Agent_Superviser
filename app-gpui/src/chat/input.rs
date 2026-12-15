@@ -31,6 +31,111 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
+    pub(super) fn is_pinned(&self, project_id: &str, session_id: &str) -> bool {
+        self.pinned
+            .contains(&(project_id.to_string(), session_id.to_string()))
+    }
+
+    pub(super) fn toggle_pin_chat(
+        &mut self,
+        project_id: String,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (project_id.clone(), session_id.clone());
+        let next = !self.pinned.contains(&key);
+        if next {
+            self.pinned.insert(key);
+        } else {
+            self.pinned.remove(&key);
+        }
+        if let Err(e) = self
+            .backend
+            .app
+            .set_chat_pinned(&project_id, &session_id, next)
+        {
+            tracing::warn!("saving pinned chat state: {e:#}");
+        }
+        self.show_toast(
+            if next {
+                "Pinned thread to top of sidebar.".into()
+            } else {
+                "Unpinned thread.".into()
+            },
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn session_needs_attention(&self, s: &SessionMeta) -> bool {
+        self.pending_approvals_by_session
+            .get(&s.id)
+            .is_some_and(|v| !v.is_empty())
+            || self.errored_sessions.contains(&s.id)
+            || self.done_sessions.contains(&s.id)
+    }
+
+    pub(super) fn session_is_active_work(&self, s: &SessionMeta) -> bool {
+        self.working_since_by_session.contains_key(&s.id)
+            || self
+                .pending_approvals_by_session
+                .get(&s.id)
+                .is_some_and(|v| !v.is_empty())
+            || (self.active_session.as_deref() == Some(s.id.as_str())
+                && self.selected_project.as_deref() == Some(s.project_id.as_str()))
+    }
+
+    pub(super) fn record_mru_session(
+        &mut self,
+        project_id: &str,
+        session_id: &str,
+        engine: ChatEngine,
+    ) {
+        self.mru_sessions
+            .retain(|(p, s, _)| !(p == project_id && s == session_id));
+        self.mru_sessions
+            .insert(0, (project_id.to_string(), session_id.to_string(), engine));
+        self.mru_sessions.truncate(24);
+    }
+
+    pub(super) fn switch_mru_chat(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep only non-archived sessions that still exist.
+        let candidates: Vec<(String, String, ChatEngine)> = self
+            .mru_sessions
+            .iter()
+            .filter(|(p, s, _)| {
+                !self.is_archived(p, s)
+                    && self.sessions.iter().any(|m| m.project_id == *p && m.id == *s)
+            })
+            .cloned()
+            .collect();
+        if candidates.len() < 2 {
+            // Fall back to adjacent visible chat when MRU has fewer than 2 entries.
+            self.switch_adjacent_chat(if reverse { -1 } else { 1 }, window, cx);
+            return;
+        }
+        let target = if reverse {
+            candidates.last().cloned()
+        } else {
+            candidates
+                .iter()
+                .find(|(p, s, _)| {
+                    !(self.selected_project.as_deref() == Some(p.as_str())
+                        && self.active_session.as_deref() == Some(s.as_str()))
+                })
+                .cloned()
+        };
+        if let Some((pid, sid, engine)) = target {
+            self.open_session(pid, sid, engine, window, cx);
+        }
+    }
+
     pub(super) fn refresh_sidebar_search(&mut self, cx: &mut Context<Self>) {
         self.sidebar_search_gen += 1;
         let mine = self.sidebar_search_gen;
@@ -115,7 +220,14 @@ impl ChatWindow {
             if self.is_archived(&s.project_id, &s.id) {
                 archived.push(s.clone());
             } else {
-                active.push(s.clone());
+                let passes_filter = match self.sidebar_filter {
+                    SidebarFilter::All => true,
+                    SidebarFilter::Active => self.session_is_active_work(s),
+                    SidebarFilter::Attention => self.session_needs_attention(s),
+                };
+                if passes_filter {
+                    active.push(s.clone());
+                }
             }
         }
         if query.is_empty() {
@@ -365,11 +477,28 @@ impl ChatWindow {
                 if q.is_empty() || "compact".contains(&q) || "summarize".contains(&q) {
                     items.push(SlashMenuItem::Compact);
                 }
+                if q.is_empty()
+                    || "handoff".contains(&q)
+                    || "clean".contains(&q)
+                    || "continue".contains(&q)
+                {
+                    items.push(SlashMenuItem::Handoff);
+                }
                 if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
                     items.push(SlashMenuItem::Fork);
                 }
             }
             if self.selected_project.is_some() {
+                if q.is_empty()
+                    || "edit-mode".contains(&q)
+                    || "hashline".contains(&q)
+                    || "replace".contains(&q)
+                {
+                    items.push(SlashMenuItem::EditMode);
+                }
+                if q.is_empty() || "agent".contains(&q) || "specialist".contains(&q) {
+                    items.push(SlashMenuItem::Agent);
+                }
                 if q.is_empty() || "trust".contains(&q) {
                     items.push(SlashMenuItem::Trust);
                 }
@@ -496,6 +625,25 @@ impl ChatWindow {
             }
             SlashMenuItem::Compact => {
                 self.compact_current_chat(window, cx);
+            }
+            SlashMenuItem::Handoff => {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("/handoff ", window, cx));
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::EditMode => {
+                self.toggle_edit_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Agent => {
+                self.refresh_custom_agents();
+                if self.custom_agents.is_empty() {
+                    self.handle_agent_command("", window, cx);
+                } else {
+                    self.composer
+                        .update(cx, |state, cx| state.set_value("/agent ", window, cx));
+                }
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::Fork => {
                 self.fork_at(usize::MAX, window, cx);
@@ -1443,9 +1591,9 @@ impl ChatWindow {
             }
         }
 
-        // 1b. @file fuzzy path autocomplete while composer is focused and has an active @token.
+        // 1b. @context / @file / @thread fuzzy autocomplete while composer is focused.
         if composer_focused && let Some((start_byte, token)) = self.active_at_query(cx) {
-            let matches = self.at_file_matches(&token);
+            let matches = self.at_mention_matches(&token);
             if !mods.platform && !mods.control && !mods.alt {
                 match key {
                     "down" if !matches.is_empty() => {
@@ -1465,7 +1613,7 @@ impl ChatWindow {
                     "tab" | "enter" if !mods.shift && !matches.is_empty() => {
                         let idx = self.at_file_selected.min(matches.len() - 1);
                         let chosen = matches[idx].clone();
-                        self.apply_at_file(start_byte, &chosen, window, cx);
+                        self.apply_at_mention(start_byte, chosen, window, cx);
                         return true;
                     }
                     "escape" => {
@@ -1475,6 +1623,71 @@ impl ChatWindow {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // 1b-bis. Prompt history cycling (↑ / ↓) in an empty composer (or while already browsing history).
+        if composer_focused && !mods.platform && !mods.control && !mods.alt && !mods.shift {
+            let cur_val = self.composer.read(cx).value().to_string();
+            if key == "up" && (cur_val.is_empty() || self.prompt_history_idx.is_some()) {
+                let history: Vec<String> = self
+                    .blocks
+                    .iter()
+                    .rev()
+                    .filter_map(|b| match b {
+                        ChatBlock::User { text, .. } if !text.trim().is_empty() => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                if !history.is_empty() {
+                    let next_idx = match self.prompt_history_idx {
+                        None => {
+                            self.prompt_history_draft = Some(cur_val);
+                            0
+                        }
+                        Some(i) => (i + 1).min(history.len() - 1),
+                    };
+                    self.prompt_history_idx = Some(next_idx);
+                    self.prompt_history_applying = true;
+                    let text = history[next_idx].clone();
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(text, window, cx));
+                    self.prompt_history_applying = false;
+                    cx.notify();
+                    return true;
+                }
+            } else if key == "down"
+                && let Some(cur_idx) = self.prompt_history_idx
+            {
+                let history: Vec<String> = self
+                    .blocks
+                    .iter()
+                    .rev()
+                    .filter_map(|b| match b {
+                        ChatBlock::User { text, .. } if !text.trim().is_empty() => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.prompt_history_applying = true;
+                if cur_idx == 0 {
+                    self.prompt_history_idx = None;
+                    let restore = self.prompt_history_draft.take().unwrap_or_default();
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(restore, window, cx));
+                } else {
+                    let next_idx = (cur_idx - 1).min(history.len().saturating_sub(1));
+                    self.prompt_history_idx = Some(next_idx);
+                    let text = history.get(next_idx).cloned().unwrap_or_default();
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(text, window, cx));
+                }
+                self.prompt_history_applying = false;
+                cx.notify();
+                return true;
             }
         }
 
@@ -1493,6 +1706,12 @@ impl ChatWindow {
             && key == "enter"
         {
             self.queue_followup_current(window, cx);
+            return true;
+        }
+
+        // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab MRU thread quick-switcher (T3 Code / VS Code style).
+        if mods.control && !mods.platform && !mods.alt && key == "tab" {
+            self.switch_mru_chat(mods.shift, window, cx);
             return true;
         }
 

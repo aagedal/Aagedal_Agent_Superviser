@@ -1871,7 +1871,18 @@ impl ChatWindow {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
 
-        match block {
+        let find_match_state: Option<(bool, usize, usize)> = if self.show_transcript_find {
+            let q = self.transcript_find_input.read(cx).value().to_string();
+            let matches = self.transcript_find_matches(&q);
+            matches.iter().position(|&idx| idx == block_idx).map(|pos| {
+                let active_pos = self.transcript_find_idx % matches.len().max(1);
+                (pos == active_pos, pos + 1, matches.len())
+            })
+        } else {
+            None
+        };
+
+        let inner: Div = match block {
             ChatBlock::User {
                 text,
                 images,
@@ -1978,6 +1989,8 @@ impl ChatWindow {
                         let user_copy_id = 500_000 + block_idx;
                         let copied_user = self.copied_block == Some(user_copy_id);
                         let copy_text = text.clone();
+                        let edit_text = text.clone();
+                        let can_edit_user = !self.busy && !self.compacting && !text.is_empty();
                         col.child(
                             h_flex()
                                 .justify_end()
@@ -1985,6 +1998,30 @@ impl ChatWindow {
                                 .gap_1()
                                 .opacity(if copied_user || rewind_open { 1.0 } else { 0.68 })
                                 .hover(|s| s.opacity(1.0))
+                                .when(can_edit_user, |row| {
+                                    row.child(
+                                        Button::new(("edit-user-msg", user_copy_id))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Pencil)
+                                            .label("Edit")
+                                            .tooltip("Load this prompt into the composer to edit & resend")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.prompt_history_idx = None;
+                                                this.prompt_history_draft = None;
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value(edit_text.clone(), window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                this.show_toast(
+                                                    "Prompt loaded into composer — edit and send.".into(),
+                                                    None,
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .when(!text.is_empty(), |row| {
                                     row.child(
                                         Button::new(("copy-user-msg", user_copy_id))
@@ -2434,11 +2471,37 @@ impl ChatWindow {
                             .unwrap_or_else(|| {
                                 "Save reply into latest meeting's ## Summary section".into()
                             });
+                        let is_latest_assistant = !self.blocks[block_idx + 1..].iter().any(|b| {
+                            matches!(b, ChatBlock::Assistant { text, .. } if !text.trim().is_empty())
+                        });
+                        let can_regenerate = is_latest_assistant && !self.busy && !self.compacting;
                         col.child(
                             h_flex()
                                 .mt_0p5()
                                 .gap_1()
                                 .items_center()
+                                .when(can_regenerate, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("regen-msg", block_id))
+                                            .size(px(24.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(crate::design::radius::SM)
+                                            .cursor_pointer()
+                                            .text_color(p.muted.opacity(0.78))
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                            .active(move |s| s.bg(p.selected))
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Regenerate response").build(window, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.retry_last_turn(window, cx);
+                                            }))
+                                            .child(Icon::new(IconName::RefreshCw).size(px(13.0))),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id(("copy-msg", block_id))
@@ -2854,6 +2917,44 @@ impl ChatWindow {
                             }),
                     )
             }
+        };
+
+        if let Some((is_active_match, match_no, match_total)) = find_match_state {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .p_1p5()
+                .rounded(crate::design::radius::LG)
+                .bg(p.accent.opacity(if is_active_match { 0.09 } else { 0.04 }))
+                .border_1()
+                .border_color(p.accent.opacity(if is_active_match { 0.72 } else { 0.30 }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(crate::design::radius::XS)
+                                .bg(if is_active_match {
+                                    p.accent
+                                } else {
+                                    p.accent.opacity(0.16)
+                                })
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(if is_active_match {
+                                    p.accent_text
+                                } else {
+                                    p.accent
+                                })
+                                .child(format!("Match {match_no}/{match_total}")),
+                        ),
+                )
+                .child(inner)
+        } else {
+            inner
         }
     }
 
@@ -2975,12 +3076,10 @@ impl ChatWindow {
 
         let row_grp: SharedString = format!("session-row-{idx}").into();
         let show_row_actions = active || is_focused || confirming_del;
-        let harness_key_for_drag = match s.engine {
-            ChatEngine::Builtin => "builtin".to_string(),
-            ChatEngine::EntropySidecar => "entropy".to_string(),
-            ChatEngine::OpenCode => "opencode".to_string(),
-            ChatEngine::Subscription(pr) => pr.id().to_string(),
-        };
+        let is_pinned = self.is_pinned(&s.project_id, &s.id);
+        let pid_pin = s.project_id.clone();
+        let sid_pin = s.id.clone();
+        let harness_key_for_drag = s.engine.harness_key().to_string();
         let display_title = self.display_session_title(s);
         let is_renaming = self.renaming_session.as_ref()
             == Some(&(s.project_id.clone(), s.id.clone()));
@@ -3063,6 +3162,10 @@ impl ChatWindow {
                     "r" => {
                         cx.stop_propagation();
                         this.begin_rename_session(pid_key.clone(), sid_key.clone(), window, cx);
+                    }
+                    "p" => {
+                        cx.stop_propagation();
+                        this.toggle_pin_chat(pid_key.clone(), sid_key.clone(), cx);
                     }
                     "backspace" | "delete" => {
                         cx.stop_propagation();
@@ -3435,6 +3538,29 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.attach_referenced_thread(click_ref.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_archived, |row| {
+                                let pid_p = pid_pin.clone();
+                                let sid_p = sid_pin.clone();
+                                row.child(
+                                    Button::new(("session-pin", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if is_pinned {
+                                            IconName::PinOff
+                                        } else {
+                                            IconName::Pin
+                                        })
+                                        .tooltip(if is_pinned {
+                                            "Unpin thread (p)"
+                                        } else {
+                                            "Pin thread to top (p)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_pin_chat(pid_p.clone(), sid_p.clone(), cx);
                                         })),
                                 )
                             })

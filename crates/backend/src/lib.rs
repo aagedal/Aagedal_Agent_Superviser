@@ -72,7 +72,7 @@ pub use threads::{
     format_referenced_threads_prompt,
 };
 pub use entropy::{
-    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, GOAL_MAX_STEPS, PromptBreakdown,
-    ReconcileReport, RuntimeProfile, RuntimeTier, TaskItem, TaskStatus, TurnMetrics,
-    WebSearchConfig, WebSearchProviderKind,
+    AgentScope, Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, CustomAgent, EditMode,
+    GOAL_MAX_STEPS, HandoffResult, PromptBreakdown, ReconcileReport, RuntimeProfile, RuntimeTier,
+    TaskItem, TaskStatus, TurnMetrics, WebSearchConfig, WebSearchProviderKind,
 };

@@ -196,7 +196,7 @@ impl IntoElement for ServerModelTrigger {
             .flex()
             .items_center()
             .gap_1p5()
-            .rounded(px(6.0))
+            .rounded(crate::design::radius::SM)
             .cursor_pointer()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| window.prevent_default())
             .bg(if self.selected { hover_bg } else { self.bg_color })
@@ -855,7 +855,7 @@ impl MainWindow {
                                             .py_1p5()
                                             .gap_2()
                                             .items_center()
-                                            .rounded(px(6.0))
+                                            .rounded(crate::design::radius::SM)
                                             .bg(if is_running {
                                                 p.chip.opacity(0.75)
                                             } else {
@@ -1179,7 +1179,7 @@ impl MainWindow {
                         .items_center()
                         .px_2()
                         .py_0p5()
-                        .rounded(px(6.0))
+                        .rounded(crate::design::radius::SM)
                         .bg(bg_col)
                         .hover(|s| s.bg(p.chip))
                         .text_xs()
@@ -1207,7 +1207,7 @@ impl MainWindow {
                         .items_center()
                         .px_2()
                         .py_0p5()
-                        .rounded(px(6.0))
+                        .rounded(crate::design::radius::SM)
                         .bg(p.warn.opacity(0.16))
                         .hover(|s| s.bg(p.warn.opacity(0.28)))
                         .text_xs()
@@ -1248,7 +1248,7 @@ impl MainWindow {
                         .items_center()
                         .px_2()
                         .py_0p5()
-                        .rounded(px(6.0))
+                        .rounded(crate::design::radius::SM)
                         .bg(if copied_url {
                             p.good.opacity(0.16)
                         } else if is_dark {
@@ -1323,7 +1323,7 @@ impl MainWindow {
                         .cursor_pointer()
                         .px_2()
                         .py_0p5()
-                        .rounded(px(6.0))
+                        .rounded(crate::design::radius::SM)
                         .bg(p.warn.opacity(0.16))
                         .hover(|s| s.bg(p.warn.opacity(0.28)))
                         .text_xs()

@@ -112,6 +112,11 @@ impl Paths {
         self.data.join("archived-chats.json")
     }
 
+    /// Chats pinned to the top of the sidebar.
+    pub fn pinned_chats(&self) -> PathBuf {
+        self.data.join("pinned-chats.json")
+    }
+
     /// Per-chat linked Git worktree assignments (`project/chat` → worktree path + branch).
     pub fn chat_worktrees(&self) -> PathBuf {
         self.data.join("chat-worktrees.json")

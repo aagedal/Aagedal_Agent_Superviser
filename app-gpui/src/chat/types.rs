@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Sidebar quick-filter mode for focusing on active or attention-needing threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum SidebarFilter {
+    #[default]
+    All,
+    Active,
+    Attention,
+}
+
 /// Share of context window from which we suggest archiving and starting a new chat.
 pub(super) const LONG_CHAT_RATIO: f64 = 0.78;
 
@@ -31,6 +40,15 @@ impl ChatEngine {
             Self::EntropySidecar => "Entropy (updated)",
             Self::OpenCode => "OpenCode",
             Self::Subscription(p) => p.label(),
+        }
+    }
+
+    pub(super) fn harness_key(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::EntropySidecar => "entropy",
+            Self::OpenCode => "opencode",
+            Self::Subscription(p) => p.id(),
         }
     }
 
@@ -455,11 +473,9 @@ impl gpui_kit::Render for DraggedThreadChip {
             .gap_1p5()
             .items_center()
             .max_w(px(280.0))
-            .rounded(px(8.0))
+            .rounded(crate::design::radius::MD)
             .bg(p.panel)
-            .border_1()
-            .border_color(p.accent)
-            .shadow_md()
+            .shadow(crate::design::shadow::notice(p.accent, is_dark))
             .child(
                 Icon::new(IconName::MessagesSquare)
                     .size(px(13.0))
@@ -750,6 +766,9 @@ pub(super) enum SlashMenuItem {
     Mcp,
     Import,
     Compact,
+    Handoff,
+    EditMode,
+    Agent,
     Fork,
     NewSkill,
     ListSkills,
