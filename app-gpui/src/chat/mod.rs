@@ -210,6 +210,9 @@ pub struct ChatWindow {
     _desk_detail_notes_sub: Subscription,
     desk_filter_input: Entity<InputState>,
     _desk_filter_sub: Subscription,
+    desk_meeting_search_hits: Vec<superviser_backend::MeetingSearchHit>,
+    desk_meeting_search_gen: u64,
+    desk_meeting_searching: bool,
     desk_show_all_meetings: bool,
     desk_show_all_docs: bool,
     desk_show_all_audio: bool,
@@ -639,12 +642,13 @@ impl ChatWindow {
             },
         );
         let desk_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter meetings, docs, slides…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search meetings, docs, slides…"));
         let desk_filter_sub = cx.subscribe_in(
             &desk_filter_input,
             window,
-            |_this, _, event: &InputEvent, _, cx| {
+            |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.refresh_desk_meeting_search(cx);
                     cx.notify();
                 }
             },
@@ -1125,6 +1129,9 @@ impl ChatWindow {
             _desk_detail_notes_sub: desk_detail_notes_sub,
             desk_filter_input,
             _desk_filter_sub: desk_filter_sub,
+            desk_meeting_search_hits: Vec::new(),
+            desk_meeting_search_gen: 0,
+            desk_meeting_searching: false,
             desk_show_all_meetings: false,
             desk_show_all_docs: false,
             desk_show_all_audio: false,

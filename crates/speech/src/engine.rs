@@ -60,6 +60,10 @@ pub struct TranscriptSegment {
     pub end_secs: f32,
     /// Source speaker channel (`You`, `Other`, or `File`).
     pub speaker: SpeakerChannel,
+    /// Optional diarized or custom speaker label (e.g. `"Speaker 1"`, `"Other 2"`).
+    /// When `None`, falls back to [`SpeakerChannel::label`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_label: Option<String>,
     /// Transcribed text.
     pub text: String,
 }
@@ -68,6 +72,14 @@ impl TranscriptSegment {
     /// Formats `start_secs` as `[MM:SS]` or `[H:MM:SS]`.
     pub fn timestamp_label(&self) -> String {
         format_timestamp(self.start_secs)
+    }
+
+    /// Returns the display speaker name (diarized label when available, else channel label).
+    pub fn display_speaker(&self) -> &str {
+        self.speaker_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.speaker.label())
     }
 }
 
@@ -79,6 +91,9 @@ pub struct FileTranscription {
     pub language: String,
     pub duration_secs: f32,
     pub vad_used: String,
+    /// Optional diarization summary (number of distinct speakers detected, if diarization ran).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_count: Option<usize>,
     pub text: String,
     pub segments: Vec<TranscriptSegment>,
 }
@@ -239,7 +254,8 @@ impl SpeechModel for TranscribeCppAdapter {
                     initial_prompt: Some(compact),
                     ..Default::default()
                 }));
-            } else if self.supports_vocabulary {
+            }
+            if self.supports_vocabulary {
                 let terms = extract_vocabulary_terms(&raw_hint);
                 if !terms.is_empty() {
                     opts.vocabulary = terms;
@@ -487,6 +503,56 @@ impl LoadedSpeechModel {
             language: config.language.clone(),
             duration_secs: decoded.duration_secs,
             vad_used,
+            speaker_count: None,
+            text,
+            segments,
+        })
+    }
+
+    /// Like [`Self::transcribe_file_with_progress`], optionally running pure-Rust acoustic
+    /// speaker diarization on the decoded 16 kHz audio buffer when `diarize` is `Some`.
+    pub fn transcribe_file_with_diarization(
+        &mut self,
+        audio_path: &Path,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+        diarize: Option<&crate::diarize::DiarizationConfig>,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(f32),
+    ) -> anyhow::Result<FileTranscription> {
+        on_progress(0.03);
+        let decoded = decode_audio_file_to_16k_mono(audio_path)
+            .with_context(|| format!("decoding {}", audio_path.display()))?;
+        on_progress(0.08);
+        let (text, mut segments, vad_used) = self.transcribe_samples_with_progress(
+            &decoded.samples_16k,
+            speech_models_dir,
+            config,
+            SpeakerChannel::File,
+            cancel,
+            |p| on_progress(0.08 + p * 0.88),
+        )?;
+        let speaker_count = if let Some(d_cfg) = diarize
+            && segments.len() >= 2
+        {
+            let summary = crate::diarize::diarize_segments(
+                &decoded.samples_16k,
+                &mut segments,
+                Some(SpeakerChannel::File),
+                d_cfg,
+            );
+            Some(summary.speaker_count)
+        } else {
+            None
+        };
+        on_progress(1.0);
+        Ok(FileTranscription {
+            model_id: self.id.clone(),
+            model_name: self.name.clone(),
+            language: config.language.clone(),
+            duration_secs: decoded.duration_secs,
+            vad_used,
+            speaker_count,
             text,
             segments,
         })
@@ -509,6 +575,9 @@ impl LoadedSpeechModel {
         config: &TranscriptionConfig,
         speaker: SpeakerChannel,
     ) -> LiveChannelStream {
+        if let Some(slot) = &self.context_hint {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = config.context_hint.clone();
+        }
         let (vad, vad_label) = if config.use_vad {
             build_vad(speech_models_dir, config.vad_threshold)
         } else {
@@ -580,6 +649,7 @@ impl LoadedSpeechModel {
                         start_secs,
                         end_secs: chunk_end_secs,
                         speaker: stream.speaker,
+                        speaker_label: None,
                         text,
                     });
                 }
@@ -676,6 +746,7 @@ fn extract_unemitted_live_tail(
             start_secs: fallback_secs.max(0.0),
             end_secs: fallback_secs.max(0.0),
             speaker,
+            speaker_label: None,
             text: tail,
         }]
     }
@@ -720,6 +791,7 @@ fn convert_segments(
                 start_secs: seg.start.max(0.0),
                 end_secs: seg.end.max(seg.start.max(0.0)),
                 speaker,
+                speaker_label: None,
                 text,
             });
         }
@@ -735,6 +807,7 @@ fn convert_segments(
             start_secs: 0.0,
             end_secs: 0.0,
             speaker,
+            speaker_label: None,
             text,
         }]
     }

@@ -69,7 +69,7 @@ use crate::backend::{Backend, MutexExt};
 use crate::setup::format_eta;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
-    AppGlobals, choose_file, choose_folder, close_settings_overlay, open_chat,
+    AppGlobals, choose_file, choose_folder, choose_save_path, close_settings_overlay, open_chat,
     open_chat_subscription, open_folder_in_file_manager, open_logs_folder, open_server_connect,
     open_settings, open_setup,
 };
@@ -368,6 +368,10 @@ pub struct SettingsWindow {
     speech_refresh_gen: u64,
     confirm_delete_speech_model: Option<String>,
     deleting_speech_models: HashSet<String>,
+    speech_vocab_scope: superviser_backend::VocabularyScope,
+    speech_vocab_input: Entity<InputState>,
+    confirm_clear_speech_vocab: bool,
+    speech_vocab_busy: bool,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     pending_related_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
@@ -462,6 +466,10 @@ impl SettingsWindow {
         let knowledge_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. wikipedia, mdn, python, archlinux…")
         });
+        let speech_vocab_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add terms (comma-separated, e.g. PR, Git, SwiftUI)…")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -511,6 +519,19 @@ impl SettingsWindow {
                 }
                 InputEvent::PressEnter { .. } => {
                     this.run_knowledge_search(cx);
+                }
+                _ => {}
+            },
+        );
+        let speech_vocab_sub = cx.subscribe_in(
+            &speech_vocab_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.add_speech_vocab_from_input(window, cx);
                 }
                 _ => {}
             },
@@ -749,6 +770,10 @@ impl SettingsWindow {
             speech_refresh_gen: 0,
             confirm_delete_speech_model: None,
             deleting_speech_models: HashSet::new(),
+            speech_vocab_scope: superviser_backend::VocabularyScope::Shared,
+            speech_vocab_input,
+            confirm_clear_speech_vocab: false,
+            speech_vocab_busy: false,
             pending_core_folder_warning: None,
             pending_related_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
@@ -817,6 +842,7 @@ impl SettingsWindow {
                 hf_sub,
                 safety_sub,
                 knowledge_sub,
+                speech_vocab_sub,
                 global_prompt_sub,
             ],
         };

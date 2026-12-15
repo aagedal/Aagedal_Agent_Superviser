@@ -953,6 +953,31 @@ pub fn choose_file(
     .detach();
 }
 
+/// Prompts for a save file location natively via GPUI and invokes `on_pick` with the chosen path.
+pub fn choose_save_path(
+    suggested_name: &'static str,
+    on_pick: impl FnOnce(PathBuf, &mut App) + 'static,
+    cx: &mut App,
+) {
+    cx.activate(true);
+    let default_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|home| {
+            let docs = home.join("Documents");
+            if docs.is_dir() { docs } else { home }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let rx = cx.prompt_for_new_path(&default_dir, Some(suggested_name));
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(path))) = rx.await else {
+            return;
+        };
+        cx.update(|cx| on_pick(path, cx));
+    })
+    .detach();
+}
+
 /// Prompts for a macOS folder natively via GPUI and invokes `on_pick` with the chosen path.
 pub fn choose_folder(
     prompt_text: &'static str,

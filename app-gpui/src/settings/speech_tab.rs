@@ -5,6 +5,7 @@
 //! All disk scans and CoreAudio/CPAL device enumeration happen off the UI thread via
 //! [`SettingsWindow::refresh_speech_tab_data`] so scrolling stays 120 FPS smooth.
 
+use superviser_backend::VocabularyScope;
 use superviser_speech::{
     CaptureSource, LANGUAGES, SpeechModelSource, language_label, list_input_devices,
     models_for_language, system_audio_supported,
@@ -110,6 +111,178 @@ impl SettingsWindow {
             });
         })
         .detach();
+    }
+
+    pub(super) fn add_speech_vocab_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.speech_vocab_input.read(cx).value().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let scope = self.speech_vocab_scope;
+        let prev_len = self
+            .backend
+            .app
+            .speech
+            .settings()
+            .vocabulary_for_scope(scope)
+            .len();
+        match self.backend.app.speech.add_vocabulary_terms(scope, &raw) {
+            Ok(updated) => {
+                let total = updated.len();
+                let added = total.saturating_sub(prev_len);
+                self.speech_vocab_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.confirm_clear_speech_vocab = false;
+                let msg = if added == 0 {
+                    format!(
+                        "All entered terms are already in {} vocabulary ({total} total).",
+                        scope.label()
+                    )
+                } else {
+                    format!(
+                        "Added {added} term{} to {} vocabulary ({total} total).",
+                        if added == 1 { "" } else { "s" },
+                        scope.label()
+                    )
+                };
+                self.set_notice(msg, false, cx);
+            }
+            Err(e) => {
+                self.set_notice(format!("Could not save vocabulary: {e:#}"), true, cx);
+            }
+        }
+    }
+
+    fn import_speech_vocab(&mut self, cx: &mut Context<Self>) {
+        if self.speech_vocab_busy {
+            return;
+        }
+        let scope = self.speech_vocab_scope;
+        let ent = cx.entity().downgrade();
+        choose_file(
+            "Import custom vocabulary (.txt, .csv, .tsv, or .json)",
+            move |path, cx| {
+                let Some(ent) = ent.upgrade() else {
+                    return;
+                };
+                ent.update(cx, |this, cx| {
+                    this.speech_vocab_busy = true;
+                    this.confirm_clear_speech_vocab = false;
+                    cx.notify();
+                    let app = this.backend.app.clone();
+                    let path_for_io = path.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    this.backend.tokio.spawn_blocking(move || {
+                        let res = app
+                            .speech
+                            .import_vocabulary_file(&path_for_io, scope, false)
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(res);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let res = rx
+                            .await
+                            .unwrap_or_else(|_| Err("Import cancelled".into()));
+                        let _ = this.update(cx, |this, cx| {
+                            this.speech_vocab_busy = false;
+                            match res {
+                                Ok((added, total)) => {
+                                    let file = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("file");
+                                    this.set_notice(
+                                        format!(
+                                            "Imported {added} new term{} from {file} ({total} total).",
+                                            if added == 1 { "" } else { "s" }
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => this.set_notice(
+                                    format!("Could not import vocabulary: {e}"),
+                                    true,
+                                    cx,
+                                ),
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            },
+            cx,
+        );
+    }
+
+    fn export_speech_vocab(&mut self, scope: Option<VocabularyScope>, cx: &mut Context<Self>) {
+        if self.speech_vocab_busy {
+            return;
+        }
+        let suggested = match scope {
+            None => "vocabulary-all.json",
+            Some(VocabularyScope::Shared) => "vocabulary-shared.txt",
+            Some(VocabularyScope::Coding) => "vocabulary-coding.txt",
+            Some(VocabularyScope::Office) => "vocabulary-office.txt",
+        };
+        let ent = cx.entity().downgrade();
+        choose_save_path(
+            suggested,
+            move |path, cx| {
+                let Some(ent) = ent.upgrade() else {
+                    return;
+                };
+                ent.update(cx, |this, cx| {
+                    this.speech_vocab_busy = true;
+                    cx.notify();
+                    let app = this.backend.app.clone();
+                    let path_for_io = path.clone();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    this.backend.tokio.spawn_blocking(move || {
+                        let res = app
+                            .speech
+                            .export_vocabulary_file(&path_for_io, scope)
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(res);
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let res = rx
+                            .await
+                            .unwrap_or_else(|_| Err("Export cancelled".into()));
+                        let _ = this.update(cx, |this, cx| {
+                            this.speech_vocab_busy = false;
+                            match res {
+                                Ok(count) => {
+                                    let file = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("file");
+                                    this.set_notice(
+                                        format!(
+                                            "Exported {count} term{} to {file}.",
+                                            if count == 1 { "" } else { "s" }
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                Err(e) => this.set_notice(
+                                    format!("Could not export vocabulary: {e}"),
+                                    true,
+                                    cx,
+                                ),
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            },
+            cx,
+        );
     }
 
     pub(super) fn render_speech_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -729,6 +902,175 @@ impl SettingsWindow {
 
         let handy_path_hint = "~/.cache/huggingface/hub (Handy GGUF) and com.pais.handy/models";
 
+        // Speaker diarization max-speaker pills
+        let max_speaker_choices: &[(Option<u8>, &str)] = &[
+            (None, "Auto"),
+            (Some(2), "2"),
+            (Some(3), "3"),
+            (Some(4), "4"),
+            (Some(6), "6"),
+            (Some(8), "8"),
+        ];
+        let mut max_speaker_pills = h_flex().gap_1p5().flex_wrap().items_center();
+        for &(val, label) in max_speaker_choices {
+            let is_sel = settings.max_speakers == val;
+            let enabled = settings.enable_diarization;
+            max_speaker_pills = max_speaker_pills.child(
+                div()
+                    .id(SharedString::from(format!("speech-max-spk-{label}")))
+                    .when(enabled, |d| d.cursor_pointer())
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if is_sel && enabled { p.accent } else { p.line })
+                    .bg(if is_sel && enabled {
+                        p.accent.opacity(0.14)
+                    } else {
+                        p.bg
+                    })
+                    .when(!enabled, |d| d.opacity(0.5))
+                    .text_xs()
+                    .font_weight(if is_sel {
+                        gpui_kit::FontWeight::SEMIBOLD
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(if is_sel && enabled {
+                        p.accent
+                    } else if enabled {
+                        p.text
+                    } else {
+                        p.muted
+                    })
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = this.backend.app.speech.update_settings(|s| {
+                                s.max_speakers = val;
+                            }) {
+                                this.set_notice(format!("{e:#}"), true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .child(label),
+            );
+        }
+
+        // Custom vocabulary (Shared / Coding / Office)
+        let active_vocab_scope = self.speech_vocab_scope;
+        let active_vocab_terms = settings.vocabulary_for_scope(active_vocab_scope);
+        let total_vocab_terms = settings.custom_vocabulary.len()
+            + settings.coding_vocabulary.len()
+            + settings.office_vocabulary.len();
+        let vocab_scope_hint = match active_vocab_scope {
+            VocabularyScope::Shared => {
+                "Always applied to both Coding and Office voice input (names, company, universal acronyms)."
+            }
+            VocabularyScope::Coding => {
+                "Applied in Develop/Build projects and coding voice input (e.g. PR, Git, SwiftUI, Tokio) — never biases Office documents."
+            }
+            VocabularyScope::Office => {
+                "Applied in Office/Desk projects, document dictation, and meetings (e.g. OKR, Q3, client names) — never biases Coding voice input."
+            }
+        };
+
+        let mut vocab_scope_tabs = h_flex().gap_1p5().flex_wrap().items_center();
+        for &scope in VocabularyScope::ALL {
+            let is_sel = scope == active_vocab_scope;
+            let count = settings.vocabulary_for_scope(scope).len();
+            vocab_scope_tabs = vocab_scope_tabs.child(
+                h_flex()
+                    .id(SharedString::from(format!("speech-vocab-scope-{scope:?}")))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if is_sel { p.accent } else { p.line })
+                    .bg(if is_sel {
+                        p.accent.opacity(0.14)
+                    } else {
+                        p.bg
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.speech_vocab_scope = scope;
+                        this.confirm_clear_speech_vocab = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if is_sel {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            } else {
+                                gpui_kit::FontWeight::MEDIUM
+                            })
+                            .text_color(if is_sel { p.accent } else { p.text })
+                            .child(scope.label()),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .bg(if is_sel {
+                                p.accent.opacity(0.20)
+                            } else {
+                                p.surface_subtle
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if is_sel { p.accent } else { p.muted })
+                            .child(format!("{count}")),
+                    ),
+            );
+        }
+
+        let mut vocab_chips = h_flex().gap_1p5().flex_wrap().items_center();
+        for (idx, term) in active_vocab_terms.iter().enumerate() {
+            let term_del = term.clone();
+            vocab_chips = vocab_chips.child(
+                h_flex()
+                    .id(("speech-vocab-chip", idx))
+                    .px_2()
+                    .py(px(3.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(999.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(div().text_xs().text_color(p.text).child(term.clone()))
+                    .child(
+                        div()
+                            .id(("speech-vocab-rm", idx))
+                            .cursor_pointer()
+                            .px(px(2.0))
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .text_color(p.muted)
+                            .hover(move |d| d.text_color(p.bad).bg(p.hover))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(e) = this
+                                    .backend
+                                    .app
+                                    .speech
+                                    .remove_vocabulary_term(active_vocab_scope, &term_del)
+                                {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        let has_vocab_input = !self.speech_vocab_input.read(cx).value().trim().is_empty();
+
         v_flex()
             .w_full()
             .gap_4()
@@ -916,6 +1258,250 @@ impl SettingsWindow {
                         div().text_xs().text_color(p.muted).child(
                             "Silero VAD v4 is bundled directly in Agent Superviser (no download required). It strips dead air before transcription so Whisper & Parakeet run faster and avoid hallucinations during pauses.",
                         ),
+                    ),
+            )
+            // Speaker diarization card
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .rounded(crate::design::radius::LG)
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Checkbox::new("speech-enable-diarization")
+                                    .checked(settings.enable_diarization)
+                                    .label("Identify multiple speakers (diarization)")
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        if let Err(e) =
+                                            this.backend.app.speech.update_settings(|s| {
+                                                s.enable_diarization = *checked;
+                                            })
+                                        {
+                                            this.set_notice(format!("{e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(Tag::success().small().child("Pure-Rust · Local")),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.muted).child(
+                            "Automatically clusters distinct voices on single-track recordings (Speaker 1, Speaker 2, …) and multi-person remote calls (Other 1, Other 2, …) while keeping your mic labeled You.",
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("Max speakers:"),
+                            )
+                            .child(max_speaker_pills),
+                    ),
+            )
+            // Custom vocabulary (Shared / Coding / Office) card
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2p5()
+                    .rounded(crate::design::radius::LG)
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("Custom vocabulary"),
+                            )
+                            .child(Tag::info().small().child(format!(
+                                "{total_vocab_terms} term{}",
+                                if total_vocab_terms == 1 { "" } else { "s" }
+                            ))),
+                    )
+                    .child(
+                        div().text_xs().text_color(p.muted).child(
+                            "Guide Whisper & Parakeet toward names, acronyms, and jargon. Keep technical terms in Coding and business/document terms in Office so neither biases the other.",
+                        ),
+                    )
+                    .child(vocab_scope_tabs)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(p.muted)
+                            .child(vocab_scope_hint),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.speech_vocab_input).small()),
+                            )
+                            .child(
+                                Button::new("speech-vocab-add-btn")
+                                    .small()
+                                    .primary()
+                                    .disabled(!has_vocab_input || self.speech_vocab_busy)
+                                    .label("Add")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_speech_vocab_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .when(active_vocab_terms.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .py_1()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "No {} vocabulary terms yet. Add terms above or import a .txt, .csv, or .json file.",
+                                    active_vocab_scope.label()
+                                )),
+                        )
+                    })
+                    .when(!active_vocab_terms.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .max_h(px(150.0))
+                                .overflow_y_scrollbar()
+                                .child(vocab_chips),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        Button::new("speech-vocab-import")
+                                            .small()
+                                            .disabled(self.speech_vocab_busy)
+                                            .label("Import…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_speech_vocab(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("speech-vocab-export-scope")
+                                            .small()
+                                            .disabled(
+                                                self.speech_vocab_busy
+                                                    || active_vocab_terms.is_empty(),
+                                            )
+                                            .label(format!("Export {}…", active_vocab_scope.label()))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.export_speech_vocab(
+                                                    Some(active_vocab_scope),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("speech-vocab-export-all")
+                                            .small()
+                                            .ghost()
+                                            .disabled(
+                                                self.speech_vocab_busy || total_vocab_terms == 0,
+                                            )
+                                            .label("Export all (.json)…")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.export_speech_vocab(None, cx);
+                                            })),
+                                    ),
+                            )
+                            .when(!active_vocab_terms.is_empty(), |row| {
+                                if self.confirm_clear_speech_vocab {
+                                    row.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new("speech-vocab-clear-yes")
+                                                    .small()
+                                                    .danger()
+                                                    .label("Confirm clear")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.confirm_clear_speech_vocab = false;
+                                                        match this
+                                                            .backend
+                                                            .app
+                                                            .speech
+                                                            .clear_vocabulary(active_vocab_scope)
+                                                        {
+                                                            Ok(_) => this.set_notice(
+                                                                format!(
+                                                                    "Cleared {} vocabulary.",
+                                                                    active_vocab_scope.label()
+                                                                ),
+                                                                false,
+                                                                cx,
+                                                            ),
+                                                            Err(e) => this.set_notice(
+                                                                format!("{e:#}"),
+                                                                true,
+                                                                cx,
+                                                            ),
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("speech-vocab-clear-no")
+                                                    .small()
+                                                    .ghost()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_clear_speech_vocab = false;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                } else {
+                                    row.child(
+                                        Button::new("speech-vocab-clear")
+                                            .small()
+                                            .ghost()
+                                            .label(format!("Clear {}", active_vocab_scope.label()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_clear_speech_vocab = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }
+                            }),
                     ),
             )
             // Live meeting capture settings card

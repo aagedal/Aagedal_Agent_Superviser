@@ -94,6 +94,9 @@ impl ChatWindow {
         self.desk_op_gen = self.desk_op_gen.wrapping_add(1);
         self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
         self.desk_doc_search_gen = self.desk_doc_search_gen.wrapping_add(1);
+        self.desk_meeting_search_gen = self.desk_meeting_search_gen.wrapping_add(1);
+        self.desk_meeting_search_hits.clear();
+        self.desk_meeting_searching = false;
         self.desk_confirm_delete_meeting = None;
         self.desk_confirm_delete_deck = None;
         self.desk_editing_title = false;
