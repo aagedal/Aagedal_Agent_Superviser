@@ -2131,8 +2131,8 @@ impl ChatWindow {
                         let chat_entity = cx.entity().clone();
                         let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
                         // Fast-path during live streaming: skip hashing/splitting visual fences
-                        // when the partial reply contains no code fences yet.
-                        let may_have_visual = text.contains("```");
+                        // when the partial reply contains no chart/dashboard visual fences yet.
+                        let may_have_visual = visuals::may_contain_visuals(text);
                         let parts = if may_have_visual {
                             Some(self.cached_visual_parts(block_id, text))
                         } else {
@@ -2757,22 +2757,19 @@ impl ChatWindow {
                     })
             }
             ChatBlock::StatusNote { text, is_error } => {
-                let status_idx = self
-                    .blocks
-                    .iter()
-                    .position(|b| std::ptr::eq(b, block))
-                    .unwrap_or(0);
+                let status_idx = block_idx;
                 let is_trailing = status_idx + 1 == self.blocks.len();
-                let last_user_prompt = if *is_error && is_trailing && !self.busy && !self.compacting {
-                    self.blocks.iter().rev().find_map(|b| match b {
-                        ChatBlock::User { text, .. } if !text.trim().is_empty() => {
-                            Some(text.clone())
-                        }
-                        _ => None,
-                    })
-                } else {
-                    None
-                };
+                let can_retry = *is_error
+                    && is_trailing
+                    && !self.busy
+                    && !self.compacting
+                    && self.blocks.iter().rev().any(|b| {
+                        matches!(
+                            b,
+                            ChatBlock::User { text, images, .. }
+                                if !text.trim().is_empty() || !images.is_empty()
+                        )
+                    });
                 let status_copy_id = 900_000 + status_idx;
                 let copied_status = self.copied_block == Some(status_copy_id);
                 let copy_text = text.clone();
@@ -2844,24 +2841,14 @@ impl ChatWindow {
                                         })),
                                 )
                             })
-                            .when_some(last_user_prompt, |row, prompt| {
+                            .when(can_retry, |row| {
                                 row.child(
                                     Button::new(("retry-last-turn", status_idx))
                                         .xsmall()
                                         .ghost()
                                         .label("Retry")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let prev_draft =
-                                                this.composer.read(cx).value().to_string();
-                                            this.composer.update(cx, |s, cx| {
-                                                s.set_value(prompt.clone(), window, cx);
-                                            });
-                                            this.send_current(window, cx);
-                                            if !prev_draft.is_empty() {
-                                                this.composer.update(cx, |s, cx| {
-                                                    s.set_value(prev_draft, window, cx);
-                                                });
-                                            }
+                                            this.retry_last_turn(window, cx);
                                         })),
                                 )
                             }),
@@ -3802,6 +3789,9 @@ impl ChatWindow {
                             } else {
                                 this.expanded_citation = Some((msg_idx, ref_id));
                             }
+                            this.expanded_citation_full = None;
+                            this.loading_citation_full = None;
+                            this.citation_full_gen = this.citation_full_gen.wrapping_add(1);
                             cx.notify();
                         })),
                 )

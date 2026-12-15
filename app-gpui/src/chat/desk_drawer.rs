@@ -1311,6 +1311,15 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.save_desk_meeting_metadata_with_followup(None, window, cx);
+    }
+
+    fn save_desk_meeting_metadata_with_followup(
+        &mut self,
+        followup_summary_filename: Option<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(proj) = self.active_project() else {
             return;
         };
@@ -1358,6 +1367,9 @@ impl ChatWindow {
                         this.desk_selected_meeting = Some(updated);
                         this.desk_editing_title = false;
                         this.desk_error = None;
+                        if let Some(summary_file) = followup_summary_filename {
+                            this.dispatch_meeting_summary_prompt(summary_file, window, cx);
+                        }
                         this.desk_notice = Some("Saved meeting title and notes.".to_string());
                         this.refresh_desk_files(cx);
                     }
@@ -1938,9 +1950,19 @@ impl ChatWindow {
             let title_draft = self.desk_detail_title_input.read(cx).value().trim().to_string();
             let notes_draft = self.desk_detail_notes_input.read(cx).value().trim().to_string();
             if title_draft != detail.title.trim() || notes_draft != detail.notes.trim() {
-                self.save_desk_meeting_metadata(window, cx);
+                self.save_desk_meeting_metadata_with_followup(Some(filename), window, cx);
+                return;
             }
         }
+        self.dispatch_meeting_summary_prompt(filename, window, cx);
+    }
+
+    fn dispatch_meeting_summary_prompt(
+        &mut self,
+        filename: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let template = self.desk_summary_template;
         let template_guidance = template.prompt_instructions();
         let prompt = match filename {
@@ -2401,7 +2423,8 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let proj = self.active_project();
-        let is_git_repo = proj.as_ref().is_some_and(|pr| pr.is_git_repo());
+        // Reuse cached git status instead of walking the filesystem synchronously on every frame.
+        let is_git_repo = self.git_status.as_ref().is_some_and(|s| s.is_repo);
         let proj_name = proj
             .as_ref()
             .map(|pr| pr.name.clone())
@@ -5626,17 +5649,6 @@ impl ChatWindow {
             })
             .map(|(i, _)| i)
             .collect();
-        let full_transcript_copy = detail
-            .lines
-            .iter()
-            .map(|l| match (&l.timestamp_label, &l.speaker) {
-                (Some(ts), Some(sp)) => format!("[{ts}] {sp}: {}", l.text),
-                (Some(ts), None) => format!("[{ts}] {}", l.text),
-                (None, Some(sp)) => format!("{sp}: {}", l.text),
-                (None, None) => l.text.clone(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
 
         let mut transcript_card = v_flex()
             .p_3()
@@ -5694,9 +5706,23 @@ impl ChatWindow {
                                     "Copy"
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(detail) = this.desk_selected_meeting.as_ref() else {
+                                        return;
+                                    };
+                                    let full_transcript_copy = detail
+                                        .lines
+                                        .iter()
+                                        .map(|l| match (&l.timestamp_label, &l.speaker) {
+                                            (Some(ts), Some(sp)) => format!("[{ts}] {sp}: {}", l.text),
+                                            (Some(ts), None) => format!("[{ts}] {}", l.text),
+                                            (None, Some(sp)) => format!("{sp}: {}", l.text),
+                                            (None, None) => l.text.clone(),
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
                                     this.copy_desk_meeting_text(
                                         DeskCopyTarget::Transcript,
-                                        full_transcript_copy.clone(),
+                                        full_transcript_copy,
                                         "Copied transcript to clipboard.",
                                         cx,
                                     );

@@ -222,9 +222,11 @@ impl ChatWindow {
                         div()
                             .text_xs()
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(if paused { p.warn } else { p.accent })
+                            .text_color(if paused || !self.busy { p.warn } else { p.accent })
                             .child(if paused {
                                 format!("Queued follow-ups ({count}) — paused after stop")
+                            } else if !self.busy {
+                                format!("Queued follow-ups ({count}) — ready to send")
                             } else {
                                 format!("Queued follow-ups ({count}) — will run after this turn")
                             }),
@@ -232,7 +234,7 @@ impl ChatWindow {
                     .child(
                         h_flex()
                             .gap_1()
-                            .when(paused && !self.busy, |row| {
+                            .when(!self.busy, |row| {
                                 row.child(
                                     Button::new("resume-followup-queue")
                                         .primary()
@@ -301,6 +303,9 @@ impl ChatWindow {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if i < this.queued_followups.len() {
                                     let popped = this.queued_followups.remove(i);
+                                    if this.queued_followups.is_empty() {
+                                        this.queue_paused = false;
+                                    }
                                     this.composer.update(cx, |s, cx| {
                                         s.set_value(popped.display_text, window, cx)
                                     });

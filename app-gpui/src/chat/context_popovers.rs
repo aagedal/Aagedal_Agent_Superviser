@@ -1708,12 +1708,15 @@ impl ChatWindow {
         let _ = (&active_row, &selected_id);
 
         let is_entropy_sidecar = self.engine == ChatEngine::EntropySidecar;
-        let entropy_sidecar_ver = if self.show_model_popover || is_entropy_sidecar {
+        // Only probe disk for Entropy sidecar version when the model popover is actually open
+        // (avoids sync filesystem reads inside every render frame while closed).
+        let entropy_sidecar_ver = if self.show_model_popover {
             superviser_core::entropy_runtime::resolve_entropy_sidecar(Some(
                 &self.backend.app.paths,
             ))
             .map(|info| info.version)
         } else {
+            let _ = is_entropy_sidecar;
             None
         };
         let view = cx.entity().downgrade();
@@ -2638,15 +2641,18 @@ impl ChatWindow {
                                                                                 room.unload,
                                                                             );
                                                                             let id_err = row_id_load.clone();
+                                                                            let origin_chat_gen = this.chat_gen;
                                                                             cx.spawn(async move |this, cx| {
                                                                                 if let Ok(Err(err)) = rx.await {
                                                                                     tracing::warn!("loading {id_err} from chat picker failed: {err}");
                                                                                     let _ = this.update(cx, |this, cx| {
-                                                                                        this.blocks.push(ChatBlock::StatusNote {
-                                                                                            text: format!("Failed to load model: {err}"),
-                                                                                            is_error: true,
-                                                                                        });
-                                                                                        this.scroll_if_following();
+                                                                                        if this.chat_gen == origin_chat_gen {
+                                                                                            this.blocks.push(ChatBlock::StatusNote {
+                                                                                                text: format!("Failed to load model: {err}"),
+                                                                                                is_error: true,
+                                                                                            });
+                                                                                            this.scroll_if_following();
+                                                                                        }
                                                                                         this.show_toast(
                                                                                             format!("Failed to load model: {err}"),
                                                                                             None,
@@ -2970,6 +2976,7 @@ impl ChatWindow {
             self.selected_project.clone()
         };
         if next != prev {
+            self.save_current_thread_ui_state(cx);
             self.stash_busy_acp_blocks();
             if self.active_presentation.is_some() {
                 self.close_presentation(window, cx);
@@ -2985,7 +2992,7 @@ impl ChatWindow {
             self.refresh_sidebar_search(cx);
         }
         if self.selected_project != prev {
-            self.show_chat(None, window, cx);
+            self.show_chat_after_save(None, false, window, cx);
             self.refresh_sessions(cx);
             self.refresh_git(true, cx);
         }

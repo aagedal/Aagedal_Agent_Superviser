@@ -699,6 +699,7 @@ pub(super) struct PendingHarnessSwitch {
     pub(super) from: ChatEngine,
     pub(super) to: ChatEngine,
     pub(super) turn_count: usize,
+    pub(super) target_model_id: Option<String>,
 }
 
 /// Non-blocking warning shown when the user switches models inside an active thread.

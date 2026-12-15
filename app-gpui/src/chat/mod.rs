@@ -5742,7 +5742,6 @@ impl Render for ChatWindow {
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
-        self.sync_session_focus_handles(cx);
 
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
@@ -6438,11 +6437,13 @@ impl Render for ChatWindow {
                 if this.has_blocking_modal() {
                     return;
                 }
-                if !this.chat_mode.is_desk() && this.engine == ChatEngine::Builtin {
-                    this.set_chat_mode(ChatMode::Desk, cx);
-                } else {
-                    this.toggle_desk_drawer(cx);
+                if !this.chat_mode.is_desk() {
+                    if this.engine == ChatEngine::Builtin {
+                        this.set_chat_mode(ChatMode::Desk, cx);
+                    }
+                    return;
                 }
+                this.toggle_desk_drawer(cx);
             }))
             .on_action(cx.listener(|this, _: &CopyLastReply, window, cx| {
                 if this.has_blocking_modal() {
@@ -8117,6 +8118,7 @@ impl Render for ChatWindow {
                                                 });
                                                 this.pending_images.clear();
                                                 this.pending_referenced_threads.clear();
+                                                this.active_skill = None;
                                                 this.attach_notice = None;
                                             }
                                             this.dispatch_send(
