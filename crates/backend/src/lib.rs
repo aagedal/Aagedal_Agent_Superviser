@@ -24,7 +24,7 @@ pub mod subagents;
 pub mod threads;
 
 pub use acp::{AcpBackend, AcpModelOption};
-pub use agent::{ApprovalScope, TurnOptions};
+pub use agent::{ApprovalScope, PromptContextBreakdown, TurnOptions};
 pub use attachments::ImageAttachment;
 pub use automations::{
     AutomationCreator, AutomationEngine, AutomationManager, AutomationRecord, AutomationRunRecord,
@@ -72,6 +72,7 @@ pub use threads::{
     format_referenced_threads_prompt,
 };
 pub use entropy::{
-    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, ReconcileReport, RuntimeProfile,
-    RuntimeTier, TaskItem, TaskStatus, TurnMetrics, WebSearchConfig, WebSearchProviderKind,
+    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, GOAL_MAX_STEPS, PromptBreakdown,
+    ReconcileReport, RuntimeProfile, RuntimeTier, TaskItem, TaskStatus, TurnMetrics,
+    WebSearchConfig, WebSearchProviderKind,
 };

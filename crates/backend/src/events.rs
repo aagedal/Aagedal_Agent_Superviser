@@ -83,6 +83,8 @@ pub enum ChatEvent {
     Notice { chat: String, text: String },
     /// Shared task checklist updated by Entropy's `tasks` tool.
     Tasks { chat: String, tasks: Vec<entropy::TaskItem> },
+    /// Active autonomous `/goal` objective updated or cleared.
+    Goal { chat: String, goal: Option<String> },
     /// Deterministic offline knowledge sources recorded for the assistant turn that just ended.
     Sources { chat: String, citations: crate::knowledge::TurnCitations },
     /// The turn started or ended (with what went wrong, if something did).

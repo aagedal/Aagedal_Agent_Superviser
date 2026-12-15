@@ -62,6 +62,7 @@ impl ChatWindow {
         self.selected_project = project_id;
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
+        self.draft_minimal_context_override = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
         self.git_panel = None;
@@ -123,6 +124,7 @@ impl ChatWindow {
         self.refresh_skills();
         self.refresh_post_edit_check();
         self.refresh_persistent_shell();
+        self.refresh_minimal_context();
         self.refresh_web_search();
         self.refresh_project_memory(cx);
         self.refresh_workspace_files(cx);
@@ -730,6 +732,9 @@ impl ChatWindow {
         self.copied_block = None;
         self.copied_code_key = None;
         self.draft_persistent_shell_override = None;
+        self.draft_minimal_context_override = None;
+        self.active_goal = None;
+        self.prompt_context_breakdown = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
         self.tasks.clear();
@@ -1187,6 +1192,7 @@ impl ChatWindow {
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
         self.active_parent_id = chat.parent_id.clone();
+        self.active_goal = chat.goal.clone();
         self.tasks = chat.tasks.clone();
         self.tasks_expanded = !self.tasks.is_empty();
         self.builtin_msg_count = chat.messages.len();
@@ -1345,6 +1351,7 @@ impl ChatWindow {
         let main_root_for_wt = app.project(&pid).map(|p| p.main().to_path_buf());
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
+        self.minimal_context_overrides.remove(&chat_id_for_cleanup);
         self.web_search_overrides.remove(&chat_id_for_cleanup);
         self.web_search_provider_overrides.remove(&chat_id_for_cleanup);
         self.working_since_by_session.remove(&chat_id_for_cleanup);
@@ -1713,6 +1720,9 @@ impl ChatWindow {
             match local_cmd {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Desk => self.toggle_desk_mode(cx),
+                LocalSlashCommand::Goal { arg } => self.handle_goal_command(&arg, window, cx),
+                LocalSlashCommand::Minimal { arg } => self.handle_minimal_command(&arg, cx),
+                LocalSlashCommand::Context => self.handle_context_command(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
                 LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
                 LocalSlashCommand::WebSearch { arg } => self.handle_web_search_command(&arg, cx),
@@ -1785,7 +1795,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/goal`, `/minimal`, `/context`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -2624,6 +2634,10 @@ impl ChatWindow {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);
                         }
+                        if let Some(ov) = this.draft_minimal_context_override.take() {
+                            this.minimal_context_overrides
+                                .insert(target_session.clone(), ov);
+                        }
                         if let Some(ov) = this.draft_web_search_override.take() {
                             this.web_search_overrides
                                 .insert(target_session.clone(), ov);
@@ -3205,6 +3219,8 @@ impl ChatWindow {
             self.handle_app_event(ev, window, cx);
         }
         self.usage = None;
+        self.active_goal = None;
+        self.prompt_context_breakdown = None;
         self.tasks.clear();
         self.tasks_expanded = false;
         self.last_turn_metrics = None;
@@ -3522,6 +3538,86 @@ impl ChatWindow {
             .unwrap_or(self.cached_persistent_shell_configured)
     }
 
+    pub(super) fn refresh_minimal_context(&mut self) {
+        let Some(pid) = self.selected_project.as_deref() else {
+            self.cached_minimal_context_configured = false;
+            return;
+        };
+        let Some(proj) = self.backend.app.project(pid) else {
+            self.cached_minimal_context_configured = false;
+            return;
+        };
+        self.cached_minimal_context_configured =
+            superviser_backend::agent::configured_minimal_context(proj.main());
+    }
+
+    pub(super) fn current_minimal_context_override(&self) -> Option<bool> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.minimal_context_overrides.get(sid).copied()
+        } else {
+            self.draft_minimal_context_override
+        }
+    }
+
+    pub(super) fn set_current_minimal_context_override(&mut self, value: bool) {
+        if let Some(sid) = self.active_session.clone() {
+            self.minimal_context_overrides.insert(sid, value);
+        } else {
+            self.draft_minimal_context_override = Some(value);
+        }
+    }
+
+    pub(super) fn minimal_context_enabled(&self) -> bool {
+        self.current_minimal_context_override()
+            .unwrap_or(self.cached_minimal_context_configured)
+    }
+
+    pub(super) fn refresh_prompt_context_breakdown(&mut self, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.prompt_context_breakdown = None;
+            return;
+        }
+        let Some(pid) = self.selected_project.clone() else {
+            self.prompt_context_breakdown = None;
+            return;
+        };
+        self.prompt_breakdown_gen = self.prompt_breakdown_gen.wrapping_add(1);
+        let generation = self.prompt_breakdown_gen;
+        let app = self.backend.app.clone();
+        let chat_id = self.active_session.clone();
+        let model_alias = self
+            .selected_model
+            .as_deref()
+            .and_then(|mid| app.find_installed(mid).map(|m| m.alias));
+        let options = self.current_turn_options();
+        let active_goal = self.active_goal.clone();
+        let rx = self.backend.tokio.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::estimate_prompt_context_breakdown(
+                    &app,
+                    &pid,
+                    chat_id.as_deref(),
+                    model_alias.as_deref(),
+                    &options,
+                    active_goal.as_deref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                if this.prompt_breakdown_gen == generation {
+                    this.prompt_context_breakdown = result;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_web_search(&mut self) {
         let Some(proj) = self
             .selected_project
@@ -3811,8 +3907,274 @@ impl ChatWindow {
             persistent_shell: self.current_persistent_shell_override(),
             web_search: self.current_web_search_override(),
             web_search_provider: self.current_web_search_provider_override(),
+            minimal_context: self.current_minimal_context_override(),
+            goal: self.active_goal.clone(),
             worktree: None,
         }
+    }
+
+    pub(super) fn clear_active_goal(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.creating_session || self.sending_pre_turn {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Stop or wait for the current turn to finish before clearing the active goal."
+                    .into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        if let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        {
+            let app = self.backend.app.clone();
+            let origin_chat_gen = self.chat_gen;
+            let rx = self.backend.tokio.spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    superviser_backend::agent::set_chat_goal(&app, &pid, &sid, None)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("goal clear task failed: {e}"))?
+            });
+            cx.spawn(async move |this, cx| {
+                let res = rx.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.chat_gen != origin_chat_gen {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(_)) => {
+                            this.active_goal = None;
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: "Cleared active goal (returned to normal mode).".into(),
+                                is_error: false,
+                            });
+                        }
+                        Ok(Err(e)) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Could not clear goal: {e:#}"),
+                                is_error: true,
+                            });
+                        }
+                        Err(e) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("Could not clear goal: {e}"),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    if this.show_context_popover {
+                        this.refresh_prompt_context_breakdown(cx);
+                    }
+                    this.scroll_if_following();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.active_goal.take().is_some() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Cleared draft goal.".into(),
+                is_error: false,
+            });
+        } else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "No active goal to clear.".into(),
+                is_error: false,
+            });
+        }
+        if self.show_context_popover {
+            self.refresh_prompt_context_breakdown(cx);
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_goal_command(
+        &mut self,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/goal` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+            if let Some(goal) = self.active_goal.as_deref() {
+                let done = self
+                    .tasks
+                    .iter()
+                    .filter(|t| t.status == TaskStatus::Done)
+                    .count();
+                let task_note = if self.tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · tasks {done}/{} done", self.tasks.len())
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Active goal: {goal}{task_note}\nStep budget: up to {GOAL_MAX_STEPS} steps · run `/goal clear` to exit Goal mode."
+                    ),
+                    is_error: false,
+                });
+            } else {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "No active goal. Start autonomous Goal mode with `/goal <objective>` (up to {GOAL_MAX_STEPS} steps; keeps working & verifying until complete)."
+                    ),
+                    is_error: false,
+                });
+            }
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "clear" | "stop" | "off" | "cancel" | "done"
+        ) {
+            self.clear_active_goal(cx);
+            return;
+        }
+        if self.busy || self.creating_session || self.sending_pre_turn {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Stop or wait for the current turn to finish before starting a new `/goal`."
+                    .into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        if self.selected_project.is_none() {
+            return;
+        }
+        let Some(model_id) = self.selected_model.clone() else {
+            self.show_model_popover = true;
+            self.show_toast("Select or load a local model first.".into(), None, cx);
+            cx.notify();
+            return;
+        };
+        let objective = trimmed.to_string();
+        self.active_goal = Some(objective.clone());
+        self.blocks.push(ChatBlock::StatusNote {
+            text: format!(
+                "Goal mode active (up to {GOAL_MAX_STEPS} steps; verifies completion before stopping): {objective}"
+            ),
+            is_error: false,
+        });
+        let images = self.pending_images.clone();
+        let referenced_threads = self.pending_referenced_threads.clone();
+        self.send_or_prompt_room(
+            objective.clone(),
+            objective,
+            images,
+            referenced_threads,
+            model_id,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_minimal_context(&mut self, cx: &mut Context<Self>) {
+        let next = !self.minimal_context_enabled();
+        self.set_current_minimal_context_override(next);
+        self.blocks.push(ChatBlock::StatusNote {
+            text: if next {
+                "Minimal context (bash-only) mode **enabled** for this chat (exposes only `bash` to minimize Step-0 prompt & tool tokens; Superviser's sandbox, guard, and project approvals stay active).".into()
+            } else {
+                "Minimal context (bash-only) mode **disabled** (restored full Entropy toolset).".into()
+            },
+            is_error: false,
+        });
+        if self.show_context_popover {
+            self.refresh_prompt_context_breakdown(cx);
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_minimal_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/minimal` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let sub = arg.trim().to_ascii_lowercase();
+        match sub.as_str() {
+            "" => self.toggle_minimal_context(cx),
+            "on" | "enable" | "true" => {
+                self.set_current_minimal_context_override(true);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Minimal context (bash-only) mode **enabled** for this chat (Superviser's sandbox, guard, and project approvals stay active).".into(),
+                    is_error: false,
+                });
+                if self.show_context_popover {
+                    self.refresh_prompt_context_breakdown(cx);
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "off" | "disable" | "false" => {
+                self.set_current_minimal_context_override(false);
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Minimal context (bash-only) mode **disabled** (restored full Entropy toolset).".into(),
+                    is_error: false,
+                });
+                if self.show_context_popover {
+                    self.refresh_prompt_context_breakdown(cx);
+                }
+                self.scroll_if_following();
+                cx.notify();
+            }
+            "status" => {
+                let enabled = self.minimal_context_enabled();
+                let source_note = match self.current_minimal_context_override() {
+                    Some(_) => "chat override",
+                    None if self.cached_minimal_context_configured => "Entropy config",
+                    None => "default",
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Minimal context (bash-only) mode is **{}** ({source_note}). Usage: `/minimal [on | off | status]`.",
+                        if enabled { "ON" } else { "OFF" }
+                    ),
+                    is_error: false,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+            other => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Unknown `/minimal` option `{other}`. Usage: `/minimal [on | off | status]`."
+                    ),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn handle_context_command(&mut self, cx: &mut Context<Self>) {
+        self.show_model_popover = false;
+        self.show_reasoning_popover = false;
+        self.show_context_popover = true;
+        self.refresh_prompt_context_breakdown(cx);
+        cx.notify();
     }
 
     pub(super) fn toggle_persistent_shell(&mut self, cx: &mut Context<Self>) {
@@ -4049,6 +4411,9 @@ impl ChatWindow {
 pub(super) enum LocalSlashCommand {
     Plan,
     Desk,
+    Goal { arg: String },
+    Minimal { arg: String },
+    Context,
     Check(Option<String>),
     Shell { arg: String },
     WebSearch { arg: String },
@@ -4077,6 +4442,13 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
     match cmd.as_str() {
         "plan" | "readonly" => Some(LocalSlashCommand::Plan),
         "desk" | "office" => Some(LocalSlashCommand::Desk),
+        "goal" => Some(LocalSlashCommand::Goal {
+            arg: rest.to_string(),
+        }),
+        "minimal" | "bash-only" | "bashonly" => Some(LocalSlashCommand::Minimal {
+            arg: rest.to_string(),
+        }),
+        "context" => Some(LocalSlashCommand::Context),
         "check" | "verify" => Some(LocalSlashCommand::Check(
             (!rest.is_empty()).then(|| rest.to_string()),
         )),
@@ -4150,6 +4522,27 @@ mod tests {
     fn parses_all_local_slash_commands_and_ignores_skills_or_plain_text() {
         assert_eq!(parse_local_slash_command("/plan"), Some(LocalSlashCommand::Plan));
         assert_eq!(parse_local_slash_command("/READONLY"), Some(LocalSlashCommand::Plan));
+        assert_eq!(
+            parse_local_slash_command("/goal ship v0.12.0"),
+            Some(LocalSlashCommand::Goal {
+                arg: "ship v0.12.0".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/goal clear"),
+            Some(LocalSlashCommand::Goal {
+                arg: "clear".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/minimal on"),
+            Some(LocalSlashCommand::Minimal { arg: "on".into() })
+        );
+        assert_eq!(
+            parse_local_slash_command("/bash-only"),
+            Some(LocalSlashCommand::Minimal { arg: String::new() })
+        );
+        assert_eq!(parse_local_slash_command("/context"), Some(LocalSlashCommand::Context));
         assert_eq!(parse_local_slash_command("/check"), Some(LocalSlashCommand::Check(None)));
         assert_eq!(
             parse_local_slash_command("/check lsp"),

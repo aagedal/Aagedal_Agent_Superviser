@@ -39,7 +39,14 @@ pub enum ReasoningLevel {
 
 impl ReasoningLevel {
     /// All reasoning levels supported by local models (Entropy / llama.cpp / MLX).
-    pub const ALL: &'static [Self] = &[Self::Default, Self::Off, Self::Low, Self::Medium, Self::High];
+    pub const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Max,
+    ];
 
     /// Concrete (non-`Default`) reasoning levels ordered from lowest to highest depth.
     pub const CONCRETE_ORDER: &'static [Self] = &[
@@ -57,7 +64,7 @@ impl ReasoningLevel {
             Self::Low => Some("low"),
             Self::Medium => Some("medium"),
             Self::High => Some("high"),
-            Self::Max => Some("high"),
+            Self::Max => Some("xhigh"),
         }
     }
 
@@ -1357,5 +1364,12 @@ mod tests {
         assert!(is_model_unavailable_error("model_not_found: gemini-3-pro"));
         assert!(!is_model_unavailable_error("connection timed out"));
         assert!(!is_model_unavailable_error("rate limit exceeded"));
+    }
+
+    #[test]
+    fn reasoning_level_max_maps_to_xhigh_and_is_included_in_all() {
+        assert_eq!(ReasoningLevel::Max.api_value(), Some("xhigh"));
+        assert!(ReasoningLevel::ALL.contains(&ReasoningLevel::Max));
+        assert_eq!(ReasoningLevel::parse_effort("xhigh"), Some(ReasoningLevel::Max));
     }
 }

@@ -40,6 +40,7 @@ impl ChatWindow {
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
+                    | ChatEvent::Goal { chat, .. }
                     | ChatEvent::Sources { chat, .. }
                     | ChatEvent::State { chat, .. },
                 ) => is_known_session(chat),
@@ -68,6 +69,7 @@ impl ChatWindow {
                     | ChatEvent::Approval { chat, .. }
                     | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
+                    | ChatEvent::Goal { chat, .. }
                     | ChatEvent::Sources { chat, .. }
                     | ChatEvent::State { chat, .. },
                 ) => self.engine == ChatEngine::Builtin && chat == active_sid,
@@ -128,6 +130,7 @@ impl ChatWindow {
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
+                self.refresh_minimal_context();
                 self.refresh_web_search();
                 self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
@@ -876,6 +879,17 @@ impl ChatWindow {
                         self.tasks_expanded = false;
                     } else if was_empty {
                         self.tasks_expanded = true;
+                    }
+                    cx.notify();
+                }
+            }
+            ChatEvent::Goal { chat, goal } => {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
+                    self.active_goal = goal;
+                    if self.show_context_popover {
+                        self.refresh_prompt_context_breakdown(cx);
                     }
                     cx.notify();
                 }
