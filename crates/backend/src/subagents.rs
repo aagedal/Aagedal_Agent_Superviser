@@ -65,6 +65,10 @@ pub struct SubagentFollowUp {
     pub answered_ms: Option<u64>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Live snapshot of one sub-agent run tied to a parent chat session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentRecord {
@@ -87,6 +91,9 @@ pub struct SubagentRecord {
     pub steps: Vec<SubagentStep>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_text: Option<String>,
+    /// Live reasoning/thinking text streamed during the current sub-agent step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_thinking: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +101,27 @@ pub struct SubagentRecord {
     /// Approximate or reported tokens consumed by this sub-agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Current context window token occupancy (pre-flight estimate or post-step reported usage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    /// Model context window capacity in tokens for this sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// True when `context_tokens` is a pre-flight estimate rather than exact reported usage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub context_estimated: bool,
+    /// Optional cumulative token budget cap for this sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Maximum LLM turns allocated to this sub-agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Current 1-based LLM turn number (`0` before the first step starts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
+    /// Number of Stage 1 context pruning epochs triggered inside this sub-agent.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pruned_epochs: usize,
     /// Execution mode (`"read_only"`, `"verify"`, or `"worktree"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -222,6 +250,8 @@ impl SubagentTracker {
             if rec.state == SubagentState::Running {
                 rec.state = SubagentState::Cancelled;
                 rec.cancellable = false;
+                rec.live_text = None;
+                rec.live_thinking = None;
                 rec.finished_ms.get_or_insert(rec.started_ms);
             }
             // Any worktree patch left mid-apply across a crash must not lock out future retries.
@@ -453,8 +483,31 @@ impl SubagentTracker {
         Ok(patch_path)
     }
 
+    /// Updates in memory and emits immediately on the bus without hitting disk (used for
+    /// low-frequency live telemetry such as per-step context window updates).
+    pub fn update_live_scoped(
+        &self,
+        project: &str,
+        parent_session: &str,
+        id: &str,
+        bus: &EventBus,
+        mutate: impl FnOnce(&mut SubagentRecord),
+    ) -> Option<SubagentRecord> {
+        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        let updated = {
+            let mut st = self.state.lock().unwrap();
+            let rec = st.records.get_mut(&key)?;
+            mutate(rec);
+            let out = rec.clone();
+            st.last_transient_emit.insert(key, std::time::Instant::now());
+            out
+        };
+        bus.emit(AppEvent::Subagent(Box::new(updated.clone())));
+        Some(updated)
+    }
+
     /// Updates in memory and emits on the bus without hitting disk (used for high-frequency
-    /// streaming `live_text` deltas).
+    /// streaming `live_text` / `live_thinking` deltas).
     pub fn update_transient_scoped(
         &self,
         project: &str,
@@ -650,9 +703,17 @@ impl SubagentTracker {
                 finished_ms: None,
                 steps: Vec::new(),
                 live_text: None,
+                live_thinking: None,
                 result: None,
                 error: None,
                 tokens: None,
+                context_tokens: None,
+                context_window: None,
+                context_estimated: false,
+                max_tokens: None,
+                max_steps: None,
+                turn: None,
+                pruned_epochs: 0,
                 mode: None,
                 patch_path: None,
                 patch_status: None,
@@ -1072,9 +1133,17 @@ mod tests {
                         output: Some("fn verify() {}".into()),
                     }],
                     live_text: None,
+                    live_thinking: None,
                     result: Some("Auth lives in src/auth.rs".into()),
                     error: None,
                     tokens: Some(420),
+                    context_tokens: None,
+                    context_window: None,
+                    context_estimated: false,
+                    max_tokens: None,
+                    max_steps: None,
+                    turn: None,
+                    pruned_epochs: 0,
                     mode: Some("read_only".into()),
                     patch_path: None,
                     patch_status: None,
@@ -1098,9 +1167,17 @@ mod tests {
                     finished_ms: None,
                     steps: Vec::new(),
                     live_text: None,
+                    live_thinking: None,
                     result: None,
                     error: None,
                     tokens: None,
+                    context_tokens: None,
+                    context_window: None,
+                    context_estimated: false,
+                    max_tokens: None,
+                    max_steps: None,
+                    turn: None,
+                    pruned_epochs: 0,
                     mode: None,
                     patch_path: None,
                     patch_status: None,
@@ -1162,9 +1239,17 @@ mod tests {
                             finished_ms: None,
                             steps: Vec::new(),
                             live_text: None,
+                            live_thinking: None,
                             result: None,
                             error: None,
                             tokens: None,
+                            context_tokens: None,
+                            context_window: None,
+                            context_estimated: false,
+                            max_tokens: None,
+                            max_steps: None,
+                            turn: None,
+                            pruned_epochs: 0,
                             mode: None,
                             patch_path: None,
                             patch_status: None,
@@ -1204,9 +1289,17 @@ mod tests {
                 finished_ms: Some(2),
                 steps: Vec::new(),
                 live_text: None,
+                live_thinking: None,
                 result: None,
                 error: None,
                 tokens: None,
+                context_tokens: None,
+                context_window: None,
+                context_estimated: false,
+                max_tokens: None,
+                max_steps: None,
+                turn: None,
+                pruned_epochs: 0,
                 mode: Some("worktree".into()),
                 patch_path: Some("/tmp/entropy-out-test.txt".into()),
                 patch_status: None,
@@ -1264,9 +1357,17 @@ mod tests {
                     finished_ms: None,
                     steps: Vec::new(),
                     live_text: None,
+                    live_thinking: None,
                     result: None,
                     error: None,
                     tokens: None,
+                    context_tokens: None,
+                    context_window: None,
+                    context_estimated: false,
+                    max_tokens: None,
+                    max_steps: None,
+                    turn: None,
+                    pruned_epochs: 0,
                     mode: None,
                     patch_path: None,
                     patch_status: None,

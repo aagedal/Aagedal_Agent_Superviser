@@ -375,8 +375,9 @@ fn read_contained_preview_file(workspace_root: &std::path::Path, rel_or_abs: &st
     String::from_utf8(buf).ok()
 }
 
-/// Computes a colored unified-diff preview for `edit` (single or multi-hunk `edits`) and `write`
-/// calls so users can inspect exact changes before clicking Allow under `Approvals::Everything`.
+/// Computes a colored unified-diff preview for `edit` (single, multi-hunk, or hashline `edits`)
+/// and `write` (including `append`) calls so users can inspect exact changes before clicking Allow
+/// under `Approvals::Everything`.
 ///
 /// When `allow_disk_read` is `false` (replay / UI-thread fast path), never reads the workspace
 /// from disk so historical replays stay fast and never diff against stale post-write disk state.
@@ -386,12 +387,57 @@ pub(super) fn compute_tool_diff_preview(
     raw_input: &Value,
     allow_disk_read: bool,
 ) -> Vec<DiffLine> {
+    const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+    if allow_disk_read
+        && let Some(root) = workspace_root
+        && matches!(tool_name, "edit" | "write")
+        && raw_input
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        if let Some(preview) =
+            entropy::preview_edit_or_write(root, tool_name, raw_input, MAX_PREVIEW_BYTES, None)
+        {
+            if let Some(diff) = preview.applied_diff {
+                return parse_unified_diff_lines(&diff);
+            }
+            if !preview.is_fallback {
+                let unified = entropy::unified_diff(
+                    &preview.rel_path,
+                    preview.old_text.as_deref().unwrap_or(""),
+                    &preview.new_text,
+                    2,
+                    120,
+                );
+                return parse_unified_diff_lines(&unified);
+            }
+            if raw_input.get("edits").and_then(Value::as_array).is_none() {
+                return compute_diff(
+                    preview.old_text.as_deref().unwrap_or(""),
+                    &preview.new_text,
+                );
+            }
+        } else if tool_name == "write" {
+            // Fail closed when `preview_edit_or_write` rejects an escaping/symlinked or oversized
+            // existing target so we never misrepresent it as a brand-new file.
+            return Vec::new();
+        }
+    }
+
     let rel_path = raw_input["path"]
         .as_str()
         .or_else(|| raw_input["filePath"].as_str())
         .map(str::trim)
         .unwrap_or("");
-    let existing = if allow_disk_read {
+    let existing = if allow_disk_read && !matches!(tool_name, "edit" | "write") {
+        workspace_root
+            .filter(|_| !rel_path.is_empty())
+            .and_then(|root| read_contained_preview_file(root, rel_path))
+    } else if allow_disk_read
+        && raw_input.get("path").is_none()
+        && raw_input.get("filePath").is_some()
+    {
         workspace_root
             .filter(|_| !rel_path.is_empty())
             .and_then(|root| read_contained_preview_file(root, rel_path))
@@ -1496,6 +1542,29 @@ mod work_group_tests {
         let alines = compute_tool_diff_preview(Some(&dir), "write", &append_in, true);
         assert!(alines.iter().any(|l| l.kind == DiffKind::Add && l.text == "line 3"));
         assert!(!alines.iter().any(|l| l.kind == DiffKind::Del && l.text == "line 1"));
+
+        // Hashline edit batch previews real file context via `entropy::preview_edit_or_write`.
+        let line2_hash = entropy::line_content_hash("    let x = 1;");
+        let hashline_in = serde_json::json!({
+            "path": "lib.rs",
+            "edits": [
+                {
+                    "start_ref": format!("2#{line2_hash}"),
+                    "content": "    let x = 99;"
+                }
+            ]
+        });
+        let hlines = compute_tool_diff_preview(Some(&dir), "edit", &hashline_in, true);
+        assert!(hlines.iter().any(|l| l.kind == DiffKind::Del && l.text.contains("let x = 1;")));
+        assert!(hlines.iter().any(|l| l.kind == DiffKind::Add && l.text.contains("let x = 99;")));
+
+        // Oversized existing file fails closed on `write` preview instead of showing a brand-new file.
+        std::fs::write(dir.join("big.txt"), "a".repeat(600 * 1024)).unwrap();
+        let big_write = serde_json::json!({
+            "path": "big.txt",
+            "content": "replacement\n"
+        });
+        assert!(compute_tool_diff_preview(Some(&dir), "write", &big_write, true).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

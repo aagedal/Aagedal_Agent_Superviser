@@ -3721,6 +3721,19 @@ fn estimate_subagent_tokens(rec: &SubagentRecord) -> u64 {
     ((chars as u64) / 4).max(1)
 }
 
+const MAX_SUBAGENT_LIVE_BYTES: usize = 64 * 1024;
+
+fn cap_subagent_live_text(text: String) -> String {
+    if text.len() <= MAX_SUBAGENT_LIVE_BYTES {
+        return text;
+    }
+    let mut start = text.len() - MAX_SUBAGENT_LIVE_BYTES;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
 impl SubagentObserver for BackendSubagentObserver<'_> {
     fn on_event(&self, event: SubagentEvent) {
         match event {
@@ -3749,9 +3762,17 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         finished_ms: None,
                         steps: Vec::new(),
                         live_text: None,
+                        live_thinking: None,
                         result: None,
                         error: None,
                         tokens: None,
+                        context_tokens: None,
+                        context_window: None,
+                        context_estimated: false,
+                        max_tokens: None,
+                        max_steps: None,
+                        turn: None,
+                        pruned_epochs: 0,
                         mode: Some(self.mode.label().to_string()),
                         patch_path: None,
                         patch_status: None,
@@ -3768,6 +3789,8 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                     &id,
                     &self.app.bus,
                     |rec| {
+                        rec.live_text = None;
+                        rec.live_thinking = None;
                         rec.steps.push(SubagentStep {
                             id: step_id,
                             verb,
@@ -3825,14 +3848,58 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                     },
                 );
             }
+            SubagentEvent::Context {
+                id,
+                context_tokens,
+                context_window,
+                estimated,
+                max_tokens,
+                max_steps,
+                turn,
+                pruned_epochs,
+            } => {
+                self.app.subagents.update_live_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        let new_turn = rec.turn != Some(turn) && estimated;
+                        rec.context_tokens = Some(context_tokens);
+                        rec.context_window = (context_window > 0).then_some(context_window);
+                        rec.context_estimated = estimated;
+                        rec.max_tokens = max_tokens;
+                        rec.max_steps = Some(max_steps);
+                        rec.turn = Some(turn);
+                        rec.pruned_epochs = pruned_epochs;
+                        if new_turn {
+                            rec.live_text = None;
+                            rec.live_thinking = None;
+                        }
+                    },
+                );
+            }
             SubagentEvent::LiveText { id, text } => {
+                let capped = cap_subagent_live_text(text);
                 self.app.subagents.update_transient_scoped(
                     &self.project_id,
                     &self.parent_session,
                     &id,
                     &self.app.bus,
                     |rec| {
-                        rec.live_text = Some(text);
+                        rec.live_text = Some(capped);
+                    },
+                );
+            }
+            SubagentEvent::LiveThinking { id, text } => {
+                let capped = cap_subagent_live_text(text);
+                self.app.subagents.update_transient_scoped(
+                    &self.project_id,
+                    &self.parent_session,
+                    &id,
+                    &self.app.bus,
+                    |rec| {
+                        rec.live_thinking = Some(capped);
                     },
                 );
             }
@@ -3870,6 +3937,7 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         rec.finished_ms = Some(now_ms());
                         rec.cancellable = false;
                         rec.live_text = None;
+                        rec.live_thinking = None;
                         rec.result = Some(result);
                         if is_worktree {
                             rec.patch_path = patch_path;
@@ -3901,6 +3969,8 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         rec.state = SubagentState::Cancelled;
                         rec.finished_ms = Some(now_ms());
                         rec.cancellable = false;
+                        rec.live_text = None;
+                        rec.live_thinking = None;
                         rec.error = Some(reason);
                         if let Some(cid) = child_chat {
                             rec.child_session = Some(cid);
@@ -3928,6 +3998,8 @@ impl SubagentObserver for BackendSubagentObserver<'_> {
                         rec.state = SubagentState::Failed;
                         rec.finished_ms = Some(now_ms());
                         rec.cancellable = false;
+                        rec.live_text = None;
+                        rec.live_thinking = None;
                         rec.error = Some(error);
                         if let Some(cid) = child_chat {
                             rec.child_session = Some(cid);
@@ -5278,6 +5350,74 @@ background = false
             prompt: "Rename foo".into(),
             model_label: "local".into(),
         });
+
+        // Harness-recorded context window telemetry & live thinking stream.
+        observer.on_event(SubagentEvent::Context {
+            id: "sub-1".into(),
+            context_tokens: 4_096,
+            context_window: 32_768,
+            estimated: true,
+            max_tokens: Some(120_000),
+            max_steps: 8,
+            turn: 1,
+            pruned_epochs: 0,
+        });
+        observer.on_event(SubagentEvent::LiveThinking {
+            id: "sub-1".into(),
+            text: "Checking symbol references".into(),
+        });
+        observer.on_event(SubagentEvent::LiveText {
+            id: "sub-1".into(),
+            text: "Inspecting a.rs".into(),
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert_eq!(rec.context_tokens, Some(4_096));
+        assert_eq!(rec.context_window, Some(32_768));
+        assert!(rec.context_estimated);
+        assert_eq!(rec.max_tokens, Some(120_000));
+        assert_eq!(rec.max_steps, Some(8));
+        assert_eq!(rec.turn, Some(1));
+        assert_eq!(rec.pruned_epochs, 0);
+        assert_eq!(rec.live_thinking.as_deref(), Some("Checking symbol references"));
+        assert_eq!(rec.live_text.as_deref(), Some("Inspecting a.rs"));
+
+        // Starting a new estimated turn clears stale live_text/live_thinking and updates telemetry.
+        observer.on_event(SubagentEvent::Context {
+            id: "sub-1".into(),
+            context_tokens: 6_500,
+            context_window: 32_768,
+            estimated: true,
+            max_tokens: Some(120_000),
+            max_steps: 8,
+            turn: 2,
+            pruned_epochs: 1,
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert_eq!(rec.context_tokens, Some(6_500));
+        assert_eq!(rec.turn, Some(2));
+        assert_eq!(rec.pruned_epochs, 1);
+        assert!(rec.live_text.is_none());
+        assert!(rec.live_thinking.is_none());
+
+        // Post-step exact usage clears the estimated flag without clearing live text.
+        observer.on_event(SubagentEvent::LiveThinking {
+            id: "sub-1".into(),
+            text: "Finalizing".into(),
+        });
+        observer.on_event(SubagentEvent::Context {
+            id: "sub-1".into(),
+            context_tokens: 6_720,
+            context_window: 32_768,
+            estimated: false,
+            max_tokens: Some(120_000),
+            max_steps: 8,
+            turn: 2,
+            pruned_epochs: 1,
+        });
+        let rec = app.subagents.get_scoped("proj-1", "chat-1", "sub-1").unwrap();
+        assert_eq!(rec.context_tokens, Some(6_720));
+        assert!(!rec.context_estimated);
+        assert_eq!(rec.live_thinking.as_deref(), Some("Finalizing"));
 
         // Duplicate `step_id` across resumed turns should update the latest running entry.
         observer.on_event(SubagentEvent::StepStarted {

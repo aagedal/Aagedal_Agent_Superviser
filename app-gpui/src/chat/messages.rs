@@ -1065,6 +1065,12 @@ impl ChatWindow {
         let sub_id_inspect = rec.id.clone();
         let sub_id_stop = rec.id.clone();
 
+        let ctx_badge = Self::subagent_context_meter(rec, p).and_then(|(used, _, ratio, col)| {
+            (used > 0 || rec.state.is_active()).then(|| {
+                let prefix = if rec.context_estimated && used > 0 { "~" } else { "" };
+                (format!("{prefix}{:.0}% ctx", ratio * 100.0), col)
+            })
+        });
         let step_meta = if let Some(err) = &rec.error {
             Some((err.lines().next().unwrap_or(err).to_string(), true))
         } else if step_count > 0 {
@@ -1147,6 +1153,20 @@ impl ChatWindow {
                             .text_xs()
                             .text_color(if is_err { p.bad } else { p.muted.opacity(0.85) })
                             .child(note),
+                    )
+                })
+                .when_some(ctx_badge, |row, (ctx_lbl, ctx_col)| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(ctx_col.opacity(0.14))
+                            .text_size(px(10.0))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(ctx_col)
+                            .child(ctx_lbl),
                     )
                 })
                 .child(
