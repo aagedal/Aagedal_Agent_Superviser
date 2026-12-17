@@ -363,6 +363,26 @@ impl ChatWindow {
         }
     }
 
+    /// Computes `(used_tokens, window_tokens, ratio_0_to_1, color)` for a sub-agent's
+    /// context window meter when the harness reported a non-zero `context_window`.
+    pub(super) fn subagent_context_meter(
+        rec: &SubagentRecord,
+        p: crate::theme::Palette,
+    ) -> Option<(u64, u64, f64, Hsla)> {
+        let win = rec.context_window.filter(|&w| w > 0)?;
+        let used = rec.context_tokens.unwrap_or(0);
+        let ratio = (used as f64 / win as f64).clamp(0.0, 1.0);
+        let pct = ratio * 100.0;
+        let color = if pct >= 90.0 {
+            p.bad
+        } else if pct >= 70.0 {
+            p.warn
+        } else {
+            p.good
+        };
+        Some((used, win, ratio, color))
+    }
+
     pub(super) fn render_subagent_strip(
         &self,
         p: crate::theme::Palette,
@@ -420,6 +440,12 @@ impl ChatWindow {
                 } else {
                     format!(" · {} steps", rec.steps.len())
                 };
+                let ctx_pill = Self::subagent_context_meter(rec, p).and_then(|(used, _, ratio, col)| {
+                    (used > 0 || rec.state.is_active()).then(|| {
+                        let prefix = if rec.context_estimated && used > 0 { "~" } else { "" };
+                        (format!("{prefix}{:.0}%", ratio * 100.0), col)
+                    })
+                });
                 h_flex()
                     .id(("subagent-pill", i))
                     .track_focus(&pill_focus)
@@ -469,6 +495,19 @@ impl ChatWindow {
                             .text_color(p.muted)
                             .child(format!("{elapsed}{steps_label}")),
                     )
+                    .when_some(ctx_pill, |pill, (pct_text, ctx_col)| {
+                        pill.child(
+                            div()
+                                .px_1()
+                                .py(px(0.5))
+                                .rounded(px(4.0))
+                                .bg(ctx_col.opacity(0.14))
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(ctx_col)
+                                .child(pct_text),
+                        )
+                    })
                     .when(rec.patch_path.is_some() && rec.patch_status.is_none(), |pill| {
                         pill.child(
                             div()
@@ -501,6 +540,22 @@ impl ChatWindow {
         let sub_id_for_steps = rec.id.clone();
         let child_sid = rec.child_session.clone();
         let output_body = rec.result.clone().or_else(|| rec.live_text.clone());
+        let live_thinking = rec
+            .result
+            .is_none()
+            .then(|| rec.live_thinking.clone())
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let ctx_meter = Self::subagent_context_meter(rec, p);
+        let prefill_status = (rec.state.is_active()
+            && output_body.is_none()
+            && live_thinking.is_none())
+        .then(|| match (rec.turn, rec.max_steps) {
+            (Some(t), Some(max)) if t > 0 && max > 0 => {
+                format!("Prefilling / waiting for response (turn {t}/{max})…")
+            }
+            _ => "Prefilling prompt…".to_string(),
+        });
         let total = self.subagents.len();
         let cur_idx = self
             .subagents
@@ -737,7 +792,76 @@ impl ChatWindow {
                                         })),
                                 )
                             }),
-                    ),
+                    )
+                    .when_some(ctx_meter, |hdr, (used, win, ratio, ctx_color)| {
+                        let approx = if rec.context_estimated && used > 0 { "~" } else { "" };
+                        let pct = ratio * 100.0;
+                        let mut right_parts = Vec::new();
+                        if let (Some(t), Some(max)) = (rec.turn, rec.max_steps)
+                            && max > 0
+                        {
+                            right_parts.push(format!("turn {t}/{max}"));
+                        }
+                        if let Some(max_tok) = rec.max_tokens
+                            && max_tok > 0
+                        {
+                            let spent = rec.tokens.unwrap_or(0);
+                            right_parts.push(format!(
+                                "budget {}/{}",
+                                format_tokens(spent),
+                                format_tokens(max_tok)
+                            ));
+                        }
+                        if rec.pruned_epochs > 0 {
+                            right_parts.push(format!("pruned {}×", rec.pruned_epochs));
+                        }
+                        let right_meta = right_parts.join(" · ");
+                        hdr.child(
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .pt_0p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "Context {approx}{} / {} ({pct:.0}%)",
+                                                    format_tokens(used),
+                                                    format_tokens(win),
+                                                )),
+                                        )
+                                        .when(!right_meta.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .child(right_meta),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.0))
+                                        .rounded_full()
+                                        .bg(p.chip)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui_kit::relative(ratio as f32))
+                                                .bg(ctx_color),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             // Scrollable body: Task, expandable Steps with `step.output`, Error, Result/Live output, Follow-ups
             .child(
@@ -1326,6 +1450,48 @@ impl ChatWindow {
                                                     .child("Loading patch preview…"),
                                             ),
                                         }),
+                                )
+                            })
+                            .when_some(live_thinking, |col, thinking| {
+                                col.child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.accent)
+                                                .child("✦ Thinking"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("subagent-live-thinking-scroll")
+                                                .max_h(px(200.0))
+                                                .overflow_y_scroll()
+                                                .px_2p5()
+                                                .py_2()
+                                                .rounded(px(6.0))
+                                                .bg(p.chip.opacity(0.7))
+                                                .border_1()
+                                                .border_color(p.accent.opacity(0.28))
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(thinking),
+                                        ),
+                                )
+                            })
+                            .when_some(prefill_status, |col, status_msg| {
+                                col.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(6.0))
+                                        .bg(p.chip.opacity(0.6))
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(status_msg),
                                 )
                             })
                             .when_some(output_body, |col, text| {
