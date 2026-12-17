@@ -117,6 +117,12 @@ impl Paths {
         self.data.join("pinned-chats.json")
     }
 
+    /// Settled chats ("done for now"): tucked into the Settled shelf, searchable, and
+    /// automatically reopened on any new message.
+    pub fn settled_chats(&self) -> PathBuf {
+        self.data.join("settled-chats.json")
+    }
+
     /// Per-chat linked Git worktree assignments (`project/chat` → worktree path + branch).
     pub fn chat_worktrees(&self) -> PathBuf {
         self.data.join("chat-worktrees.json")

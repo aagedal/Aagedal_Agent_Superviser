@@ -36,16 +36,82 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
+    pub(super) fn is_settled(&self, project_id: &str, session_id: &str) -> bool {
+        self.settled
+            .contains(&(project_id.to_string(), session_id.to_string()))
+    }
+
+    /// Returns `true` when an inactive thread currently has an unsent draft in its composer state.
+    pub(super) fn session_has_unsent_draft(&self, project_id: &str, session_id: &str) -> bool {
+        if self.active_session.as_deref() == Some(session_id)
+            && self.selected_project.as_deref() == Some(project_id)
+        {
+            return false;
+        }
+        self.thread_ui_states
+            .get(&(Some(project_id.to_string()), Some(session_id.to_string())))
+            .is_some_and(|st| {
+                !st.draft_text.trim().is_empty()
+                    || !st.pending_images.is_empty()
+                    || !st.pending_referenced_threads.is_empty()
+                    || !st.pending_pasted_texts.is_empty()
+                    || !st.pending_quotes.is_empty()
+            })
+    }
+
+    /// Records a deliberate user sidebar action so the Sidebar Shift Guard doesn't swallow
+    /// subsequent clicks caused by the user's own archive/settle/pin/filter action.
+    pub(super) fn mark_sidebar_user_action(&mut self) {
+        self.last_sidebar_user_action_at = Some(Instant::now());
+        self.last_sidebar_shift_at.set(None);
+    }
+
+    /// Returns `true` when a background sidebar reorder happened within the last 500ms without
+    /// a deliberate user sidebar action, protecting against accidental clicks on shifted rows.
+    pub(super) fn sidebar_click_guarded(&self) -> bool {
+        const SHIFT_GUARD_MS: u64 = 500;
+        self.last_sidebar_shift_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(SHIFT_GUARD_MS))
+    }
+
+    /// Opens the `n`-th visible non-archived/non-settled sidebar thread (0-based, for `⌘1`–`⌘9`).
+    pub(super) fn jump_to_visible_thread_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let visible = self.visible_sessions(cx);
+        let Some(target) = visible
+            .into_iter()
+            .filter(|s| {
+                !self.is_archived(&s.project_id, &s.id) && !self.is_settled(&s.project_id, &s.id)
+            })
+            .nth(idx)
+        else {
+            return false;
+        };
+        self.mark_sidebar_user_action();
+        self.open_session(target.project_id, target.id, target.engine, window, cx);
+        true
+    }
+
     pub(super) fn toggle_pin_chat(
         &mut self,
         project_id: String,
         session_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.mark_sidebar_user_action();
         let key = (project_id.clone(), session_id.clone());
         let next = !self.pinned.contains(&key);
         if next {
-            self.pinned.insert(key);
+            self.pinned.insert(key.clone());
+            // Pinning a settled thread reopens it automatically.
+            if self.settled.remove(&key) {
+                let _ = self.backend.app.set_chat_settled(&project_id, &session_id, false);
+            }
         } else {
             self.pinned.remove(&key);
         }
@@ -488,6 +554,12 @@ impl ChatWindow {
                     items.push(SlashMenuItem::Fork);
                 }
             }
+            if q.is_empty() || "btw".contains(&q) || "side".contains(&q) {
+                items.push(SlashMenuItem::SideChat);
+            }
+            if q.is_empty() || "clear".contains(&q) || "reset".contains(&q) {
+                items.push(SlashMenuItem::Clear);
+            }
             if self.selected_project.is_some() {
                 if q.is_empty()
                     || "edit-mode".contains(&q)
@@ -648,6 +720,13 @@ impl ChatWindow {
             SlashMenuItem::Fork => {
                 self.fork_at(usize::MAX, window, cx);
             }
+            SlashMenuItem::SideChat => {
+                self.open_side_chat(None, None, window, cx);
+            }
+            SlashMenuItem::Clear => {
+                self.handle_clear_session_divider(cx);
+                self.focus_composer(window, cx);
+            }
             SlashMenuItem::NewSkill => {
                 self.open_skill_editor(None, "", "", window, cx);
             }
@@ -662,6 +741,12 @@ impl ChatWindow {
 
     pub(super) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         if self.composer.read(cx).focus_handle(cx).is_focused(window)
+            || (self.show_side_chat
+                && self
+                    .side_chat_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             || self
                 .subagent_followup_input
                 .read(cx)
@@ -1289,6 +1374,48 @@ impl ChatWindow {
             return !mods.platform && !mods.control;
         }
 
+        // -2.85. Visual Recent Thread Switcher (`Ctrl+Tab`) keyboard navigation.
+        if self.show_recent_switcher {
+            let candidates = self.recent_switcher_candidates(cx);
+            let total = candidates.len();
+            if mods.control && !mods.platform && !mods.alt && key == "tab" {
+                self.open_or_step_recent_switcher(mods.shift, window, cx);
+                return true;
+            }
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" | "tab" if total > 0 => {
+                        self.recent_switcher_selected =
+                            if mods.shift {
+                                (self.recent_switcher_selected + total - 1) % total
+                            } else {
+                                (self.recent_switcher_selected + 1) % total
+                            };
+                        cx.notify();
+                        return true;
+                    }
+                    "up" if total > 0 => {
+                        self.recent_switcher_selected =
+                            (self.recent_switcher_selected + total - 1) % total;
+                        cx.notify();
+                        return true;
+                    }
+                    "enter" => {
+                        self.commit_recent_switcher(window, cx);
+                        return true;
+                    }
+                    "escape" => {
+                        self.show_recent_switcher = false;
+                        self.focus_composer(window, cx);
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
+
         // -2.8. Command Palette (`⌘K`) navigation and key trapping.
         if self.show_command_palette {
             let entries = self.command_palette_entries(cx);
@@ -1709,9 +1836,97 @@ impl ChatWindow {
             return true;
         }
 
-        // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab MRU thread quick-switcher (T3 Code / VS Code style).
+        // 1b-ter. Prompt Stash (`⌘S` in composer), stash drawer navigation, `⌥↑` pop queued follow-up,
+        // and `⌘↵` Background Start / Send & Next.
+        if self.show_stash_drawer && !self.prompt_stash.is_empty() && !mods.platform && !mods.control && !mods.alt {
+            let len = self.prompt_stash.len();
+            match key {
+                "down" => {
+                    self.stash_selected = (self.stash_selected + 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "up" => {
+                    self.stash_selected = (self.stash_selected + len - 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "enter" if !mods.shift => {
+                    let sel = self.stash_selected;
+                    self.restore_stashed_prompt(sel, window, cx);
+                    return true;
+                }
+                "backspace" | "delete" if composer_focused && self.composer.read(cx).value().is_empty() => {
+                    let sel = self.stash_selected;
+                    self.delete_stashed_prompt(sel, cx);
+                    return true;
+                }
+                "escape" => {
+                    self.show_stash_drawer = false;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if composer_focused && mods.platform && !mods.control && !mods.alt && !mods.shift && key == "s" {
+            self.handle_prompt_stash_shortcut(window, cx);
+            return true;
+        }
+        if composer_focused
+            && mods.alt
+            && !mods.platform
+            && !mods.control
+            && !mods.shift
+            && key == "up"
+            && !self.queued_followups.is_empty()
+            && self.pop_last_queued_to_composer(window, cx)
+        {
+            return true;
+        }
+        if composer_focused
+            && mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && key == "enter"
+            && !self.busy
+            && !self.compacting
+            && !self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()))
+        {
+            let has_draft = !self.composer.read(cx).value().trim().is_empty()
+                || !self.pending_images.is_empty()
+                || !self.pending_pasted_texts.is_empty()
+                || self.active_skill.is_some();
+            if has_draft {
+                self.send_background_or_next(window, cx);
+                return true;
+            }
+        }
+
+        // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab visual MRU thread quick-switcher.
         if mods.control && !mods.platform && !mods.alt && key == "tab" {
-            self.switch_mru_chat(mods.shift, window, cx);
+            self.open_or_step_recent_switcher(mods.shift, window, cx);
+            return true;
+        }
+
+        // 1c-ter. ⌘1–⌘9 direct sidebar thread jump shortcuts (T3 Code style).
+        if mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !self.has_blocking_modal()
+            && let Some(digit) = key
+                .chars()
+                .next()
+                .filter(|_| key.len() == 1)
+                .and_then(|c| c.to_digit(10))
+            && (1..=9).contains(&digit)
+            && self.jump_to_visible_thread_index((digit - 1) as usize, window, cx)
+        {
             return true;
         }
 
@@ -1759,6 +1974,16 @@ impl ChatWindow {
                 "e" => {
                     self.toggle_all_tools(cx);
                     return true;
+                }
+                "[" => {
+                    if self.step_chapter(-1, cx) {
+                        return true;
+                    }
+                }
+                "]" => {
+                    if self.step_chapter(1, cx) {
+                        return true;
+                    }
                 }
                 "k" => {
                     if let Some(id) = self
@@ -2142,6 +2367,8 @@ impl ChatWindow {
     /// Closes every top-level modal overlay so mutually exclusive modals can never stack.
     pub(super) fn close_all_modals(&mut self) {
         self.show_command_palette = false;
+        self.show_recent_switcher = false;
+        self.show_stash_drawer = false;
         self.show_new_chat_modal = false;
         self.show_new_project_modal = false;
         self.show_projects_popout = false;
@@ -2175,6 +2402,7 @@ impl ChatWindow {
         self.active_presentation.is_some()
             || self.inspected_image.is_some()
             || self.show_command_palette
+            || self.show_recent_switcher
             || self.show_new_project_modal
             || self.show_new_chat_modal
             || self.show_projects_popout

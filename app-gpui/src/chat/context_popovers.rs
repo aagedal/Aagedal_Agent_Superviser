@@ -462,7 +462,7 @@ impl ChatWindow {
                     }
                     tc.output.as_ref().map_or(0usize, String::len).hash(&mut hasher);
                 }
-                ChatBlock::StatusNote { .. } => {}
+                ChatBlock::StatusNote { .. } | ChatBlock::SessionDivider { .. } => {}
             }
         }
         let key = ContextBreakdownKey {
@@ -516,7 +516,7 @@ impl ChatWindow {
                         input_tokens += est_str_tokens(out);
                     }
                 }
-                ChatBlock::StatusNote { .. } => {}
+                ChatBlock::StatusNote { .. } | ChatBlock::SessionDivider { .. } => {}
             }
         }
 

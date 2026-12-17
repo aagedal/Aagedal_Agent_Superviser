@@ -691,7 +691,9 @@ pub(super) fn build_harness_handoff_context(from_label: &str, blocks: &[ChatBloc
                     entries.push(format!("[Earlier summary: {trimmed}]"));
                 }
             }
-            ChatBlock::Thinking { .. } | ChatBlock::StatusNote { .. } => {}
+            ChatBlock::Thinking { .. }
+            | ChatBlock::StatusNote { .. }
+            | ChatBlock::SessionDivider { .. } => {}
         }
     }
     if entries.is_empty() {

@@ -29,6 +29,7 @@ pub(super) enum PaletteAction {
     ToggleMemory,
     CopyLastReply,
     PinCurrentChat,
+    SettleCurrentChat,
     ArchiveCurrentChat,
     RenameCurrentChat,
     UndoCheckpoint,
@@ -37,6 +38,11 @@ pub(super) enum PaletteAction {
     HandoffThread,
     ToggleEditMode,
     OpenTranscriptFind,
+    PreviousTurn,
+    NextTurn,
+    CycleToolVisibility,
+    ToggleSideChat,
+    ClearSessionDivider,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -319,6 +325,22 @@ impl ChatWindow {
                 PaletteAction::RenameCurrentChat,
                 852,
             );
+            let settled_now = self.is_settled(pid, sid);
+            if !self.is_archived(pid, sid) {
+                push_action(
+                    if settled_now {
+                        "Reopen settled thread"
+                    } else {
+                        "Settle current thread (done for now)"
+                    },
+                    Some("Move to the Settled shelf — stays searchable and reopens on new messages"),
+                    None,
+                    if settled_now { IconName::Undo2 } else { IconName::Check },
+                    "settle done complete shelf inbox reopen",
+                    PaletteAction::SettleCurrentChat,
+                    851,
+                );
+            }
             if !self.is_archived(pid, sid) {
                 push_action(
                     "Archive current thread",
@@ -404,6 +426,60 @@ impl ChatWindow {
                 "edit-mode hashline replace anchor",
                 PaletteAction::ToggleEditMode,
                 822,
+            );
+        }
+        if !self.blocks.is_empty() {
+            push_action(
+                "Jump to previous turn",
+                Some("Step up to the previous user prompt chapter"),
+                Some("⌘⇧["),
+                IconName::ChevronsUpDown,
+                "previous turn chapter minimap jump",
+                PaletteAction::PreviousTurn,
+                821,
+            );
+            push_action(
+                "Jump to next turn",
+                Some("Step down to the next user prompt chapter"),
+                Some("⌘⇧]"),
+                IconName::ChevronsUpDown,
+                "next turn chapter minimap jump",
+                PaletteAction::NextTurn,
+                820,
+            );
+        }
+        let next_vis = self.tool_visibility.next();
+        push_action(
+            &format!("Tool calls in chat → {}", next_vis.label()),
+            Some(next_vis.description()),
+            None,
+            IconName::Eye,
+            "tool calls visibility zen hide successful quiet clean",
+            PaletteAction::CycleToolVisibility,
+            819,
+        );
+        push_action(
+            if self.show_side_chat {
+                "Close Side chat (/btw)"
+            } else {
+                "Open Side chat (/btw)"
+            },
+            Some("Ask a quick tangential question without polluting this thread"),
+            None,
+            IconName::MessagesSquare,
+            "side chat btw tangent question",
+            PaletteAction::ToggleSideChat,
+            818,
+        );
+        if !self.blocks.is_empty() && !self.busy {
+            push_action(
+                "Clear context (New session divider)",
+                Some("Start a fresh model context while keeping earlier messages visible (/clear)"),
+                None,
+                IconName::Sparkles,
+                "clear reset new session divider context",
+                PaletteAction::ClearSessionDivider,
+                817,
             );
         }
         push_action(
@@ -683,6 +759,14 @@ impl ChatWindow {
                     self.toggle_pin_chat(pid, sid, cx);
                 }
             }
+            PaletteAction::SettleCurrentChat => {
+                if let (Some(pid), Some(sid)) =
+                    (self.selected_project.clone(), self.active_session.clone())
+                {
+                    let settled_now = self.is_settled(&pid, &sid);
+                    self.settle_chat(pid, sid, !settled_now, window, cx);
+                }
+            }
             PaletteAction::ArchiveCurrentChat => {
                 if let (Some(pid), Some(sid)) =
                     (self.selected_project.clone(), self.active_session.clone())
@@ -719,6 +803,29 @@ impl ChatWindow {
                 self.focus_composer(window, cx);
             }
             PaletteAction::OpenTranscriptFind => self.toggle_transcript_find(window, cx),
+            PaletteAction::PreviousTurn => {
+                self.step_chapter(-1, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::NextTurn => {
+                self.step_chapter(1, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::CycleToolVisibility => {
+                self.cycle_tool_visibility(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleSideChat => {
+                if self.show_side_chat {
+                    self.close_side_chat(window, cx);
+                } else {
+                    self.open_side_chat(None, None, window, cx);
+                }
+            }
+            PaletteAction::ClearSessionDivider => {
+                self.handle_clear_session_divider(cx);
+                self.focus_composer(window, cx);
+            }
             PaletteAction::ToggleAllTools => {
                 self.toggle_all_tools(cx);
                 self.focus_composer(window, cx);

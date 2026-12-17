@@ -2003,7 +2003,53 @@ impl ChatWindow {
                                         })),
                                 )
                             })
-                            .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
+                            .when(!text.is_empty(), |bubble| {
+                                let fold_lines = turn_folding::user_prompt_fold_lines(text);
+                                let is_expanded = self.expanded_user_prompts.contains(&block_idx)
+                                    || find_match_state.is_some();
+                                let is_folded = fold_lines.is_some() && !is_expanded;
+                                bubble
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .when(is_folded, |d| {
+                                                d.max_h(px(176.0)).overflow_hidden()
+                                            })
+                                            .child(text.clone()),
+                                    )
+                                    .when_some(fold_lines, |bubble, est_lines| {
+                                        bubble.child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_end()
+                                                .pt_0p5()
+                                                .border_t_1()
+                                                .border_color(p.user_bubble_border.opacity(0.6))
+                                                .child(
+                                                    Button::new(("toggle-user-fold", block_idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if is_folded {
+                                                            format!("Show full message (~{est_lines} lines)")
+                                                        } else {
+                                                            "Show less".into()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this
+                                                                    .expanded_user_prompts
+                                                                    .remove(&block_idx)
+                                                                {
+                                                                    this.expanded_user_prompts
+                                                                        .insert(block_idx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                            }),
                     )
                     .when(!text.is_empty() || cp_idx.is_some(), |col| {
                         let user_copy_id = 500_000 + block_idx;
@@ -2019,14 +2065,26 @@ impl ChatWindow {
                                 .opacity(if copied_user || rewind_open { 1.0 } else { 0.68 })
                                 .hover(|s| s.opacity(1.0))
                                 .when(can_edit_user, |row| {
+                                    let rewind_cp = cp_idx;
                                     row.child(
                                         Button::new(("edit-user-msg", user_copy_id))
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Pencil)
-                                            .label("Edit")
-                                            .tooltip("Load this prompt into the composer to edit & resend")
+                                            .label(if rewind_cp.is_some() {
+                                                "Edit from here"
+                                            } else {
+                                                "Edit"
+                                            })
+                                            .tooltip(if rewind_cp.is_some() {
+                                                "Rewind chat to before this prompt and load it into the composer"
+                                            } else {
+                                                "Load this prompt into the composer to edit & resend"
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(cp) = rewind_cp {
+                                                    this.rewind_to_checkpoint(cp, false, true, window, cx);
+                                                }
                                                 this.prompt_history_idx = None;
                                                 this.prompt_history_draft = None;
                                                 this.composer.update(cx, |s, cx| {
@@ -2034,7 +2092,11 @@ impl ChatWindow {
                                                     s.focus(window, cx);
                                                 });
                                                 this.show_toast(
-                                                    "Prompt loaded into composer — edit and send.".into(),
+                                                    if rewind_cp.is_some() {
+                                                        "Branched from here & loaded prompt into composer.".into()
+                                                    } else {
+                                                        "Prompt loaded into composer — edit and send.".into()
+                                                    },
                                                     None,
                                                     cx,
                                                 );
@@ -2480,6 +2542,8 @@ impl ChatWindow {
                             "Copy reply markdown".into()
                         };
                         let docx_text = copy_text.clone();
+                        let quote_src_text = copy_text.clone();
+                        let side_src_text = copy_text.clone();
                         let save_meeting_text = copy_text.clone();
                         let has_project = self.selected_project.is_some();
                         let can_save_meeting = self.desk_selected_meeting.is_some()
@@ -2567,6 +2631,60 @@ impl ChatWindow {
                                             .size(px(13.0)),
                                         ),
                                 )
+                                .child({
+                                    let quote_text = quote_src_text.clone();
+                                    div()
+                                        .id(("quote-msg", block_id))
+                                        .size(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .cursor_pointer()
+                                        .text_color(p.muted.opacity(0.78))
+                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        .active(move |s| s.bg(p.selected))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Quote / cite this reply in composer")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.quote_assistant_block(
+                                                block_idx,
+                                                &quote_text,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::MessageSquare).size(px(13.0)))
+                                })
+                                .child({
+                                    let side_text = side_src_text.clone();
+                                    div()
+                                        .id(("side-chat-msg", block_id))
+                                        .size(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .cursor_pointer()
+                                        .text_color(p.muted.opacity(0.78))
+                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        .active(move |s| s.bg(p.selected))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Ask about this reply in Side chat (/btw)")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_side_chat(
+                                                Some(side_text.clone()),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::MessagesSquare).size(px(13.0)))
+                                })
                                 .when(has_project, |row| {
                                     row.child(
                                         div()
@@ -2937,9 +3055,35 @@ impl ChatWindow {
                             }),
                     )
             }
+            ChatBlock::SessionDivider { id, label } => div()
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id(("session-divider", *id))
+                        .w_full()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .child(div().flex_1().h(px(1.0)).bg(p.line.opacity(0.75)))
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(p.chip)
+                                .border_1()
+                                .border_color(p.line.opacity(0.7))
+                                .text_size(px(10.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.muted)
+                                .child(label.clone()),
+                        )
+                        .child(div().flex_1().h(px(1.0)).bg(p.line.opacity(0.75))),
+                ),
         };
 
-        if let Some((is_active_match, match_no, match_total)) = find_match_state {
+        let result = if let Some((is_active_match, match_no, match_total)) = find_match_state {
             v_flex()
                 .w_full()
                 .gap_1()
@@ -2975,7 +3119,26 @@ impl ChatWindow {
                 .child(inner)
         } else {
             inner
-        }
+        };
+        let tops_ref = self.block_content_tops.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        result.relative().child(
+            canvas(
+                move |bounds: Bounds<Pixels>, _, _| {
+                    let vp = scroll_handle.bounds();
+                    let off_y = scroll_handle.offset().y;
+                    let content_y = (bounds.origin.y - vp.origin.y - off_y).as_f32();
+                    if content_y.is_finite() {
+                        tops_ref.borrow_mut().insert(block_idx, content_y);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(0.0)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3097,12 +3260,60 @@ impl ChatWindow {
         let row_grp: SharedString = format!("session-row-{idx}").into();
         let show_row_actions = active || is_focused || confirming_del;
         let is_pinned = self.is_pinned(&s.project_id, &s.id);
+        let is_settled = self.is_settled(&s.project_id, &s.id);
+        let has_unsent_draft = self.session_has_unsent_draft(&s.project_id, &s.id);
         let pid_pin = s.project_id.clone();
         let sid_pin = s.id.clone();
+        let pid_settle = s.project_id.clone();
+        let sid_settle = s.id.clone();
+        let pid_drop = s.project_id.clone();
+        let sid_drop = s.id.clone();
+        let eng_drop = s.engine;
         let harness_key_for_drag = s.engine.harness_key().to_string();
         let display_title = self.display_session_title(s);
         let is_renaming = self.renaming_session.as_ref()
             == Some(&(s.project_id.clone(), s.id.clone()));
+        let hover_card_title: SharedString = display_title.clone().into();
+        let hover_card_body: SharedString = {
+            let mut bits = vec![s.project_name.clone()];
+            if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
+                bits.push(m.to_string());
+            } else {
+                bits.push(s.engine.short_label().to_string());
+            }
+            if s.message_count > 0 {
+                bits.push(format!(
+                    "{} message{}",
+                    s.message_count,
+                    if s.message_count == 1 { "" } else { "s" }
+                ));
+            }
+            bits.join(" · ").into()
+        };
+        let mut hover_card_points: Vec<(SharedString, SharedString)> = Vec::new();
+        if let Some(br) = s.worktree_branch.as_deref() {
+            hover_card_points.push(("Worktree branch".into(), br.to_string().into()));
+        }
+        if let Some(watch) = pr_watch_badge.as_ref() {
+            hover_card_points.push((
+                format!("PR #{}", watch.pr_number).into(),
+                format!("{} ({})", watch.pr_title, watch.badge_label()).into(),
+            ));
+        }
+        if has_unsent_draft {
+            hover_card_points.push((
+                "Unsent draft".into(),
+                "This thread has an unsent prompt waiting in its composer.".into(),
+            ));
+        }
+        let hover_card_hint: SharedString = if is_settled {
+            "Settled · Click to open · s Reopen · Drop files to attach".into()
+        } else if is_archived {
+            "Archived · Click to view · a Restore".into()
+        } else {
+            "Click to open · s Settle · p Pin · r Rename · Drop files to attach".into()
+        };
+        let drop_accent = p.accent;
         let drag_ref = ReferencedThread {
             project_id: s.project_id.clone(),
             project_name: s.project_name.clone(),
@@ -3128,6 +3339,35 @@ impl ChatWindow {
                     })
                 })
             })
+            .can_drop(|value, _, _| {
+                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
+                    paths.paths().iter().any(|path| {
+                        attachments::is_supported_image_path(path)
+                            || superviser_docs::is_supported_document_file(path)
+                            || superviser_speech::is_supported_audio_file(path)
+                    })
+                })
+            })
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if paths.paths().iter().any(|path| {
+                    attachments::is_supported_image_path(path)
+                        || superviser_docs::is_supported_document_file(path)
+                        || superviser_speech::is_supported_audio_file(path)
+                }) {
+                    style
+                        .border_1()
+                        .border_color(drop_accent)
+                        .bg(drop_accent.opacity(0.10))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.mark_sidebar_user_action();
+                this.open_session(pid_drop.clone(), sid_drop.clone(), eng_drop, window, cx);
+                this.handle_dropped_external_paths(paths.paths(), window, cx);
+            }))
             .px_2p5()
             .py_1p5()
             .gap_0p5()
@@ -3137,12 +3377,33 @@ impl ChatWindow {
                 p.bad.opacity(0.8)
             } else if is_focused {
                 p.accent
+            } else if has_unsent_draft && !active {
+                p.warn.opacity(0.32)
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
             })
             .when(active || is_focused, |d| d.bg(p.selected))
+            .when(!active && !is_focused && has_unsent_draft, |d| {
+                d.bg(p.warn.opacity(0.06))
+            })
             .hover(|d| d.bg(p.hover))
+            .when(!is_renaming && !confirming_del, |d| {
+                d.tooltip(move |w, cx| {
+                    build_info_tooltip(
+                        hover_card_title.clone(),
+                        hover_card_body.clone(),
+                        hover_card_points.clone(),
+                        hover_card_hint.clone(),
+                        w,
+                        cx,
+                    )
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
+                if this.sidebar_click_guarded() {
+                    return;
+                }
+                this.mark_sidebar_user_action();
                 this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -3186,6 +3447,13 @@ impl ChatWindow {
                     "p" => {
                         cx.stop_propagation();
                         this.toggle_pin_chat(pid_key.clone(), sid_key.clone(), cx);
+                    }
+                    "s" => {
+                        cx.stop_propagation();
+                        if !this.is_archived(&pid_key, &sid_key) {
+                            let settled = this.is_settled(&pid_key, &sid_key);
+                            this.settle_chat(pid_key.clone(), sid_key.clone(), !settled, window, cx);
+                        }
                     }
                     "backspace" | "delete" => {
                         cx.stop_propagation();
@@ -3455,6 +3723,27 @@ impl ChatWindow {
                             .items_center()
                             .gap_1p5()
                             .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(has_unsent_draft, |row| {
+                                row.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(2.5))
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded(crate::design::radius::XS)
+                                        .bg(p.warn.opacity(0.16))
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.warn)
+                                        .child(
+                                            Icon::new(IconName::SquarePen)
+                                                .size(px(9.0))
+                                                .text_color(p.warn),
+                                        )
+                                        .child("Draft"),
+                                )
+                            })
                             .when(show_harness_badge, |row| {
                                 row.child(
                                     div()
@@ -3558,6 +3847,35 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.attach_referenced_thread(click_ref.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_archived, |row| {
+                                let pid_s = pid_settle.clone();
+                                let sid_s = sid_settle.clone();
+                                row.child(
+                                    Button::new(("session-settle", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if is_settled {
+                                            IconName::Undo2
+                                        } else {
+                                            IconName::CircleCheck
+                                        })
+                                        .tooltip(if is_settled {
+                                            "Reopen to Active (s)"
+                                        } else {
+                                            "Settle — done for now (s)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.settle_chat(
+                                                pid_s.clone(),
+                                                sid_s.clone(),
+                                                !is_settled,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                             })

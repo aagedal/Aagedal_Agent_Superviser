@@ -439,17 +439,25 @@ pub(super) struct ThreadUiState {
     pub(super) draft_text: String,
     pub(super) pending_images: Vec<AttachedImage>,
     pub(super) pending_referenced_threads: Vec<superviser_backend::ReferencedThread>,
+    pub(super) pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    pub(super) pending_quotes: Vec<side_chat::AssistantQuote>,
     pub(super) active_skill: Option<superviser_backend::skills::Skill>,
     pub(super) queued_followups: Vec<QueuedFollowup>,
     pub(super) queue_paused: bool,
     pub(super) scroll_offset_y: Option<Pixels>,
 }
 
+#[derive(Clone)]
+pub(super) enum ToastUndo {
+    Archive(String, String),
+    Settle(String, String),
+}
+
 /// Calm non-blocking toast shown at the bottom-right of the chat pane (with optional Undo action).
 #[derive(Clone)]
 pub(super) struct ChatToast {
     pub(super) message: String,
-    pub(super) undo_archive: Option<(String, String)>,
+    pub(super) undo: Option<ToastUndo>,
     pub(super) created_at: std::time::Instant,
 }
 
@@ -693,6 +701,10 @@ pub(super) enum ChatBlock {
         text: String,
         is_error: bool,
     },
+    SessionDivider {
+        id: usize,
+        label: String,
+    },
 }
 
 pub(super) struct PendingSend {
@@ -770,6 +782,8 @@ pub(super) enum SlashMenuItem {
     EditMode,
     Agent,
     Fork,
+    SideChat,
+    Clear,
     NewSkill,
     ListSkills,
 }

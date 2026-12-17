@@ -639,6 +639,8 @@ impl ChatWindow {
         let has_prev_state = !prev_draft.is_empty()
             || !self.pending_images.is_empty()
             || !self.pending_referenced_threads.is_empty()
+            || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some()
             || !self.queued_followups.is_empty()
             || !self.auto_scroll;
@@ -649,6 +651,8 @@ impl ChatWindow {
                     draft_text: prev_draft,
                     pending_images: std::mem::take(&mut self.pending_images),
                     pending_referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
+                    pending_pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
+                    pending_quotes: std::mem::take(&mut self.pending_quotes),
                     active_skill: self.active_skill.take(),
                     queued_followups: std::mem::take(&mut self.queued_followups),
                     queue_paused: self.queue_paused,
@@ -699,6 +703,11 @@ impl ChatWindow {
             .update(cx, |s, cx| s.set_value(restored.draft_text, window, cx));
         self.pending_images = restored.pending_images;
         self.pending_referenced_threads = restored.pending_referenced_threads;
+        self.pending_pasted_texts = restored.pending_pasted_texts;
+        self.pending_quotes = restored.pending_quotes;
+        self.side_chat_messages.clear();
+        self.side_chat_focus = None;
+        self.side_chat_busy = false;
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
@@ -729,6 +738,10 @@ impl ChatWindow {
             }
         }
         self.blocks.clear();
+        self.block_content_tops.borrow_mut().clear();
+        self.minimap_hover_idx = None;
+        self.expanded_turn_folds.clear();
+        self.expanded_user_prompts.clear();
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
@@ -1191,6 +1204,10 @@ impl ChatWindow {
 
     pub(super) fn replay_builtin_chat(&mut self, chat: &Chat) {
         self.blocks.clear();
+        self.block_content_tops.borrow_mut().clear();
+        self.minimap_hover_idx = None;
+        self.expanded_turn_folds.clear();
+        self.expanded_user_prompts.clear();
         self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
@@ -1311,10 +1328,23 @@ impl ChatWindow {
         undo_archive: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        self.show_toast_with_undo(
+            message,
+            undo_archive.map(|(p, s)| ToastUndo::Archive(p, s)),
+            cx,
+        );
+    }
+
+    pub(super) fn show_toast_with_undo(
+        &mut self,
+        message: String,
+        undo: Option<ToastUndo>,
+        cx: &mut Context<Self>,
+    ) {
         let created_at = Instant::now();
         self.toast = Some(ChatToast {
             message,
-            undo_archive,
+            undo,
             created_at,
         });
         cx.spawn(async move |this, cx| {
@@ -1331,6 +1361,55 @@ impl ChatWindow {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(super) fn settle_chat(
+        &mut self,
+        project_id: String,
+        chat_id: String,
+        settle: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_sidebar_user_action();
+        if let Err(e) = self
+            .backend
+            .app
+            .set_chat_settled(&project_id, &chat_id, settle)
+        {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("{e:#}"),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        let key = (project_id.clone(), chat_id.clone());
+        if settle {
+            let title = self
+                .sessions
+                .iter()
+                .find(|s| s.project_id == project_id && s.id == chat_id)
+                .map(|s| self.display_session_title(s))
+                .unwrap_or_else(|| "thread".into());
+            self.settled.insert(key.clone());
+            // Settling a pinned thread unpins it so it leaves the top inbox cleanly.
+            if self.pinned.remove(&key) {
+                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
+            }
+            self.done_sessions.remove(&chat_id);
+            self.show_toast_with_undo(
+                format!("Settled “{}”", thought_preview(&title)),
+                Some(ToastUndo::Settle(project_id, chat_id.clone())),
+                cx,
+            );
+            if self.active_session.as_deref() == Some(chat_id.as_str()) {
+                self.show_chat(None, window, cx);
+            }
+        } else {
+            self.settled.remove(&key);
+        }
         cx.notify();
     }
 
@@ -1565,6 +1644,25 @@ impl ChatWindow {
             }
         }
 
+        // 3. Large plain-text paste guard (>= 32 KiB becomes a compact attachment chip).
+        if !attached_any
+            && let Some(pasted) = item.text()
+            && pasted.len() >= composer_ux::LARGE_PASTE_THRESHOLD_BYTES
+        {
+            let id = self.alloc_image_id();
+            let att = composer_ux::PastedTextAttachment::from_text(id, pasted);
+            let msg = format!(
+                "Attached large paste ({}, {} lines) as a file chip.",
+                att.size_label(),
+                att.line_count
+            );
+            self.pending_pasted_texts.push(att);
+            self.show_toast(msg, None, cx);
+            self.focus_composer(window, cx);
+            cx.notify();
+            return true;
+        }
+
         if attached_any {
             self.attach_notice = if errors.is_empty() {
                 None
@@ -1747,6 +1845,10 @@ impl ChatWindow {
                 LocalSlashCommand::EditMode { arg } => self.handle_edit_mode_command(&arg, cx),
                 LocalSlashCommand::Agent { arg } => self.handle_agent_command(&arg, window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
+                LocalSlashCommand::SideChat { question } => {
+                    self.open_side_chat(None, (!question.is_empty()).then_some(question), window, cx);
+                }
+                LocalSlashCommand::Clear => self.handle_clear_session_divider(cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
                     self.open_skill_editor(None, &name_hint, &goal_hint, window, cx);
                 }
@@ -1853,6 +1955,20 @@ impl ChatWindow {
             mid
         };
 
+        let (display_text, prompt_text) = side_chat::prepend_assistant_quotes(
+            &display_text,
+            &prompt_text,
+            &self.pending_quotes,
+        );
+        let (display_text, prompt_text) = composer_ux::append_pasted_attachments(
+            &display_text,
+            &prompt_text,
+            &self.pending_pasted_texts,
+        );
+        if display_text.trim().is_empty() && self.pending_images.is_empty() {
+            return;
+        }
+
         if is_steer {
             // T3 Code-style "type to redirect": if the agent is paused waiting for a tool
             // approval, sending a message automatically declines that request and redirects it.
@@ -1862,6 +1978,8 @@ impl ChatWindow {
             self.attach_notice = None;
             let images = std::mem::take(&mut self.pending_images);
             let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
+            self.pending_pasted_texts.clear();
+            self.pending_quotes.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.dispatch_steer(
@@ -2005,6 +2123,8 @@ impl ChatWindow {
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;
+            self.pending_pasted_texts.clear();
+            self.pending_quotes.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             (
@@ -2078,6 +2198,10 @@ impl ChatWindow {
         let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
         if let Some(ref sid) = start_session {
+            // Sending a message to a settled thread automatically reactivates it back to Active.
+            if self.settled.remove(&(pid.clone(), sid.clone())) {
+                let _ = self.backend.app.set_chat_settled(&pid, sid, false);
+            }
             for r in &referenced_threads {
                 self.backend.app.threads.grant_read(
                     &pid,
@@ -4817,6 +4941,8 @@ pub(super) enum LocalSlashCommand {
     EditMode { arg: String },
     Agent { arg: String },
     Fork,
+    SideChat { question: String },
+    Clear,
     NewSkill { name_hint: String, goal_hint: String },
     Skills { open_always: bool },
 }
@@ -4882,6 +5008,10 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "fork" | "branch" => Some(LocalSlashCommand::Fork),
+        "btw" | "side" => Some(LocalSlashCommand::SideChat {
+            question: rest.to_string(),
+        }),
+        "clear" => Some(LocalSlashCommand::Clear),
         "new-skill" | "create-skill" | "skill-create" => {
             let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
                 Some((n, g)) => (n.trim(), g.trim()),

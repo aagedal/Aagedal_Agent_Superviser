@@ -2231,6 +2231,9 @@ impl ChatWindow {
                         summary.to_ascii_lowercase().contains(&q)
                     }
                     ChatBlock::StatusNote { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::SessionDivider { label, .. } => {
+                        label.to_ascii_lowercase().contains(&q)
+                    }
                 };
                 matched.then_some(i)
             })
@@ -2251,6 +2254,13 @@ impl ChatWindow {
         if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx) {
             *open = true;
         }
+        // Auto-expand folded user prompts and whole-turn folds containing the match.
+        self.expanded_user_prompts.insert(block_idx);
+        for fold in turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility) {
+            if block_idx >= fold.start && block_idx < fold.end {
+                self.expanded_turn_folds.insert(fold.turn_key);
+            }
+        }
         for (gid, start, end) in self.work_group_ranges() {
             if block_idx >= start && block_idx < end {
                 self.expanded_work_groups.insert(gid);
@@ -2268,15 +2278,7 @@ impl ChatWindow {
                 break;
             }
         }
-        let max_y = self.scroll_handle.max_offset().y.as_f32();
-        if max_y > 0.0 && !self.blocks.is_empty() {
-            let ratio = (block_idx as f32) / (self.blocks.len() as f32);
-            let target_y = px(-(ratio * max_y));
-            self.auto_scroll = false;
-            self.scroll_handle.set_offset(point(px(0.0), target_y));
-            self.last_offset_y = target_y;
-        }
-        cx.notify();
+        self.jump_to_block(block_idx, cx);
     }
 
     pub(super) fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {

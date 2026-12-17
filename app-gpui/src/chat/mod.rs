@@ -72,6 +72,7 @@ use crate::{
 
 
 mod command_palette;
+mod composer_ux;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -80,10 +81,13 @@ mod helpers;
 mod info_panel;
 mod input;
 mod messages;
+mod minimap;
 mod presenter;
 mod session;
+mod side_chat;
 mod skills_panel;
 mod subagents_panel;
+mod turn_folding;
 mod types;
 mod visuals;
 mod workspace;
@@ -140,6 +144,12 @@ pub struct ChatWindow {
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
     pinned: HashSet<(String, String)>,
+    settled: HashSet<(String, String)>,
+    show_settled: bool,
+    show_working_shelf: bool,
+    last_sidebar_order: std::cell::RefCell<Vec<(String, String)>>,
+    last_sidebar_shift_at: std::cell::Cell<Option<Instant>>,
+    last_sidebar_user_action_at: Option<Instant>,
     sidebar_filter: SidebarFilter,
     sidebar_width: f32,
     sidebar_resizing: Option<(f32, f32)>,
@@ -265,6 +275,20 @@ pub struct ChatWindow {
     pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
+    pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    pending_quotes: Vec<side_chat::AssistantQuote>,
+    show_side_chat: bool,
+    side_chat_focus: Option<String>,
+    side_chat_messages: Vec<side_chat::SideChatMessage>,
+    side_chat_busy: bool,
+    side_chat_gen: u64,
+    side_chat_input: Entity<InputState>,
+    _side_chat_input_sub: Subscription,
+    prompt_stash: Vec<composer_ux::StashedPrompt>,
+    show_stash_drawer: bool,
+    stash_selected: usize,
+    show_recent_switcher: bool,
+    recent_switcher_selected: usize,
     inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
@@ -412,11 +436,20 @@ pub struct ChatWindow {
     transcript_find_input: Entity<InputState>,
     _transcript_find_sub: Subscription,
     transcript_find_idx: usize,
+    // Thread chapter indicator (TimelineMinimap) + exact block scroll coordinates
+    block_content_tops: std::rc::Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    minimap_hover_idx: Option<usize>,
+    minimap_rail_hovered: bool,
+    minimap_rail_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
     // Opening highlighted files
     file_open_error: Option<String>,
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
+    // Whole-turn folding, tool-call visibility mode, and long user-prompt folding
+    tool_visibility: turn_folding::ToolCallVisibility,
+    expanded_turn_folds: HashSet<usize>,
+    expanded_user_prompts: HashSet<usize>,
     show_shortcuts_help: bool,
     show_command_palette: bool,
     command_palette_search: Entity<InputState>,
@@ -819,6 +852,18 @@ impl ChatWindow {
         let transcript_find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in this chat…")
         });
+        let side_chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask a quick side question…")
+        });
+        let side_chat_input_sub = cx.subscribe_in(
+            &side_chat_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_side_chat_input(window, cx);
+                }
+            },
+        );
         let diff_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter changed files…")
         });
@@ -1038,6 +1083,8 @@ impl ChatWindow {
 
         let initial_pinned: HashSet<(String, String)> =
             backend.app.all_pinned_chats().into_iter().collect();
+        let initial_settled: HashSet<(String, String)> =
+            backend.app.all_settled_chats().into_iter().collect();
         let mut this = Self {
             backend,
             focus_handle,
@@ -1083,6 +1130,12 @@ impl ChatWindow {
             sessions: Vec::new(),
             archived: HashSet::new(),
             pinned: initial_pinned,
+            settled: initial_settled,
+            show_settled: false,
+            show_working_shelf: true,
+            last_sidebar_order: std::cell::RefCell::new(Vec::new()),
+            last_sidebar_shift_at: std::cell::Cell::new(None),
+            last_sidebar_user_action_at: None,
             sidebar_filter: SidebarFilter::All,
             sidebar_width: 308.0,
             sidebar_resizing: None,
@@ -1210,6 +1263,20 @@ impl ChatWindow {
             pending_handoff: None,
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
+            pending_pasted_texts: Vec::new(),
+            pending_quotes: Vec::new(),
+            show_side_chat: false,
+            side_chat_focus: None,
+            side_chat_messages: Vec::new(),
+            side_chat_busy: false,
+            side_chat_gen: 0,
+            side_chat_input,
+            _side_chat_input_sub: side_chat_input_sub,
+            prompt_stash: Vec::new(),
+            show_stash_drawer: false,
+            stash_selected: 0,
+            show_recent_switcher: false,
+            recent_switcher_selected: 0,
             inspected_image: None,
             attach_notice: None,
             next_image_id: 1,
@@ -1339,9 +1406,16 @@ impl ChatWindow {
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
             transcript_find_idx: 0,
+            block_content_tops: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            minimap_hover_idx: None,
+            minimap_rail_hovered: false,
+            minimap_rail_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             file_open_error: None,
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
+            tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
+            expanded_turn_folds: HashSet::new(),
+            expanded_user_prompts: HashSet::new(),
             show_shortcuts_help: false,
             show_command_palette: false,
             command_palette_search,
@@ -4026,6 +4100,8 @@ impl ChatWindow {
             && !self.compacting;
         let has_draft = !composer_val.trim().is_empty()
             || !self.pending_images.is_empty()
+            || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
         let has_pending_approval = self
@@ -4209,6 +4285,37 @@ impl ChatWindow {
         if !self.queued_followups.is_empty() {
             dock = dock.child(self.render_followup_queue(p, cx));
         }
+        if self.show_stash_drawer && !self.prompt_stash.is_empty() {
+            dock = dock.child(self.render_prompt_stash_drawer(p, cx));
+        } else if !self.prompt_stash.is_empty() {
+            let count = self.prompt_stash.len();
+            dock = dock.child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        Button::new("composer-stash-badge")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FileText)
+                            .label(format!(
+                                "Stashed ({count}) · ⌘S"
+                            ))
+                            .tooltip("Open stashed prompts (⌘S in an empty composer)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.prompt_stash.len() == 1
+                                    && this.composer.read(cx).value().trim().is_empty()
+                                {
+                                    this.restore_stashed_prompt(0, window, cx);
+                                } else {
+                                    this.show_stash_drawer = !this.show_stash_drawer;
+                                    this.stash_selected = 0;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
         if self.show_skills_panel {
             dock = dock.child(self.render_skills_panel(p, cx));
         }
@@ -4370,6 +4477,147 @@ impl ChatWindow {
                                             this.pending_referenced_threads.retain(|t| {
                                                 !(t.project_id == pid_rm && t.session_id == sid_rm)
                                             });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Quoted assistant reply chips (clickable to jump back to source block)
+            .when(!self.pending_quotes.is_empty(), |card| {
+                let quotes = self.pending_quotes.clone();
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("QUOTED"),
+                        )
+                        .children(quotes.into_iter().map(|q| {
+                            let rm_id = q.id;
+                            let jump_idx = q.source_block_idx;
+                            let tip = format!("“{}” — click to jump to source", q.excerpt);
+                            h_flex()
+                                .id(("composer-quote-chip", q.id))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(280.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent.opacity(0.10))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.32))
+                                .hover(|d| d.bg(p.accent.opacity(0.16)))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_block(jump_idx, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::MessageSquare)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("“{}”", q.label)),
+                                )
+                                .child(
+                                    Button::new(("composer-quote-rm", q.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.pending_quotes.retain(|x| x.id != rm_id);
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Large pasted-text attachment chips (>= 32 KiB pastes guarded into clean chips)
+            .when(!self.pending_pasted_texts.is_empty(), |card| {
+                let pastes = self.pending_pasted_texts.clone();
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("PASTED"),
+                        )
+                        .children(pastes.into_iter().map(|att| {
+                            let rm_id = att.id;
+                            let size_lbl = att.size_label();
+                            let tip = format!(
+                                "Pasted text attachment ({size_lbl}, {} lines) — sent cleanly as an attachment",
+                                att.line_count
+                            );
+                            h_flex()
+                                .id(("composer-paste-chip", att.id))
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(280.0))
+                                .rounded(px(6.0))
+                                .bg(p.chip)
+                                .border_1()
+                                .border_color(p.line)
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("{} · {size_lbl}", att.label)),
+                                )
+                                .child(
+                                    Button::new(("composer-paste-rm", att.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_pasted_texts.retain(|x| x.id != rm_id);
                                             cx.notify();
                                         })),
                                 )
@@ -6198,6 +6446,8 @@ impl Render for ChatWindow {
             self.engine.is_subscription() || self.selected_model.is_some();
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty()
+            || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
@@ -6260,39 +6510,108 @@ impl Render for ChatWindow {
 
         let (
             active_sessions_empty,
+            working_count,
+            working_expanded,
+            settled_count,
+            settled_expanded,
             archived_count,
             archived_expanded,
             search_empty,
             group_by_project,
             rendered_pinned_sessions,
             rendered_active_sessions,
+            rendered_working_sessions,
+            rendered_settled_sessions,
             rendered_archived_sessions,
         ) = if self.sidebar_collapsed {
-            (false, 0usize, false, true, false, Vec::new(), Vec::new(), Vec::new())
+            (
+                false,
+                0usize,
+                false,
+                0usize,
+                false,
+                0usize,
+                false,
+                true,
+                false,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
         let (all_active_sessions, archived_sessions) = self.filtered_sessions(cx);
+        let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
+        let group_by_project = self.sidebar_group_by_project
+            && search_empty
+            && self.filter_project.is_none()
+            && self.sidebar_filter == SidebarFilter::All;
+        let use_working_shelf = !group_by_project
+            && search_empty
+            && self.sidebar_filter == SidebarFilter::All;
         let mut pinned_sessions: Vec<(SessionMeta, usize)> = Vec::new();
         let mut active_sessions: Vec<(SessionMeta, usize)> = Vec::new();
+        let mut working_sessions: Vec<(SessionMeta, usize)> = Vec::new();
+        let mut settled_sessions: Vec<(SessionMeta, usize)> = Vec::new();
         for (s, depth) in all_active_sessions {
-            if self.is_pinned(&s.project_id, &s.id) {
+            if self.is_settled(&s.project_id, &s.id) {
+                settled_sessions.push((s, 0));
+            } else if self.is_pinned(&s.project_id, &s.id) {
                 pinned_sessions.push((s, 0));
             } else {
-                active_sessions.push((s, depth));
+                let is_bg_working = use_working_shelf
+                    && self.working_since_by_session.contains_key(&s.id)
+                    && !self
+                        .pending_approvals_by_session
+                        .get(&s.id)
+                        .is_some_and(|l| !l.is_empty());
+                if is_bg_working {
+                    working_sessions.push((s, 0));
+                } else {
+                    active_sessions.push((s, depth));
+                }
             }
+        }
+        // Sidebar Shift Guard: detect non-user order changes so background arrivals/completions
+        // cannot hijack a click that was already on its way.
+        let current_order: Vec<(String, String)> = pinned_sessions
+            .iter()
+            .chain(active_sessions.iter())
+            .chain(working_sessions.iter())
+            .map(|(s, _)| (s.project_id.clone(), s.id.clone()))
+            .collect();
+        {
+            let mut prev = self.last_sidebar_order.borrow_mut();
+            if !prev.is_empty() && *prev != current_order {
+                let own_move = self
+                    .last_sidebar_user_action_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                if !own_move {
+                    self.last_sidebar_shift_at.set(Some(Instant::now()));
+                }
+            }
+            *prev = current_order;
         }
         let active_subagents = self.backend.app.subagents.active_count_by_session();
         let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
-        let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
+        let working_count = working_sessions.len();
+        let working_expanded = self.show_working_shelf
+            || working_sessions
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        let settled_count = settled_sessions.len();
+        let settled_expanded = self.show_settled
+            || !search_empty
+            || settled_sessions
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         let archived_count = archived_sessions.len();
         let archived_expanded = self.show_archived
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let group_by_project = self.sidebar_group_by_project
-            && search_empty
-            && self.filter_project.is_none()
-            && self.sidebar_filter == SidebarFilter::All;
         let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
         let draft_model = if self.engine.is_subscription() {
             self.selected_model_name()
@@ -6609,6 +6928,54 @@ impl Render for ChatWindow {
                 })
                 .collect()
         };
+        let rendered_working_sessions: Vec<gpui_kit::AnyElement> = if working_expanded {
+            working_sessions
+                .iter()
+                .enumerate()
+                .map(|(i, (s, depth))| {
+                    self.render_session_row(
+                        30_000 + i,
+                        s,
+                        *depth,
+                        false,
+                        true,
+                        any_subscription_session,
+                        &active_subagents,
+                        &active_pr_watches,
+                        p,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rendered_settled_sessions: Vec<gpui_kit::AnyElement> = if settled_expanded {
+            settled_sessions
+                .iter()
+                .enumerate()
+                .map(|(i, (s, depth))| {
+                    self.render_session_row(
+                        40_000 + i,
+                        s,
+                        *depth,
+                        false,
+                        true,
+                        any_subscription_session,
+                        &active_subagents,
+                        &active_pr_watches,
+                        p,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let rendered_archived_sessions: Vec<gpui_kit::AnyElement> = if archived_expanded {
             archived_sessions
                 .iter()
@@ -6634,13 +7001,21 @@ impl Render for ChatWindow {
             Vec::new()
         };
         (
-            active_sessions.is_empty() && pinned_sessions.is_empty(),
+            active_sessions.is_empty()
+                && pinned_sessions.is_empty()
+                && working_sessions.is_empty(),
+            working_count,
+            working_expanded,
+            settled_count,
+            settled_expanded,
             archived_count,
             archived_expanded,
             search_empty,
             group_by_project,
             rendered_pinned_sessions,
             rendered_active_sessions,
+            rendered_working_sessions,
+            rendered_settled_sessions,
             rendered_archived_sessions,
         )
         };
@@ -6650,8 +7025,30 @@ impl Render for ChatWindow {
         let centered_empty =
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
+        let turn_folds = turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
+        let active_find_matches: Vec<usize> = if self.show_transcript_find {
+            let q = self.transcript_find_input.read(cx).value().to_string();
+            self.transcript_find_matches(&q)
+        } else {
+            Vec::new()
+        };
         let mut bi = 0;
         while bi < self.blocks.len() {
+            if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
+                let has_find_hit = active_find_matches
+                    .iter()
+                    .any(|&m| m >= fold.start && m < fold.end);
+                let fold_expanded =
+                    self.expanded_turn_folds.contains(&fold.turn_key) || has_find_hit;
+                rendered_blocks.push(
+                    self.render_turn_fold_row(fold, fold_expanded, p, cx)
+                        .into_any_element(),
+                );
+                if !fold_expanded {
+                    bi = fold.end;
+                    continue;
+                }
+            }
             if is_work_block(&self.blocks[bi]) {
                 let start = bi;
                 while bi < self.blocks.len() && is_work_block(&self.blocks[bi]) {
@@ -6660,10 +7057,30 @@ impl Render for ChatWindow {
                 let slice = &self.blocks[start..bi];
                 let group_id = work_group_id(&slice[0]).unwrap_or(start);
                 let is_live = self.busy && bi == self.blocks.len();
-                rendered_blocks.push(
-                    self.render_work_group(group_id, slice, is_live, window, cx)
-                        .into_any_element(),
-                );
+                let has_find_hit = active_find_matches
+                    .iter()
+                    .any(|&m| m >= start && m < bi);
+                if self.tool_visibility == turn_folding::ToolCallVisibility::ShowAll
+                    || is_live
+                    || has_find_hit
+                {
+                    rendered_blocks.push(
+                        self.render_work_group(group_id, slice, is_live, window, cx)
+                            .into_any_element(),
+                    );
+                } else {
+                    let filtered: Vec<ChatBlock> = slice
+                        .iter()
+                        .filter(|b| turn_folding::work_block_visible(b, self.tool_visibility))
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        rendered_blocks.push(
+                            self.render_work_group(group_id, &filtered, false, window, cx)
+                                .into_any_element(),
+                        );
+                    }
+                }
             } else {
                 let empty_assistant = matches!(
                     &self.blocks[bi],
@@ -6721,7 +7138,8 @@ impl Render for ChatWindow {
             } else {
                 0.0
             };
-            sub_w + drawer_w
+            let side_w = if self.show_side_chat { 340.0 } else { 0.0 };
+            sub_w + drawer_w + side_w
         };
         let sidebar_w = if self.sidebar_collapsed {
             0.0
@@ -7584,6 +8002,138 @@ impl Render for ChatWindow {
                                         )
                                     })
                                     .children(rendered_active_sessions)
+                                    .when(working_count > 0, |col| {
+                                        col.child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_0p5()
+                                                .mt_1p5()
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(p.line.opacity(0.6))
+                                                .child(
+                                                    h_flex()
+                                                        .id("toggle-working-shelf")
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py(px(3.0))
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(crate::design::radius::SM)
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.mark_sidebar_user_action();
+                                                            this.show_working_shelf =
+                                                                !this.show_working_shelf;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(if working_expanded {
+                                                                        IconName::ChevronDown
+                                                                    } else {
+                                                                        IconName::ChevronRight
+                                                                    })
+                                                                    .size(px(10.5))
+                                                                    .text_color(p.muted.opacity(0.8)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(6.0))
+                                                                        .rounded_full()
+                                                                        .bg(p.accent),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(p.accent)
+                                                                        .child("WORKING"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.muted)
+                                                                .child(format!("{working_count}")),
+                                                        ),
+                                                )
+                                                .when(working_expanded, |shelf| {
+                                                    shelf.children(rendered_working_sessions)
+                                                }),
+                                        )
+                                    })
+                                    .when(settled_count > 0, |col| {
+                                        col.child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_0p5()
+                                                .mt_1p5()
+                                                .pt_1p5()
+                                                .border_t_1()
+                                                .border_color(p.line.opacity(0.6))
+                                                .child(
+                                                    h_flex()
+                                                        .id("toggle-settled-shelf")
+                                                        .cursor_pointer()
+                                                        .px_1p5()
+                                                        .py(px(3.0))
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(crate::design::radius::SM)
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.mark_sidebar_user_action();
+                                                            this.show_settled = !this.show_settled;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .child(
+                                                                    Icon::new(if settled_expanded {
+                                                                        IconName::ChevronDown
+                                                                    } else {
+                                                                        IconName::ChevronRight
+                                                                    })
+                                                                    .size(px(10.5))
+                                                                    .text_color(p.muted.opacity(0.8)),
+                                                                )
+                                                                .child(
+                                                                    Icon::new(IconName::CircleCheck)
+                                                                        .size(px(10.5))
+                                                                        .text_color(p.muted.opacity(0.8)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.0))
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(p.muted.opacity(0.85))
+                                                                        .child("SETTLED"),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(p.muted)
+                                                                .child(format!("{settled_count}")),
+                                                        ),
+                                                )
+                                                .when(settled_expanded, |shelf| {
+                                                    shelf.children(rendered_settled_sessions)
+                                                }),
+                                        )
+                                    })
                                     .when(
                                         active_sessions_empty && self.sidebar_filter != SidebarFilter::All,
                                         |col| {
@@ -7987,6 +8537,27 @@ impl Render for ChatWindow {
                                                     })),
                                             )
                                         })
+                                        .when(
+                                            self.tool_visibility
+                                                != turn_folding::ToolCallVisibility::ShowAll,
+                                            |row| {
+                                                let vis = self.tool_visibility;
+                                                row.child(
+                                                    Button::new("header-tool-visibility-chip")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Eye)
+                                                        .label(vis.label())
+                                                        .tooltip(format!(
+                                                            "{} — click to cycle",
+                                                            vis.description()
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cycle_tool_visibility(cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
                                         .when_some(self.engine.subscription(), |row, provider| {
                                             row.child(
                                                 Tag::secondary()
@@ -8856,6 +9427,18 @@ impl Render for ChatWindow {
                                     .into_any_element()
                             })
                         }).flatten();
+                        let chat_area_w = (viewport_w
+                            - sidebar_w
+                            - right_drawers_w
+                            - if show_floating_info_panel {
+                                info_panel::INFO_PANEL_SLOT_WIDTH
+                            } else {
+                                0.0
+                            })
+                            .max(320.0);
+                        let minimap_elem = (!centered_empty && !is_empty)
+                            .then(|| self.render_timeline_minimap(chat_area_w, p, is_dark, cx))
+                            .flatten();
                         let show_working_line = self.busy || self.compacting;
 
                         h_flex()
@@ -8997,8 +9580,26 @@ impl Render for ChatWindow {
                                                                 if let Some(view) = ent.upgrade() {
                                                                     view.update(cx, |this, cx| {
                                                                         let prev = this.auto_scroll;
+                                                                        let prev_y = this.last_offset_y;
                                                                         this.sync_scroll_state();
-                                                                        if this.auto_scroll != prev {
+                                                                        let has_minimap = this
+                                                                            .blocks
+                                                                            .iter()
+                                                                            .filter(|b| {
+                                                                                matches!(
+                                                                                    b,
+                                                                                    ChatBlock::User { .. }
+                                                                                )
+                                                                            })
+                                                                            .take(minimap::MINIMAP_MIN_ITEMS)
+                                                                            .count()
+                                                                            >= minimap::MINIMAP_MIN_ITEMS;
+                                                                        let moved = (this.last_offset_y - prev_y)
+                                                                            .abs()
+                                                                            >= px(4.0);
+                                                                        if this.auto_scroll != prev
+                                                                            || (has_minimap && moved)
+                                                                        {
                                                                             cx.notify();
                                                                         }
                                                                     });
@@ -9047,6 +9648,9 @@ impl Render for ChatWindow {
                                                 })
                                                 .when(!centered_empty, |wrap| {
                                                     wrap.vertical_scrollbar(&self.scroll_handle)
+                                                })
+                                                .when_some(minimap_elem, |wrap, rail| {
+                                                    wrap.child(rail)
                                                 })
                                                 .when(!centered_empty && !self.auto_scroll && !is_empty, |wrap| {
                                                     let is_busy_now = self.busy || self.compacting;
@@ -9195,6 +9799,9 @@ impl Render for ChatWindow {
                             .when(self.show_diff_drawer && !full_sub, |row| {
                                 row.child(self.render_diff_drawer(p, window, cx))
                             })
+                            .when(self.show_side_chat && !full_sub, |row| {
+                                row.child(self.render_side_chat_drawer(p, is_dark, cx))
+                            })
                     }),
             )
             .when_some(
@@ -9230,21 +9837,22 @@ impl Render for ChatWindow {
                                     .text_color(p.text)
                                     .child(toast.message.clone()),
                             )
-                            .when_some(toast.undo_archive.clone(), |bar, (pid, sid)| {
+                            .when_some(toast.undo.clone(), |bar, undo| {
                                 bar.child(
-                                    Button::new("toast-undo-archive")
+                                    Button::new("toast-undo-action")
                                         .primary()
                                         .xsmall()
                                         .label("Undo")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.toast = None;
-                                            this.archive_chat(
-                                                pid.clone(),
-                                                sid.clone(),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
+                                            match undo.clone() {
+                                                ToastUndo::Archive(pid, sid) => {
+                                                    this.archive_chat(pid, sid, false, window, cx);
+                                                }
+                                                ToastUndo::Settle(pid, sid) => {
+                                                    this.settle_chat(pid, sid, false, window, cx);
+                                                }
+                                            }
                                         })),
                                 )
                             })
@@ -9275,6 +9883,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_command_palette, |root| {
                 root.child(self.render_command_palette(p, cx))
+            })
+            .when(self.show_recent_switcher, |root| {
+                root.child(self.render_recent_switcher(p, is_dark, cx))
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, window, cx))
