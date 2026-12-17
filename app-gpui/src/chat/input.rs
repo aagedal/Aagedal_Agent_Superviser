@@ -1914,14 +1914,20 @@ impl ChatWindow {
         }
 
         // 1c-ter. ⌘1–⌘9 direct sidebar thread jump shortcuts (T3 Code style).
-        if mods.platform && !mods.control && !mods.alt && !mods.shift && !self.has_blocking_modal() {
-            if let Some(digit) = key.chars().next().filter(|_| key.len() == 1).and_then(|c| c.to_digit(10))
-                && (1..=9).contains(&digit)
-            {
-                if self.jump_to_visible_thread_index((digit - 1) as usize, window, cx) {
-                    return true;
-                }
-            }
+        if mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && !self.has_blocking_modal()
+            && let Some(digit) = key
+                .chars()
+                .next()
+                .filter(|_| key.len() == 1)
+                .and_then(|c| c.to_digit(10))
+            && (1..=9).contains(&digit)
+            && self.jump_to_visible_thread_index((digit - 1) as usize, window, cx)
+        {
+            return true;
         }
 
         // 1d. Sub-agent sibling cycling & transcript find (keep ⌘⌥↑ / ⌘⌥↓ dedicated to PrevChat / NextChat):
