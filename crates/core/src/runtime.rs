@@ -653,7 +653,7 @@ pub fn parse_llama_build(text: &str) -> Option<u64> {
     }
     for line in trimmed.lines() {
         let lower = line.to_ascii_lowercase();
-        for prefix in ["(build ", "build ", "build:", "version:"] {
+        for prefix in ["(build ", "(b", "build ", "build:", "version:"] {
             if let Some(idx) = lower.find(prefix) {
                 let after = lower[idx + prefix.len()..].trim_start();
                 let after = after.strip_prefix('b').unwrap_or(after);
@@ -1829,6 +1829,8 @@ mod tests {
             parse_llama_build("version: 1.1.0-dev (build 12870, commit c2d2fc6a1)\nbuilt with AppleClang"),
             Some(12870)
         );
+        assert_eq!(parse_llama_build("v1.2.0 (b13368)"), Some(13368));
+        assert_eq!(parse_llama_build("b13368"), Some(13368));
         assert_eq!(parse_llama_build("v1.1.0"), None);
 
         // Newer managed build beats older bundled build.

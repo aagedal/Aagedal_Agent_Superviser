@@ -1333,6 +1333,8 @@ impl SettingsWindow {
             .when(libraries.is_empty(), |col| {
                 col.child(self.render_knowledge_settings_card(p, cx))
             })
+            // Live RSS News & Weather tools (for internet-enabled projects)
+            .child(self.render_live_feeds_and_weather_card(p, cx))
             // Live Kiwix OPDS search
             .child(
                 v_flex()
@@ -1494,6 +1496,286 @@ impl SettingsWindow {
                                 }),
                         ))
                     }),
+            )
+    }
+
+    pub(super) fn save_weather_location(&mut self, cx: &mut Context<Self>) {
+        let loc = self.weather_location_input.read(cx).value().trim().to_string();
+        match self.backend.app.feeds.update_settings(|s| {
+            s.default_location = loc.clone();
+        }) {
+            Ok(_) => {
+                let msg = if loc.is_empty() {
+                    "Cleared default weather city.".to_string()
+                } else {
+                    format!("Default weather city set to {loc}.")
+                };
+                self.set_notice(msg, false, cx);
+            }
+            Err(err) => self.set_notice(format!("Could not save weather city: {err:#}"), true, cx),
+        }
+    }
+
+    pub(super) fn add_custom_rss_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.custom_feed_name_input.read(cx).value().trim().to_string();
+        let url = self.custom_feed_url_input.read(cx).value().trim().to_string();
+        match self.backend.app.feeds.add_custom_feed(&name, &url) {
+            Ok(entry) => {
+                self.custom_feed_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_feed_url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_notice(format!("Added RSS feed \"{}\".", entry.name), false, cx);
+            }
+            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
+        }
+    }
+
+    fn render_live_feeds_and_weather_card(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let settings = self.backend.app.feeds.settings();
+        let enabled_count = settings.feeds.iter().filter(|f| f.enabled).count();
+        let fahrenheit = settings.is_fahrenheit();
+        let loc_draft = self.weather_location_input.read(cx).value().trim().to_string();
+        let loc_dirty = loc_draft != settings.default_location.trim();
+        let feed_ready = !self.custom_feed_name_input.read(cx).value().trim().is_empty()
+            && !self.custom_feed_url_input.read(cx).value().trim().is_empty();
+
+        v_flex()
+            .p_3()
+            .gap_3()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Live News (RSS) & Weather"),
+                            )
+                            .child(
+                                Tag::secondary()
+                                    .small()
+                                    .child(format!("{enabled_count} feeds active")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(
+                                "Lets local models safely check recent news from neutral RSS/Atom feeds \
+                                 and current forecasts via Open-Meteo (zero API keys). Only exposed to \
+                                 projects with Internet access and Web tools enabled.",
+                            ),
+                    ),
+            )
+            // Master toggles
+            .child(
+                h_flex()
+                    .gap_4()
+                    .flex_wrap()
+                    .items_center()
+                    .child(
+                        Checkbox::new("feeds-news-toggle")
+                            .label("RSS News Reader (news_headlines)")
+                            .checked(settings.news_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Err(err) = this.backend.app.feeds.update_settings(|s| {
+                                    s.news_enabled = *checked;
+                                }) {
+                                    this.set_notice(format!("{err:#}"), true, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("feeds-weather-toggle")
+                            .label("Weather Forecast (get_weather)")
+                            .checked(settings.weather_enabled)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                if let Err(err) = this.backend.app.feeds.update_settings(|s| {
+                                    s.weather_enabled = *checked;
+                                }) {
+                                    this.set_notice(format!("{err:#}"), true, cx);
+                                }
+                            })),
+                    ),
+            )
+            // Weather settings row
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .child(Input::new(&self.weather_location_input)),
+                    )
+                    .child(
+                        Button::new("weather-loc-save")
+                            .small()
+                            .disabled(!loc_dirty)
+                            .label("Save city")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_weather_location(cx);
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child({
+                                let mut b = Button::new("weather-unit-c").xsmall().label("°C");
+                                if !fahrenheit {
+                                    b = b.primary();
+                                }
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = this.backend.app.feeds.update_settings(|s| {
+                                        s.temperature_unit = "celsius".into();
+                                    }) {
+                                        this.set_notice(format!("{err:#}"), true, cx);
+                                    }
+                                }))
+                            })
+                            .child({
+                                let mut b = Button::new("weather-unit-f").xsmall().label("°F");
+                                if fahrenheit {
+                                    b = b.primary();
+                                }
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = this.backend.app.feeds.update_settings(|s| {
+                                        s.temperature_unit = "fahrenheit".into();
+                                    }) {
+                                        this.set_notice(format!("{err:#}"), true, cx);
+                                    }
+                                }))
+                            }),
+                    ),
+            )
+            // Curated + custom RSS feeds list
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .children(settings.feeds.iter().enumerate().map(|(idx, feed)| {
+                        let feed_id_toggle = feed.id.clone();
+                        let feed_id_remove = feed.id.clone();
+                        let feed_name_remove = feed.name.clone();
+                        let host = feed
+                            .url
+                            .strip_prefix("https://")
+                            .or_else(|| feed.url.strip_prefix("http://"))
+                            .and_then(|s| s.split('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&feed.url)
+                            .to_string();
+                        h_flex()
+                            .px_2p5()
+                            .py_1p5()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .rounded(crate::design::radius::SM)
+                            .bg(p.bg)
+                            .border_1()
+                            .border_color(p.line)
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Checkbox::new(("rss-feed-cb", idx))
+                                            .label(feed.name.clone())
+                                            .checked(feed.enabled)
+                                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                                if let Err(err) = this
+                                                    .backend
+                                                    .app
+                                                    .feeds
+                                                    .set_feed_enabled(&feed_id_toggle, *checked)
+                                                {
+                                                    this.set_notice(format!("{err:#}"), true, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(Tag::secondary().small().child(feed.category.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(host),
+                                    ),
+                            )
+                            .when(feed.custom, |row| {
+                                row.child(
+                                    Button::new(("rss-feed-rm", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Remove")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match this
+                                                .backend
+                                                .app
+                                                .feeds
+                                                .remove_custom_feed(&feed_id_remove)
+                                            {
+                                                Ok(true) => this.set_notice(
+                                                    format!("Removed feed \"{feed_name_remove}\"."),
+                                                    false,
+                                                    cx,
+                                                ),
+                                                Ok(false) => {}
+                                                Err(err) => {
+                                                    this.set_notice(format!("{err:#}"), true, cx);
+                                                }
+                                            }
+                                        })),
+                                )
+                            })
+                    })),
+            )
+            // Add custom HTTPS RSS/Atom feed
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .w(px(160.0))
+                            .child(Input::new(&self.custom_feed_name_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .child(Input::new(&self.custom_feed_url_input)),
+                    )
+                    .child(
+                        Button::new("rss-feed-add")
+                            .primary()
+                            .small()
+                            .disabled(!feed_ready)
+                            .label("Add feed")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_custom_rss_feed(window, cx);
+                            })),
+                    ),
             )
     }
 

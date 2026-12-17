@@ -1446,8 +1446,8 @@ impl ChatWindow {
                             }
                         }
                         "glob" | "grep" | "knowledge_search" | "web_search"
-                        | "mcp_discover" | "mcp_resource" | "mcp_prompt" => "search",
-                        "web_fetch" => "fetch",
+                        | "news_headlines" | "mcp_discover" | "mcp_resource" | "mcp_prompt" => "search",
+                        "web_fetch" | "get_weather" => "fetch",
                         "write" | "edit" => "edit",
                         "bash" => "execute",
                         _ => "other",

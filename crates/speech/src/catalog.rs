@@ -74,7 +74,7 @@ pub fn ensure_bundled_silero_vad(speech_models_dir: &Path) -> anyhow::Result<Pat
 pub enum SpeechBackend {
     /// OpenAI Whisper via `transcribe.cpp` (Metal GPU on Apple Silicon, CPU/Vulkan on Linux).
     Whisper,
-    /// Universal GGUF ASR model via `transcribe.cpp` (Handy's Parakeet Unified, Canary, Nemotron, Qwen3-ASR, etc.).
+    /// Universal GGUF ASR model via `transcribe.cpp` (Cohere Transcribe 2.0, Parakeet Unified, Canary, Nemotron, Qwen3-ASR, etc.).
     TranscribeCpp,
     /// NVIDIA Parakeet TDT via ONNX Runtime (very fast on CPU; leaves GPU/VRAM free for LLMs).
     Parakeet,
@@ -86,6 +86,8 @@ pub enum SpeechBackend {
     Moonshine,
     /// Cohere Transcribe via ONNX Runtime.
     Cohere,
+    /// Freya Voice Miskal (looped Conformer + ternary LM) pure-Rust CPU engine (~6–8 MB models).
+    Miskal,
     /// Silero VAD v4 ONNX voice activity detector (bundled).
     SileroVad,
 }
@@ -94,12 +96,13 @@ impl SpeechBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Whisper => "Whisper",
-            Self::TranscribeCpp => "GGUF (Handy)",
+            Self::TranscribeCpp => "GGUF",
             Self::Parakeet => "Parakeet",
             Self::SenseVoice => "SenseVoice",
             Self::Canary => "Canary",
             Self::Moonshine => "Moonshine",
             Self::Cohere => "Cohere",
+            Self::Miskal => "Miskal",
             Self::SileroVad => "Silero VAD",
         }
     }
@@ -116,6 +119,7 @@ impl SpeechBackend {
             Self::Parakeet | Self::SenseVoice | Self::Canary | Self::Moonshine | Self::Cohere => {
                 "Fast CPU (ONNX)"
             }
+            Self::Miskal => "Ultra-light CPU",
             Self::SileroVad => "Built-in (ONNX)",
         }
     }
@@ -234,13 +238,29 @@ impl SpeechModelSpec {
         speech_models_dir.join(self.id)
     }
 
-    /// Primary file path (used for single-file Whisper GGML or Silero ONNX models).
+    /// Primary file path (used for single-file Whisper GGML, GGUF, or Silero ONNX models).
     pub fn primary_file(&self, speech_models_dir: &Path) -> PathBuf {
         let dir = self.dir(speech_models_dir);
         self.files
             .first()
             .map(|f| dir.join(f.filename))
             .unwrap_or(dir)
+    }
+
+    /// Path passed to the engine loader when this curated model is installed under `speech_models_dir`:
+    /// single file for Whisper / GGUF (`TranscribeCpp`) / Silero VAD, directory for multi-file ONNX & Miskal models.
+    pub fn managed_load_path(&self, speech_models_dir: &Path) -> PathBuf {
+        match self.backend {
+            SpeechBackend::Parakeet
+            | SpeechBackend::SenseVoice
+            | SpeechBackend::Canary
+            | SpeechBackend::Moonshine
+            | SpeechBackend::Cohere
+            | SpeechBackend::Miskal => self.dir(speech_models_dir),
+            SpeechBackend::Whisper
+            | SpeechBackend::TranscribeCpp
+            | SpeechBackend::SileroVad => self.primary_file(speech_models_dir),
+        }
     }
 
     /// Returns `true` if every required artifact exists inside Agent Superviser's own models dir.
@@ -267,16 +287,7 @@ impl SpeechModelSpec {
         external_dirs: &[(&str, PathBuf)],
     ) -> Option<ResolvedSpeechModel> {
         if self.is_managed_installed(speech_models_dir) {
-            let load_path = match self.backend {
-                SpeechBackend::Parakeet
-                | SpeechBackend::SenseVoice
-                | SpeechBackend::Canary
-                | SpeechBackend::Moonshine
-                | SpeechBackend::Cohere => self.dir(speech_models_dir),
-                SpeechBackend::Whisper
-                | SpeechBackend::TranscribeCpp
-                | SpeechBackend::SileroVad => self.primary_file(speech_models_dir),
-            };
+            let load_path = self.managed_load_path(speech_models_dir);
             return Some(ResolvedSpeechModel {
                 load_path,
                 source: SpeechModelSource::Managed,
@@ -301,7 +312,8 @@ impl SpeechModelSpec {
             | SpeechBackend::SenseVoice
             | SpeechBackend::Canary
             | SpeechBackend::Moonshine
-            | SpeechBackend::Cohere => {
+            | SpeechBackend::Cohere
+            | SpeechBackend::Miskal => {
                 // Check `<root>/<id>/` and `<root>/<alias>/` containing all required ONNX files.
                 let mut candidates: Vec<&str> = Vec::with_capacity(1 + self.external_aliases.len());
                 candidates.push(self.id);
@@ -518,7 +530,8 @@ pub fn discover_hf_hub_speech_models_in(
         let lower_repo = dir_name.to_ascii_lowercase();
         let is_handy_gguf = lower_repo.starts_with("models--handy-computer--");
         let is_whisper_cpp = lower_repo == "models--ggerganov--whisper.cpp";
-        if !is_handy_gguf && !is_whisper_cpp {
+        let is_miskal = lower_repo == "models--freyavoice--miskal-en";
+        if !is_handy_gguf && !is_whisper_cpp && !is_miskal {
             continue;
         }
 
@@ -529,6 +542,46 @@ pub fn discover_hf_hub_speech_models_in(
         for snap in snaps.flatten() {
             let snap_path = snap.path();
             if !snap_path.is_dir() {
+                continue;
+            }
+            if is_miskal {
+                let has = |f: &str| {
+                    std::fs::metadata(snap_path.join(f))
+                        .map(|m| m.is_file() && m.len() > 0)
+                        .unwrap_or(false)
+                };
+                if has("miskal-en.lct2") && has("spm-en-1024-v1.model") {
+                    let canon = std::fs::canonicalize(&snap_path).unwrap_or_else(|_| snap_path.clone());
+                    if seen.insert(canon) {
+                        let has_lm = has("miskal-en-lm.tlm");
+                        let size_bytes = ["miskal-en.lct2", "spm-en-1024-v1.model", "miskal-en-lm.tlm"]
+                            .iter()
+                            .filter_map(|f| std::fs::metadata(snap_path.join(f)).ok())
+                            .map(|m| m.len())
+                            .sum();
+                        out.push(DiscoveredSpeechModel {
+                            id: if has_lm {
+                                MISKAL_EN_LM_ID.to_string()
+                            } else {
+                                "external:hf-cache:miskal-en".to_string()
+                            },
+                            name: if has_lm {
+                                "Miskal English (7.7 MB)".to_string()
+                            } else {
+                                "Miskal English Fast (5.9 MB)".to_string()
+                            },
+                            backend: SpeechBackend::Miskal,
+                            app: "HF Cache".to_string(),
+                            load_path: snap_path,
+                            size_bytes,
+                            is_fp32: false,
+                            is_int4: false,
+                            supports_language_hint: false,
+                            languages: vec!["en".to_string()],
+                            curated_id: has_lm.then(|| MISKAL_EN_LM_ID.to_string()),
+                        });
+                    }
+                }
                 continue;
             }
             let Ok(files) = std::fs::read_dir(&snap_path) else {
@@ -587,7 +640,27 @@ fn build_handy_gguf_discovered(
         .collect::<Vec<_>>()
         .join(" ");
 
-    let (supports_language_hint, languages) = if lower.contains("whisper") {
+    let curated_id = SPEECH_MODELS
+        .iter()
+        .find(|spec| {
+            spec.backend == SpeechBackend::TranscribeCpp
+                && (spec.files.iter().any(|f| f.filename.eq_ignore_ascii_case(filename))
+                    || spec
+                        .external_aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(filename)))
+        })
+        .map(|s| s.id.to_string());
+
+    let (supports_language_hint, languages) = if lower.contains("cohere") {
+        (
+            true,
+            COHERE_TRANSCRIBE_2_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
+    } else if lower.contains("whisper") {
         let en_only = lower.contains("-en-") || lower.contains(".en");
         (
             !en_only,
@@ -620,9 +693,17 @@ fn build_handy_gguf_discovered(
         (true, Vec::new())
     };
 
+    let display_name = curated_id
+        .as_deref()
+        .and_then(find_model)
+        .map(|s| s.name.to_string())
+        .unwrap_or(display);
+
     DiscoveredSpeechModel {
-        id: format!("external:handy:{}", slug_id(stem)),
-        name: display,
+        id: curated_id
+            .clone()
+            .unwrap_or_else(|| format!("external:handy:{}", slug_id(stem))),
+        name: display_name,
         backend: SpeechBackend::TranscribeCpp,
         app: "Handy".to_string(),
         load_path,
@@ -631,7 +712,7 @@ fn build_handy_gguf_discovered(
         is_int4: false,
         supports_language_hint,
         languages,
-        curated_id: None,
+        curated_id,
     }
 }
 
@@ -978,6 +1059,11 @@ pub const PARAKEET_V3_LANGUAGES: &[&str] = &[
     "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
 ];
 
+/// 14 languages supported natively by Cohere Transcribe 2.0 (2B and Nano).
+pub const COHERE_TRANSCRIBE_2_LANGUAGES: &[&str] = &[
+    "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
+];
+
 /// Full multilingual ISO-639-1 language set supported by OpenAI Whisper.
 pub const WHISPER_ALL_LANGUAGES: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv",
@@ -1032,6 +1118,9 @@ pub const LANGUAGES: &[LanguageOption] = &[
 pub const SILERO_VAD_ID: &str = "silero-vad-v4";
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3-int8";
 pub const WHISPER_TURBO_Q5_ID: &str = "whisper-large-v3-turbo-q5_0";
+pub const COHERE_TRANSCRIBE_2_ID: &str = "cohere-transcribe-2.0-q5_k_m";
+pub const COHERE_TRANSCRIBE_2_NANO_ID: &str = "cohere-transcribe-2.0-nano-q8_0";
+pub const MISKAL_EN_LM_ID: &str = "miskal-en-lm";
 
 pub const SILERO_VAD_SPEC: SpeechModelSpec = SpeechModelSpec {
     id: SILERO_VAD_ID,
@@ -1089,6 +1178,77 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
             },
         ],
         external_aliases: &["parakeet-tdt-0.6b-v3-int8", "parakeet-v3-int8", "parakeet-v3"],
+    },
+    SpeechModelSpec {
+        id: COHERE_TRANSCRIBE_2_ID,
+        name: "Cohere Transcribe 2.0 (2B, Q5_K_M)",
+        backend: SpeechBackend::TranscribeCpp,
+        summary: "Flagship open 2B model for 14 languages—top open accuracy for Arabic, code-switching, and noisy audio, with word timestamps.",
+        approx_bytes: 1_660_023_168,
+        approx_ram_bytes: 2_600_000_000,
+        languages: COHERE_TRANSCRIBE_2_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[ModelArtifact {
+            filename: "cohere-transcribe-2.0-Q5_K_M.gguf",
+            urls: &["https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q5_K_M.gguf"],
+            approx_bytes: 1_660_023_168,
+        }],
+        external_aliases: &[
+            "cohere-transcribe-2.0-Q5_K_M.gguf",
+            "cohere-transcribe-2.0-Q8_0.gguf",
+            "cohere-transcribe-2.0-Q4_K_M.gguf",
+        ],
+    },
+    SpeechModelSpec {
+        id: COHERE_TRANSCRIBE_2_NANO_ID,
+        name: "Cohere Transcribe 2.0 Nano (450M, Q8_0)",
+        backend: SpeechBackend::TranscribeCpp,
+        summary: "Compact 450M sibling of Cohere Transcribe 2.0 for 14 languages (including Arabic & CJK) with fast Metal inference and word timestamps.",
+        approx_bytes: 527_797_280,
+        approx_ram_bytes: 900_000_000,
+        languages: COHERE_TRANSCRIBE_2_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[ModelArtifact {
+            filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
+            urls: &["https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf"],
+            approx_bytes: 527_797_280,
+        }],
+        external_aliases: &[
+            "cohere-transcribe-2.0-nano-Q8_0.gguf",
+            "cohere-transcribe-2.0-nano-Q5_K_M.gguf",
+            "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+        ],
+    },
+    SpeechModelSpec {
+        id: MISKAL_EN_LM_ID,
+        name: "Miskal English (7.7 MB)",
+        backend: SpeechBackend::Miskal,
+        summary: "Ultra-tiny pure-Rust English model (5.9 MB acoustic + 1.9 MB LM) running ~40x real-time on CPU in ~30 MB RAM with zero GPU usage.",
+        approx_bytes: 7_751_628,
+        approx_ram_bytes: 32 * 1024 * 1024,
+        languages: &["en"],
+        supports_language_hint: false,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "miskal-en.lct2",
+                urls: &["https://huggingface.co/freyavoice/miskal-en/resolve/main/miskal-en.lct2"],
+                approx_bytes: 5_854_208,
+            },
+            ModelArtifact {
+                filename: "spm-en-1024-v1.model",
+                urls: &["https://huggingface.co/freyavoice/miskal-en/resolve/main/spm-en-1024-v1.model"],
+                approx_bytes: 15_934,
+            },
+            ModelArtifact {
+                filename: "miskal-en-lm.tlm",
+                urls: &["https://huggingface.co/freyavoice/miskal-en/resolve/main/miskal-en-lm.tlm"],
+                approx_bytes: 1_881_486,
+            },
+        ],
+        external_aliases: &["miskal-en", "miskal-en-lm"],
     },
     SpeechModelSpec {
         id: WHISPER_TURBO_Q5_ID,
@@ -1208,19 +1368,34 @@ pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
         .iter()
         .filter(|m| m.supports_language(lang_code))
         .collect();
-    // Prefer Parakeet when the language is in Parakeet v3's 25-language European set and
-    // Whisper Turbo otherwise, keeping recommended picks on top.
+    // Prefer Cohere Transcribe 2.0 for Arabic (where it leads open ASR), Parakeet v3 for its
+    // 25-language European set / Auto, and Whisper Turbo otherwise, keeping recommended picks on top.
     let norm = lang_code.trim().to_ascii_lowercase();
     let parakeet_native = norm == "auto" || norm.is_empty() || PARAKEET_V3_LANGUAGES.contains(&norm.as_str());
+    let arabic_preferred = norm == "ar";
     matching.sort_by_key(|m| {
         let rec_rank = if m.recommended { 0 } else { 1 };
-        let engine_rank = match (parakeet_native, m.backend) {
-            (true, SpeechBackend::Parakeet) => 0,
-            (true, SpeechBackend::Whisper) => 1,
-            (false, SpeechBackend::Whisper) => 0,
-            (false, SpeechBackend::Parakeet) => 1,
-            (_, SpeechBackend::SileroVad) => 3,
-            _ => 2,
+        let engine_rank = if arabic_preferred {
+            match m.backend {
+                SpeechBackend::TranscribeCpp => 0,
+                SpeechBackend::Whisper => 1,
+                SpeechBackend::Parakeet => 2,
+                SpeechBackend::Miskal => 3,
+                SpeechBackend::SileroVad => 4,
+                _ => 3,
+            }
+        } else {
+            match (parakeet_native, m.backend) {
+                (true, SpeechBackend::Parakeet) => 0,
+                (true, SpeechBackend::TranscribeCpp) => 1,
+                (true, SpeechBackend::Whisper) => 2,
+                (false, SpeechBackend::Whisper) => 0,
+                (false, SpeechBackend::TranscribeCpp) => 1,
+                (false, SpeechBackend::Parakeet) => 2,
+                (_, SpeechBackend::Miskal) => 3,
+                (_, SpeechBackend::SileroVad) => 4,
+                _ => 3,
+            }
         };
         (rec_rank, engine_rank)
     });
@@ -1542,6 +1717,44 @@ mod tests {
         // Swedish IS in Parakeet v3's set.
         let sv = models_for_language("sv");
         assert_eq!(sv[0].id, PARAKEET_V3_ID);
+
+        // Arabic leads with Cohere Transcribe 2.0 (2B and Nano), followed by Whisper Turbo.
+        let ar = models_for_language("ar");
+        assert_eq!(ar[0].id, COHERE_TRANSCRIBE_2_ID);
+        assert_eq!(ar[1].id, COHERE_TRANSCRIBE_2_NANO_ID);
+        assert!(ar.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
+        assert!(!ar.iter().any(|m| m.id == PARAKEET_V3_ID));
+        assert!(!ar.iter().any(|m| m.id == MISKAL_EN_LM_ID));
+
+        // Miskal English is offered for English and Auto, not for Norwegian/Arabic.
+        assert!(en.iter().any(|m| m.id == MISKAL_EN_LM_ID));
+        assert!(models_for_language("auto").iter().any(|m| m.id == MISKAL_EN_LM_ID));
+        assert!(!no.iter().any(|m| m.id == MISKAL_EN_LM_ID));
+
+        // Cohere Transcribe 2.0 supports Japanese and Chinese, not Norwegian.
+        assert!(ja.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
+        assert!(!no.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
+    }
+
+    #[test]
+    fn managed_load_path_distinguishes_single_file_and_directory_backends() {
+        let root = Path::new("/tmp/speech-models");
+        assert_eq!(
+            find_model(COHERE_TRANSCRIBE_2_ID).unwrap().managed_load_path(root),
+            root.join(COHERE_TRANSCRIBE_2_ID).join("cohere-transcribe-2.0-Q5_K_M.gguf")
+        );
+        assert_eq!(
+            find_model(MISKAL_EN_LM_ID).unwrap().managed_load_path(root),
+            root.join(MISKAL_EN_LM_ID)
+        );
+        assert_eq!(
+            find_model(PARAKEET_V3_ID).unwrap().managed_load_path(root),
+            root.join(PARAKEET_V3_ID)
+        );
+        assert_eq!(
+            find_model(WHISPER_TURBO_Q5_ID).unwrap().managed_load_path(root),
+            root.join(WHISPER_TURBO_Q5_ID).join("ggml-large-v3-turbo-q5_0.bin")
+        );
     }
 
     #[test]
@@ -1619,20 +1832,46 @@ mod tests {
         assert!(discovered.iter().any(|m| m.backend == SpeechBackend::SenseVoice));
         assert!(discovered.iter().any(|m| m.backend == SpeechBackend::Whisper && m.load_path.ends_with("ggml-large-v3-q5_0.bin")));
 
-        // Newer Handy GGUF models in HF Hub cache (`models--handy-computer--*`)
+        // Newer Handy GGUF models + Cohere Transcribe 2.0 + Miskal in HF Hub cache
         let hf_hub = base.join("hf_hub");
         let snap = hf_hub
             .join("models--handy-computer--parakeet-unified-en-0.6b-gguf")
             .join("snapshots/rev1");
         std::fs::create_dir_all(&snap).unwrap();
         std::fs::write(snap.join("parakeet-unified-en-0.6b-Q8_0.gguf"), b"GGUF").unwrap();
+
+        let cohere_snap = hf_hub
+            .join("models--handy-computer--cohere-transcribe-2.0-gguf")
+            .join("snapshots/rev1");
+        std::fs::create_dir_all(&cohere_snap).unwrap();
+        std::fs::write(cohere_snap.join("cohere-transcribe-2.0-Q5_K_M.gguf"), b"GGUF").unwrap();
+
+        let miskal_snap = hf_hub
+            .join("models--freyavoice--miskal-en")
+            .join("snapshots/rev1");
+        std::fs::create_dir_all(&miskal_snap).unwrap();
+        std::fs::write(miskal_snap.join("miskal-en.lct2"), b"LCT2").unwrap();
+        std::fs::write(miskal_snap.join("spm-en-1024-v1.model"), b"SPM").unwrap();
+        std::fs::write(miskal_snap.join("miskal-en-lm.tlm"), b"TLM2").unwrap();
+
         let mut seen = std::collections::HashSet::new();
         let mut hf_found = Vec::new();
         discover_hf_hub_speech_models_in(&hf_hub, &mut seen, &mut hf_found);
-        assert_eq!(hf_found.len(), 1);
-        assert_eq!(hf_found[0].backend, SpeechBackend::TranscribeCpp);
-        assert_eq!(hf_found[0].app, "Handy");
-        assert!(hf_found[0].name.contains("Parakeet"));
+        assert_eq!(hf_found.len(), 3);
+        assert!(hf_found.iter().any(|m| m.backend == SpeechBackend::TranscribeCpp && m.app == "Handy" && m.name.contains("Parakeet")));
+        let cohere = hf_found
+            .iter()
+            .find(|m| m.curated_id.as_deref() == Some(COHERE_TRANSCRIBE_2_ID))
+            .expect("should match curated Cohere Transcribe 2.0");
+        assert!(cohere.supports_language("ar"));
+        assert!(!cohere.supports_language("no"));
+        let miskal = hf_found
+            .iter()
+            .find(|m| m.curated_id.as_deref() == Some(MISKAL_EN_LM_ID))
+            .expect("should match curated Miskal English");
+        assert_eq!(miskal.backend, SpeechBackend::Miskal);
+        assert!(miskal.supports_language("en"));
+        assert!(!miskal.supports_language("ar"));
 
         std::fs::remove_dir_all(&base).ok();
     }

@@ -418,6 +418,9 @@ pub struct SettingsWindow {
     live_free_memory_bytes: Option<u64>,
     global_prompt_input: Entity<TextareaState>,
     knowledge_search_input: Entity<InputState>,
+    weather_location_input: Entity<InputState>,
+    custom_feed_name_input: Entity<InputState>,
+    custom_feed_url_input: Entity<InputState>,
     knowledge_searching: bool,
     knowledge_search_gen: u64,
     knowledge_search_results: Vec<superviser_core::knowledge::RemoteLibrary>,
@@ -465,6 +468,20 @@ impl SettingsWindow {
         });
         let knowledge_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("e.g. wikipedia, mdn, python, archlinux…")
+        });
+        let saved_weather_loc = backend.app.feeds.settings().default_location;
+        let weather_location_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("Default city (e.g. Oslo, London, Tokyo)");
+            if !saved_weather_loc.is_empty() {
+                st.set_value(saved_weather_loc, window, cx);
+            }
+            st
+        });
+        let custom_feed_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Feed name (e.g. My Blog)")
+        });
+        let custom_feed_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://example.org/rss.xml")
         });
         let speech_vocab_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -520,6 +537,33 @@ impl SettingsWindow {
                 InputEvent::PressEnter { .. } => {
                     this.run_knowledge_search(cx);
                 }
+                _ => {}
+            },
+        );
+        let weather_loc_sub = cx.subscribe_in(
+            &weather_location_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_weather_location(cx),
+                _ => {}
+            },
+        );
+        let custom_feed_name_sub = cx.subscribe_in(
+            &custom_feed_name_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let custom_feed_url_sub = cx.subscribe_in(
+            &custom_feed_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_custom_rss_feed(window, cx),
                 _ => {}
             },
         );
@@ -823,6 +867,9 @@ impl SettingsWindow {
             live_free_memory_bytes: None,
             global_prompt_input,
             knowledge_search_input,
+            weather_location_input,
+            custom_feed_name_input,
+            custom_feed_url_input,
             knowledge_searching: false,
             knowledge_search_gen: 0,
             knowledge_search_results: Vec::new(),
@@ -842,6 +889,9 @@ impl SettingsWindow {
                 hf_sub,
                 safety_sub,
                 knowledge_sub,
+                weather_loc_sub,
+                custom_feed_name_sub,
+                custom_feed_url_sub,
                 speech_vocab_sub,
                 global_prompt_sub,
             ],

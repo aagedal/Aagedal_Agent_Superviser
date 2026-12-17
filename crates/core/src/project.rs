@@ -35,7 +35,7 @@ pub struct ToolGroup {
 pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "commands", label: "Run commands in a shell", permissions: &["bash"], names: &["bash", "shell"] },
     ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
-    ToolGroup { key: "web", label: "Fetch and search web pages", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search"] },
+    ToolGroup { key: "web", label: "Fetch web pages, search, RSS news, and weather", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search", "news_headlines", "get_weather"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
     ToolGroup { key: "audio", label: "Transcribe audio files and read meeting transcripts", permissions: &[], names: &["transcribe_audio", "read_meeting_transcript"] },
     ToolGroup { key: "documents", label: "Read documents (PDF, Word, PPTX, Excel), inspect images, and create presentations", permissions: &[], names: &["inspect_document", "read_document", "read_document_image", "search_document", "inspect_image", "create_presentation", "export_docx"] },
@@ -766,7 +766,7 @@ mod tests {
         let config = project.opencode_config(&servers);
         assert_eq!(config["permission"], json!({"bash": "deny", "edit": "ask", "webfetch": "deny", "websearch": "deny"}));
         assert_eq!(config["mcp"], json!({"media": {"type": "local", "command": ["/usr/bin/false"], "enabled": false}}));
-        assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch", "web_fetch", "web_search"]);
+        assert_eq!(project.blocked_tools(), ["bash", "shell", "webfetch", "websearch", "web_fetch", "web_search", "news_headlines", "get_weather"]);
         assert!(project.allows("knowledge"));
         project.tools_off.push("knowledge".into());
         assert!(!project.allows("knowledge"));

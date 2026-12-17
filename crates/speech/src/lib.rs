@@ -16,12 +16,14 @@ pub use capture::{
 };
 pub use playback::{AudioPlayer, PlaybackState};
 pub use catalog::{
-    BUNDLED_SILERO_VAD_V4, DiscoveredSpeechModel, LANGUAGES, LanguageOption, ModelArtifact,
-    PARAKEET_V3_ID, PARAKEET_V3_LANGUAGES, ResolvedSpeechModel, SILERO_VAD_ID, SILERO_VAD_SPEC,
-    SPEECH_MODELS, SpeechBackend, SpeechDownloadProgress, SpeechModelSource, SpeechModelSpec,
-    WHISPER_ALL_LANGUAGES, WHISPER_TURBO_Q5_ID, delete_model, discover_external_speech_models,
-    discover_external_speech_models_in, download_model, ensure_bundled_silero_vad,
-    external_speech_model_dirs, find_language, find_model, language_label, models_for_language,
+    BUNDLED_SILERO_VAD_V4, COHERE_TRANSCRIBE_2_ID, COHERE_TRANSCRIBE_2_LANGUAGES,
+    COHERE_TRANSCRIBE_2_NANO_ID, DiscoveredSpeechModel, LANGUAGES, LanguageOption, MISKAL_EN_LM_ID,
+    ModelArtifact, PARAKEET_V3_ID, PARAKEET_V3_LANGUAGES, ResolvedSpeechModel, SILERO_VAD_ID,
+    SILERO_VAD_SPEC, SPEECH_MODELS, SpeechBackend, SpeechDownloadProgress, SpeechModelSource,
+    SpeechModelSpec, WHISPER_ALL_LANGUAGES, WHISPER_TURBO_Q5_ID, delete_model,
+    discover_external_speech_models, discover_external_speech_models_in, download_model,
+    ensure_bundled_silero_vad, external_speech_model_dirs, find_language, find_model,
+    language_label, models_for_language,
 };
 pub use decode::{
     DecodedAudio, DecodedStereoAudio, SUPPORTED_AUDIO_EXTENSIONS, StreamingWavWriter,

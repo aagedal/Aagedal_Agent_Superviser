@@ -26,7 +26,7 @@ use crate::paths::{self, Paths};
 /// Version of the `entropy` crate compiled directly into Agent Superviser.
 ///
 /// Kept in sync with `[workspace.dependencies].entropy` in root `Cargo.toml`.
-pub const EMBEDDED_VERSION: &str = "0.13.1";
+pub const EMBEDDED_VERSION: &str = "0.13.3";
 
 /// Optional environment override pointing directly at an `entropy` binary (for local dev/testing).
 pub const BINARY_ENV: &str = "SUPERVISER_ENTROPY_BIN";

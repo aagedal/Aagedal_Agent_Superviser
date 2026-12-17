@@ -299,7 +299,13 @@ impl SettingsWindow {
         let mut visible_langs: Vec<_> = if self.show_all_speech_languages {
             LANGUAGES.iter().collect()
         } else {
-            LANGUAGES.iter().take(12).collect()
+            let mut quick: Vec<_> = LANGUAGES.iter().take(12).collect();
+            if let Some(ar) = LANGUAGES.iter().find(|l| l.code == "ar")
+                && !quick.iter().any(|l| l.code == "ar")
+            {
+                quick.push(ar);
+            }
+            quick
         };
         if !self.show_all_speech_languages
             && !visible_langs
@@ -1093,7 +1099,7 @@ impl SettingsWindow {
                             )
                             .child(
                                 div().text_sm().text_color(p.muted).child(
-                                    "Transcribe audio files, chat voice input, and live meetings 100% locally with Whisper or Parakeet. Models already downloaded by Handy are used in place without copying.",
+                                    "Transcribe audio files, chat voice input, and live meetings 100% locally with Cohere Transcribe 2.0, Parakeet, Whisper, or ultra-light Miskal. Models already downloaded by Handy or in your Hugging Face cache are used in place without copying.",
                                 ),
                             ),
                     )
@@ -1164,7 +1170,7 @@ impl SettingsWindow {
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(p.text)
                                         .child(format!(
-                                            "Detected from Handy ({})",
+                                            "Detected on this Mac ({})",
                                             external_models.len()
                                         )),
                                 )
@@ -1256,7 +1262,7 @@ impl SettingsWindow {
                     )
                     .child(
                         div().text_xs().text_color(p.muted).child(
-                            "Silero VAD v4 is bundled directly in Agent Superviser (no download required). It strips dead air before transcription so Whisper & Parakeet run faster and avoid hallucinations during pauses.",
+                            "Silero VAD v4 is bundled directly in Agent Superviser (no download required). It strips dead air before transcription so speech models run faster and avoid hallucinations during pauses.",
                         ),
                     ),
             )
