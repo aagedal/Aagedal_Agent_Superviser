@@ -3116,12 +3116,60 @@ impl ChatWindow {
         let row_grp: SharedString = format!("session-row-{idx}").into();
         let show_row_actions = active || is_focused || confirming_del;
         let is_pinned = self.is_pinned(&s.project_id, &s.id);
+        let is_settled = self.is_settled(&s.project_id, &s.id);
+        let has_unsent_draft = self.session_has_unsent_draft(&s.project_id, &s.id);
         let pid_pin = s.project_id.clone();
         let sid_pin = s.id.clone();
+        let pid_settle = s.project_id.clone();
+        let sid_settle = s.id.clone();
+        let pid_drop = s.project_id.clone();
+        let sid_drop = s.id.clone();
+        let eng_drop = s.engine;
         let harness_key_for_drag = s.engine.harness_key().to_string();
         let display_title = self.display_session_title(s);
         let is_renaming = self.renaming_session.as_ref()
             == Some(&(s.project_id.clone(), s.id.clone()));
+        let hover_card_title: SharedString = display_title.clone().into();
+        let hover_card_body: SharedString = {
+            let mut bits = vec![s.project_name.clone()];
+            if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
+                bits.push(m.to_string());
+            } else {
+                bits.push(s.engine.short_label().to_string());
+            }
+            if s.message_count > 0 {
+                bits.push(format!(
+                    "{} message{}",
+                    s.message_count,
+                    if s.message_count == 1 { "" } else { "s" }
+                ));
+            }
+            bits.join(" · ").into()
+        };
+        let mut hover_card_points: Vec<(SharedString, SharedString)> = Vec::new();
+        if let Some(br) = s.worktree_branch.as_deref() {
+            hover_card_points.push(("Worktree branch".into(), br.to_string().into()));
+        }
+        if let Some(watch) = pr_watch_badge.as_ref() {
+            hover_card_points.push((
+                format!("PR #{}", watch.pr_number).into(),
+                format!("{} ({})", watch.pr_title, watch.badge_label()).into(),
+            ));
+        }
+        if has_unsent_draft {
+            hover_card_points.push((
+                "Unsent draft".into(),
+                "This thread has an unsent prompt waiting in its composer.".into(),
+            ));
+        }
+        let hover_card_hint: SharedString = if is_settled {
+            "Settled · Click to open · s Reopen · Drop files to attach".into()
+        } else if is_archived {
+            "Archived · Click to view · a Restore".into()
+        } else {
+            "Click to open · s Settle · p Pin · r Rename · Drop files to attach".into()
+        };
+        let drop_accent = p.accent;
         let drag_ref = ReferencedThread {
             project_id: s.project_id.clone(),
             project_name: s.project_name.clone(),
@@ -3147,6 +3195,35 @@ impl ChatWindow {
                     })
                 })
             })
+            .can_drop(|value, _, _| {
+                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
+                    paths.paths().iter().any(|path| {
+                        attachments::is_supported_image_path(path)
+                            || superviser_docs::is_supported_document_file(path)
+                            || superviser_speech::is_supported_audio_file(path)
+                    })
+                })
+            })
+            .drag_over::<ExternalPaths>(move |style, paths, _, _| {
+                if paths.paths().iter().any(|path| {
+                    attachments::is_supported_image_path(path)
+                        || superviser_docs::is_supported_document_file(path)
+                        || superviser_speech::is_supported_audio_file(path)
+                }) {
+                    style
+                        .border_1()
+                        .border_color(drop_accent)
+                        .bg(drop_accent.opacity(0.10))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                this.mark_sidebar_user_action();
+                this.open_session(pid_drop.clone(), sid_drop.clone(), eng_drop, window, cx);
+                this.handle_dropped_external_paths(paths.paths(), window, cx);
+            }))
             .px_2p5()
             .py_1p5()
             .gap_0p5()
@@ -3156,12 +3233,33 @@ impl ChatWindow {
                 p.bad.opacity(0.8)
             } else if is_focused {
                 p.accent
+            } else if has_unsent_draft && !active {
+                p.warn.opacity(0.32)
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
             })
             .when(active || is_focused, |d| d.bg(p.selected))
+            .when(!active && !is_focused && has_unsent_draft, |d| {
+                d.bg(p.warn.opacity(0.06))
+            })
             .hover(|d| d.bg(p.hover))
+            .when(!is_renaming && !confirming_del, |d| {
+                d.tooltip(move |w, cx| {
+                    build_info_tooltip(
+                        hover_card_title.clone(),
+                        hover_card_body.clone(),
+                        hover_card_points.clone(),
+                        hover_card_hint.clone(),
+                        w,
+                        cx,
+                    )
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
+                if this.sidebar_click_guarded() {
+                    return;
+                }
+                this.mark_sidebar_user_action();
                 this.open_session(pid_open.clone(), sid_open.clone(), engine_open, window, cx);
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -3205,6 +3303,13 @@ impl ChatWindow {
                     "p" => {
                         cx.stop_propagation();
                         this.toggle_pin_chat(pid_key.clone(), sid_key.clone(), cx);
+                    }
+                    "s" => {
+                        cx.stop_propagation();
+                        if !this.is_archived(&pid_key, &sid_key) {
+                            let settled = this.is_settled(&pid_key, &sid_key);
+                            this.settle_chat(pid_key.clone(), sid_key.clone(), !settled, window, cx);
+                        }
                     }
                     "backspace" | "delete" => {
                         cx.stop_propagation();
@@ -3474,6 +3579,27 @@ impl ChatWindow {
                             .items_center()
                             .gap_1p5()
                             .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(has_unsent_draft, |row| {
+                                row.child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(2.5))
+                                        .px_1()
+                                        .py(px(0.5))
+                                        .rounded(crate::design::radius::XS)
+                                        .bg(p.warn.opacity(0.16))
+                                        .text_size(px(9.5))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.warn)
+                                        .child(
+                                            Icon::new(IconName::SquarePen)
+                                                .size(px(9.0))
+                                                .text_color(p.warn),
+                                        )
+                                        .child("Draft"),
+                                )
+                            })
                             .when(show_harness_badge, |row| {
                                 row.child(
                                     div()
@@ -3577,6 +3703,35 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.attach_referenced_thread(click_ref.clone(), cx);
+                                        })),
+                                )
+                            })
+                            .when(!is_archived, |row| {
+                                let pid_s = pid_settle.clone();
+                                let sid_s = sid_settle.clone();
+                                row.child(
+                                    Button::new(("session-settle", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(if is_settled {
+                                            IconName::Undo2
+                                        } else {
+                                            IconName::CircleCheck
+                                        })
+                                        .tooltip(if is_settled {
+                                            "Reopen to Active (s)"
+                                        } else {
+                                            "Settle — done for now (s)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.settle_chat(
+                                                pid_s.clone(),
+                                                sid_s.clone(),
+                                                !is_settled,
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                             })

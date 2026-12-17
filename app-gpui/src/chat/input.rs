@@ -36,16 +36,80 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
+    pub(super) fn is_settled(&self, project_id: &str, session_id: &str) -> bool {
+        self.settled
+            .contains(&(project_id.to_string(), session_id.to_string()))
+    }
+
+    /// Returns `true` when an inactive thread currently has an unsent draft in its composer state.
+    pub(super) fn session_has_unsent_draft(&self, project_id: &str, session_id: &str) -> bool {
+        if self.active_session.as_deref() == Some(session_id)
+            && self.selected_project.as_deref() == Some(project_id)
+        {
+            return false;
+        }
+        self.thread_ui_states
+            .get(&(Some(project_id.to_string()), Some(session_id.to_string())))
+            .is_some_and(|st| {
+                !st.draft_text.trim().is_empty()
+                    || !st.pending_images.is_empty()
+                    || !st.pending_referenced_threads.is_empty()
+            })
+    }
+
+    /// Records a deliberate user sidebar action so the Sidebar Shift Guard doesn't swallow
+    /// subsequent clicks caused by the user's own archive/settle/pin/filter action.
+    pub(super) fn mark_sidebar_user_action(&mut self) {
+        self.last_sidebar_user_action_at = Some(Instant::now());
+        self.last_sidebar_shift_at.set(None);
+    }
+
+    /// Returns `true` when a background sidebar reorder happened within the last 500ms without
+    /// a deliberate user sidebar action, protecting against accidental clicks on shifted rows.
+    pub(super) fn sidebar_click_guarded(&self) -> bool {
+        const SHIFT_GUARD_MS: u64 = 500;
+        self.last_sidebar_shift_at
+            .get()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(SHIFT_GUARD_MS))
+    }
+
+    /// Opens the `n`-th visible non-archived/non-settled sidebar thread (0-based, for `⌘1`–`⌘9`).
+    pub(super) fn jump_to_visible_thread_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let visible = self.visible_sessions(cx);
+        let Some(target) = visible
+            .into_iter()
+            .filter(|s| {
+                !self.is_archived(&s.project_id, &s.id) && !self.is_settled(&s.project_id, &s.id)
+            })
+            .nth(idx)
+        else {
+            return false;
+        };
+        self.mark_sidebar_user_action();
+        self.open_session(target.project_id, target.id, target.engine, window, cx);
+        true
+    }
+
     pub(super) fn toggle_pin_chat(
         &mut self,
         project_id: String,
         session_id: String,
         cx: &mut Context<Self>,
     ) {
+        self.mark_sidebar_user_action();
         let key = (project_id.clone(), session_id.clone());
         let next = !self.pinned.contains(&key);
         if next {
-            self.pinned.insert(key);
+            self.pinned.insert(key.clone());
+            // Pinning a settled thread reopens it automatically.
+            if self.settled.remove(&key) {
+                let _ = self.backend.app.set_chat_settled(&project_id, &session_id, false);
+            }
         } else {
             self.pinned.remove(&key);
         }
@@ -1713,6 +1777,17 @@ impl ChatWindow {
         if mods.control && !mods.platform && !mods.alt && key == "tab" {
             self.switch_mru_chat(mods.shift, window, cx);
             return true;
+        }
+
+        // 1c-ter. ⌘1–⌘9 direct sidebar thread jump shortcuts (T3 Code style).
+        if mods.platform && !mods.control && !mods.alt && !mods.shift && !self.has_blocking_modal() {
+            if let Some(digit) = key.chars().next().filter(|_| key.len() == 1).and_then(|c| c.to_digit(10))
+                && (1..=9).contains(&digit)
+            {
+                if self.jump_to_visible_thread_index((digit - 1) as usize, window, cx) {
+                    return true;
+                }
+            }
         }
 
         // 1d. Sub-agent sibling cycling & transcript find (keep ⌘⌥↑ / ⌘⌥↓ dedicated to PrevChat / NextChat):

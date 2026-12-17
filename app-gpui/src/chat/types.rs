@@ -445,11 +445,17 @@ pub(super) struct ThreadUiState {
     pub(super) scroll_offset_y: Option<Pixels>,
 }
 
+#[derive(Clone)]
+pub(super) enum ToastUndo {
+    Archive(String, String),
+    Settle(String, String),
+}
+
 /// Calm non-blocking toast shown at the bottom-right of the chat pane (with optional Undo action).
 #[derive(Clone)]
 pub(super) struct ChatToast {
     pub(super) message: String,
-    pub(super) undo_archive: Option<(String, String)>,
+    pub(super) undo: Option<ToastUndo>,
     pub(super) created_at: std::time::Instant,
 }
 
