@@ -729,6 +729,8 @@ impl ChatWindow {
             }
         }
         self.blocks.clear();
+        self.block_content_tops.borrow_mut().clear();
+        self.minimap_hover_idx = None;
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
@@ -1191,6 +1193,8 @@ impl ChatWindow {
 
     pub(super) fn replay_builtin_chat(&mut self, chat: &Chat) {
         self.blocks.clear();
+        self.block_content_tops.borrow_mut().clear();
+        self.minimap_hover_idx = None;
         self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();

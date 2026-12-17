@@ -2268,15 +2268,7 @@ impl ChatWindow {
                 break;
             }
         }
-        let max_y = self.scroll_handle.max_offset().y.as_f32();
-        if max_y > 0.0 && !self.blocks.is_empty() {
-            let ratio = (block_idx as f32) / (self.blocks.len() as f32);
-            let target_y = px(-(ratio * max_y));
-            self.auto_scroll = false;
-            self.scroll_handle.set_offset(point(px(0.0), target_y));
-            self.last_offset_y = target_y;
-        }
-        cx.notify();
+        self.jump_to_block(block_idx, cx);
     }
 
     pub(super) fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {

@@ -1760,6 +1760,16 @@ impl ChatWindow {
                     self.toggle_all_tools(cx);
                     return true;
                 }
+                "[" => {
+                    if self.step_chapter(-1, cx) {
+                        return true;
+                    }
+                }
+                "]" => {
+                    if self.step_chapter(1, cx) {
+                        return true;
+                    }
+                }
                 "k" => {
                     if let Some(id) = self
                         .inspected_subagent

@@ -2939,7 +2939,7 @@ impl ChatWindow {
             }
         };
 
-        if let Some((is_active_match, match_no, match_total)) = find_match_state {
+        let result = if let Some((is_active_match, match_no, match_total)) = find_match_state {
             v_flex()
                 .w_full()
                 .gap_1()
@@ -2975,7 +2975,26 @@ impl ChatWindow {
                 .child(inner)
         } else {
             inner
-        }
+        };
+        let tops_ref = self.block_content_tops.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        result.relative().child(
+            canvas(
+                move |bounds: Bounds<Pixels>, _, _| {
+                    let vp = scroll_handle.bounds();
+                    let off_y = scroll_handle.offset().y;
+                    let content_y = (bounds.origin.y - vp.origin.y - off_y).as_f32();
+                    if content_y.is_finite() {
+                        tops_ref.borrow_mut().insert(block_idx, content_y);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(0.0)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

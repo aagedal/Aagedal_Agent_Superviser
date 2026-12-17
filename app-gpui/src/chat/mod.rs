@@ -80,6 +80,7 @@ mod helpers;
 mod info_panel;
 mod input;
 mod messages;
+mod minimap;
 mod presenter;
 mod session;
 mod skills_panel;
@@ -412,6 +413,11 @@ pub struct ChatWindow {
     transcript_find_input: Entity<InputState>,
     _transcript_find_sub: Subscription,
     transcript_find_idx: usize,
+    // Thread chapter indicator (TimelineMinimap) + exact block scroll coordinates
+    block_content_tops: std::rc::Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    minimap_hover_idx: Option<usize>,
+    minimap_rail_hovered: bool,
+    minimap_rail_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
     // Opening highlighted files
     file_open_error: Option<String>,
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
@@ -1339,6 +1345,10 @@ impl ChatWindow {
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
             transcript_find_idx: 0,
+            block_content_tops: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            minimap_hover_idx: None,
+            minimap_rail_hovered: false,
+            minimap_rail_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             file_open_error: None,
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
@@ -8856,6 +8866,18 @@ impl Render for ChatWindow {
                                     .into_any_element()
                             })
                         }).flatten();
+                        let chat_area_w = (viewport_w
+                            - sidebar_w
+                            - right_drawers_w
+                            - if show_floating_info_panel {
+                                info_panel::INFO_PANEL_SLOT_WIDTH
+                            } else {
+                                0.0
+                            })
+                            .max(320.0);
+                        let minimap_elem = (!centered_empty && !is_empty)
+                            .then(|| self.render_timeline_minimap(chat_area_w, p, is_dark, cx))
+                            .flatten();
                         let show_working_line = self.busy || self.compacting;
 
                         h_flex()
@@ -8997,8 +9019,26 @@ impl Render for ChatWindow {
                                                                 if let Some(view) = ent.upgrade() {
                                                                     view.update(cx, |this, cx| {
                                                                         let prev = this.auto_scroll;
+                                                                        let prev_y = this.last_offset_y;
                                                                         this.sync_scroll_state();
-                                                                        if this.auto_scroll != prev {
+                                                                        let has_minimap = this
+                                                                            .blocks
+                                                                            .iter()
+                                                                            .filter(|b| {
+                                                                                matches!(
+                                                                                    b,
+                                                                                    ChatBlock::User { .. }
+                                                                                )
+                                                                            })
+                                                                            .take(minimap::MINIMAP_MIN_ITEMS)
+                                                                            .count()
+                                                                            >= minimap::MINIMAP_MIN_ITEMS;
+                                                                        let moved = (this.last_offset_y - prev_y)
+                                                                            .abs()
+                                                                            >= px(4.0);
+                                                                        if this.auto_scroll != prev
+                                                                            || (has_minimap && moved)
+                                                                        {
                                                                             cx.notify();
                                                                         }
                                                                     });
@@ -9047,6 +9087,9 @@ impl Render for ChatWindow {
                                                 })
                                                 .when(!centered_empty, |wrap| {
                                                     wrap.vertical_scrollbar(&self.scroll_handle)
+                                                })
+                                                .when_some(minimap_elem, |wrap, rail| {
+                                                    wrap.child(rail)
                                                 })
                                                 .when(!centered_empty && !self.auto_scroll && !is_empty, |wrap| {
                                                     let is_busy_now = self.busy || self.compacting;

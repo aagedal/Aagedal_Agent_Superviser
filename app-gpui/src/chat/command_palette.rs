@@ -37,6 +37,8 @@ pub(super) enum PaletteAction {
     HandoffThread,
     ToggleEditMode,
     OpenTranscriptFind,
+    PreviousTurn,
+    NextTurn,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -406,6 +408,26 @@ impl ChatWindow {
                 822,
             );
         }
+        if !self.blocks.is_empty() {
+            push_action(
+                "Jump to previous turn",
+                Some("Step up to the previous user prompt chapter"),
+                Some("⌘⇧["),
+                IconName::ChevronsUpDown,
+                "previous turn chapter minimap jump",
+                PaletteAction::PreviousTurn,
+                821,
+            );
+            push_action(
+                "Jump to next turn",
+                Some("Step down to the next user prompt chapter"),
+                Some("⌘⇧]"),
+                IconName::ChevronsUpDown,
+                "next turn chapter minimap jump",
+                PaletteAction::NextTurn,
+                820,
+            );
+        }
         push_action(
             "Expand / collapse all tool cards",
             None,
@@ -719,6 +741,14 @@ impl ChatWindow {
                 self.focus_composer(window, cx);
             }
             PaletteAction::OpenTranscriptFind => self.toggle_transcript_find(window, cx),
+            PaletteAction::PreviousTurn => {
+                self.step_chapter(-1, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::NextTurn => {
+                self.step_chapter(1, cx);
+                self.focus_composer(window, cx);
+            }
             PaletteAction::ToggleAllTools => {
                 self.toggle_all_tools(cx);
                 self.focus_composer(window, cx);
