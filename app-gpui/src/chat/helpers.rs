@@ -1549,8 +1549,8 @@ mod work_group_tests {
             "path": "lib.rs",
             "edits": [
                 {
-                    "start_ref": format!("2#{line2_hash}"),
-                    "content": "    let x = 99;"
+                    "start_ref": format!("2:{line2_hash}"),
+                    "new_string": "    let x = 99;"
                 }
             ]
         });
