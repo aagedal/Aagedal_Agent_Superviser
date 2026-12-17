@@ -639,6 +639,7 @@ impl ChatWindow {
         let has_prev_state = !prev_draft.is_empty()
             || !self.pending_images.is_empty()
             || !self.pending_referenced_threads.is_empty()
+            || !self.pending_pasted_texts.is_empty()
             || self.active_skill.is_some()
             || !self.queued_followups.is_empty()
             || !self.auto_scroll;
@@ -649,6 +650,7 @@ impl ChatWindow {
                     draft_text: prev_draft,
                     pending_images: std::mem::take(&mut self.pending_images),
                     pending_referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
+                    pending_pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
                     active_skill: self.active_skill.take(),
                     queued_followups: std::mem::take(&mut self.queued_followups),
                     queue_paused: self.queue_paused,
@@ -699,6 +701,7 @@ impl ChatWindow {
             .update(cx, |s, cx| s.set_value(restored.draft_text, window, cx));
         self.pending_images = restored.pending_images;
         self.pending_referenced_threads = restored.pending_referenced_threads;
+        self.pending_pasted_texts = restored.pending_pasted_texts;
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
@@ -1635,6 +1638,25 @@ impl ChatWindow {
             }
         }
 
+        // 3. Large plain-text paste guard (>= 32 KiB becomes a compact attachment chip).
+        if !attached_any
+            && let Some(pasted) = item.text()
+            && pasted.len() >= composer_ux::LARGE_PASTE_THRESHOLD_BYTES
+        {
+            let id = self.alloc_image_id();
+            let att = composer_ux::PastedTextAttachment::from_text(id, pasted);
+            let msg = format!(
+                "Attached large paste ({}, {} lines) as a file chip.",
+                att.size_label(),
+                att.line_count
+            );
+            self.pending_pasted_texts.push(att);
+            self.show_toast(msg, None, cx);
+            self.focus_composer(window, cx);
+            cx.notify();
+            return true;
+        }
+
         if attached_any {
             self.attach_notice = if errors.is_empty() {
                 None
@@ -1923,6 +1945,15 @@ impl ChatWindow {
             mid
         };
 
+        let (display_text, prompt_text) = composer_ux::append_pasted_attachments(
+            &display_text,
+            &prompt_text,
+            &self.pending_pasted_texts,
+        );
+        if display_text.trim().is_empty() && self.pending_images.is_empty() {
+            return;
+        }
+
         if is_steer {
             // T3 Code-style "type to redirect": if the agent is paused waiting for a tool
             // approval, sending a message automatically declines that request and redirects it.
@@ -1932,6 +1963,7 @@ impl ChatWindow {
             self.attach_notice = None;
             let images = std::mem::take(&mut self.pending_images);
             let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
+            self.pending_pasted_texts.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.dispatch_steer(
@@ -2075,6 +2107,7 @@ impl ChatWindow {
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;
+            self.pending_pasted_texts.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             (

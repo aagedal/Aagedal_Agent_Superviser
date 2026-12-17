@@ -72,6 +72,7 @@ use crate::{
 
 
 mod command_palette;
+mod composer_ux;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -273,6 +274,12 @@ pub struct ChatWindow {
     pending_handoff: Option<String>,
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
+    pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    prompt_stash: Vec<composer_ux::StashedPrompt>,
+    show_stash_drawer: bool,
+    stash_selected: usize,
+    show_recent_switcher: bool,
+    recent_switcher_selected: usize,
     inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
@@ -1235,6 +1242,12 @@ impl ChatWindow {
             pending_handoff: None,
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
+            pending_pasted_texts: Vec::new(),
+            prompt_stash: Vec::new(),
+            show_stash_drawer: false,
+            stash_selected: 0,
+            show_recent_switcher: false,
+            recent_switcher_selected: 0,
             inspected_image: None,
             attach_notice: None,
             next_image_id: 1,
@@ -4058,6 +4071,7 @@ impl ChatWindow {
             && !self.compacting;
         let has_draft = !composer_val.trim().is_empty()
             || !self.pending_images.is_empty()
+            || !self.pending_pasted_texts.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
         let has_pending_approval = self
@@ -4241,6 +4255,37 @@ impl ChatWindow {
         if !self.queued_followups.is_empty() {
             dock = dock.child(self.render_followup_queue(p, cx));
         }
+        if self.show_stash_drawer && !self.prompt_stash.is_empty() {
+            dock = dock.child(self.render_prompt_stash_drawer(p, cx));
+        } else if !self.prompt_stash.is_empty() {
+            let count = self.prompt_stash.len();
+            dock = dock.child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .child(
+                        Button::new("composer-stash-badge")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::FileText)
+                            .label(format!(
+                                "Stashed ({count}) · ⌘S"
+                            ))
+                            .tooltip("Open stashed prompts (⌘S in an empty composer)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.prompt_stash.len() == 1
+                                    && this.composer.read(cx).value().trim().is_empty()
+                                {
+                                    this.restore_stashed_prompt(0, window, cx);
+                                } else {
+                                    this.show_stash_drawer = !this.show_stash_drawer;
+                                    this.stash_selected = 0;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+        }
         if self.show_skills_panel {
             dock = dock.child(self.render_skills_panel(p, cx));
         }
@@ -4402,6 +4447,75 @@ impl ChatWindow {
                                             this.pending_referenced_threads.retain(|t| {
                                                 !(t.project_id == pid_rm && t.session_id == sid_rm)
                                             });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Large pasted-text attachment chips (>= 32 KiB pastes guarded into clean chips)
+            .when(!self.pending_pasted_texts.is_empty(), |card| {
+                let pastes = self.pending_pasted_texts.clone();
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("PASTED"),
+                        )
+                        .children(pastes.into_iter().map(|att| {
+                            let rm_id = att.id;
+                            let size_lbl = att.size_label();
+                            let tip = format!(
+                                "Pasted text attachment ({size_lbl}, {} lines) — sent cleanly as an attachment",
+                                att.line_count
+                            );
+                            h_flex()
+                                .id(("composer-paste-chip", att.id))
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(280.0))
+                                .rounded(px(6.0))
+                                .bg(p.chip)
+                                .border_1()
+                                .border_color(p.line)
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("{} · {size_lbl}", att.label)),
+                                )
+                                .child(
+                                    Button::new(("composer-paste-rm", att.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_pasted_texts.retain(|x| x.id != rm_id);
                                             cx.notify();
                                         })),
                                 )
@@ -6230,6 +6344,7 @@ impl Render for ChatWindow {
             self.engine.is_subscription() || self.selected_model.is_some();
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty()
+            || !self.pending_pasted_texts.is_empty()
             || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
@@ -9661,6 +9776,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_command_palette, |root| {
                 root.child(self.render_command_palette(p, cx))
+            })
+            .when(self.show_recent_switcher, |root| {
+                root.child(self.render_recent_switcher(p, is_dark, cx))
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, window, cx))

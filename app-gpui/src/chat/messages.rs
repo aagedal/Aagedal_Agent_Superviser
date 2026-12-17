@@ -2065,14 +2065,26 @@ impl ChatWindow {
                                 .opacity(if copied_user || rewind_open { 1.0 } else { 0.68 })
                                 .hover(|s| s.opacity(1.0))
                                 .when(can_edit_user, |row| {
+                                    let rewind_cp = cp_idx;
                                     row.child(
                                         Button::new(("edit-user-msg", user_copy_id))
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Pencil)
-                                            .label("Edit")
-                                            .tooltip("Load this prompt into the composer to edit & resend")
+                                            .label(if rewind_cp.is_some() {
+                                                "Edit from here"
+                                            } else {
+                                                "Edit"
+                                            })
+                                            .tooltip(if rewind_cp.is_some() {
+                                                "Rewind chat to before this prompt and load it into the composer"
+                                            } else {
+                                                "Load this prompt into the composer to edit & resend"
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                if let Some(cp) = rewind_cp {
+                                                    this.rewind_to_checkpoint(cp, false, true, window, cx);
+                                                }
                                                 this.prompt_history_idx = None;
                                                 this.prompt_history_draft = None;
                                                 this.composer.update(cx, |s, cx| {
@@ -2080,7 +2092,11 @@ impl ChatWindow {
                                                     s.focus(window, cx);
                                                 });
                                                 this.show_toast(
-                                                    "Prompt loaded into composer — edit and send.".into(),
+                                                    if rewind_cp.is_some() {
+                                                        "Branched from here & loaded prompt into composer.".into()
+                                                    } else {
+                                                        "Prompt loaded into composer — edit and send.".into()
+                                                    },
                                                     None,
                                                     cx,
                                                 );

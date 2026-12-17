@@ -54,6 +54,7 @@ impl ChatWindow {
                 !st.draft_text.trim().is_empty()
                     || !st.pending_images.is_empty()
                     || !st.pending_referenced_threads.is_empty()
+                    || !st.pending_pasted_texts.is_empty()
             })
     }
 
@@ -1353,6 +1354,48 @@ impl ChatWindow {
             return !mods.platform && !mods.control;
         }
 
+        // -2.85. Visual Recent Thread Switcher (`Ctrl+Tab`) keyboard navigation.
+        if self.show_recent_switcher {
+            let candidates = self.recent_switcher_candidates(cx);
+            let total = candidates.len();
+            if mods.control && !mods.platform && !mods.alt && key == "tab" {
+                self.open_or_step_recent_switcher(mods.shift, window, cx);
+                return true;
+            }
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" | "tab" if total > 0 => {
+                        self.recent_switcher_selected =
+                            if mods.shift {
+                                (self.recent_switcher_selected + total - 1) % total
+                            } else {
+                                (self.recent_switcher_selected + 1) % total
+                            };
+                        cx.notify();
+                        return true;
+                    }
+                    "up" if total > 0 => {
+                        self.recent_switcher_selected =
+                            (self.recent_switcher_selected + total - 1) % total;
+                        cx.notify();
+                        return true;
+                    }
+                    "enter" => {
+                        self.commit_recent_switcher(window, cx);
+                        return true;
+                    }
+                    "escape" => {
+                        self.show_recent_switcher = false;
+                        self.focus_composer(window, cx);
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return true;
+        }
+
         // -2.8. Command Palette (`⌘K`) navigation and key trapping.
         if self.show_command_palette {
             let entries = self.command_palette_entries(cx);
@@ -1773,9 +1816,80 @@ impl ChatWindow {
             return true;
         }
 
-        // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab MRU thread quick-switcher (T3 Code / VS Code style).
+        // 1b-ter. Prompt Stash (`⌘S` in composer), stash drawer navigation, `⌥↑` pop queued follow-up,
+        // and `⌘↵` Background Start / Send & Next.
+        if self.show_stash_drawer && !self.prompt_stash.is_empty() && !mods.platform && !mods.control && !mods.alt {
+            let len = self.prompt_stash.len();
+            match key {
+                "down" => {
+                    self.stash_selected = (self.stash_selected + 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "up" => {
+                    self.stash_selected = (self.stash_selected + len - 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "enter" if !mods.shift => {
+                    let sel = self.stash_selected;
+                    self.restore_stashed_prompt(sel, window, cx);
+                    return true;
+                }
+                "backspace" | "delete" if composer_focused && self.composer.read(cx).value().is_empty() => {
+                    let sel = self.stash_selected;
+                    self.delete_stashed_prompt(sel, cx);
+                    return true;
+                }
+                "escape" => {
+                    self.show_stash_drawer = false;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if composer_focused && mods.platform && !mods.control && !mods.alt && !mods.shift && key == "s" {
+            self.handle_prompt_stash_shortcut(window, cx);
+            return true;
+        }
+        if composer_focused
+            && mods.alt
+            && !mods.platform
+            && !mods.control
+            && !mods.shift
+            && key == "up"
+            && !self.queued_followups.is_empty()
+            && self.pop_last_queued_to_composer(window, cx)
+        {
+            return true;
+        }
+        if composer_focused
+            && mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && key == "enter"
+            && !self.busy
+            && !self.compacting
+            && !self
+                .blocks
+                .iter()
+                .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()))
+        {
+            let has_draft = !self.composer.read(cx).value().trim().is_empty()
+                || !self.pending_images.is_empty()
+                || !self.pending_pasted_texts.is_empty()
+                || self.active_skill.is_some();
+            if has_draft {
+                self.send_background_or_next(window, cx);
+                return true;
+            }
+        }
+
+        // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab visual MRU thread quick-switcher.
         if mods.control && !mods.platform && !mods.alt && key == "tab" {
-            self.switch_mru_chat(mods.shift, window, cx);
+            self.open_or_step_recent_switcher(mods.shift, window, cx);
             return true;
         }
 
@@ -2227,6 +2341,8 @@ impl ChatWindow {
     /// Closes every top-level modal overlay so mutually exclusive modals can never stack.
     pub(super) fn close_all_modals(&mut self) {
         self.show_command_palette = false;
+        self.show_recent_switcher = false;
+        self.show_stash_drawer = false;
         self.show_new_chat_modal = false;
         self.show_new_project_modal = false;
         self.show_projects_popout = false;
@@ -2260,6 +2376,7 @@ impl ChatWindow {
         self.active_presentation.is_some()
             || self.inspected_image.is_some()
             || self.show_command_palette
+            || self.show_recent_switcher
             || self.show_new_project_modal
             || self.show_new_chat_modal
             || self.show_projects_popout

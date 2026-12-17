@@ -439,6 +439,7 @@ pub(super) struct ThreadUiState {
     pub(super) draft_text: String,
     pub(super) pending_images: Vec<AttachedImage>,
     pub(super) pending_referenced_threads: Vec<superviser_backend::ReferencedThread>,
+    pub(super) pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
     pub(super) active_skill: Option<superviser_backend::skills::Skill>,
     pub(super) queued_followups: Vec<QueuedFollowup>,
     pub(super) queue_paused: bool,
