@@ -26,7 +26,8 @@ pub use packs::{
     CURATED_GUIDE_PACKS, CuratedGuidePack, ExtractStats, GuidePackIndex, IndexedGuide,
     InstalledGuidePack, PACK_BOOK_PREFIX, PackSearchHit, PackUpdateStatus, RemoteGuidePack,
     check_pack_update, curated_guide_pack, download_and_extract_pack, extract_markdown_tar_gz,
-    github_http_client, pack_book_id, resolve_github_pack, strip_pack_book_id,
+    extract_skill_repo_tar_gz, github_http_client, pack_book_id, resolve_github_pack,
+    strip_pack_book_id,
 };
 pub use server::{
     ArticleContent, KIWIX_BINARY_ENV, KIWIX_BUNDLED_FOLDER, KiwixClient, KiwixRuntimeInfo,

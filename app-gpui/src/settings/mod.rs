@@ -14,9 +14,11 @@
 use std::collections::{HashMap, HashSet};
 mod connect_tab;
 mod knowledge_tab;
+mod memory_tab;
 mod models_tab;
 mod projects_tab;
 mod safety_tab;
+mod skills_tab;
 mod speech_tab;
 mod status_tab;
 
@@ -47,8 +49,8 @@ use superviser_backend::{
     JudgeStatus, LoadState,
 };
 use superviser_core::catalog::{
-    Catalog, CatalogModel, ContextTarget, Fit, KvCachePolicy, KvOffloadPolicy, ModelFormat,
-    ModelGroup, Role, format_context,
+    Catalog, CatalogModel, ContextEstimate, ContextLimiter, ContextTarget, Fit, KvCachePolicy,
+    KvOffloadPolicy, ModelFormat, ModelGroup, Role, format_context, format_context_approx,
 };
 use superviser_core::connect::{self, AutoSetupHarness};
 use superviser_core::entropy_runtime::{self, EntropyRuntimeStatus};
@@ -75,7 +77,7 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, ToggleShortcutsHelp,
+    SelectTab5, SelectTab6, ToggleShortcutsHelp,
 };
 
 /// Which top-level full-window view is hosting [`SettingsWindow`].
@@ -93,6 +95,7 @@ pub enum SettingsTab {
     Models,
     Projects,
     Knowledge,
+    Memory,
     Speech,
     Safety,
     Connect,
@@ -102,9 +105,12 @@ impl SettingsTab {
     pub fn surface(self) -> SettingsSurface {
         match self {
             Self::Status | Self::Connect => SettingsSurface::Server,
-            Self::Models | Self::Projects | Self::Knowledge | Self::Speech | Self::Safety => {
-                SettingsSurface::Settings
-            }
+            Self::Models
+            | Self::Projects
+            | Self::Knowledge
+            | Self::Memory
+            | Self::Speech
+            | Self::Safety => SettingsSurface::Settings,
         }
     }
 
@@ -115,6 +121,7 @@ impl SettingsTab {
                 Self::Models,
                 Self::Projects,
                 Self::Knowledge,
+                Self::Memory,
                 Self::Speech,
                 Self::Safety,
             ],
@@ -127,6 +134,7 @@ impl SettingsTab {
             Self::Models => "Models",
             Self::Projects => "Projects",
             Self::Knowledge => "Knowledge",
+            Self::Memory => "Memory",
             Self::Speech => "Speech",
             Self::Safety => "Safety",
             Self::Connect => "Connect",
@@ -157,16 +165,23 @@ struct PendingLoad {
 pub enum ProjectEditorTab {
     Folders,
     Capabilities,
+    Memory,
     Safety,
 }
 
 impl ProjectEditorTab {
-    pub(super) const ALL: &'static [Self] = &[Self::Folders, Self::Capabilities, Self::Safety];
+    pub(super) const ALL: &'static [Self] = &[
+        Self::Folders,
+        Self::Capabilities,
+        Self::Memory,
+        Self::Safety,
+    ];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Folders => "Folders",
             Self::Capabilities => "Capabilities",
+            Self::Memory => "Memory",
             Self::Safety => "Safety",
         }
     }
@@ -190,6 +205,14 @@ pub(super) struct ProjectEditor {
     pub(super) allowed_commands_input: Entity<InputState>,
     pub(super) programs_input: Entity<InputState>,
     pub(super) custom_prompt_input: Entity<TextareaState>,
+    pub(super) memory_notes: Vec<String>,
+    pub(super) memory_raw: String,
+    pub(super) memory_raw_mode: bool,
+    pub(super) memory_add_input: Entity<InputState>,
+    pub(super) memory_edit_index: Option<usize>,
+    pub(super) memory_edit_input: Entity<InputState>,
+    pub(super) memory_raw_input: Entity<TextareaState>,
+    pub(super) confirm_clear_memory: bool,
     /// Cached per-project isolation probe (computed off the UI thread).
     pub(super) isolation_choices: Vec<sandbox::Choice>,
     /// Cached OpenCode MCP server names (read off the UI thread).
@@ -207,6 +230,7 @@ impl ProjectEditor {
             || self.project.judge != self.original.judge
             || self.project.mcp_off != self.original.mcp_off
             || self.project.approvals != self.original.approvals
+            || self.project.include_global_memory != self.original.include_global_memory
             || self.name_input.read(cx).value().trim() != self.original.name.trim()
             || split_tokens(&self.hosts_input.read(cx).value())
                 != split_tokens(&self.original.allowed_hosts.join(", "))
@@ -435,6 +459,29 @@ pub struct SettingsWindow {
     pending_knowledge_swap: Option<knowledge_tab::PendingDeleteFirstUpdate>,
     kiwix_info: Option<superviser_core::knowledge::KiwixRuntimeInfo>,
     kiwix_probed: bool,
+    knowledge_sub_tab: knowledge_tab::KnowledgeSubTab,
+    global_skills: Vec<superviser_backend::skills::Skill>,
+    global_skills_loaded: bool,
+    skill_editor_open: bool,
+    skill_editor_editing_name: Option<String>,
+    skill_name_input: Entity<InputState>,
+    skill_desc_input: Entity<InputState>,
+    skill_instructions_input: Entity<TextareaState>,
+    skill_drafting: bool,
+    confirm_delete_global_skill: Option<String>,
+    skill_import_repo_input: Entity<InputState>,
+    skill_import_overwrite: bool,
+    skill_importing: bool,
+    curated_skill_selection: HashMap<&'static str, HashSet<String>>,
+    global_memory_notes: Vec<String>,
+    global_memory_raw: String,
+    global_memory_loaded: bool,
+    global_memory_raw_mode: bool,
+    global_memory_add_input: Entity<InputState>,
+    global_memory_edit_index: Option<usize>,
+    global_memory_edit_input: Entity<InputState>,
+    global_memory_raw_input: Entity<TextareaState>,
+    confirm_clear_global_memory: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -616,6 +663,126 @@ impl SettingsWindow {
                 }
             },
         );
+
+        let skill_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. code-review or release-checklist")
+        });
+        let skill_desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Short description shown in the / menu and matched automatically")
+        });
+        let skill_instructions_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Step-by-step Markdown instructions saved as SKILL.md…")
+                .rows(6)
+                .auto_grow(6, 16)
+        });
+        let skill_import_repo_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("GitHub owner/repo or URL (e.g. t3dotgg/tstack)")
+        });
+        let global_memory_add_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add a personal fact or preference (Enter to save)…")
+        });
+        let global_memory_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit memory note…"));
+        let global_memory_raw_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("# Global Memory\n\n- Prefer concise answers…")
+                .rows(8)
+                .auto_grow(8, 20)
+        });
+
+        let skill_name_sub = cx.subscribe_in(
+            &skill_name_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let skill_desc_sub = cx.subscribe_in(
+            &skill_desc_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let skill_instructions_sub = cx.subscribe_in(
+            &skill_instructions_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let skill_import_repo_sub = cx.subscribe_in(
+            &skill_import_repo_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let repo = this
+                        .skill_import_repo_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_string();
+                    if !repo.is_empty() {
+                        let overwrite = this.skill_import_overwrite;
+                        this.install_skills_from_github_async(repo, None, overwrite, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        let global_memory_add_sub = cx.subscribe_in(
+            &global_memory_add_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.add_global_memory_from_input(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let global_memory_edit_sub = cx.subscribe_in(
+            &global_memory_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.save_global_memory_edit(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let global_memory_raw_sub = cx.subscribe_in(
+            &global_memory_raw_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+
+        let curated_skill_selection: HashMap<&'static str, HashSet<String>> =
+            superviser_backend::skills::CURATED_SKILL_COLLECTIONS
+                .iter()
+                .map(|c| {
+                    (
+                        c.key,
+                        c.skills.iter().map(|s| s.slug.to_string()).collect(),
+                    )
+                })
+                .collect();
 
         let initial_launch_at_login = backend.app.settings.lock_or_recover().launch_at_login;
         let mut downloads = HashMap::new();
@@ -884,6 +1051,29 @@ impl SettingsWindow {
             pending_knowledge_swap: None,
             kiwix_info: None,
             kiwix_probed: false,
+            knowledge_sub_tab: knowledge_tab::KnowledgeSubTab::default(),
+            global_skills: Vec::new(),
+            global_skills_loaded: false,
+            skill_editor_open: false,
+            skill_editor_editing_name: None,
+            skill_name_input,
+            skill_desc_input,
+            skill_instructions_input,
+            skill_drafting: false,
+            confirm_delete_global_skill: None,
+            skill_import_repo_input,
+            skill_import_overwrite: false,
+            skill_importing: false,
+            curated_skill_selection,
+            global_memory_notes: Vec::new(),
+            global_memory_raw: String::new(),
+            global_memory_loaded: false,
+            global_memory_raw_mode: false,
+            global_memory_add_input,
+            global_memory_edit_index: None,
+            global_memory_edit_input,
+            global_memory_raw_input,
+            confirm_clear_global_memory: false,
             _subscriptions: vec![
                 sub,
                 hf_sub,
@@ -894,6 +1084,13 @@ impl SettingsWindow {
                 custom_feed_url_sub,
                 speech_vocab_sub,
                 global_prompt_sub,
+                skill_name_sub,
+                skill_desc_sub,
+                skill_instructions_sub,
+                skill_import_repo_sub,
+                global_memory_add_sub,
+                global_memory_edit_sub,
+                global_memory_raw_sub,
             ],
         };
         if eager_init {
@@ -953,6 +1150,12 @@ impl SettingsWindow {
         self.ensure_live_stats_ticker(cx);
         if self.active_tab == SettingsTab::Speech && !self.speech_devices_loaded {
             self.refresh_speech_tab_data(false, cx);
+        }
+        if !self.global_memory_loaded {
+            self.refresh_global_memory(cx);
+        }
+        if !self.global_skills_loaded {
+            self.refresh_global_skills(cx);
         }
         if self.backend.app.knowledge.settings().auto_check_updates
             && (!self.backend.app.knowledge.libraries().is_empty()
@@ -1468,6 +1671,12 @@ impl SettingsWindow {
         }
         if switched_to_speech || (next == SettingsTab::Speech && !self.speech_devices_loaded) {
             self.refresh_speech_tab_data(false, cx);
+        }
+        if next == SettingsTab::Memory {
+            self.refresh_global_memory(cx);
+        }
+        if next == SettingsTab::Knowledge && !self.global_skills_loaded {
+            self.refresh_global_skills(cx);
         }
         if switched_to_knowledge
             && !self.knowledge_auto_checked
@@ -2062,6 +2271,41 @@ impl SettingsWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .skill_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .skill_desc_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .skill_instructions_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .skill_import_repo_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .global_memory_add_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .global_memory_edit_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .global_memory_raw_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -2080,6 +2324,21 @@ impl SettingsWindow {
                     .is_focused(window)
                 || ed
                     .custom_prompt_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .memory_add_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .memory_edit_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .memory_raw_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window);
@@ -2214,6 +2473,10 @@ impl SettingsWindow {
             || self.confirm_delete_pack.take().is_some()
             || self.confirm_clean_old_knowledge.take().is_some()
             || self.confirm_delete_knowledge_snapshot.take().is_some()
+            || self.confirm_delete_global_skill.take().is_some()
+            || std::mem::take(&mut self.confirm_clear_global_memory)
+            || self.global_memory_edit_index.take().is_some()
+            || std::mem::take(&mut self.skill_editor_open)
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
@@ -2225,6 +2488,9 @@ impl SettingsWindow {
             || std::mem::take(&mut self.show_memory_reserve_popover)
             || self.pending_core_folder_warning.take().is_some()
             || self.pending_related_core_folder_warning.take().is_some()
+            || self.editing_project.as_mut().is_some_and(|ed| {
+                ed.memory_edit_index.take().is_some() || std::mem::take(&mut ed.confirm_clear_memory)
+            })
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2672,6 +2938,25 @@ impl SettingsWindow {
             s.set_value(custom_prompt_val, window, cx);
             s
         });
+        let proj_mem_path = superviser_backend::memory::project_memory_path(project.main());
+        let proj_mem_raw =
+            superviser_backend::memory::load_memory_file(&proj_mem_path).unwrap_or_default();
+        let proj_mem_notes = superviser_backend::memory::parse_memory_notes(&proj_mem_raw);
+        let memory_add_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add a durable fact about this project (Enter to save)…")
+        });
+        let memory_edit_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Edit project memory note…"));
+        let proj_mem_raw_init = proj_mem_raw.clone();
+        let memory_raw_input = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx)
+                .placeholder("# Project Memory\n\n- Build command: …")
+                .rows(8)
+                .auto_grow(8, 20);
+            s.set_value(proj_mem_raw_init, window, cx);
+            s
+        });
 
         let name_sub = cx.subscribe_in(
             &name_input,
@@ -2720,6 +3005,37 @@ impl SettingsWindow {
                 }
             },
         );
+        let memory_add_sub = cx.subscribe_in(
+            &memory_add_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.add_project_editor_memory_note(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let memory_edit_sub = cx.subscribe_in(
+            &memory_edit_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    this.save_project_editor_memory_edit(window, cx);
+                }
+                _ => {}
+            },
+        );
+        let memory_raw_sub = cx.subscribe_in(
+            &memory_raw_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
 
         let project_id = project.id.clone();
         let main_dir = project.main().to_path_buf();
@@ -2751,6 +3067,14 @@ impl SettingsWindow {
             allowed_commands_input,
             programs_input,
             custom_prompt_input,
+            memory_notes: proj_mem_notes,
+            memory_raw: proj_mem_raw,
+            memory_raw_mode: false,
+            memory_add_input,
+            memory_edit_index: None,
+            memory_edit_input,
+            memory_raw_input,
+            confirm_clear_memory: false,
             isolation_choices: initial_choices,
             mcp_servers: Vec::new(),
             _subs: vec![
@@ -2759,6 +3083,9 @@ impl SettingsWindow {
                 allowed_cmds_sub,
                 programs_sub,
                 custom_prompt_sub,
+                memory_add_sub,
+                memory_edit_sub,
+                memory_raw_sub,
             ],
         });
         self.confirm_delete_project = None;
@@ -2950,27 +3277,158 @@ impl SettingsWindow {
         let judge_share = (judge_bytes as f32 / total_f).clamp(0.0, 1.0);
         let reserved_share = (1.0 - ai_share - judge_share).max(0.0);
 
-        // Live catalog fit count so users immediately see how this knob filters Discover.
+        // Live catalog fit count + token context window estimates so users immediately see how
+        // this knob filters Discover and sizes context windows.
         // Only compute when the popover is open so background/download repaints stay cheap.
-        let (fitting_count, total_catalog_count) = if self.show_memory_reserve_popover {
-            let fitting = Catalog::group_offers(&self.backend.app.catalog_offers()).len();
-            let names: HashSet<String> = self
-                .backend
-                .app
-                .catalog
-                .models
-                .iter()
-                .filter(|m| match m.format {
-                    ModelFormat::Gguf => true,
-                    ModelFormat::Mlx => mlx::is_supported_platform(),
-                    ModelFormat::Splash => hw.splash_supported,
-                })
-                .map(|m| m.name.to_ascii_lowercase())
-                .collect();
-            (fitting, names.len())
-        } else {
-            (0, 0)
-        };
+        let context_target = self.backend.app.context_target();
+        let (fitting_count, total_catalog_count, focus_model, preset_contexts, context_preview_rows) =
+            if self.show_memory_reserve_popover {
+                let offers = self.backend.app.catalog_offers();
+                let fitting = Catalog::group_offers(&offers).len();
+                let names: HashSet<String> = self
+                    .backend
+                    .app
+                    .catalog
+                    .models
+                    .iter()
+                    .filter(|m| match m.format {
+                        ModelFormat::Gguf => true,
+                        ModelFormat::Mlx => mlx::is_supported_platform(),
+                        ModelFormat::Splash => hw.splash_supported,
+                    })
+                    .map(|m| m.name.to_ascii_lowercase())
+                    .collect();
+
+                let running_ctx_map: HashMap<String, u64> = running_models
+                    .iter()
+                    .map(|(id, _, ctx, _)| (id.clone(), *ctx))
+                    .collect();
+
+                // Pick the single focus model shown inside each preset tile (selected local →
+                // selected Discover catalog → running → first installed → top catalog offer).
+                let selected_local = match &self.models_selected_available {
+                    Some(AvailableSelection::Local(id)) if self.models_view == ModelsView::Available => {
+                        installed.iter().find(|i| i.id == *id)
+                    }
+                    _ => None,
+                };
+                let selected_catalog = match &self.models_selected_discover {
+                    Some(DiscoverSelection::Catalog(key)) if self.models_view == ModelsView::Discover => {
+                        offers
+                            .iter()
+                            .find(|o| o.model.name.eq_ignore_ascii_case(key))
+                            .map(|o| o.model.clone())
+                            .or_else(|| {
+                                self.backend
+                                    .app
+                                    .catalog
+                                    .models
+                                    .iter()
+                                    .find(|m| {
+                                        m.name.eq_ignore_ascii_case(key)
+                                            && match m.format {
+                                                ModelFormat::Gguf => true,
+                                                ModelFormat::Mlx => mlx::is_supported_platform(),
+                                                ModelFormat::Splash => hw.splash_supported,
+                                            }
+                                    })
+                                    .cloned()
+                            })
+                    }
+                    _ => None,
+                };
+                let first_running = running_models
+                    .first()
+                    .and_then(|(id, _, _, _)| installed.iter().find(|i| i.id == *id));
+
+                let focus: Option<(String, CatalogModel)> = selected_local
+                    .map(|i| (i.model.name.clone(), i.model.clone()))
+                    .or_else(|| selected_catalog.clone().map(|m| (m.name.clone(), m)))
+                    .or_else(|| first_running.map(|i| (i.model.name.clone(), i.model.clone())))
+                    .or_else(|| {
+                        installed
+                            .first()
+                            .map(|i| (i.model.name.clone(), i.model.clone()))
+                    })
+                    .or_else(|| {
+                        offers
+                            .first()
+                            .map(|o| (o.model.name.clone(), o.model.clone()))
+                    });
+
+                let per_preset: Vec<Option<ContextEstimate>> = options
+                    .iter()
+                    .map(|opt| {
+                        let target_val = (!opt.is_system_min).then_some(opt.reserve_gb);
+                        focus.as_ref().map(|(_, m)| {
+                            self.backend
+                                .app
+                                .estimate_context_for_reserve(m, target_val)
+                        })
+                    })
+                    .collect();
+
+                // Build up to 4 preview rows: running models first, then selected model, then
+                // other installed models (or top catalog offers if none installed).
+                let mut rows: Vec<(String, ContextEstimate, Option<u64>, bool, bool)> = Vec::new();
+                let mut seen_names: HashSet<String> = HashSet::new();
+                let focus_name_lc = focus.as_ref().map(|(n, _)| n.to_ascii_lowercase());
+
+                let mut push_model =
+                    |name: &str, model: &CatalogModel, running_ctx: Option<u64>| -> usize {
+                        if rows.len() >= 4 {
+                            return rows.len();
+                        }
+                        let key = name.to_ascii_lowercase();
+                        if !seen_names.insert(key.clone()) {
+                            return rows.len();
+                        }
+                        let est = self.backend.app.estimate_context(model);
+                        let is_focus = focus_name_lc.as_deref() == Some(key.as_str());
+                        rows.push((
+                            name.to_string(),
+                            est,
+                            running_ctx,
+                            running_ctx.is_some(),
+                            is_focus,
+                        ));
+                        rows.len()
+                    };
+
+                let mut count = 0usize;
+                for (id, _, ctx, _) in &running_models {
+                    if let Some(inst) = installed.iter().find(|i| i.id == *id) {
+                        count = push_model(&inst.model.name, &inst.model, Some(*ctx));
+                    }
+                }
+                if let Some(inst) = selected_local {
+                    count = push_model(
+                        &inst.model.name,
+                        &inst.model,
+                        running_ctx_map.get(&inst.id).copied(),
+                    );
+                } else if let Some(ref cat) = selected_catalog {
+                    count = push_model(&cat.name, cat, None);
+                }
+                for inst in &installed {
+                    count = push_model(
+                        &inst.model.name,
+                        &inst.model,
+                        running_ctx_map.get(&inst.id).copied(),
+                    );
+                }
+                if count == 0 {
+                    for offer in &offers {
+                        if push_model(&offer.model.name, &offer.model, None) >= 3 {
+                            break;
+                        }
+                    }
+                }
+
+                (fitting, names.len(), focus, per_preset, rows)
+            } else {
+                (0, 0, None, Vec::new(), Vec::new())
+            };
 
         let active_summary = options
             .iter()
@@ -3027,10 +3485,13 @@ impl SettingsWindow {
                 let options_inner = options.clone();
                 let over_budget = over_budget_model.clone();
                 let ctx_shift = context_shift_model.clone();
+                let focus_name_inner = focus_model.as_ref().map(|(n, _)| n.clone());
+                let preset_contexts_inner = preset_contexts.clone();
+                let context_rows_inner = context_preview_rows.clone();
                 let has_discrete = hw.has_discrete_gpu();
 
                 v_flex()
-                    .w(px(364.0))
+                    .w(px(384.0))
                     .gap_3()
                     .child(
                         h_flex()
@@ -3150,9 +3611,49 @@ impl SettingsWindow {
                                         reserve_gb == opt.reserve_gb
                                     };
                                     let target_val = (!opt.is_system_min).then_some(opt.reserve_gb);
+                                    let preset_est = preset_contexts_inner
+                                        .get(ix)
+                                        .copied()
+                                        .flatten();
+                                    let ctx_chip = preset_est.map(|est| {
+                                        est.effective_tokens
+                                            .map(format_context)
+                                            .unwrap_or_else(|| "Won't fit".to_string())
+                                    });
+                                    let ctx_tip_suffix = match (&focus_name_inner, preset_est) {
+                                        (Some(name), Some(est)) => match (est.effective_tokens, est.model_max_tokens, est.limiter) {
+                                            (Some(eff), Some(max), ContextLimiter::Memory) => format!(
+                                                " · {name}: {} of {} (KV cache fits ~{} tokens)",
+                                                format_context(eff),
+                                                format_context(max),
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            (Some(eff), _, ContextLimiter::ModelCapability) => format!(
+                                                " · {name}: {} (full model max; KV fits ~{})",
+                                                format_context(eff),
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            (Some(eff), Some(max), ContextLimiter::UserCap) => format!(
+                                                " · {name}: {} of {} (capped by context limit; KV fits ~{})",
+                                                format_context(eff),
+                                                format_context(max),
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            (Some(eff), _, _) => format!(
+                                                " · {name}: ~{} tokens",
+                                                format_context(eff)
+                                            ),
+                                            (None, _, _) if est.memory_max_tokens > 0 => format!(
+                                                " · {name}: won't fit (only ~{} KV left; needs ≥32k)",
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            (None, _, _) => format!(" · {name}: won't fit"),
+                                        },
+                                        _ => String::new(),
+                                    };
                                     let tip = if has_discrete {
                                         format!(
-                                            "{} — reserves {} GB host RAM ({} for KV offload & cache)",
+                                            "{} — reserves {} GB host RAM ({} for KV offload & cache{ctx_tip_suffix})",
                                             opt.summary,
                                             opt.reserve_gb,
                                             gib(opt.ram_budget)
@@ -3161,7 +3662,7 @@ impl SettingsWindow {
                                         let effective_ai =
                                             opt.ai_budget.saturating_sub(judge_bytes);
                                         format!(
-                                            "{} — reserves {} GB ({} AI budget)",
+                                            "{} — reserves {} GB ({} AI budget{ctx_tip_suffix})",
                                             opt.summary,
                                             opt.reserve_gb,
                                             gib(effective_ai)
@@ -3232,8 +3733,225 @@ impl SettingsWindow {
                                                 })
                                                 .child(gb_label),
                                         )
+                                        .when_some(ctx_chip, |tile, ctx_lbl| {
+                                            let limiter = preset_est
+                                                .map(|e| e.limiter)
+                                                .unwrap_or(ContextLimiter::DoesNotFit);
+                                            tile.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_family("Menlo")
+                                                    .text_color(if is_selected {
+                                                        p.accent_text.opacity(0.95)
+                                                    } else {
+                                                        match limiter {
+                                                            ContextLimiter::ModelCapability => p.good,
+                                                            ContextLimiter::Memory
+                                                            | ContextLimiter::UserCap => {
+                                                                p.text.opacity(0.8)
+                                                            }
+                                                            ContextLimiter::DoesNotFit => {
+                                                                p.warn.opacity(0.9)
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(ctx_lbl),
+                                            )
+                                        })
                                 }),
                             ),
+                        )
+                    })
+                    // Estimated token context window preview (memory KV capacity vs model capability)
+                    .when(!context_rows_inner.is_empty(), |col| {
+                        let cap_text = match context_target {
+                            ContextTarget::MaxNative => "Auto (Max)".to_string(),
+                            other => format!("Cap: {}", other.short_label()),
+                        };
+                        col.child(
+                            v_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .rounded(px(8.0))
+                                .bg(p.bg.opacity(0.6))
+                                .border_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.muted)
+                                                .child("Estimated context (memory vs model max)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(p.muted)
+                                                .child(cap_text),
+                                        ),
+                                )
+                                .children(context_rows_inner.into_iter().map(
+                                    |(name, est, running_ctx, is_running, is_focus)| {
+                                        let (ctx_label, ctx_color) =
+                                            match (running_ctx, est.effective_tokens) {
+                                                (Some(cur), Some(next)) if cur != next => (
+                                                    format!(
+                                                        "{} → {}",
+                                                        format_context(cur),
+                                                        format_context(next)
+                                                    ),
+                                                    p.accent,
+                                                ),
+                                                (_, Some(eff)) => {
+                                                    let lbl = match est.model_max_tokens {
+                                                        Some(max) => format!(
+                                                            "{} / {}",
+                                                            format_context(eff),
+                                                            format_context(max)
+                                                        ),
+                                                        None => {
+                                                            format!("~{}", format_context(eff))
+                                                        }
+                                                    };
+                                                    let col = match est.limiter {
+                                                        ContextLimiter::ModelCapability => p.good,
+                                                        ContextLimiter::Memory => p.warn,
+                                                        ContextLimiter::UserCap => p.accent,
+                                                        ContextLimiter::DoesNotFit => p.warn,
+                                                    };
+                                                    (lbl, col)
+                                                }
+                                                (_, None) => ("Won't fit".to_string(), p.warn),
+                                            };
+
+                                        let detail_line = match est.limiter {
+                                            ContextLimiter::Memory => {
+                                                let max_part = est
+                                                    .model_max_tokens
+                                                    .map(|m| {
+                                                        format!(
+                                                            " · model supports {}",
+                                                            format_context(m)
+                                                        )
+                                                    })
+                                                    .unwrap_or_default();
+                                                format!(
+                                                    "KV memory fits ~{} tokens{max_part}",
+                                                    format_context_approx(est.memory_max_tokens)
+                                                )
+                                            }
+                                            ContextLimiter::ModelCapability => format!(
+                                                "Full model max · KV memory holds ~{} tokens",
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            ContextLimiter::UserCap => format!(
+                                                "Limited by {} cap · KV fits ~{} tokens",
+                                                context_target.short_label(),
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            ContextLimiter::DoesNotFit => {
+                                                if est.memory_max_tokens > 0 {
+                                                    format!(
+                                                        "Only ~{} KV memory left (needs ≥32k)",
+                                                        format_context_approx(est.memory_max_tokens)
+                                                    )
+                                                } else {
+                                                    "Weights exceed AI memory budget".to_string()
+                                                }
+                                            }
+                                        };
+
+                                        let fill = est.capability_fill_ratio();
+                                        let bar_color = match est.limiter {
+                                            ContextLimiter::ModelCapability => p.good,
+                                            ContextLimiter::Memory => p.warn,
+                                            ContextLimiter::UserCap => p.accent,
+                                            ContextLimiter::DoesNotFit => p.bad,
+                                        };
+                                        let dot = if is_running {
+                                            p.good
+                                        } else if is_focus {
+                                            p.accent
+                                        } else {
+                                            p.muted.opacity(0.45)
+                                        };
+
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .size(px(5.5))
+                                                                    .flex_shrink_0()
+                                                                    .rounded_full()
+                                                                    .bg(dot),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(
+                                                                        if is_focus || is_running {
+                                                                            p.text
+                                                                        } else {
+                                                                            p.muted
+                                                                        },
+                                                                    )
+                                                                    .child(name),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.5))
+                                                            .font_family("Menlo")
+                                                            .text_color(ctx_color)
+                                                            .child(ctx_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(3.0))
+                                                    .rounded_full()
+                                                    .overflow_hidden()
+                                                    .bg(p.chip)
+                                                    .when(fill > 0.0, |bar| {
+                                                        bar.child(
+                                                            div()
+                                                                .h_full()
+                                                                .w(gpui_kit::relative(
+                                                                    fill.max(0.03),
+                                                                ))
+                                                                .bg(bar_color),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(p.muted)
+                                                    .child(detail_line),
+                                            )
+                                    },
+                                )),
                         )
                     })
                     // Active preset explanation + live Discover impact
@@ -3933,6 +4651,9 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
                 this.select_tab_index(4, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                this.select_tab_index(5, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
             }))
@@ -3951,13 +4672,23 @@ impl Render for SettingsWindow {
                         this.focus_models_search(window, cx);
                         return;
                     }
-                    SettingsTab::Knowledge => {
-                        let max = this.scroll_handle.max_offset();
-                        this.scroll_handle
-                            .set_offset(gpui_kit::point(px(0.0), -max.y));
-                        this.knowledge_search_input
-                            .update(cx, |s, cx| s.focus(window, cx));
-                    }
+                    SettingsTab::Knowledge => match this.knowledge_sub_tab {
+                        knowledge_tab::KnowledgeSubTab::WikiDocs => {
+                            let max = this.scroll_handle.max_offset();
+                            this.scroll_handle
+                                .set_offset(gpui_kit::point(px(0.0), -max.y));
+                            this.knowledge_search_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        knowledge_tab::KnowledgeSubTab::Skills => {
+                            this.skill_import_repo_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                        }
+                        knowledge_tab::KnowledgeSubTab::LiveData => {
+                            this.weather_location_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                        }
+                    },
                     SettingsTab::Safety => {
                         let total_count = this.backend.app.events.lock_or_recover().len();
                         if total_count > 0 {
@@ -3966,6 +4697,7 @@ impl Render for SettingsWindow {
                         }
                     }
                     SettingsTab::Projects
+                    | SettingsTab::Memory
                     | SettingsTab::Speech
                     | SettingsTab::Status
                     | SettingsTab::Connect => {
@@ -4079,7 +4811,7 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match surface {
                     SettingsSurface::Settings => {
-                        "Shortcuts: ⌘1–5 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
+                        "Shortcuts: ⌘1–6 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
                     }
                     SettingsSurface::Server => {
                         "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, Settings · ⌘F search models · PgUp/PgDn scroll · ⌘/ shortcuts"
@@ -4142,6 +4874,9 @@ impl Render for SettingsWindow {
                                         }
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::Memory => {
+                                            self.render_memory_tab(cx).into_any_element()
                                         }
                                         SettingsTab::Speech => {
                                             self.render_speech_tab(cx).into_any_element()
@@ -4299,6 +5034,7 @@ mod tests {
                 SettingsTab::Models,
                 SettingsTab::Projects,
                 SettingsTab::Knowledge,
+                SettingsTab::Memory,
                 SettingsTab::Speech,
                 SettingsTab::Safety,
             ]
@@ -4336,6 +5072,7 @@ mod tests {
         assert_eq!(SettingsTab::Models.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Projects.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Knowledge.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Memory.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Speech.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Safety.surface(), SettingsSurface::Settings);
     }

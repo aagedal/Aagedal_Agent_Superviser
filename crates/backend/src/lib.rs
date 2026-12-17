@@ -16,6 +16,7 @@ pub mod files;
 pub mod git;
 pub mod knowledge;
 pub mod mcp_rpc;
+pub mod memory;
 pub mod notify;
 pub mod pr_watch;
 pub mod skills;

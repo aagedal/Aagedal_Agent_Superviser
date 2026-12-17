@@ -129,8 +129,10 @@ impl MlxConfig {
         let context_length = u64_field(text, "max_position_embeddings")
             .or_else(|| u64_field(obj, "max_position_embeddings"))
             .or_else(|| u64_field(text, "max_sequence_length"))
+            .or_else(|| u64_field(obj, "max_sequence_length"))
             .or_else(|| u64_field(text, "n_positions"))
             .or_else(|| u64_field(text, "seq_length"))
+            .or_else(|| u64_field(text, "model_max_length"))
             .or_else(|| u64_field(obj, "model_max_length"));
 
         let (bits, quant_label) = detect_quant(obj, text, name_hint);
@@ -341,8 +343,56 @@ fn estimate_kv_cache(
         return None;
     }
     let global_head_dim = u64_field(text, "global_head_dim").unwrap_or(head_dim);
-    let window = u64_field(text, "sliding_window").or_else(|| u64_field(root, "sliding_window"));
+    let swa_kv_heads = u64_field(text, "swa_num_key_value_heads")
+        .or_else(|| u64_field(root, "swa_num_key_value_heads"))
+        .unwrap_or(kv_heads);
+    let swa_head_dim = u64_field(text, "swa_head_dim")
+        .or_else(|| u64_field(root, "swa_head_dim"))
+        .unwrap_or(head_dim);
+    let window = u64_field(text, "sliding_window")
+        .or_else(|| u64_field(root, "sliding_window"))
+        .or_else(|| u64_field(text, "sliding_window_size"))
+        .or_else(|| u64_field(root, "sliding_window_size"));
     let window_cells = window.and_then(|w| w.checked_add(SWA_BATCH));
+
+    // Explicit local sliding-window layer indices (e.g. `inkling2_loop` `local_layer_ids`).
+    let local_layer_ids: Option<std::collections::HashSet<usize>> = text
+        .get("local_layer_ids")
+        .or_else(|| root.get("local_layer_ids"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|v| usize::try_from(v).ok())
+                .collect::<std::collections::HashSet<_>>()
+        })
+        .filter(|set| !set.is_empty());
+
+    // Looped models (`inkling2_loop`) execute layers `core_start..core_end` `num_passes` times
+    // and keep a separate KV cache entry per pass (matching `gguf.rs`).
+    const MAX_LOOP_COUNT: u64 = 64;
+    let mut slots: Vec<usize> = (0..active_layers as usize).collect();
+    if let Some(loop_cfg) = text
+        .get("loop_config")
+        .or_else(|| root.get("loop_config"))
+        .and_then(Value::as_object)
+        && let (Some(start), Some(end), Some(passes)) = (
+            u64_field(loop_cfg, "core_start"),
+            u64_field(loop_cfg, "core_end"),
+            u64_field(loop_cfg, "num_passes"),
+        )
+    {
+        if passes > MAX_LOOP_COUNT {
+            return None;
+        }
+        let start = usize::try_from(start).ok()?;
+        let end = usize::try_from(end).ok()?.min(active_layers as usize);
+        if start < end && passes > 1 {
+            for _ in 1..passes {
+                slots.extend(start..end);
+            }
+        }
+    }
 
     // Sparse-attention block indexer cache per full-attention layer (e.g. Qwen4 QSA stores raw keys
     // and pooled block keys in the indexer cache alongside the main attention KV cache).
@@ -372,7 +422,7 @@ fn estimate_kv_cache(
     let swa_pattern = u64_field(text, "sliding_window_pattern");
 
     let mut cache = KvCache::default();
-    for idx in 0..active_layers as usize {
+    for idx in slots {
         if let Some(types) = &layer_types
             && let Some(kind) = types.get(idx)
         {
@@ -380,7 +430,11 @@ fn estimate_kv_cache(
                 "linear_attention" | "mamba" | "mamba2" | "gated_delta_net" | "recurrent" => continue,
                 "sliding_attention" => {
                     if let Some(cells) = window_cells {
-                        let delta = kv_heads.checked_mul(head_dim)?.checked_mul(2)?.checked_mul(F16)?.checked_mul(cells)?;
+                        let delta = swa_kv_heads
+                            .checked_mul(swa_head_dim)?
+                            .checked_mul(2)?
+                            .checked_mul(F16)?
+                            .checked_mul(cells)?;
                         cache.fixed = cache.fixed.checked_add(delta)?;
                         continue;
                     }
@@ -405,7 +459,9 @@ fn estimate_kv_cache(
             continue;
         }
 
-        let sliding = if let Some(pat) = swa_pattern
+        let sliding = if let Some(local_ids) = &local_layer_ids {
+            local_ids.contains(&idx)
+        } else if let Some(pat) = swa_pattern
             && pat > 0
         {
             !(idx as u64 + 1).is_multiple_of(pat)
@@ -414,7 +470,11 @@ fn estimate_kv_cache(
         };
 
         if sliding && let Some(cells) = window_cells {
-            let delta = kv_heads.checked_mul(head_dim)?.checked_mul(2)?.checked_mul(F16)?.checked_mul(cells)?;
+            let delta = swa_kv_heads
+                .checked_mul(swa_head_dim)?
+                .checked_mul(2)?
+                .checked_mul(F16)?
+                .checked_mul(cells)?;
             cache.fixed = cache.fixed.checked_add(delta)?;
         } else {
             let delta = kv_heads
@@ -2123,6 +2183,37 @@ mod tests {
         assert!(!parsed_hint.has_vision);
         // 10 QSA layers × (2*256*4 + 1*128*4) = 10 × 2560 = 25,600 B/token (matches GGUF).
         assert_eq!(parsed_moe.kv, Some(KvCache { per_token: 25_600, fixed: 0 }));
+
+        // Inkling 2 Mini MLX (`inkling2_loop` with `text_config.model_max_length`,
+        // `local_layer_ids`, `sliding_window_size`, and `loop_config`).
+        let inkling = json!({
+            "model_type": "inkling2_loop",
+            "quantization_config": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "vision_config": { "model_type": "inkling2_vision" },
+            "text_config": {
+                "model_type": "inkling2_loop_text",
+                "model_max_length": 1_048_576,
+                "hidden_size": 2304,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "swa_head_dim": 128,
+                "swa_num_key_value_heads": 8,
+                "sliding_window_size": 1024,
+                "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+                "loop_config": { "core_start": 6, "core_end": 18, "num_passes": 3 }
+            }
+        });
+        let parsed_inkling =
+            MlxConfig::parse(&inkling, "mlx-community/Inkling-2-Mini-oQ4e-mtp").unwrap();
+        assert_eq!(parsed_inkling.context_length, Some(1_048_576));
+        assert!(parsed_inkling.has_vision);
+        // 8 global layer-passes × 4,096 B/tok = 32,768; 40 local layer-passes × 4,096 × 1,536 = 251,658,240 (matches GGUF).
+        assert_eq!(
+            parsed_inkling.kv,
+            Some(KvCache { per_token: 32_768, fixed: 251_658_240 })
+        );
     }
 
     #[test]

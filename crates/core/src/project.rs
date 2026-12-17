@@ -178,6 +178,9 @@ pub struct Project {
     /// Optional per-project custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
+    /// Whether this project inherits global personal memory (`<data_dir>/MEMORY.md`).
+    #[serde(default = "default_true")]
+    pub include_global_memory: bool,
 }
 
 /// Default rules applied to newly created projects (and optionally pushed to existing ones).
@@ -259,6 +262,7 @@ impl Project {
             mcp_off: Vec::new(),
             approvals: defaults.approvals,
             custom_system_prompt: String::new(),
+            include_global_memory: true,
         }
     }
 

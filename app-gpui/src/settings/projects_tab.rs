@@ -1601,41 +1601,61 @@ impl SettingsWindow {
                 root.child(
                     h_flex()
                         .flex_shrink_0()
+                        .min_w_0()
                         .mx_6()
                         .mb_2()
                         .p_2p5()
                         .gap_2()
                         .items_center()
+                        .justify_between()
+                        .flex_wrap()
                         .rounded(crate::design::radius::MD)
                         .bg(p.bad.opacity(0.12))
                         .border_1()
                         .border_color(p.bad.opacity(0.45))
-                        .child(div().flex_1().text_xs().child(format!(
-                            "Remove project \"{pname}\" from Agent Superviser? This deletes its saved chats, checkpoints, PR watches, and automations. (Your source files on disk are not touched.)"
-                        )))
                         .child(
-                            Button::new("confirm-del-proj-inline")
-                                .danger()
-                                .small()
-                                .disabled(self.deleting_project.is_some())
-                                .label(if self.deleting_project.is_some() {
-                                    "Removing…"
-                                } else {
-                                    "Remove"
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.delete_project_async(pid_confirm.clone(), window, cx);
-                                })),
+                            div()
+                                .flex_1()
+                                .min_w(px(180.0))
+                                .text_xs()
+                                .text_color(p.text)
+                                .child(format!(
+                                    "Remove project \"{pname}\" from Agent Superviser? This deletes its saved chats, checkpoints, PR watches, and automations. (Your source files on disk are not touched.)"
+                                )),
                         )
                         .child(
-                            Button::new("cancel-del-proj-inline")
-                                .small()
-                                .ghost()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_delete_project = None;
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("confirm-del-proj-inline")
+                                        .danger()
+                                        .small()
+                                        .disabled(self.deleting_project.is_some())
+                                        .label(if self.deleting_project.is_some() {
+                                            "Removing…"
+                                        } else {
+                                            "Remove"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.delete_project_async(
+                                                pid_confirm.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cancel-del-proj-inline")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_delete_project = None;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1676,6 +1696,9 @@ impl SettingsWindow {
                                             .into_any_element(),
                                         ProjectEditorTab::Capabilities => self
                                             .render_project_capabilities_section(editor, cx)
+                                            .into_any_element(),
+                                        ProjectEditorTab::Memory => self
+                                            .render_project_memory_section(editor, cx)
                                             .into_any_element(),
                                         ProjectEditorTab::Safety => self
                                             .render_project_safety_section(editor, cx)
