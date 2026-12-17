@@ -773,6 +773,19 @@ pub fn estimate_prompt_context_breakdown(
         &global_custom_prompt,
         &project.custom_system_prompt,
     );
+    let global_memory = if project.include_global_memory && !minimal_context {
+        crate::memory::load_global_memory(&app.paths.data)
+    } else {
+        None
+    };
+    let global_memory_tokens = global_memory
+        .as_deref()
+        .map(|mem| {
+            let mut block = String::new();
+            append_global_memory_prompt(&mut block, Some(mem));
+            est_str(&block)
+        })
+        .unwrap_or(0);
     if options.plan_mode {
         system_prompt.push_str(
             "\n\n## Plan Mode (Read-Only)\n\
@@ -797,7 +810,7 @@ pub fn estimate_prompt_context_breakdown(
         "content": system_prompt,
     }));
     let instructions_tokens = est_str(&pb.project_instructions);
-    let memory_tokens = est_str(&pb.memory);
+    let memory_tokens = est_str(&pb.memory).saturating_add(global_memory_tokens);
     let skills_tokens = est_str(&pb.skills);
     let goal_tokens = est_str(&pb.goal);
 
@@ -3303,6 +3316,10 @@ async fn run_project_turn(
         &global_custom_prompt,
         &project.custom_system_prompt,
     );
+    if project.include_global_memory && !minimal_context {
+        let global_mem = crate::memory::load_global_memory(&app.paths.data);
+        append_global_memory_prompt(&mut system_prompt, global_mem.as_deref());
+    }
     if options.plan_mode {
         system_prompt.push_str(
             "\n\n## Plan Mode (Read-Only)\n\
@@ -4374,6 +4391,19 @@ async fn run_subagent(
     .await
 }
 
+/// Appends optional global personal memory (`<data_dir>/MEMORY.md`) to the built-in harness
+/// system prompt when enabled for the project.
+fn append_global_memory_prompt(system_prompt: &mut String, global_memory: Option<&str>) {
+    let Some(mem) = global_memory.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    system_prompt.push_str(
+        "\n\n## User Global Memory\n\
+         Persistent personal facts and preferences that apply across projects:\n\n",
+    );
+    system_prompt.push_str(mem);
+}
+
 /// Appends optional global and per-project user custom instructions to the built-in harness
 /// system prompt without overriding Entropy's base tool/safety instructions.
 fn append_custom_system_prompts(
@@ -5284,6 +5314,18 @@ background = false
         append_custom_system_prompts(&mut prompt, "Be concise.", "Use Rust 2024.");
         assert!(prompt.starts_with("Base prompt\n\n## User Custom Instructions\nBe concise."));
         assert!(prompt.ends_with("\n\n## Project Custom Instructions\nUse Rust 2024."));
+    }
+
+    #[test]
+    fn appends_global_memory_prompt_when_non_empty() {
+        let mut prompt = "Base prompt".to_string();
+        append_global_memory_prompt(&mut prompt, None);
+        append_global_memory_prompt(&mut prompt, Some("   \n  "));
+        assert_eq!(prompt, "Base prompt");
+
+        append_global_memory_prompt(&mut prompt, Some("# Global Memory\n\n- Prefer pnpm"));
+        assert!(prompt.contains("## User Global Memory"));
+        assert!(prompt.ends_with("- Prefer pnpm"));
     }
 
     #[test]

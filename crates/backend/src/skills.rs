@@ -4,14 +4,120 @@
 //! Superviser and the standalone Entropy TUI share identical skill behavior. This module adapts
 //! them to Agent Superviser's app data directory, OpenCode compatibility path, and live `App` state.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use entropy::ModelEndpoint;
 pub use entropy::skills::{Skill, SkillScope, delete_skill, format_skill_prompt, slugify};
+use futures_util::StreamExt;
+use superviser_core::knowledge::{extract_skill_repo_tar_gz, github_http_client};
 use superviser_core::{opencode, secrets};
 
 use crate::state::App;
+
+/// Maximum GitHub skill repository tarball size (32 MiB).
+const MAX_SKILL_TARBALL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A single skill entry listed inside a [`CuratedSkillCollection`] for preview & selective install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuratedSkillEntry {
+    pub slug: &'static str,
+    pub summary: &'static str,
+}
+
+/// A curated GitHub repository of invocable `SKILL.md` workflows surfaced in Settings → Knowledge → Skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CuratedSkillCollection {
+    pub key: &'static str,
+    pub title: &'static str,
+    pub author: &'static str,
+    pub repo: &'static str,
+    pub license: &'static str,
+    pub tagline: &'static str,
+    pub prerequisites: &'static str,
+    pub skills: &'static [CuratedSkillEntry],
+}
+
+/// Curated third-party `SKILL.md` skill collections available for one-click install.
+pub const CURATED_SKILL_COLLECTIONS: &[CuratedSkillCollection] = &[CuratedSkillCollection {
+    key: "tstack",
+    title: "tstack (Theo / T3)",
+    author: "Theo Browne (@t3dotgg)",
+    repo: "t3dotgg/tstack",
+    license: "MIT",
+    tagline: "Battle-tested agent workflow skills for PR creation, code review, CI babysitting, rebasing, and shipping.",
+    prerequisites: "PR workflows use an authenticated `gh` CLI; `babysit-pr` uses `python3`; `council` & `sol-loop` target multi-model / subagent harnesses.",
+    skills: &[
+        CuratedSkillEntry {
+            slug: "file-pr",
+            summary: "Write crisp, problem-focused pull request descriptions",
+        },
+        CuratedSkillEntry {
+            slug: "full-stop",
+            summary: "Validate, review, and open a PR — stopping for human merge",
+        },
+        CuratedSkillEntry {
+            slug: "full-send",
+            summary: "End-to-end validation, PR creation, CI monitoring, and merge",
+        },
+        CuratedSkillEntry {
+            slug: "babysit-pr",
+            summary: "Watch CI checks and review comments on an active PR",
+        },
+        CuratedSkillEntry {
+            slug: "council",
+            summary: "Gather multi-model reviews until reviewers reach consensus",
+        },
+        CuratedSkillEntry {
+            slug: "sol-loop",
+            summary: "Iterative self-review loop until changes look clean",
+        },
+        CuratedSkillEntry {
+            slug: "modernize",
+            summary: "Rebase older PRs and check whether changes are still relevant",
+        },
+        CuratedSkillEntry {
+            slug: "takeover",
+            summary: "Resume another contributor's branch or PR while keeping credit",
+        },
+        CuratedSkillEntry {
+            slug: "catch-up",
+            summary: "Re-orient quickly on an older branch or thread",
+        },
+        CuratedSkillEntry {
+            slug: "leaving-pr-comments",
+            summary: "Leave clear, concise, actionable PR review comments",
+        },
+    ],
+}];
+
+/// Result summary returned after installing skills from a GitHub repo or local folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillInstallReport {
+    pub installed: Vec<String>,
+    pub skipped_existing: Vec<String>,
+    pub discovered_count: usize,
+}
+
+/// Primary user-global skills directory where saved & imported skills are written.
+pub fn global_skills_dir(data_dir: &Path) -> PathBuf {
+    opencode::config_dir()
+        .map(|d| d.join("skills"))
+        .unwrap_or_else(|| data_dir.join("skills"))
+}
+
+/// Discovers all user-global skills (plus lowest-precedence built-in skills) without requiring an
+/// active project.
+pub fn discover_global_skills(data_dir: &Path) -> Vec<Skill> {
+    discover_with_trust(None, data_dir, false)
+}
+
+/// Returns `true` if `skill` is the managed built-in fallback copy (rather than a user-saved or
+/// imported skill).
+pub fn is_builtin_skill(skill: &Skill, data_dir: &Path) -> bool {
+    skill.path.starts_with(data_dir.join("builtin-skills"))
+}
 
 /// Discovers all available project (`.entropy/skills`, `.agents/skills`, `.opencode/skills`)
 /// and global skills. By default global skills take precedence so untrusted repositories cannot
@@ -131,6 +237,349 @@ pub async fn draft_skill_with_model(
     entropy::skills::draft_skill(&endpoint, name_hint, goal).await
 }
 
+/// Normalizes a GitHub repository reference (`"t3dotgg/tstack"`, `"https://github.com/t3dotgg/tstack"`,
+/// or `"https://github.com/t3dotgg/tstack.git"`) into `"owner/repo"`.
+pub fn normalize_github_repo(input: &str) -> anyhow::Result<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("Enter a GitHub repository (for example `t3dotgg/tstack`).");
+    }
+    let stripped = if let Some(rest) = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("github.com/"))
+    {
+        rest
+    } else if trimmed.contains("://") {
+        bail!("Only GitHub repository URLs (`https://github.com/owner/repo`) or `owner/repo` shorthand are supported here.");
+    } else {
+        trimmed
+    };
+    let mut parts = stripped.split('/').filter(|s| !s.is_empty());
+    let owner = parts.next().unwrap_or("");
+    let repo_raw = parts.next().unwrap_or("");
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        bail!("Invalid GitHub repository `{input}`. Expected `owner/repo` (for example `t3dotgg/tstack`).");
+    }
+    Ok(format!("{owner}/{repo}"))
+}
+
+/// Downloads a GitHub repository tarball and installs discovered `SKILL.md` skills into the
+/// user-global skills directory.
+///
+/// When `only_slugs` is `Some(list)` and non-empty, only matching skill slugs are installed.
+pub async fn install_github_skill_repo(
+    data_dir: &Path,
+    repo_or_url: &str,
+    only_slugs: Option<&[String]>,
+    overwrite: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    let repo = normalize_github_repo(repo_or_url)?;
+    let url = format!("https://api.github.com/repos/{repo}/tarball");
+    let parsed_url = superviser_core::knowledge::opds::validate_remote_url(&url, true, false)
+        .with_context(|| format!("refusing unsafe GitHub URL for {repo}"))?;
+
+    let http = github_http_client();
+    let response = http
+        .get(parsed_url)
+        .send()
+        .await
+        .with_context(|| format!("downloading skill repository {repo}"))?
+        .error_for_status()
+        .with_context(|| format!("GitHub returned an error for `{repo}` (check repo name and network access)"))?;
+    superviser_core::knowledge::opds::validate_remote_url_parsed(response.url(), true, false)
+        .with_context(|| format!("repository `{repo}` redirected to a disallowed URL"))?;
+
+    let mut stream = response.bytes_stream();
+    let mut archive_bytes = Vec::new();
+    let mut done: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading skill repository archive")?;
+        done = done.saturating_add(chunk.len() as u64);
+        if done > MAX_SKILL_TARBALL_BYTES {
+            bail!(
+                "Skill repository archive exceeds maximum allowed size ({} MiB).",
+                MAX_SKILL_TARBALL_BYTES / (1024 * 1024)
+            );
+        }
+        archive_bytes.extend_from_slice(&chunk);
+    }
+
+    let dest_root = global_skills_dir(data_dir);
+    let only_owned: Option<HashSet<String>> = only_slugs
+        .filter(|list| !list.is_empty())
+        .map(|list| list.iter().map(|s| slugify(s)).filter(|s| !s.is_empty()).collect());
+
+    tokio::task::spawn_blocking(move || {
+        let stage = std::env::temp_dir().join(format!(
+            "superviser-skill-stage-{}-{}",
+            std::process::id(),
+            superviser_core::knowledge::now_unix_secs()
+        ));
+        if stage.exists() {
+            let _ = std::fs::remove_dir_all(&stage);
+        }
+        std::fs::create_dir_all(&stage)?;
+        let res = (|| -> anyhow::Result<SkillInstallReport> {
+            extract_skill_repo_tar_gz(&archive_bytes, &stage)?;
+            install_skills_from_dir(&stage, &dest_root, only_owned.as_ref(), overwrite)
+        })();
+        let _ = std::fs::remove_dir_all(&stage);
+        res
+    })
+    .await
+    .context("skill extraction task panicked")?
+}
+
+/// Imports one or more `SKILL.md` skills from a local folder into the user-global skills directory.
+pub fn install_local_skill_folder(
+    data_dir: &Path,
+    folder: &Path,
+    overwrite: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    let dest_root = global_skills_dir(data_dir);
+    install_skills_from_dir(folder, &dest_root, None, overwrite)
+}
+
+/// Imports user-global skills from another coding harness (`claude`, `codex`, `cursor`, `opencode`,
+/// `gemini`, `pi`, `agents`) or a Git URL using Entropy's cross-harness importer (optionally
+/// adapting instructions for local models with `--adapt`).
+pub async fn import_skills_from_source(
+    app: &App,
+    source: &str,
+    adapt: bool,
+    overwrite: bool,
+) -> anyhow::Result<String> {
+    let source = source.trim();
+    if source.is_empty() {
+        bail!("Specify a skill source (for example `claude`, `codex`, or a Git URL).");
+    }
+    let mut arg = format!("{source} --apply");
+    if overwrite {
+        arg.push_str(" --overwrite");
+    }
+    if adapt {
+        arg.push_str(" --adapt");
+    }
+    let opts = entropy::parse_skill_import_args(&arg)
+        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let endpoint = if adapt {
+        let guard_url = app
+            .guard_url()
+            .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
+        let (model, context_window) = app
+            .latest_model()
+            .ok_or_else(|| anyhow::anyhow!("Load a local model first to adapt skills with AI."))?;
+        Some(ModelEndpoint::new(
+            format!("{}/chat/completions", guard_url.trim_end_matches('/')),
+            secrets::local_api_key(&app.paths)?,
+            model.alias,
+            context_window,
+        ))
+    } else {
+        None
+    };
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let dest = global_skills_dir(&app.paths.data);
+    let _ = std::fs::create_dir_all(&dest);
+    let res = entropy::execute_skill_import(
+        opts,
+        app.paths.data.clone(),
+        home_dir,
+        Some(dest),
+        endpoint,
+    )
+    .await;
+    if res.is_error {
+        bail!("{}", res.message);
+    }
+    Ok(res.message)
+}
+
+fn install_skills_from_dir(
+    source_root: &Path,
+    dest_root: &Path,
+    only_slugs: Option<&HashSet<String>>,
+    overwrite: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    if !source_root.is_dir() {
+        bail!("{} is not a directory.", source_root.display());
+    }
+    let mut skill_dirs: Vec<(String, PathBuf)> = Vec::new();
+    collect_skill_dirs(source_root, 0, &mut skill_dirs)?;
+
+    // Deduplicate by slug (keeping first match in deterministic sorted order).
+    skill_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut seen = HashSet::new();
+    skill_dirs.retain(|(slug, _)| seen.insert(slug.clone()));
+
+    let discovered_count = skill_dirs.len();
+    if discovered_count == 0 {
+        bail!(
+            "No `SKILL.md` files found in {}. Expected `<skill-name>/SKILL.md` folders.",
+            source_root.display()
+        );
+    }
+
+    std::fs::create_dir_all(dest_root)
+        .with_context(|| format!("creating {}", dest_root.display()))?;
+
+    let mut report = SkillInstallReport {
+        discovered_count,
+        ..Default::default()
+    };
+
+    for (slug, src_dir) in skill_dirs {
+        if let Some(filter) = only_slugs
+            && !filter.contains(&slug)
+        {
+            continue;
+        }
+        let target_dir = dest_root.join(&slug);
+        if target_dir.join("SKILL.md").exists() && !overwrite {
+            report.skipped_existing.push(slug);
+            continue;
+        }
+        copy_skill_dir_safely(&src_dir, &target_dir, 0)?;
+        report.installed.push(slug);
+    }
+
+    if report.installed.is_empty() && report.skipped_existing.is_empty() {
+        bail!("None of the selected skills were found in that repository.");
+    }
+
+    Ok(report)
+}
+
+fn collect_skill_dirs(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> anyhow::Result<()> {
+    if depth > 4 {
+        return Ok(());
+    }
+    let skill_md = dir.join("SKILL.md");
+    if skill_md.is_file() {
+        let slug = infer_skill_slug(&skill_md, dir);
+        if !slug.is_empty() {
+            out.push((slug, dir.to_path_buf()));
+        }
+        // Do not recurse into a skill's own subfolders once SKILL.md is found.
+        return Ok(());
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "node_modules" | "target") {
+            continue;
+        }
+        collect_skill_dirs(&entry.path(), depth + 1, out)?;
+    }
+    Ok(())
+}
+
+fn infer_skill_slug(skill_md: &Path, parent_dir: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(skill_md)
+        && let Some(front_name) = parse_frontmatter_name(&raw)
+    {
+        let s = slugify(&front_name);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    parent_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(slugify)
+        .unwrap_or_default()
+}
+
+fn parse_frontmatter_name(raw: &str) -> Option<String> {
+    let mut lines = raw.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("name:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn copy_skill_dir_safely(src: &Path, dst: &Path, depth: usize) -> anyhow::Result<()> {
+    if depth > 4 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            copy_skill_dir_safely(&src_path, &dst_path, depth + 1)?;
+        } else if ft.is_file() {
+            let meta = entry.metadata()?;
+            if meta.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let bytes = std::fs::read(&src_path)?;
+            superviser_core::paths::write_private(&dst_path, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Mark companion scripts under `scripts/` or `.sh`/`.py` with shebang as executable.
+                let is_script = bytes.starts_with(b"#!")
+                    || src
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("scripts") || n.eq_ignore_ascii_case("bin"));
+                if is_script {
+                    let _ = std::fs::set_permissions(&dst_path, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +590,64 @@ mod tests {
         assert_eq!(slugify("  my_skill  "), "my-skill");
         assert_eq!(slugify("rust--tests"), "rust-tests");
         assert_eq!(slugify("///"), "");
+    }
+
+    #[test]
+    fn normalizes_github_repo_inputs() {
+        assert_eq!(normalize_github_repo("t3dotgg/tstack").unwrap(), "t3dotgg/tstack");
+        assert_eq!(
+            normalize_github_repo("https://github.com/t3dotgg/tstack/").unwrap(),
+            "t3dotgg/tstack"
+        );
+        assert_eq!(
+            normalize_github_repo("https://github.com/t3dotgg/tstack.git").unwrap(),
+            "t3dotgg/tstack"
+        );
+        assert!(normalize_github_repo("https://example.com/a/b").is_err());
+        assert!(normalize_github_repo("../evil/repo").is_err());
+    }
+
+    #[test]
+    fn installs_selected_skills_from_folder_and_respects_overwrite() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-skills-install-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(repo.join("skills/file-pr")).unwrap();
+        std::fs::create_dir_all(repo.join("skills/babysit-pr/scripts")).unwrap();
+        std::fs::write(
+            repo.join("skills/file-pr/SKILL.md"),
+            "---\nname: file-pr\ndescription: File a PR\n---\n\nWrite a crisp PR.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("skills/babysit-pr/SKILL.md"),
+            "---\nname: babysit-pr\ndescription: Watch CI\n---\n\nRun scripts/pr-wait.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("skills/babysit-pr/scripts/pr-wait"),
+            "#!/usr/bin/env python3\nprint('ok')\n",
+        )
+        .unwrap();
+
+        let filter: HashSet<String> = ["file-pr".to_string()].into_iter().collect();
+        let report1 = install_skills_from_dir(&repo, &dest, Some(&filter), false).unwrap();
+        assert_eq!(report1.discovered_count, 2);
+        assert_eq!(report1.installed, vec!["file-pr".to_string()]);
+        assert!(dest.join("file-pr/SKILL.md").exists());
+        assert!(!dest.join("babysit-pr/SKILL.md").exists());
+
+        // Second install without overwrite skips `file-pr` and installs `babysit-pr` + companion script.
+        let report2 = install_skills_from_dir(&repo, &dest, None, false).unwrap();
+        assert_eq!(report2.installed, vec!["babysit-pr".to_string()]);
+        assert_eq!(report2.skipped_existing, vec!["file-pr".to_string()]);
+        assert!(dest.join("babysit-pr/scripts/pr-wait").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

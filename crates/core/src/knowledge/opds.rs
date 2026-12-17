@@ -177,7 +177,7 @@ fn is_disallowed_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
-pub(crate) fn validate_remote_url_parsed(
+pub fn validate_remote_url_parsed(
     url: &Url,
     require_https: bool,
     allow_loopback: bool,
@@ -229,7 +229,7 @@ pub(crate) fn validate_remote_url_parsed(
     Ok(())
 }
 
-pub(crate) fn validate_remote_url(
+pub fn validate_remote_url(
     raw: &str,
     require_https: bool,
     allow_loopback: bool,

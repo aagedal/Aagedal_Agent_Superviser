@@ -662,6 +662,21 @@ fn read_exact_bounded<R: Read>(reader: &mut R, size: u64) -> anyhow::Result<Vec<
 /// - Ignores symlinks, hardlinks, devices, FIFOs, and non-doc extensions (no executables/scripts).
 /// - Rejects path traversal (`..`, absolute paths, NUL bytes) and caps file count and total size.
 pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result<ExtractStats> {
+    extract_tar_gz_filtered(tar_gz, dest_dir, is_safe_pack_doc_path)
+}
+
+/// Extracts safe skill files (`SKILL.md`, Markdown docs, config files, and companion scripts) from
+/// a GitHub `.tar.gz` archive into `dest_dir`, using the same path-traversal, symlink, and size
+/// guards as [`extract_markdown_tar_gz`].
+pub fn extract_skill_repo_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result<ExtractStats> {
+    extract_tar_gz_filtered(tar_gz, dest_dir, is_safe_skill_repo_path)
+}
+
+fn extract_tar_gz_filtered(
+    tar_gz: &[u8],
+    dest_dir: &Path,
+    allow_path: fn(&Path) -> bool,
+) -> anyhow::Result<ExtractStats> {
     let mut reader = BoundedTarReader {
         inner: GzDecoder::new(tar_gz),
         remaining: MAX_DECOMPRESSED_TAR_BYTES,
@@ -736,7 +751,7 @@ pub fn extract_markdown_tar_gz(tar_gz: &[u8], dest_dir: &Path) -> anyhow::Result
             skip_exact(&mut reader, padded_size)?;
             continue;
         };
-        if !is_safe_pack_doc_path(&rel_path) || size > MAX_SINGLE_FILE_BYTES {
+        if !allow_path(&rel_path) || size > MAX_SINGLE_FILE_BYTES {
             skip_exact(&mut reader, padded_size)?;
             continue;
         }
@@ -899,6 +914,53 @@ fn is_safe_pack_doc_path(path: &Path) -> bool {
         fname.to_ascii_uppercase().as_str(),
         "LICENSE" | "LICENSE.TXT" | "NOTICE" | "NOTICE.TXT"
     )
+}
+
+fn is_safe_skill_repo_path(path: &Path) -> bool {
+    let mut components = path.components().peekable();
+    let mut first = true;
+    let mut in_scripts_dir = false;
+    while let Some(comp) = components.next() {
+        let Component::Normal(seg) = comp else {
+            return false;
+        };
+        let s = seg.to_string_lossy();
+        let is_last = components.peek().is_none();
+        if !is_last {
+            if matches!(
+                s.as_ref(),
+                ".git" | ".github" | "node_modules" | "target" | "targets" | "evals" | "tests" | "test"
+            ) {
+                return false;
+            }
+            if first && s.starts_with('.') && !matches!(s.as_ref(), ".agents" | ".claude" | ".opencode") {
+                return false;
+            }
+            if s.eq_ignore_ascii_case("scripts") || s.eq_ignore_ascii_case("bin") {
+                in_scripts_dir = true;
+            }
+        }
+        first = false;
+    }
+
+    if is_markdown_path(path) {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        return matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "txt" | "json" | "yaml" | "yml" | "toml" | "py" | "sh" | "bash" | "zsh" | "js" | "mjs" | "ts"
+        );
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(
+        fname.to_ascii_uppercase().as_str(),
+        "LICENSE" | "LICENSE.TXT" | "NOTICE" | "NOTICE.TXT"
+    ) {
+        return true;
+    }
+    // Allow extensionless helper scripts inside a `scripts/` or `bin/` directory (e.g. `pr-wait`).
+    in_scripts_dir && !fname.is_empty() && !fname.starts_with('.')
 }
 
 // ── Pure-Rust Markdown Guide Pack Indexer & BM25 Search ──────────────────────
