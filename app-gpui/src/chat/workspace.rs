@@ -2251,6 +2251,13 @@ impl ChatWindow {
         if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx) {
             *open = true;
         }
+        // Auto-expand folded user prompts and whole-turn folds containing the match.
+        self.expanded_user_prompts.insert(block_idx);
+        for fold in turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility) {
+            if block_idx >= fold.start && block_idx < fold.end {
+                self.expanded_turn_folds.insert(fold.turn_key);
+            }
+        }
         for (gid, start, end) in self.work_group_ranges() {
             if block_idx >= start && block_idx < end {
                 self.expanded_work_groups.insert(gid);

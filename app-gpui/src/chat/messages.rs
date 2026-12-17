@@ -2003,7 +2003,53 @@ impl ChatWindow {
                                         })),
                                 )
                             })
-                            .when(!text.is_empty(), |bubble| bubble.child(text.clone())),
+                            .when(!text.is_empty(), |bubble| {
+                                let fold_lines = turn_folding::user_prompt_fold_lines(text);
+                                let is_expanded = self.expanded_user_prompts.contains(&block_idx)
+                                    || find_match_state.is_some();
+                                let is_folded = fold_lines.is_some() && !is_expanded;
+                                bubble
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .when(is_folded, |d| {
+                                                d.max_h(px(176.0)).overflow_hidden()
+                                            })
+                                            .child(text.clone()),
+                                    )
+                                    .when_some(fold_lines, |bubble, est_lines| {
+                                        bubble.child(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_end()
+                                                .pt_0p5()
+                                                .border_t_1()
+                                                .border_color(p.user_bubble_border.opacity(0.6))
+                                                .child(
+                                                    Button::new(("toggle-user-fold", block_idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(if is_folded {
+                                                            format!("Show full message (~{est_lines} lines)")
+                                                        } else {
+                                                            "Show less".into()
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if !this
+                                                                    .expanded_user_prompts
+                                                                    .remove(&block_idx)
+                                                                {
+                                                                    this.expanded_user_prompts
+                                                                        .insert(block_idx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                            }),
                     )
                     .when(!text.is_empty() || cp_idx.is_some(), |col| {
                         let user_copy_id = 500_000 + block_idx;

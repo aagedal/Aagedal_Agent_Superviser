@@ -85,6 +85,7 @@ mod presenter;
 mod session;
 mod skills_panel;
 mod subagents_panel;
+mod turn_folding;
 mod types;
 mod visuals;
 mod workspace;
@@ -429,6 +430,10 @@ pub struct ChatWindow {
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
+    // Whole-turn folding, tool-call visibility mode, and long user-prompt folding
+    tool_visibility: turn_folding::ToolCallVisibility,
+    expanded_turn_folds: HashSet<usize>,
+    expanded_user_prompts: HashSet<usize>,
     show_shortcuts_help: bool,
     show_command_palette: bool,
     command_palette_search: Entity<InputState>,
@@ -1366,6 +1371,9 @@ impl ChatWindow {
             file_open_error: None,
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
+            tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
+            expanded_turn_folds: HashSet::new(),
+            expanded_user_prompts: HashSet::new(),
             show_shortcuts_help: false,
             show_command_palette: false,
             command_palette_search,
@@ -6799,8 +6807,30 @@ impl Render for ChatWindow {
         let centered_empty =
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
+        let turn_folds = turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
+        let active_find_matches: Vec<usize> = if self.show_transcript_find {
+            let q = self.transcript_find_input.read(cx).value().to_string();
+            self.transcript_find_matches(&q)
+        } else {
+            Vec::new()
+        };
         let mut bi = 0;
         while bi < self.blocks.len() {
+            if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
+                let has_find_hit = active_find_matches
+                    .iter()
+                    .any(|&m| m >= fold.start && m < fold.end);
+                let fold_expanded =
+                    self.expanded_turn_folds.contains(&fold.turn_key) || has_find_hit;
+                rendered_blocks.push(
+                    self.render_turn_fold_row(fold, fold_expanded, p, cx)
+                        .into_any_element(),
+                );
+                if !fold_expanded {
+                    bi = fold.end;
+                    continue;
+                }
+            }
             if is_work_block(&self.blocks[bi]) {
                 let start = bi;
                 while bi < self.blocks.len() && is_work_block(&self.blocks[bi]) {
@@ -6809,10 +6839,30 @@ impl Render for ChatWindow {
                 let slice = &self.blocks[start..bi];
                 let group_id = work_group_id(&slice[0]).unwrap_or(start);
                 let is_live = self.busy && bi == self.blocks.len();
-                rendered_blocks.push(
-                    self.render_work_group(group_id, slice, is_live, window, cx)
-                        .into_any_element(),
-                );
+                let has_find_hit = active_find_matches
+                    .iter()
+                    .any(|&m| m >= start && m < bi);
+                if self.tool_visibility == turn_folding::ToolCallVisibility::ShowAll
+                    || is_live
+                    || has_find_hit
+                {
+                    rendered_blocks.push(
+                        self.render_work_group(group_id, slice, is_live, window, cx)
+                            .into_any_element(),
+                    );
+                } else {
+                    let filtered: Vec<ChatBlock> = slice
+                        .iter()
+                        .filter(|b| turn_folding::work_block_visible(b, self.tool_visibility))
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        rendered_blocks.push(
+                            self.render_work_group(group_id, &filtered, false, window, cx)
+                                .into_any_element(),
+                        );
+                    }
+                }
             } else {
                 let empty_assistant = matches!(
                     &self.blocks[bi],
@@ -8268,6 +8318,27 @@ impl Render for ChatWindow {
                                                     })),
                                             )
                                         })
+                                        .when(
+                                            self.tool_visibility
+                                                != turn_folding::ToolCallVisibility::ShowAll,
+                                            |row| {
+                                                let vis = self.tool_visibility;
+                                                row.child(
+                                                    Button::new("header-tool-visibility-chip")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Eye)
+                                                        .label(vis.label())
+                                                        .tooltip(format!(
+                                                            "{} — click to cycle",
+                                                            vis.description()
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.cycle_tool_visibility(cx);
+                                                        })),
+                                                )
+                                            },
+                                        )
                                         .when_some(self.engine.subscription(), |row, provider| {
                                             row.child(
                                                 Tag::secondary()

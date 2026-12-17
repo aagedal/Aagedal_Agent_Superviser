@@ -1,0 +1,426 @@
+//! Whole-turn folding (`Worked · N steps` / `Cut off by a steer`), tool-call visibility modes
+//! (`Show all` / `Hide successful` / `Hide all` / `Zen`), and auto-folding for tall user prompts.
+
+use super::*;
+
+/// Controls how much intermediate tool and narration activity is shown in the chat timeline.
+/// Approvals, guard blocks, and errors are always shown regardless of mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ToolCallVisibility {
+    #[default]
+    ShowAll,
+    HideSuccessful,
+    HideAll,
+    Zen,
+}
+
+impl ToolCallVisibility {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::ShowAll => "Show all",
+            Self::HideSuccessful => "Hide successful",
+            Self::HideAll => "Hide all",
+            Self::Zen => "Zen",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            Self::ShowAll => Self::HideSuccessful,
+            Self::HideSuccessful => Self::HideAll,
+            Self::HideAll => Self::Zen,
+            Self::Zen => Self::ShowAll,
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::ShowAll => "Shows all tool calls and folded multi-step turn summaries",
+            Self::HideSuccessful => "Keeps running, failed, or approval-needing calls; hides successful ones",
+            Self::HideAll => "Hides tool calls except approvals, guard notes, and errors",
+            Self::Zen => "Shows only your prompts and final replies (hides tools and intermediate notes)",
+        }
+    }
+}
+
+/// A foldable intermediate span within a completed turn (`start..end` in `ChatWindow::blocks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TurnFoldSpan {
+    /// Index of the owning `ChatBlock::User` (stable key for `expanded_turn_folds`).
+    pub(super) turn_key: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) tool_count: usize,
+    pub(super) note_count: usize,
+    pub(super) failed_count: usize,
+    pub(super) cut_off_by_steer: bool,
+}
+
+impl TurnFoldSpan {
+    pub(super) fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.tool_count > 0 {
+            parts.push(format!(
+                "{} tool{}",
+                self.tool_count,
+                if self.tool_count == 1 { "" } else { "s" }
+            ));
+        }
+        if self.note_count > 0 {
+            parts.push(format!(
+                "{} update{}",
+                self.note_count,
+                if self.note_count == 1 { "" } else { "s" }
+            ));
+        }
+        let detail = if parts.is_empty() {
+            format!("{} step{}", self.end - self.start, if self.end - self.start == 1 { "" } else { "s" })
+        } else {
+            parts.join(", ")
+        };
+        if self.cut_off_by_steer {
+            format!("Cut off by a steer · {detail}")
+        } else {
+            format!("Worked · {detail}")
+        }
+    }
+}
+
+/// Estimates visual line count of a user prompt inside the `580px` bubble and returns
+/// `Some(estimated_lines)` when the prompt is at least 2× the folded height (~8 lines),
+/// matching T3 Code's `useTallEnoughToFold` rule so expanding always reveals substantial text.
+pub(super) fn user_prompt_fold_lines(text: &str) -> Option<usize> {
+    const APPROX_COLS: usize = 70;
+    const MIN_LINES_TO_FOLD: usize = 16;
+    if text.len() < 420 && !text.contains('\n') {
+        return None;
+    }
+    let lines: usize = text
+        .split('\n')
+        .map(|l| l.chars().count().div_ceil(APPROX_COLS).max(1))
+        .sum();
+    (lines >= MIN_LINES_TO_FOLD).then_some(lines)
+}
+
+/// Returns `true` when a work block should remain visible under `visibility`.
+pub(super) fn work_block_visible(block: &ChatBlock, visibility: ToolCallVisibility) -> bool {
+    match visibility {
+        ToolCallVisibility::ShowAll => true,
+        ToolCallVisibility::HideSuccessful => match block {
+            ChatBlock::ToolCall(tc) => {
+                tc.approval.is_some()
+                    || matches!(
+                        tc.status.as_str(),
+                        "running…"
+                            | "waiting for you"
+                            | "failed"
+                            | "declined"
+                            | "blocked"
+                            | "blocked by guard"
+                    )
+            }
+            ChatBlock::Thinking { .. } => false,
+            _ => true,
+        },
+        ToolCallVisibility::HideAll | ToolCallVisibility::Zen => match block {
+            ChatBlock::ToolCall(tc) => {
+                tc.approval.is_some()
+                    || matches!(
+                        tc.status.as_str(),
+                        "waiting for you" | "failed" | "blocked" | "blocked by guard"
+                    )
+            }
+            ChatBlock::Thinking { .. } => false,
+            _ => true,
+        },
+    }
+}
+
+/// Computes whole-turn fold spans across `blocks` for completed multi-step turns (turns with
+/// intermediate assistant updates interleaved with tools, multiple separate work groups,
+/// superseded steered attempts, or any intermediate work in `Zen` mode).
+pub(super) fn derive_turn_folds(
+    blocks: &[ChatBlock],
+    is_busy: bool,
+    visibility: ToolCallVisibility,
+) -> Vec<TurnFoldSpan> {
+    let user_positions: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, ChatBlock::User { .. }).then_some(i))
+        .collect();
+
+    let mut folds = Vec::new();
+    for (ti, &user_idx) in user_positions.iter().enumerate() {
+        let next_user = user_positions.get(ti + 1).copied();
+        let turn_end = next_user.unwrap_or(blocks.len());
+        let is_last_turn = next_user.is_none();
+        if is_last_turn && is_busy {
+            // Never fold the currently active streaming turn.
+            continue;
+        }
+        let cut_off_by_steer = next_user.is_some_and(|ni| {
+            matches!(blocks.get(ni), Some(ChatBlock::User { steered: true, .. }))
+        });
+
+        let body_start = user_idx + 1;
+        if body_start >= turn_end {
+            continue;
+        }
+
+        // Find the turn's final non-empty Assistant reply (if not cut off by a steer).
+        let final_assistant = if cut_off_by_steer {
+            None
+        } else {
+            (body_start..turn_end).rev().find(|&i| {
+                matches!(
+                    &blocks[i],
+                    ChatBlock::Assistant { text, guard_notes, .. }
+                        if !text.trim().is_empty() || !guard_notes.is_empty()
+                )
+            })
+        };
+
+        let fold_end = final_assistant.unwrap_or(turn_end);
+        if fold_end <= body_start {
+            continue;
+        }
+        let span = &blocks[body_start..fold_end];
+
+        // Never fold away pending approvals, compaction cards, or error status notes.
+        let has_pinned_block = span.iter().any(|b| match b {
+            ChatBlock::ToolCall(tc) => tc.approval.is_some(),
+            ChatBlock::Compaction { .. } => true,
+            ChatBlock::StatusNote { is_error: true, .. } => true,
+            ChatBlock::Assistant { guard_notes, .. } if !guard_notes.is_empty() => true,
+            _ => false,
+        });
+        if has_pinned_block {
+            continue;
+        }
+
+        let mut tool_count = 0usize;
+        let mut note_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut work_groups = 0usize;
+        let mut prev_was_work = false;
+        for b in span {
+            let is_work = is_work_block(b);
+            if is_work && !prev_was_work {
+                work_groups += 1;
+            }
+            prev_was_work = is_work;
+            match b {
+                ChatBlock::ToolCall(tc) => {
+                    tool_count += 1;
+                    if matches!(tc.status.as_str(), "failed" | "blocked" | "blocked by guard") {
+                        failed_count += 1;
+                    }
+                }
+                ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => {
+                    note_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let should_fold = cut_off_by_steer
+            || (visibility == ToolCallVisibility::Zen && (tool_count > 0 || note_count > 0))
+            || (note_count > 0 && tool_count > 0)
+            || work_groups >= 2;
+
+        if should_fold {
+            folds.push(TurnFoldSpan {
+                turn_key: user_idx,
+                start: body_start,
+                end: fold_end,
+                tool_count,
+                note_count,
+                failed_count,
+                cut_off_by_steer,
+            });
+        }
+    }
+    folds
+}
+
+impl ChatWindow {
+    pub(super) fn cycle_tool_visibility(&mut self, cx: &mut Context<Self>) {
+        self.tool_visibility = self.tool_visibility.next();
+        self.show_toast(
+            format!("Tool calls in chat: {}", self.tool_visibility.label()),
+            None,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn render_turn_fold_row(
+        &self,
+        fold: &TurnFoldSpan,
+        expanded: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let turn_key = fold.turn_key;
+        let label = fold.label();
+        let failed = fold.failed_count;
+        let steered = fold.cut_off_by_steer;
+
+        h_flex()
+            .id(("turn-fold-row", turn_key))
+            .w_full()
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .items_center()
+            .rounded(crate::design::radius::SM)
+            .border_b_1()
+            .border_color(p.line.opacity(0.45))
+            .hover(move |d| d.bg(p.hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.expanded_turn_folds.remove(&turn_key) {
+                    this.expanded_turn_folds.insert(turn_key);
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(12.0))
+                .flex_shrink_0()
+                .text_color(p.muted.opacity(0.8)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(if expanded {
+                        gpui_kit::FontWeight::MEDIUM
+                    } else {
+                        gpui_kit::FontWeight::NORMAL
+                    })
+                    .text_color(if steered {
+                        p.warn
+                    } else if expanded {
+                        p.text.opacity(0.88)
+                    } else {
+                        p.muted
+                    })
+                    .truncate()
+                    .child(label),
+            )
+            .when(failed > 0, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(p.bad)
+                        .child(format!("{failed} failed")),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str, steered: bool) -> ChatBlock {
+        ChatBlock::User {
+            key: None,
+            text: text.to_string(),
+            images: Vec::new(),
+            msg_index: None,
+            steered,
+        }
+    }
+
+    fn assistant(id: usize, text: &str) -> ChatBlock {
+        ChatBlock::Assistant {
+            id,
+            key: format!("a-{id}"),
+            raw_text: text.to_string(),
+            text: text.to_string(),
+            guard_notes: Vec::new(),
+            msg_index: None,
+        }
+    }
+
+    fn tool(id: usize, status: &str) -> ChatBlock {
+        ChatBlock::ToolCall(Box::new(ToolCallBlock {
+            id,
+            call_id: format!("c-{id}"),
+            kind: "read".into(),
+            verb: "Read".into(),
+            subject: "src/main.rs".into(),
+            status: status.into(),
+            open: false,
+            diff: Vec::new(),
+            output: None,
+            approval: None,
+            raw: Value::Null,
+        }))
+    }
+
+    #[test]
+    fn folds_completed_multi_step_turn_and_keeps_final_reply() {
+        let blocks = vec![
+            user("Fix the bug", false),
+            tool(1, "done"),
+            assistant(2, "Let me check tests next."),
+            tool(3, "done"),
+            assistant(4, "Fixed and verified."),
+        ];
+        let folds = derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll);
+        assert_eq!(folds.len(), 1);
+        assert_eq!(folds[0].turn_key, 0);
+        assert_eq!(folds[0].start, 1);
+        assert_eq!(folds[0].end, 4);
+        assert_eq!(folds[0].tool_count, 2);
+        assert_eq!(folds[0].note_count, 1);
+        assert!(!folds[0].cut_off_by_steer);
+        assert_eq!(folds[0].label(), "Worked · 2 tools, 1 update");
+    }
+
+    #[test]
+    fn folds_steered_attempt_with_cut_off_label() {
+        let blocks = vec![
+            user("First ask", false),
+            tool(1, "done"),
+            assistant(2, "Starting work..."),
+            user("Actually change direction", true),
+            assistant(3, "Done with new direction."),
+        ];
+        let folds = derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll);
+        assert_eq!(folds.len(), 1);
+        assert!(folds[0].cut_off_by_steer);
+        assert_eq!(folds[0].start, 1);
+        assert_eq!(folds[0].end, 3);
+        assert!(folds[0].label().starts_with("Cut off by a steer"));
+    }
+
+    #[test]
+    fn never_folds_live_busy_last_turn() {
+        let blocks = vec![
+            user("Working", false),
+            tool(1, "done"),
+            assistant(2, "Checking..."),
+            tool(3, "running…"),
+        ];
+        let folds = derive_turn_folds(&blocks, true, ToolCallVisibility::ShowAll);
+        assert!(folds.is_empty());
+    }
+
+    #[test]
+    fn user_prompt_folding_requires_substantial_height() {
+        assert_eq!(user_prompt_fold_lines("Short prompt"), None);
+        let tall = (0..18).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(user_prompt_fold_lines(&tall), Some(18));
+    }
+}

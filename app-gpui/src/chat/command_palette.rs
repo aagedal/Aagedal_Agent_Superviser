@@ -40,6 +40,7 @@ pub(super) enum PaletteAction {
     OpenTranscriptFind,
     PreviousTurn,
     NextTurn,
+    CycleToolVisibility,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -445,6 +446,16 @@ impl ChatWindow {
                 820,
             );
         }
+        let next_vis = self.tool_visibility.next();
+        push_action(
+            &format!("Tool calls in chat → {}", next_vis.label()),
+            Some(next_vis.description()),
+            None,
+            IconName::Eye,
+            "tool calls visibility zen hide successful quiet clean",
+            PaletteAction::CycleToolVisibility,
+            819,
+        );
         push_action(
             "Expand / collapse all tool cards",
             None,
@@ -772,6 +783,10 @@ impl ChatWindow {
             }
             PaletteAction::NextTurn => {
                 self.step_chapter(1, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::CycleToolVisibility => {
+                self.cycle_tool_visibility(cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleAllTools => {

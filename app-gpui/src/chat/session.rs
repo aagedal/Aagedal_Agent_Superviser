@@ -731,6 +731,8 @@ impl ChatWindow {
         self.blocks.clear();
         self.block_content_tops.borrow_mut().clear();
         self.minimap_hover_idx = None;
+        self.expanded_turn_folds.clear();
+        self.expanded_user_prompts.clear();
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
@@ -1195,6 +1197,8 @@ impl ChatWindow {
         self.blocks.clear();
         self.block_content_tops.borrow_mut().clear();
         self.minimap_hover_idx = None;
+        self.expanded_turn_folds.clear();
+        self.expanded_user_prompts.clear();
         self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
