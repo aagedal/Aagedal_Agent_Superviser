@@ -1,5 +1,5 @@
-//! Settings → Knowledge tab: offline Agent Guide Packs, Kiwix ZIM library catalog, live OPDS
-//! search, local `.zim` and Markdown folder import, version switching/cleanup, and update settings.
+//! Settings → Knowledge tab: split into Wiki & Docs (offline Kiwix ZIM libraries & Markdown
+//! reference guide packs), Live Data (RSS news & weather), and Skills (`SKILL.md` workflows).
 
 use superviser_core::knowledge::{
     CURATED_GUIDE_PACKS, CURATED_LIBRARIES, CuratedCategory, DiskSwapPlan, LibraryUpdateStatus,
@@ -8,6 +8,18 @@ use superviser_core::knowledge::{
 };
 
 use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum KnowledgeSubTab {
+    #[default]
+    WikiDocs,
+    LiveData,
+    Skills,
+}
+
+impl KnowledgeSubTab {
+    pub(super) const ALL: &'static [Self] = &[Self::WikiDocs, Self::LiveData, Self::Skills];
+}
 
 pub(super) struct PendingDeleteFirstUpdate {
     pub(super) remote: RemoteLibrary,
@@ -250,6 +262,49 @@ impl SettingsWindow {
 
         let kiwix_missing = self.kiwix_probed && self.kiwix_info.is_none();
         let has_installed = !libraries.is_empty() || !packs.is_empty();
+        let active_sub = self.knowledge_sub_tab;
+        let wiki_count = libraries.len() + packs.len();
+        let active_feeds = self
+            .backend
+            .app
+            .feeds
+            .settings()
+            .feeds
+            .iter()
+            .filter(|f| f.enabled)
+            .count();
+        let skills_count = self.global_skills.len();
+
+        let wiki_label = if wiki_count > 0 {
+            format!("Wiki & Docs ({wiki_count})")
+        } else {
+            "Wiki & Docs".to_string()
+        };
+        let live_label = if active_feeds > 0 {
+            format!("Live Data ({active_feeds})")
+        } else {
+            "Live Data".to_string()
+        };
+        let skills_label = if skills_count > 0 {
+            format!("Skills ({skills_count})")
+        } else {
+            "Skills".to_string()
+        };
+        let sub_ix = KnowledgeSubTab::ALL
+            .iter()
+            .position(|&t| t == active_sub)
+            .unwrap_or(0);
+        let subtitle = match active_sub {
+            KnowledgeSubTab::WikiDocs => {
+                "Let your AI search offline docs (Wikipedia, MDN, coding guides, and more) with no internet and zero extra GPU memory."
+            }
+            KnowledgeSubTab::LiveData => {
+                "Optional live RSS news and Open-Meteo weather tools for projects with Internet and Web tools enabled."
+            }
+            KnowledgeSubTab::Skills => {
+                "Reusable `/skill-name` playbooks (`SKILL.md`) available across projects — create your own, import from other harnesses, or install curated packs."
+            }
+        };
 
         let wiki_picks: Vec<_> = CURATED_LIBRARIES
             .iter()
@@ -262,146 +317,214 @@ impl SettingsWindow {
 
         v_flex()
             .gap_4()
-            // Header
+            // Header + sub-group switcher
             .child(
                 v_flex()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .gap_2()
+                            .flex_wrap()
                             .child(
                                 div()
                                     .text_lg()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("Offline Knowledge"),
+                                    .child("Knowledge"),
                             )
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
-                                    .child(
-                                        Button::new("knowledge-import-pack")
-                                            .small()
-                                            .label("Import guides…")
-                                            .tooltip("Link a local folder of Markdown (.md) agent guides")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let entity = cx.entity().downgrade();
-                                                let backend = this.backend.clone();
-                                                choose_folder(
-                                                    "Choose a folder of Markdown guides",
-                                                    move |path, cx| {
-                                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                                        let app = backend.app.clone();
-                                                        backend.tokio.spawn(async move {
-                                                            let res = tokio::task::spawn_blocking(move || {
-                                                                app.knowledge
-                                                                    .import_local_pack(&path, None)
-                                                                    .map_err(|e| format!("{e:#}"))
-                                                            })
-                                                            .await
-                                                            .unwrap_or_else(|e| Err(format!("{e}")));
-                                                            let _ = tx.send(res);
-                                                        });
-                                                        cx.spawn(async move |cx| {
-                                                            if let Ok(res) = rx.await {
-                                                                let _ = entity.update(cx, |this, cx| {
-                                                                    match res {
-                                                                        Ok(pack) => this.set_notice(
-                                                                            format!(
-                                                                                "Added guide pack {} ({} guides).",
-                                                                                pack.title, pack.guide_count
-                                                                            ),
-                                                                            false,
-                                                                            cx,
-                                                                        ),
-                                                                        Err(err) => this.set_notice(err, true, cx),
-                                                                    }
-                                                                    cx.notify();
-                                                                });
-                                                            }
-                                                        })
-                                                        .detach();
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("knowledge-import-zim")
-                                            .small()
-                                            .label("Import .zim…")
-                                            .tooltip("Link an existing Kiwix .zim archive from disk")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let entity = cx.entity().downgrade();
-                                                let backend = this.backend.clone();
-                                                choose_file(
-                                                    "Choose a Kiwix .zim archive",
-                                                    move |path, cx| {
-                                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                                        let app = backend.app.clone();
-                                                        backend.tokio.spawn(async move {
-                                                            let res = app
-                                                                .knowledge
-                                                                .import_local_zim(&path, false, None)
-                                                                .await
-                                                                .map_err(|e| format!("{e:#}"));
-                                                            let _ = tx.send(res);
-                                                        });
-                                                        cx.spawn(async move |cx| {
-                                                            if let Ok(res) = rx.await {
-                                                                let _ = entity.update(cx, |this, cx| {
-                                                                    match res {
-                                                                        Ok(out) => this.set_notice(
-                                                                            format!(
-                                                                                "Added offline library {} ({}).",
-                                                                                out.key,
-                                                                                out.snapshot.filename
-                                                                            ),
-                                                                            false,
-                                                                            cx,
-                                                                        ),
-                                                                        Err(err) => this.set_notice(err, true, cx),
-                                                                    }
-                                                                    cx.notify();
-                                                                });
-                                                            }
-                                                        })
-                                                        .detach();
-                                                    },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                    .when(has_installed, |row| {
+                                    .flex_wrap()
+                                    .when(active_sub == KnowledgeSubTab::WikiDocs, |row| {
                                         row.child(
-                                            Button::new("knowledge-check-updates")
+                                            Button::new("knowledge-import-pack")
                                                 .small()
-                                                .disabled(self.knowledge_checking_updates)
-                                                .label(if self.knowledge_checking_updates {
-                                                    "Checking…"
-                                                } else {
-                                                    "Check updates"
-                                                })
+                                                .label("Import guides…")
+                                                .tooltip("Link a local folder of Markdown (.md) agent guides")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.run_knowledge_update_check(false, cx);
+                                                    let entity = cx.entity().downgrade();
+                                                    let backend = this.backend.clone();
+                                                    choose_folder(
+                                                        "Choose a folder of Markdown guides",
+                                                        move |path, cx| {
+                                                            let (tx, rx) = tokio::sync::oneshot::channel();
+                                                            let app = backend.app.clone();
+                                                            backend.tokio.spawn(async move {
+                                                                let res = tokio::task::spawn_blocking(move || {
+                                                                    app.knowledge
+                                                                        .import_local_pack(&path, None)
+                                                                        .map_err(|e| format!("{e:#}"))
+                                                                })
+                                                                .await
+                                                                .unwrap_or_else(|e| Err(format!("{e}")));
+                                                                let _ = tx.send(res);
+                                                            });
+                                                            cx.spawn(async move |cx| {
+                                                                if let Ok(res) = rx.await {
+                                                                    let _ = entity.update(cx, |this, cx| {
+                                                                        match res {
+                                                                            Ok(pack) => this.set_notice(
+                                                                                format!(
+                                                                                    "Added guide pack {} ({} guides).",
+                                                                                    pack.title, pack.guide_count
+                                                                                ),
+                                                                                false,
+                                                                                cx,
+                                                                            ),
+                                                                            Err(err) => this.set_notice(err, true, cx),
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }
+                                                            })
+                                                            .detach();
+                                                        },
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("knowledge-import-zim")
+                                                .small()
+                                                .label("Import .zim…")
+                                                .tooltip("Link an existing Kiwix .zim archive from disk")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let entity = cx.entity().downgrade();
+                                                    let backend = this.backend.clone();
+                                                    choose_file(
+                                                        "Choose a Kiwix .zim archive",
+                                                        move |path, cx| {
+                                                            let (tx, rx) = tokio::sync::oneshot::channel();
+                                                            let app = backend.app.clone();
+                                                            backend.tokio.spawn(async move {
+                                                                let res = app
+                                                                    .knowledge
+                                                                    .import_local_zim(&path, false, None)
+                                                                    .await
+                                                                    .map_err(|e| format!("{e:#}"));
+                                                                let _ = tx.send(res);
+                                                            });
+                                                            cx.spawn(async move |cx| {
+                                                                if let Ok(res) = rx.await {
+                                                                    let _ = entity.update(cx, |this, cx| {
+                                                                        match res {
+                                                                            Ok(out) => this.set_notice(
+                                                                                format!(
+                                                                                    "Added offline library {} ({}).",
+                                                                                    out.key,
+                                                                                    out.snapshot.filename
+                                                                                ),
+                                                                                false,
+                                                                                cx,
+                                                                            ),
+                                                                            Err(err) => this.set_notice(err, true, cx),
+                                                                        }
+                                                                        cx.notify();
+                                                                    });
+                                                                }
+                                                            })
+                                                            .detach();
+                                                        },
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .when(has_installed, |row| {
+                                            row.child(
+                                                Button::new("knowledge-check-updates")
+                                                    .small()
+                                                    .disabled(self.knowledge_checking_updates)
+                                                    .label(if self.knowledge_checking_updates {
+                                                        "Checking…"
+                                                    } else {
+                                                        "Check updates"
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_knowledge_update_check(false, cx);
+                                                    })),
+                                            )
+                                        })
+                                    })
+                                    .when(active_sub == KnowledgeSubTab::Skills, |row| {
+                                        row.child(
+                                            Button::new("knowledge-skill-import-folder")
+                                                .small()
+                                                .ghost()
+                                                .label("Import folder…")
+                                                .tooltip("Import a local folder containing SKILL.md skill(s)")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.choose_local_skill_folder_to_import(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("knowledge-skill-new")
+                                                .primary()
+                                                .small()
+                                                .icon(IconName::Plus)
+                                                .label("New skill")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_new_custom_skill_editor(window, cx);
                                                 })),
                                         )
                                     }),
                             ),
                     )
-                    .child(div().text_sm().text_color(p.muted).child(
-                        "Let your AI search offline docs (Wikipedia, MDN, coding guides, and more) with no internet and zero extra GPU memory.",
-                    ))
-                    .when(kiwix_missing, |col| {
-                        col.child(
-                            div().text_xs().text_color(p.bad).child(
-                                "Offline ZIM reader (kiwix-serve) not found — bundle it or set SUPERVISER_KIWIX_SERVE.",
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                TabBar::new("knowledge-sub-tabs")
+                                    .segmented()
+                                    .selected_index(sub_ix)
+                                    .on_click(cx.listener(|this, ix, _, cx| {
+                                        if let Some(&next) = KnowledgeSubTab::ALL.get(*ix) {
+                                            this.knowledge_sub_tab = next;
+                                            if next == KnowledgeSubTab::Skills
+                                                && !this.global_skills_loaded
+                                            {
+                                                this.refresh_global_skills(cx);
+                                            }
+                                            this.scroll_handle
+                                                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(Tab::new().label(wiki_label))
+                                    .child(Tab::new().label(live_label))
+                                    .child(Tab::new().label(skills_label)),
                             ),
-                        )
-                    }),
+                    )
+                    .child(div().text_sm().text_color(p.muted).child(subtitle))
+                    .when(
+                        active_sub == KnowledgeSubTab::WikiDocs && kiwix_missing,
+                        |col| {
+                            col.child(
+                                div().text_xs().text_color(p.bad).child(
+                                    "Offline ZIM reader (kiwix-serve) not found — bundle it or set SUPERVISER_KIWIX_SERVE.",
+                                ),
+                            )
+                        },
+                    ),
             )
+            // Live Data sub-tab
+            .when(active_sub == KnowledgeSubTab::LiveData, |col| {
+                col.child(self.render_live_feeds_and_weather_card(p, cx))
+            })
+            // Skills sub-tab
+            .when(active_sub == KnowledgeSubTab::Skills, |col| {
+                col.child(self.render_knowledge_skills_subtab(p, cx))
+            })
+            // Wiki & Docs sub-tab
+            .when(active_sub == KnowledgeSubTab::WikiDocs, |col| {
+                col.child(
+                    v_flex()
+                        .gap_4()
             // Tight-disk update confirmation banner
             .when_some(self.pending_knowledge_swap.as_ref(), |col, swap| {
                 let remote_for_confirm = swap.remote.clone();
@@ -1333,8 +1456,6 @@ impl SettingsWindow {
             .when(libraries.is_empty(), |col| {
                 col.child(self.render_knowledge_settings_card(p, cx))
             })
-            // Live RSS News & Weather tools (for internet-enabled projects)
-            .child(self.render_live_feeds_and_weather_card(p, cx))
             // Live Kiwix OPDS search
             .child(
                 v_flex()
@@ -1497,6 +1618,8 @@ impl SettingsWindow {
                         ))
                     }),
             )
+                )
+            })
     }
 
     pub(super) fn save_weather_location(&mut self, cx: &mut Context<Self>) {

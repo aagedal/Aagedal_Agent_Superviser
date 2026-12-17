@@ -3598,6 +3598,23 @@ impl SettingsWindow {
                 let custom_reserve = self.backend.app.reserved_ram_gb().is_some();
                 let options = hw.reserve_options();
                 let has_discrete = hw.has_discrete_gpu();
+                let installed = self.backend.app.installed();
+                let running_first = self.backend.app.models().into_iter().find_map(|m| {
+                    matches!(m.state, LoadState::Running { .. })
+                        .then(|| installed.iter().find(|i| i.id == m.id))
+                        .flatten()
+                });
+                let focus_model = running_first.or_else(|| installed.first());
+                let estimated_contexts: Vec<(String, ContextEstimate)> = installed
+                    .iter()
+                    .take(4)
+                    .map(|inst| {
+                        (
+                            inst.model.name.clone(),
+                            self.backend.app.estimate_context(&inst.model),
+                        )
+                    })
+                    .collect();
                 let active_summary = options
                     .iter()
                     .find(|o| o.reserve_gb == reserve_gb)
@@ -3636,15 +3653,61 @@ impl SettingsWindow {
                                         };
                                         let target_val =
                                             (!opt.is_system_min).then_some(opt.reserve_gb);
+                                        let ctx_suffix = focus_model
+                                            .map(|inst| {
+                                                let est = self
+                                                    .backend
+                                                    .app
+                                                    .estimate_context_for_reserve(
+                                                        &inst.model,
+                                                        target_val,
+                                                    );
+                                                match (
+                                                    est.effective_tokens,
+                                                    est.model_max_tokens,
+                                                    est.limiter,
+                                                ) {
+                                                    (Some(eff), Some(max), ContextLimiter::Memory) => {
+                                                        format!(
+                                                            " · {}: {} of {} (KV fits ~{})",
+                                                            inst.model.name,
+                                                            format_context(eff),
+                                                            format_context(max),
+                                                            format_context_approx(
+                                                                est.memory_max_tokens
+                                                            )
+                                                        )
+                                                    }
+                                                    (
+                                                        Some(eff),
+                                                        _,
+                                                        ContextLimiter::ModelCapability,
+                                                    ) => format!(
+                                                        " · {}: {} (full model max)",
+                                                        inst.model.name,
+                                                        format_context(eff)
+                                                    ),
+                                                    (Some(eff), _, _) => format!(
+                                                        " · {}: ~{} tokens",
+                                                        inst.model.name,
+                                                        format_context(eff)
+                                                    ),
+                                                    (None, _, _) => format!(
+                                                        " · {}: won't fit",
+                                                        inst.model.name
+                                                    ),
+                                                }
+                                            })
+                                            .unwrap_or_default();
                                         let tip = if has_discrete {
                                             format!(
-                                                "{} ({} host RAM for KV offload & cache)",
+                                                "{} ({} host RAM for KV offload & cache{ctx_suffix})",
                                                 opt.summary,
                                                 gib(opt.ram_budget)
                                             )
                                         } else {
                                             format!(
-                                                "{} ({} AI budget)",
+                                                "{} ({} AI budget{ctx_suffix})",
                                                 opt.summary,
                                                 gib(opt.ai_budget.saturating_sub(judge_bytes))
                                             )
@@ -3673,6 +3736,75 @@ impl SettingsWindow {
                         "{active_summary} Affects Discover model fit and automatically maximizes each model's context within the remaining {} AI budget.",
                         gib(model_hw.model_budget)
                     )))
+                    .when(!estimated_contexts.is_empty(), |card| {
+                        card.child(
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Estimated context:"),
+                                )
+                                .children(estimated_contexts.into_iter().map(|(name, est)| {
+                                    let (lbl, color) = match (
+                                        est.effective_tokens,
+                                        est.model_max_tokens,
+                                        est.limiter,
+                                    ) {
+                                        (Some(ctx), Some(max), ContextLimiter::Memory) => (
+                                            format!(
+                                                "{name} · {} / {} (KV ~{})",
+                                                format_context(ctx),
+                                                format_context(max),
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            p.warn,
+                                        ),
+                                        (Some(ctx), Some(max), ContextLimiter::ModelCapability) => (
+                                            format!(
+                                                "{name} · {} / {} (max)",
+                                                format_context(ctx),
+                                                format_context(max)
+                                            ),
+                                            p.good,
+                                        ),
+                                        (Some(ctx), Some(max), ContextLimiter::UserCap) => (
+                                            format!(
+                                                "{name} · {} / {} (capped)",
+                                                format_context(ctx),
+                                                format_context(max)
+                                            ),
+                                            p.accent,
+                                        ),
+                                        (Some(ctx), _, _) => {
+                                            (format!("{name} · ~{}", format_context(ctx)), p.text)
+                                        }
+                                        (None, _, _) if est.memory_max_tokens > 0 => (
+                                            format!(
+                                                "{name} · Won't fit (~{} KV left)",
+                                                format_context_approx(est.memory_max_tokens)
+                                            ),
+                                            p.warn,
+                                        ),
+                                        (None, _, _) => (format!("{name} · Won't fit"), p.warn),
+                                    };
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(crate::design::radius::SM)
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .text_size(px(11.0))
+                                        .font_family("Menlo")
+                                        .text_color(color)
+                                        .child(lbl)
+                                })),
+                        )
+                    })
             })
             // Context window limit card
             .child(
