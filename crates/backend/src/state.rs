@@ -1967,13 +1967,19 @@ impl App {
         self.hardware.with_reserved_ram(reserve)
     }
 
-    /// The memory budgets chat models get: after "Reserve for other apps" and the judge when on.
-    pub fn model_hardware(&self) -> Hardware {
-        let base = self.effective_hardware();
+    /// The memory budgets chat models get for a hypothetical "Reserve for other apps" choice
+    /// (after subtracting the judge when enabled).
+    pub fn model_hardware_for_reserve(&self, reserve_gb: Option<u32>) -> Hardware {
+        let base = self.hardware.with_reserved_ram(reserve_gb);
         match &self.catalog.judge {
             Some(judge) if self.judge_wanted() => base.less(judge.judge_required()),
             _ => base,
         }
+    }
+
+    /// The memory budgets chat models get: after "Reserve for other apps" and the judge when on.
+    pub fn model_hardware(&self) -> Hardware {
+        self.model_hardware_for_reserve(self.reserved_ram_gb())
     }
 
     /// Whether the judge fits beside at least one curated model at its smallest context.
@@ -3770,6 +3776,27 @@ impl App {
 
     pub fn fit(&self, model: &CatalogModel) -> Option<Fit> {
         model.fit_for_hardware(&self.model_hardware(), self.fit_options())
+    }
+
+    /// Estimates how `model` would fit (and its auto-maximized context window) at a specific
+    /// `reserve_gb` preset (`None` = system minimum / Max AI).
+    pub fn fit_for_reserve(&self, model: &CatalogModel, reserve_gb: Option<u32>) -> Option<Fit> {
+        model.fit_for_hardware(&self.model_hardware_for_reserve(reserve_gb), self.fit_options())
+    }
+
+    /// Detailed context window estimate (memory KV capacity vs. model native capability vs. user
+    /// context cap) under the active Reserve setting.
+    pub fn estimate_context(&self, model: &CatalogModel) -> catalog::ContextEstimate {
+        model.estimate_context(&self.model_hardware(), self.fit_options())
+    }
+
+    /// Detailed context window estimate at a hypothetical `reserve_gb` preset (`None` = Max AI).
+    pub fn estimate_context_for_reserve(
+        &self,
+        model: &CatalogModel,
+        reserve_gb: Option<u32>,
+    ) -> catalog::ContextEstimate {
+        model.estimate_context(&self.model_hardware_for_reserve(reserve_gb), self.fit_options())
     }
 
     /// Every loaded, loading or failed model, most recently used first.

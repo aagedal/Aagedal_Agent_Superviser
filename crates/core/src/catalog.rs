@@ -35,6 +35,23 @@ pub fn format_context(tokens: u64) -> String {
     }
 }
 
+/// Formats an arbitrary (non-tier-aligned) estimated token count cleanly for UI hints
+/// (`1_048_576` → `"1M"`, `1_572_864` → `"1.5M"`, `102_400` → `"100k"`, `800` → `"800"`).
+pub fn format_context_approx(tokens: u64) -> String {
+    if tokens >= 1_048_576 {
+        let m = tokens as f64 / 1_048_576.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1024 {
+        format!("{}k", tokens / 1024)
+    } else {
+        format!("{tokens}")
+    }
+}
+
 /// Cap on `llama-server --cache-ram` so very large contexts (256k–1M) don't reserve tens of GiB
 /// purely for idle saved-conversation snapshots (matches llama-server's own 8 GiB default cap).
 const MAX_PROMPT_CACHE: u64 = 8 << 30;
@@ -333,6 +350,48 @@ pub struct FitOptions {
     pub kv_policy: KvCachePolicy,
     pub kv_offload: KvOffloadPolicy,
     pub context_target: ContextTarget,
+}
+
+/// What constrains a model's maximum usable context window under a given memory budget & config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextLimiter {
+    /// Reaches the model's own native context limit (`context_length`).
+    ModelCapability,
+    /// Limited by available memory for the KV cache before reaching the model's native limit.
+    Memory,
+    /// Both memory and model capability allow more, but the user's Context window limit caps it.
+    UserCap,
+    /// Model weights + minimum context (`MIN_CONTEXT`) do not fit in the available budget.
+    DoesNotFit,
+}
+
+/// Combined memory-capacity and model-capability context window estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextEstimate {
+    /// Actual runtime context tier that will be allocated (`None` if the model does not fit).
+    pub effective_tokens: Option<u64>,
+    /// Continuous maximum tokens that fit in available KV-cache memory (unclamped by model
+    /// capability or user cap; `0` if weights + overhead alone exceed the budget).
+    pub memory_max_tokens: u64,
+    /// The model's native maximum context length (`context_length`), if known.
+    pub model_max_tokens: Option<u64>,
+    /// Remaining memory available for KV cache after weights and compute overhead (bytes).
+    pub kv_budget_bytes: u64,
+    /// KV cache bytes per token under the chosen KV quantization.
+    pub kv_bytes_per_token: u64,
+    /// Which constraint limits the usable context window.
+    pub limiter: ContextLimiter,
+}
+
+impl ContextEstimate {
+    /// Fraction (`0.0..=1.0`) of the model's native context window usable under this memory budget.
+    pub fn capability_fill_ratio(&self) -> f32 {
+        match (self.effective_tokens, self.model_max_tokens) {
+            (Some(eff), Some(max)) if max > 0 => (eff as f32 / max as f32).clamp(0.0, 1.0),
+            (Some(_), _) => 1.0,
+            (None, _) => 0.0,
+        }
+    }
 }
 
 /// How a model would run here.
@@ -797,6 +856,91 @@ impl CatalogModel {
         }
     }
 
+    /// Estimates the maximum usable context window under `hardware` and `options`, separating
+    /// KV-cache memory capacity from the model's native capability and any user context cap.
+    pub fn estimate_context(&self, hardware: &Hardware, options: FitOptions) -> ContextEstimate {
+        let fit = self.fit_for_hardware(hardware, options);
+        let kv = match fit {
+            Some(f) => f.kv,
+            None => {
+                if options.kv_policy == KvCachePolicy::Auto && self.format.is_gguf() {
+                    KvType::Q8K4V
+                } else {
+                    KvType::Q8
+                }
+            }
+        };
+        let kv_per_tok = kv
+            .bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN))
+            .max(1);
+        let kv_fixed = kv.bytes(self.kv_fixed_bytes);
+        let resident = self
+            .quant
+            .size
+            .saturating_sub(self.lazy_bytes)
+            .saturating_add(self.splash_draft_bytes());
+
+        let use_ram_kv = match fit {
+            Some(f) => f.kv_in_ram,
+            None => {
+                self.format.is_gguf()
+                    && match options.kv_offload {
+                        KvOffloadPolicy::PreferRam => true,
+                        KvOffloadPolicy::Auto => hardware.has_discrete_gpu(),
+                        KvOffloadPolicy::GpuOnly => false,
+                    }
+            }
+        };
+
+        let kv_budget_bytes = if use_ram_kv {
+            let weights_only = self.quant.size.saturating_sub(self.lazy_bytes);
+            let gpu_req = weights_only.saturating_add(compute_overhead(weights_only));
+            if gpu_req > hardware.model_budget {
+                0
+            } else {
+                let ram_for_kv = if hardware.has_discrete_gpu() {
+                    hardware.ram_budget
+                } else {
+                    hardware.ram_budget.saturating_sub(gpu_req)
+                };
+                ram_for_kv.saturating_sub(kv_fixed)
+            }
+        } else {
+            let base_with_fixed = resident.saturating_add(kv_fixed);
+            let base_req = base_with_fixed.saturating_add(compute_overhead(base_with_fixed));
+            hardware.model_budget.saturating_sub(base_req)
+        };
+
+        let memory_max_tokens = kv_budget_bytes / kv_per_tok;
+        let model_max_tokens = self.context_length;
+
+        let limiter = match fit {
+            None => ContextLimiter::DoesNotFit,
+            Some(f) => {
+                let user_cap = options.context_target.max_tokens();
+                if model_max_tokens.is_some_and(|m| f.context >= m) {
+                    ContextLimiter::ModelCapability
+                } else if options.context_target != ContextTarget::MaxNative
+                    && f.context >= user_cap
+                    && memory_max_tokens > user_cap
+                {
+                    ContextLimiter::UserCap
+                } else {
+                    ContextLimiter::Memory
+                }
+            }
+        };
+
+        ContextEstimate {
+            effective_tokens: fit.map(|f| f.context),
+            memory_max_tokens,
+            model_max_tokens,
+            kv_budget_bytes,
+            kv_bytes_per_token: kv_per_tok,
+            limiter,
+        }
+    }
+
     /// About what a conversation of `tokens` takes saved to disk: its KV cells and the
     /// sliding-window layers' cache.
     pub fn saved_bytes(&self, tokens: u64, kv: KvType) -> u64 {
@@ -1044,6 +1188,65 @@ mod tests {
         assert_eq!((auto_fit.context, auto_fit.kv), (65_536, KvType::Q8K4V));
         let strict_fit = model.fit_with_policy(tight_budget, KvCachePolicy::AlwaysQ8).unwrap();
         assert_eq!((strict_fit.context, strict_fit.kv), (49_152, KvType::Q8));
+    }
+
+    #[test]
+    fn estimate_context_distinguishes_memory_model_and_user_cap_limits() {
+        let mut model = Catalog::bundled()
+            .models
+            .into_iter()
+            .find(|m| !m.format.is_mlx())
+            .unwrap();
+        model.quant.size = 10 * GIB;
+        model.lazy_bytes = 0;
+        model.kv_fixed_bytes = 0;
+        model.kv_bytes_per_token = Some(64 * 1024); // ~34 KiB/tok at Q8, ~26 KiB/tok at Q8K4V
+        model.context_length = Some(1_048_576); // 1M native capability
+
+        let mut hw = hardware::Hardware {
+            total_memory: 64 * GIB,
+            model_budget: 14 * GIB, // ~3.2 GiB left for KV -> ~100k-125k tokens (< 1M native)
+            ram_budget: 14 * GIB,
+            vram_total: None,
+            splash_supported: false,
+            unified_memory: true,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let auto_max = FitOptions {
+            kv_policy: KvCachePolicy::AlwaysQ8,
+            kv_offload: KvOffloadPolicy::GpuOnly,
+            context_target: ContextTarget::MaxNative,
+        };
+        let est_mem = model.estimate_context(&hw, auto_max);
+        assert_eq!(est_mem.limiter, ContextLimiter::Memory);
+        assert_eq!(est_mem.model_max_tokens, Some(1_048_576));
+        assert!(est_mem.effective_tokens.unwrap() < 1_048_576);
+        assert!(est_mem.memory_max_tokens >= est_mem.effective_tokens.unwrap());
+
+        // Same model with plenty of memory reaches full 1M native capability.
+        hw.model_budget = 60 * GIB;
+        hw.ram_budget = 60 * GIB;
+        let est_full = model.estimate_context(&hw, auto_max);
+        assert_eq!(est_full.limiter, ContextLimiter::ModelCapability);
+        assert_eq!(est_full.effective_tokens, Some(1_048_576));
+
+        // With plenty of memory but a 64k user cap, reports UserCap.
+        let capped = FitOptions {
+            context_target: ContextTarget::Standard64k,
+            ..auto_max
+        };
+        let est_cap = model.estimate_context(&hw, capped);
+        assert_eq!(est_cap.limiter, ContextLimiter::UserCap);
+        assert_eq!(est_cap.effective_tokens, Some(65_536));
+
+        // When weights exceed budget, reports DoesNotFit.
+        hw.model_budget = 8 * GIB;
+        hw.ram_budget = 8 * GIB;
+        let est_none = model.estimate_context(&hw, auto_max);
+        assert_eq!(est_none.limiter, ContextLimiter::DoesNotFit);
+        assert_eq!(est_none.effective_tokens, None);
+        assert_eq!(est_none.memory_max_tokens, 0);
     }
 
     #[test]
