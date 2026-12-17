@@ -620,6 +620,7 @@ pub fn estimate_prompt_context_breakdown(
     let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), edits)
         .ok()?
         .with_bash_only(minimal_context)
+        .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_edit_mode(edit_mode);
     if !minimal_context
         && project.isolation == Isolation::MacosSandbox
@@ -659,6 +660,11 @@ pub fn estimate_prompt_context_breakdown(
                     &web_search_cfg,
                     DEFAULT_WEB_SEARCH_MAX_CHARS,
                 )));
+            }
+            if app.feeds.has_any_enabled_tool() {
+                let provider = Arc::new(crate::feeds::FeedsToolProvider::new(app.feeds.clone()));
+                system_prompt.push_str(&provider.prompt_guidance());
+                extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
         }
         if !options.plan_mode
@@ -819,6 +825,7 @@ pub fn estimate_prompt_context_breakdown(
         }) as Arc<dyn SubagentHandler>
     });
 
+    let resource_meter = entropy_cfg.resource_meter_enabled();
     let turn_cfg = TurnConfig {
         store: ChatStore::in_data_dir(&app.paths.data),
         endpoint: ModelEndpoint::new(String::new(), String::new(), String::new(), 64_000),
@@ -832,6 +839,7 @@ pub fn estimate_prompt_context_breakdown(
         hooks: None,
         compaction: entropy_cfg.compaction,
         minimal_context,
+        resource_meter,
         max_steps: MAX_STEPS,
     };
     let tool_defs = turn_cfg.tool_definitions();
@@ -2981,6 +2989,7 @@ async fn run_project_turn(
     let runner_for_subagents = stateless_runner;
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_bash_only(minimal_context)
+        .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_edit_mode(edit_mode)
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
@@ -3087,8 +3096,10 @@ async fn run_project_turn(
         }
     }
 
-    // Opt-in zero-idle-cost `web_fetch` & `web_search` tools: exposed only when internet access
-    // and the `web` tool group are enabled for this project (0 schema tokens when offline/off).
+    // Opt-in zero-idle-cost `web_fetch`, `web_search`, and live RSS/Weather tools: exposed only
+    // when internet access and the `web` tool group are enabled for this project (0 schema tokens
+    // when offline/off).
+    let mut feeds_provider: Option<Arc<crate::feeds::FeedsToolProvider>> = None;
     if !minimal_context && project.network == Network::Internet && project.allows("web") {
         if entropy_cfg.web_fetch != Some(false) {
             let mut fetch = WebFetchProvider::default();
@@ -3107,6 +3118,11 @@ async fn run_project_turn(
                 &web_search_cfg,
                 DEFAULT_WEB_SEARCH_MAX_CHARS,
             )));
+        }
+        if app.feeds.has_any_enabled_tool() {
+            let provider = Arc::new(crate::feeds::FeedsToolProvider::new(app.feeds.clone()));
+            extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+            feeds_provider = Some(provider);
         }
     }
 
@@ -3263,6 +3279,9 @@ async fn run_project_turn(
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
     }
+    if let Some(fp) = &feeds_provider {
+        system_prompt.push_str(&fp.prompt_guidance());
+    }
     if let Some(dp) = &docs_provider {
         system_prompt.push_str(&dp.prompt_guidance());
     }
@@ -3326,6 +3345,7 @@ async fn run_project_turn(
         hooks,
         compaction: entropy_cfg.compaction.clone(),
         minimal_context,
+        resource_meter: entropy_cfg.resource_meter_enabled(),
         max_steps: MAX_STEPS,
     };
     let turn_start_len = chat.messages.len();

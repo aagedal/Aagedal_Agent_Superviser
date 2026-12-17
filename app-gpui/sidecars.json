@@ -1,14 +1,17 @@
 {
   "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh and scripts/fetch-kiwix-tools.sh download the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
   "llama-server": {
-    "version": "b13101",
+    "version": "b13368",
+    "release": "v1.2.0",
     "folder": "llama.cpp",
     "aarch64-apple-darwin": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13101/llama-b13101-bin-macos-arm64.tar.gz",
-      "sha256": "48871cb849a7a1154adc984e956b001ca83a98d583254c6c29417a21305595a1",
-      "member": "llama-b13101/llama-server"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13368/llama-b13368-bin-macos-arm64.tar.gz",
+      "sha256": "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c",
+      "member": "llama-b13368/llama-server"
     },
     "x86_64-apple-darwin": {
+      "_comment": "Upstream llama.cpp removed macOS x64 binary builds in PR #34402 (v1.2.0); pinned to the last Intel macOS release.",
+      "version": "b13101",
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13101/llama-b13101-bin-macos-x64.tar.gz",
       "sha256": "9ab5f4feed474e904a45bf36602f757f9567bfa57ab38399539bd6d7ff644f16",
       "member": "llama-b13101/llama-server"

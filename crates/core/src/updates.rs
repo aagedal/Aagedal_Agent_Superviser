@@ -26,7 +26,7 @@ use crate::splash;
 pub const WEEKLY_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 
 const LLAMA_RELEASES_API: &str =
-    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15";
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=25";
 const PYPI_MLX_LM_API: &str = "https://pypi.org/pypi/mlx-lm/json";
 
 /// Persisted metadata for weekly runtime update checks (`<data>/runtime-updates.json`).
@@ -335,8 +335,15 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         .await
         .context("parsing GitHub llama.cpp releases response")?;
 
-    let latest = select_latest_llama_release(&releases, suffix)
-        .context("no compatible macOS llama.cpp release asset found on GitHub")?;
+    let Some(latest) = select_latest_llama_release(&releases, suffix) else {
+        // Upstream llama.cpp stopped publishing macOS x64 release binaries in v1.2.0 (PR #34402);
+        // treat an empty asset match on Intel Macs as up-to-date rather than a recurring error.
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            tracing::debug!("no newer macOS x64 llama.cpp release asset found on GitHub");
+            return Ok(None);
+        }
+        bail!("no compatible macOS llama.cpp release asset found on GitHub");
+    };
 
     let current_build = match runtime::resolve_llama_server(Some(paths)) {
         Some(info) => match info.version.as_deref().and_then(runtime::parse_llama_build) {

@@ -62,7 +62,7 @@ if not isinstance(build, dict):
 url = build["url"]
 expected_sha = build["sha256"]
 member = build["member"]
-version = pin.get("version", "")
+version = build.get("version") or pin.get("version", "")
 folder = pin.get("folder", "llama.cpp")
 
 binaries_dir = os.path.join(root, "app-gpui", "binaries")

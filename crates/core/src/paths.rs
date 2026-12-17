@@ -228,6 +228,11 @@ impl Paths {
         self.speech().join("state.json")
     }
 
+    /// Persisted live RSS news feeds and weather tool settings (`<data>/feeds/state.json`).
+    pub fn feeds_state(&self) -> PathBuf {
+        self.data.join("feeds").join("state.json")
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.data.join("settings.json")
     }

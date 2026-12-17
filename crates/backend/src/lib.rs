@@ -11,6 +11,7 @@ pub mod checkpoints;
 pub mod docs;
 pub mod events;
 pub mod explain;
+pub mod feeds;
 pub mod files;
 pub mod git;
 pub mod knowledge;
@@ -37,6 +38,10 @@ pub use docs::{
     delete_project_presentation, export_project_presentation_pdf,
     export_project_presentation_pdf_from_deck, list_project_documents,
     list_project_presentations,
+};
+pub use feeds::{
+    FeedEntry, FeedHeadline, FeedsManager, FeedsSettings, FeedsToolProvider, TOOL_GET_WEATHER,
+    TOOL_NEWS_HEADLINES, default_feeds,
 };
 pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask};
 pub use knowledge::{

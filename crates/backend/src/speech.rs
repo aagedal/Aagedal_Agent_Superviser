@@ -769,15 +769,8 @@ impl SpeechManager {
         if self.managed_installed.lock().unwrap().contains(model_id)
             && let Some(spec) = find_model(model_id)
         {
-            let load_path = match spec.backend {
-                superviser_speech::SpeechBackend::Whisper
-                | superviser_speech::SpeechBackend::SileroVad => {
-                    spec.primary_file(&self.models_dir())
-                }
-                _ => spec.dir(&self.models_dir()),
-            };
             return Some(ResolvedSpeechModel {
-                load_path,
+                load_path: spec.managed_load_path(&self.models_dir()),
                 source: SpeechModelSource::Managed,
                 size_bytes: spec.approx_bytes,
             });
@@ -817,18 +810,11 @@ impl SpeechManager {
             if managed.contains(id)
                 && let Some(spec) = find_model(id)
             {
-                let load_path = match spec.backend {
-                    superviser_speech::SpeechBackend::Whisper
-                    | superviser_speech::SpeechBackend::SileroVad => {
-                        spec.primary_file(&self.models_dir())
-                    }
-                    _ => spec.dir(&self.models_dir()),
-                };
                 return Some(SpeechModelLoadTarget {
                     id: spec.id.to_string(),
                     name: spec.name.to_string(),
                     backend: spec.backend,
-                    load_path,
+                    load_path: spec.managed_load_path(&self.models_dir()),
                     is_fp32: false,
                     is_int4: false,
                     supports_language_hint: spec.supports_language_hint,

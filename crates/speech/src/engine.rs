@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
+use lct_engine::lmdec::LmOpts;
+use lct_engine::model::{Kernel as LctKernel, Model as LctModel};
+use lct_engine::spm::Spm as LctSpm;
+use lct_engine::tlm::Tlm as LctTlm;
+use lct_engine::{Decoder as LctDecoder, Opts as LctOpts};
 use serde::{Deserialize, Serialize};
 use transcribe_cpp::{
     Feature as TranscribeCppFeature, Model as TranscribeCppModel, RunExtension,
@@ -287,6 +292,131 @@ impl SpeechModel for TranscribeCppAdapter {
     }
 }
 
+/// Adapter bridging Freya Voice's pure-Rust `lct-engine` (Miskal tiny looped-Conformer +
+/// optional ternary Transformer LM) into `transcribe-rs`'s `SpeechModel` trait.
+struct MiskalAdapter {
+    model: LctModel,
+    spm: LctSpm,
+    opts: LctOpts,
+}
+
+impl MiskalAdapter {
+    fn load(dir: &Path, name: &str) -> anyhow::Result<Self> {
+        let find_file = |preferred: &str, exts: &[&str]| -> Option<PathBuf> {
+            let direct = dir.join(preferred);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)))
+                })
+        };
+
+        let model_path = find_file("miskal-en.lct2", &["lct2", "lct3"]).ok_or_else(|| {
+            anyhow::anyhow!("failed to load {name}: missing .lct2/.lct3 weights in {}", dir.display())
+        })?;
+        let spm_path = find_file("spm-en-1024-v1.model", &["model"]).ok_or_else(|| {
+            anyhow::anyhow!("failed to load {name}: missing SentencePiece .model in {}", dir.display())
+        })?;
+        let lm_path = find_file("miskal-en-lm.tlm", &["tlm"]);
+
+        let model_str = model_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 Miskal model path: {}", model_path.display()))?;
+        let spm_str = spm_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("non-UTF-8 Miskal tokenizer path: {}", spm_path.display()))?;
+
+        // Miskal's 3-pass LM preset parallelizes across up to 3 threads (more doesn't help).
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 3))
+            .unwrap_or(1);
+        lct_engine::kernels::set_threads(threads);
+
+        let mut model = LctModel::load_with(model_str, LctKernel::Int8, false)
+            .map_err(|e| anyhow::anyhow!("failed to load {name}: {e}"))?;
+        model.fb_skip = 1e-4;
+
+        let mut opts = LctOpts {
+            loops: model.cfg.loops_eval,
+            decoder: if model.rnnt.is_some() {
+                LctDecoder::RnntGreedy
+            } else {
+                LctDecoder::Ctc
+            },
+            blank_bias: 0.0,
+            max_sym: 3,
+            lm: None,
+        };
+
+        if let Some(ref lp) = lm_path
+            && let Some(lm_str) = lp.to_str()
+        {
+            let lm = LctTlm::read(lm_str, LctKernel::Int8)
+                .map_err(|e| anyhow::anyhow!("failed to load {name} LM: {e}"))?;
+            if lm.cfg.vocab != model.cfg.vocab_size {
+                bail!(
+                    "failed to load {name}: LM vocabulary ({}) does not match model vocabulary ({})",
+                    lm.cfg.vocab,
+                    model.cfg.vocab_size
+                );
+            }
+            model.xlm = Some(lm);
+            if model.rnnt.is_some() {
+                let lo = LmOpts::en();
+                opts.loops = lo.loops;
+                opts.lm = Some(lo);
+            }
+        }
+
+        let spm = LctSpm::load(spm_str)
+            .map_err(|e| anyhow::anyhow!("failed to load {name} tokenizer: {e}"))?;
+
+        Ok(Self { model, spm, opts })
+    }
+}
+
+impl SpeechModel for MiskalAdapter {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            name: "miskal",
+            engine_id: "miskal",
+            sample_rate: 16_000,
+            languages: &["en"],
+            supports_timestamps: false,
+            supports_translation: false,
+            supports_streaming: false,
+        }
+    }
+
+    fn transcribe_raw(
+        &mut self,
+        samples: &[f32],
+        _options: &TranscribeOptions,
+    ) -> Result<TranscriptionResult, TranscribeError> {
+        // Miskal's stride-8 convolutional stem requires at least 512 samples (32 ms at 16 kHz).
+        if samples.len() < 512 {
+            return Ok(TranscriptionResult {
+                text: String::new(),
+                segments: None,
+            });
+        }
+        let ids = lct_engine::decode_ids(&self.model, samples, &self.opts, None);
+        let text = self.spm.decode(&ids);
+        Ok(TranscriptionResult {
+            text,
+            segments: None,
+        })
+    }
+}
+
 impl LoadedSpeechModel {
     /// Loads a curated Whisper or Parakeet model from `speech_models_dir` (or in place from Handy).
     pub fn load(model_id: &str, speech_models_dir: &Path) -> anyhow::Result<Self> {
@@ -359,6 +489,7 @@ impl LoadedSpeechModel {
                     .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
                 Box::new(engine)
             }
+            SpeechBackend::Miskal => Box::new(MiskalAdapter::load(&target.load_path, &target.name)?),
             SpeechBackend::SileroVad => {
                 bail!("Silero VAD is a voice-activity model, not a transcription model.");
             }

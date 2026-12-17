@@ -24,10 +24,23 @@ use crate::hub::{QuantGroup, RemoteFile};
 use crate::installed::{self, InstalledModel, Source};
 use crate::{gguf, mlx, quant};
 
-/// Names of models that aren't chat models: speech, embeddings, image generation.
+/// Names of models that aren't chat models: speech, embeddings, decision models, image generation.
 static NOT_CHAT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)asr|whisper|parakeet|canary|wav2vec|embed|bge|rerank|tts|vocab|clip|siglip|diffusion|flux").unwrap()
+    Regex::new(
+        r"(?i)asr|whisper|parakeet|canary|wav2vec|transcribe|miskal|embed|bge|rerank|tts|phonon|reverb|decision|clef|vocab|clip|siglip|diffusion|flux",
+    )
+    .unwrap()
 });
+
+/// GGUF architectures that are never chat models (ASR, decision/classifier models, etc.).
+fn is_non_chat_arch(arch: &str) -> bool {
+    let lower = arch.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cohere_asr" | "cohere_asr_v2" | "clef" | "clef2" | "nemotron_decision" | "whisper"
+    ) || lower.contains("asr")
+        || lower.contains("decision")
+}
 
 /// Where each app keeps its models. Only directories that exist are kept.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -487,6 +500,9 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
     if let Some(kind) = info.kind.as_deref().filter(|k| *k != "model") {
         return Err(format!("a {kind} file, not a model"));
     }
+    if is_non_chat_arch(&info.arch) {
+        return Err("not a chat model".into());
+    }
     let filename = entry.rsplit('/').next().unwrap_or(&entry);
     if info.draft_kind(filename).is_some() {
         return Err("a speculative-decoding draft, not a model on its own".into());
@@ -672,6 +688,9 @@ mod tests {
         tree.file(&format!("{snap}/mtp-Qwen3.8-27B.gguf"), &model(262_144, 7));
         tree.file("models--unsloth--Big-GGUF/snapshots/a/Q4_K_M/Big-Q4_K_M-00001-of-00002.gguf", &model(131_072, 15));
         tree.file("models--unsloth--bge-small-en-v1.5-GGUF/snapshots/b/bge-small-en-v1.5-f16.gguf", &model(512, 1));
+        let cohere_asr = header_with("cohere_asr_v2", &[("general.file_type", 7)], &[("block_count", 8), ("context_length", 65_536)], &[]);
+        tree.file("models--custom--audio-model-GGUF/snapshots/e/audio-Q8_0.gguf", &cohere_asr);
+        tree.file("models--ggml-org--Clef-2-GGUF/snapshots/f/Clef-2-Q8_0.gguf", &model(65_536, 7));
         let looped = header_with("inkling2", &[], &[("block_count", 48), ("context_length", 1_048_576), ("num_loops", 3)], &[]);
         tree.file("models--unsloth--Inkling-2-Mini-GGUF/snapshots/d/Inkling-2-Mini-UD-Q4_K_M.gguf", &looped);
         tree.file("models--mlx-community--Qwen3.5-2B-4bit/snapshots/c/config.json", b"{}");

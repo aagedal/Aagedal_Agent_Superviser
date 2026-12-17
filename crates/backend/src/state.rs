@@ -953,7 +953,9 @@ pub struct App {
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
     /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
-    /// Local speech-to-text models (Whisper + Parakeet V3 + Silero VAD), file transcription, and live meeting capture.
+    /// Live RSS/Atom news feeds and Open-Meteo weather tools for internet-enabled projects.
+    pub feeds: Arc<crate::feeds::FeedsManager>,
+    /// Local speech-to-text models (Cohere Transcribe 2.0, Parakeet V3, Whisper, Miskal, Silero VAD), file transcription, and live meeting capture.
     pub speech: Arc<crate::speech::SpeechManager>,
     /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
@@ -1302,6 +1304,10 @@ impl App {
             paths.clone(),
             bus.clone(),
         ));
+        let feeds = Arc::new(crate::feeds::FeedsManager::new(
+            paths.clone(),
+            bus.clone(),
+        ));
         let pr_watcher = Arc::new(crate::pr_watch::PrWatcher::new(
             &paths.data,
             bus.clone(),
@@ -1358,6 +1364,7 @@ impl App {
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
             knowledge,
+            feeds,
             speech,
             pr_watcher,
             automations,
