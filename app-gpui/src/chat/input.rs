@@ -55,6 +55,7 @@ impl ChatWindow {
                     || !st.pending_images.is_empty()
                     || !st.pending_referenced_threads.is_empty()
                     || !st.pending_pasted_texts.is_empty()
+                    || !st.pending_quotes.is_empty()
             })
     }
 
@@ -553,6 +554,12 @@ impl ChatWindow {
                     items.push(SlashMenuItem::Fork);
                 }
             }
+            if q.is_empty() || "btw".contains(&q) || "side".contains(&q) {
+                items.push(SlashMenuItem::SideChat);
+            }
+            if q.is_empty() || "clear".contains(&q) || "reset".contains(&q) {
+                items.push(SlashMenuItem::Clear);
+            }
             if self.selected_project.is_some() {
                 if q.is_empty()
                     || "edit-mode".contains(&q)
@@ -713,6 +720,13 @@ impl ChatWindow {
             SlashMenuItem::Fork => {
                 self.fork_at(usize::MAX, window, cx);
             }
+            SlashMenuItem::SideChat => {
+                self.open_side_chat(None, None, window, cx);
+            }
+            SlashMenuItem::Clear => {
+                self.handle_clear_session_divider(cx);
+                self.focus_composer(window, cx);
+            }
             SlashMenuItem::NewSkill => {
                 self.open_skill_editor(None, "", "", window, cx);
             }
@@ -727,6 +741,12 @@ impl ChatWindow {
 
     pub(super) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         if self.composer.read(cx).focus_handle(cx).is_focused(window)
+            || (self.show_side_chat
+                && self
+                    .side_chat_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window))
             || self
                 .subagent_followup_input
                 .read(cx)

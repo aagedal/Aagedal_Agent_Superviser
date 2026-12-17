@@ -2231,6 +2231,9 @@ impl ChatWindow {
                         summary.to_ascii_lowercase().contains(&q)
                     }
                     ChatBlock::StatusNote { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::SessionDivider { label, .. } => {
+                        label.to_ascii_lowercase().contains(&q)
+                    }
                 };
                 matched.then_some(i)
             })

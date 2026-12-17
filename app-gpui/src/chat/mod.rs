@@ -84,6 +84,7 @@ mod messages;
 mod minimap;
 mod presenter;
 mod session;
+mod side_chat;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
@@ -275,6 +276,14 @@ pub struct ChatWindow {
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
     pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    pending_quotes: Vec<side_chat::AssistantQuote>,
+    show_side_chat: bool,
+    side_chat_focus: Option<String>,
+    side_chat_messages: Vec<side_chat::SideChatMessage>,
+    side_chat_busy: bool,
+    side_chat_gen: u64,
+    side_chat_input: Entity<InputState>,
+    _side_chat_input_sub: Subscription,
     prompt_stash: Vec<composer_ux::StashedPrompt>,
     show_stash_drawer: bool,
     stash_selected: usize,
@@ -843,6 +852,18 @@ impl ChatWindow {
         let transcript_find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in this chat…")
         });
+        let side_chat_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask a quick side question…")
+        });
+        let side_chat_input_sub = cx.subscribe_in(
+            &side_chat_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_side_chat_input(window, cx);
+                }
+            },
+        );
         let diff_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter changed files…")
         });
@@ -1243,6 +1264,14 @@ impl ChatWindow {
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
             pending_pasted_texts: Vec::new(),
+            pending_quotes: Vec::new(),
+            show_side_chat: false,
+            side_chat_focus: None,
+            side_chat_messages: Vec::new(),
+            side_chat_busy: false,
+            side_chat_gen: 0,
+            side_chat_input,
+            _side_chat_input_sub: side_chat_input_sub,
             prompt_stash: Vec::new(),
             show_stash_drawer: false,
             stash_selected: 0,
@@ -4072,6 +4101,7 @@ impl ChatWindow {
         let has_draft = !composer_val.trim().is_empty()
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
         let has_pending_approval = self
@@ -4447,6 +4477,78 @@ impl ChatWindow {
                                             this.pending_referenced_threads.retain(|t| {
                                                 !(t.project_id == pid_rm && t.session_id == sid_rm)
                                             });
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Quoted assistant reply chips (clickable to jump back to source block)
+            .when(!self.pending_quotes.is_empty(), |card| {
+                let quotes = self.pending_quotes.clone();
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("QUOTED"),
+                        )
+                        .children(quotes.into_iter().map(|q| {
+                            let rm_id = q.id;
+                            let jump_idx = q.source_block_idx;
+                            let tip = format!("“{}” — click to jump to source", q.excerpt);
+                            h_flex()
+                                .id(("composer-quote-chip", q.id))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(280.0))
+                                .rounded(px(6.0))
+                                .bg(p.accent.opacity(0.10))
+                                .border_1()
+                                .border_color(p.accent.opacity(0.32))
+                                .hover(|d| d.bg(p.accent.opacity(0.16)))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_block(jump_idx, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::MessageSquare)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("“{}”", q.label)),
+                                )
+                                .child(
+                                    Button::new(("composer-quote-rm", q.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.pending_quotes.retain(|x| x.id != rm_id);
                                             cx.notify();
                                         })),
                                 )
@@ -6345,6 +6447,7 @@ impl Render for ChatWindow {
         let composer_has_content = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
@@ -7035,7 +7138,8 @@ impl Render for ChatWindow {
             } else {
                 0.0
             };
-            sub_w + drawer_w
+            let side_w = if self.show_side_chat { 340.0 } else { 0.0 };
+            sub_w + drawer_w + side_w
         };
         let sidebar_w = if self.sidebar_collapsed {
             0.0
@@ -9694,6 +9798,9 @@ impl Render for ChatWindow {
                             })
                             .when(self.show_diff_drawer && !full_sub, |row| {
                                 row.child(self.render_diff_drawer(p, window, cx))
+                            })
+                            .when(self.show_side_chat && !full_sub, |row| {
+                                row.child(self.render_side_chat_drawer(p, is_dark, cx))
                             })
                     }),
             )

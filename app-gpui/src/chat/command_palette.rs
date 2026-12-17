@@ -41,6 +41,8 @@ pub(super) enum PaletteAction {
     PreviousTurn,
     NextTurn,
     CycleToolVisibility,
+    ToggleSideChat,
+    ClearSessionDivider,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -457,6 +459,30 @@ impl ChatWindow {
             819,
         );
         push_action(
+            if self.show_side_chat {
+                "Close Side chat (/btw)"
+            } else {
+                "Open Side chat (/btw)"
+            },
+            Some("Ask a quick tangential question without polluting this thread"),
+            None,
+            IconName::MessagesSquare,
+            "side chat btw tangent question",
+            PaletteAction::ToggleSideChat,
+            818,
+        );
+        if !self.blocks.is_empty() && !self.busy {
+            push_action(
+                "Clear context (New session divider)",
+                Some("Start a fresh model context while keeping earlier messages visible (/clear)"),
+                None,
+                IconName::Sparkles,
+                "clear reset new session divider context",
+                PaletteAction::ClearSessionDivider,
+                817,
+            );
+        }
+        push_action(
             "Expand / collapse all tool cards",
             None,
             Some("⌘⇧E"),
@@ -787,6 +813,17 @@ impl ChatWindow {
             }
             PaletteAction::CycleToolVisibility => {
                 self.cycle_tool_visibility(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleSideChat => {
+                if self.show_side_chat {
+                    self.close_side_chat(window, cx);
+                } else {
+                    self.open_side_chat(None, None, window, cx);
+                }
+            }
+            PaletteAction::ClearSessionDivider => {
+                self.handle_clear_session_divider(cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleAllTools => {

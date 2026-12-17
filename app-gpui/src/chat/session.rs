@@ -640,6 +640,7 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_referenced_threads.is_empty()
             || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some()
             || !self.queued_followups.is_empty()
             || !self.auto_scroll;
@@ -651,6 +652,7 @@ impl ChatWindow {
                     pending_images: std::mem::take(&mut self.pending_images),
                     pending_referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
                     pending_pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
+                    pending_quotes: std::mem::take(&mut self.pending_quotes),
                     active_skill: self.active_skill.take(),
                     queued_followups: std::mem::take(&mut self.queued_followups),
                     queue_paused: self.queue_paused,
@@ -702,6 +704,10 @@ impl ChatWindow {
         self.pending_images = restored.pending_images;
         self.pending_referenced_threads = restored.pending_referenced_threads;
         self.pending_pasted_texts = restored.pending_pasted_texts;
+        self.pending_quotes = restored.pending_quotes;
+        self.side_chat_messages.clear();
+        self.side_chat_focus = None;
+        self.side_chat_busy = false;
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
@@ -1839,6 +1845,10 @@ impl ChatWindow {
                 LocalSlashCommand::EditMode { arg } => self.handle_edit_mode_command(&arg, cx),
                 LocalSlashCommand::Agent { arg } => self.handle_agent_command(&arg, window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
+                LocalSlashCommand::SideChat { question } => {
+                    self.open_side_chat(None, (!question.is_empty()).then_some(question), window, cx);
+                }
+                LocalSlashCommand::Clear => self.handle_clear_session_divider(cx),
                 LocalSlashCommand::NewSkill { name_hint, goal_hint } => {
                     self.open_skill_editor(None, &name_hint, &goal_hint, window, cx);
                 }
@@ -1945,6 +1955,11 @@ impl ChatWindow {
             mid
         };
 
+        let (display_text, prompt_text) = side_chat::prepend_assistant_quotes(
+            &display_text,
+            &prompt_text,
+            &self.pending_quotes,
+        );
         let (display_text, prompt_text) = composer_ux::append_pasted_attachments(
             &display_text,
             &prompt_text,
@@ -1964,6 +1979,7 @@ impl ChatWindow {
             let images = std::mem::take(&mut self.pending_images);
             let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
             self.pending_pasted_texts.clear();
+            self.pending_quotes.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.dispatch_steer(
@@ -2108,6 +2124,7 @@ impl ChatWindow {
             self.show_slash_menu = false;
             self.attach_notice = None;
             self.pending_pasted_texts.clear();
+            self.pending_quotes.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             (
@@ -4924,6 +4941,8 @@ pub(super) enum LocalSlashCommand {
     EditMode { arg: String },
     Agent { arg: String },
     Fork,
+    SideChat { question: String },
+    Clear,
     NewSkill { name_hint: String, goal_hint: String },
     Skills { open_always: bool },
 }
@@ -4989,6 +5008,10 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "fork" | "branch" => Some(LocalSlashCommand::Fork),
+        "btw" | "side" => Some(LocalSlashCommand::SideChat {
+            question: rest.to_string(),
+        }),
+        "clear" => Some(LocalSlashCommand::Clear),
         "new-skill" | "create-skill" | "skill-create" => {
             let (name_hint, goal_hint) = match rest.split_once(char::is_whitespace) {
                 Some((n, g)) => (n.trim(), g.trim()),

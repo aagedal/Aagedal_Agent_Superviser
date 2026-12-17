@@ -294,6 +294,74 @@ pub async fn ask_model_to_explain(
     Ok(content)
 }
 
+/// Answers a quick `/btw` side-chat question in a separate, tool-free request seeded with an
+/// excerpt of the parent thread's context so the main conversation history stays untouched.
+pub async fn ask_side_chat(
+    app: &App,
+    thread_context: &str,
+    history: &[(String, String)],
+    question: &str,
+    preferred_model_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let guard_url = app
+        .guard_url()
+        .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
+    let (model, _) = preferred_model_id
+        .and_then(|id| app.loaded(id))
+        .or_else(|| app.latest_model())
+        .ok_or_else(|| anyhow::anyhow!("Load a local model first to use Side chat (/btw)."))?;
+    let api_key = secrets::local_api_key(&app.paths)?;
+    let url = format!("{}/chat/completions", guard_url.trim_end_matches('/'));
+
+    let system_prompt = if thread_context.trim().is_empty() {
+        "You are a concise side-chat assistant (/btw). Answer quick tangential questions clearly and briefly without modifying files or running tools.".to_string()
+    } else {
+        format!(
+            "You are a concise side-chat assistant (/btw) helping the user with a quick tangential question about their main thread without polluting it. Answer clearly and directly.\n\nMain thread context:\n{thread_context}"
+        )
+    };
+
+    let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+    for (role, text) in history.iter().rev().take(10).rev() {
+        messages.push(json!({ "role": role, "content": text }));
+    }
+    messages.push(json!({ "role": "user", "content": question }));
+
+    let body = json!({
+        "model": model.alias,
+        "messages": messages,
+        "stream": false,
+        "temperature": 0.3,
+        "max_tokens": 1024,
+        "reasoning_effort": "none",
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let response = app
+        .local_http_client()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(90))
+        .bearer_auth(&api_key)
+        .json(&body)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        anyhow::bail!("Model returned {status}: {text}");
+    }
+    let payload: Value = response.json().await?;
+    let content = payload["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if content.is_empty() {
+        anyhow::bail!("The model returned an empty reply.");
+    }
+    Ok(content)
+}
+
 struct RawToken {
     text: String,
     is_operator: bool,

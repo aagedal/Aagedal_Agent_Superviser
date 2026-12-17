@@ -440,6 +440,7 @@ pub(super) struct ThreadUiState {
     pub(super) pending_images: Vec<AttachedImage>,
     pub(super) pending_referenced_threads: Vec<superviser_backend::ReferencedThread>,
     pub(super) pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    pub(super) pending_quotes: Vec<side_chat::AssistantQuote>,
     pub(super) active_skill: Option<superviser_backend::skills::Skill>,
     pub(super) queued_followups: Vec<QueuedFollowup>,
     pub(super) queue_paused: bool,
@@ -700,6 +701,10 @@ pub(super) enum ChatBlock {
         text: String,
         is_error: bool,
     },
+    SessionDivider {
+        id: usize,
+        label: String,
+    },
 }
 
 pub(super) struct PendingSend {
@@ -777,6 +782,8 @@ pub(super) enum SlashMenuItem {
     EditMode,
     Agent,
     Fork,
+    SideChat,
+    Clear,
     NewSkill,
     ListSkills,
 }

@@ -2542,6 +2542,8 @@ impl ChatWindow {
                             "Copy reply markdown".into()
                         };
                         let docx_text = copy_text.clone();
+                        let quote_src_text = copy_text.clone();
+                        let side_src_text = copy_text.clone();
                         let save_meeting_text = copy_text.clone();
                         let has_project = self.selected_project.is_some();
                         let can_save_meeting = self.desk_selected_meeting.is_some()
@@ -2629,6 +2631,60 @@ impl ChatWindow {
                                             .size(px(13.0)),
                                         ),
                                 )
+                                .child({
+                                    let quote_text = quote_src_text.clone();
+                                    div()
+                                        .id(("quote-msg", block_id))
+                                        .size(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .cursor_pointer()
+                                        .text_color(p.muted.opacity(0.78))
+                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        .active(move |s| s.bg(p.selected))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Quote / cite this reply in composer")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.quote_assistant_block(
+                                                block_idx,
+                                                &quote_text,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::MessageSquare).size(px(13.0)))
+                                })
+                                .child({
+                                    let side_text = side_src_text.clone();
+                                    div()
+                                        .id(("side-chat-msg", block_id))
+                                        .size(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .cursor_pointer()
+                                        .text_color(p.muted.opacity(0.78))
+                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        .active(move |s| s.bg(p.selected))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Ask about this reply in Side chat (/btw)")
+                                                .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_side_chat(
+                                                Some(side_text.clone()),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(Icon::new(IconName::MessagesSquare).size(px(13.0)))
+                                })
                                 .when(has_project, |row| {
                                     row.child(
                                         div()
@@ -2999,6 +3055,32 @@ impl ChatWindow {
                             }),
                     )
             }
+            ChatBlock::SessionDivider { id, label } => div()
+                .w_full()
+                .flex_shrink_0()
+                .child(
+                    h_flex()
+                        .id(("session-divider", *id))
+                        .w_full()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .child(div().flex_1().h(px(1.0)).bg(p.line.opacity(0.75)))
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(p.chip)
+                                .border_1()
+                                .border_color(p.line.opacity(0.7))
+                                .text_size(px(10.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.muted)
+                                .child(label.clone()),
+                        )
+                        .child(div().flex_1().h(px(1.0)).bg(p.line.opacity(0.75))),
+                ),
         };
 
         let result = if let Some((is_active_match, match_no, match_total)) = find_match_state {
