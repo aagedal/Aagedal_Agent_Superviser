@@ -134,10 +134,13 @@ impl ChatMode {
 
 #[derive(Clone)]
 pub(super) struct QueuedFollowup {
+    pub(super) raw_text: String,
     pub(super) display_text: String,
     pub(super) prompt_text: String,
     pub(super) images: Vec<AttachedImage>,
     pub(super) referenced_threads: Vec<ReferencedThread>,
+    pub(super) pasted_texts: Vec<super::composer_ux::PastedTextAttachment>,
+    pub(super) quotes: Vec<super::side_chat::AssistantQuote>,
     pub(super) model_id: String,
 }
 

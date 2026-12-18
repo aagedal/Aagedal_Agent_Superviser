@@ -485,9 +485,7 @@ impl SettingsWindow {
                                     .on_click(cx.listener(|this, ix, _, cx| {
                                         if let Some(&next) = KnowledgeSubTab::ALL.get(*ix) {
                                             this.knowledge_sub_tab = next;
-                                            if next == KnowledgeSubTab::Skills
-                                                && !this.global_skills_loaded
-                                            {
+                                            if next == KnowledgeSubTab::Skills {
                                                 this.refresh_global_skills(cx);
                                             }
                                             this.scroll_handle

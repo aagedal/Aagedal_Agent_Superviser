@@ -5,7 +5,49 @@
 //! them to Agent Superviser's app data directory, OpenCode compatibility path, and live `App` state.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SKILL_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum size of a single file copied inside a skill directory (2 MiB).
+const MAX_SKILL_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+struct StageDirGuard(PathBuf);
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_stage_dir(parent: &Path, prefix: &str) -> anyhow::Result<StageDirGuard> {
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    for attempt in 0..32u32 {
+        let seq = SKILL_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = superviser_core::knowledge::now_unix_secs();
+        let candidate = parent.join(format!(
+            ".{prefix}-{}-{ts}-{seq}-{attempt}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(StageDirGuard(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating staging dir {}", candidate.display()));
+            }
+        }
+    }
+    bail!("Failed to allocate a unique staging directory under {}", parent.display());
+}
 
 use anyhow::{Context, bail};
 use entropy::ModelEndpoint;
@@ -314,26 +356,18 @@ pub async fn install_github_skill_repo(
     }
 
     let dest_root = global_skills_dir(data_dir);
+    let stage_parent = dest_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| data_dir.to_path_buf());
     let only_owned: Option<HashSet<String>> = only_slugs
         .filter(|list| !list.is_empty())
         .map(|list| list.iter().map(|s| slugify(s)).filter(|s| !s.is_empty()).collect());
 
     tokio::task::spawn_blocking(move || {
-        let stage = std::env::temp_dir().join(format!(
-            "superviser-skill-stage-{}-{}",
-            std::process::id(),
-            superviser_core::knowledge::now_unix_secs()
-        ));
-        if stage.exists() {
-            let _ = std::fs::remove_dir_all(&stage);
-        }
-        std::fs::create_dir_all(&stage)?;
-        let res = (|| -> anyhow::Result<SkillInstallReport> {
-            extract_skill_repo_tar_gz(&archive_bytes, &stage)?;
-            install_skills_from_dir(&stage, &dest_root, only_owned.as_ref(), overwrite)
-        })();
-        let _ = std::fs::remove_dir_all(&stage);
-        res
+        let stage = create_private_stage_dir(&stage_parent, "skill-stage")?;
+        extract_skill_repo_tar_gz(&archive_bytes, &stage.0)?;
+        install_skills_from_dir(&stage.0, &dest_root, only_owned.as_ref(), overwrite)
     })
     .await
     .context("skill extraction task panicked")?
@@ -362,15 +396,20 @@ pub async fn import_skills_from_source(
     if source.is_empty() {
         bail!("Specify a skill source (for example `claude`, `codex`, or a Git URL).");
     }
-    let mut arg = format!("{source} --apply");
-    if overwrite {
-        arg.push_str(" --overwrite");
-    }
-    if adapt {
-        arg.push_str(" --adapt");
-    }
-    let opts = entropy::parse_skill_import_args(&arg)
-        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let parsed_source = entropy::SkillImportSource::parse(source).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown skill source `{source}`. Use `claude`, `codex`, `cursor`, `opencode`, `gemini`, `pi`, `agents`, a local folder path, or a Git URL."
+        )
+    })?;
+    let opts = entropy::SkillImportOptions {
+        source: parsed_source,
+        only: Vec::new(),
+        rename_to: None,
+        include_project: false,
+        apply: true,
+        overwrite,
+        adapt,
+    };
     let endpoint = if adapt {
         let guard_url = app
             .guard_url()
@@ -434,6 +473,18 @@ fn install_skills_from_dir(
     std::fs::create_dir_all(dest_root)
         .with_context(|| format!("creating {}", dest_root.display()))?;
 
+    let canon_dest = std::fs::canonicalize(dest_root)
+        .with_context(|| format!("resolving {}", dest_root.display()))?;
+    if let Ok(canon_src) = std::fs::canonicalize(source_root)
+        && (canon_src == canon_dest || canon_dest.starts_with(&canon_src))
+    {
+        bail!(
+            "Refusing to import skills from {} into overlapping destination {}.",
+            source_root.display(),
+            dest_root.display()
+        );
+    }
+
     let mut report = SkillInstallReport {
         discovered_count,
         ..Default::default()
@@ -446,11 +497,26 @@ fn install_skills_from_dir(
             continue;
         }
         let target_dir = dest_root.join(&slug);
+        if let Ok(meta) = std::fs::symlink_metadata(&target_dir)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "Refusing to overwrite symlinked skill directory {}.",
+                target_dir.display()
+            );
+        }
         if target_dir.join("SKILL.md").exists() && !overwrite {
             report.skipped_existing.push(slug);
             continue;
         }
-        copy_skill_dir_safely(&src_dir, &target_dir, 0)?;
+        let staging = create_private_stage_dir(dest_root, &format!("install-{slug}"))?;
+        copy_skill_dir_safely(&src_dir, &staging.0, 0)?;
+        if !staging.0.join("SKILL.md").is_file() {
+            bail!(
+                "Skill `{slug}` did not contain a valid regular SKILL.md after safe copy."
+            );
+        }
+        swap_dir_atomically(&staging.0, &target_dir)?;
         report.installed.push(slug);
     }
 
@@ -470,7 +536,11 @@ fn collect_skill_dirs(
         return Ok(());
     }
     let skill_md = dir.join("SKILL.md");
-    if skill_md.is_file() {
+    if let Ok(meta) = std::fs::symlink_metadata(&skill_md)
+        && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+        && meta.len() <= MAX_SKILL_FILE_BYTES
+    {
         let slug = infer_skill_slug(&skill_md, dir);
         if !slug.is_empty() {
             out.push((slug, dir.to_path_buf()));
@@ -500,12 +570,15 @@ fn collect_skill_dirs(
 }
 
 fn infer_skill_slug(skill_md: &Path, parent_dir: &Path) -> String {
-    if let Ok(raw) = std::fs::read_to_string(skill_md)
-        && let Some(front_name) = parse_frontmatter_name(&raw)
-    {
-        let s = slugify(&front_name);
-        if !s.is_empty() {
-            return s;
+    if let Ok(file) = std::fs::File::open(skill_md) {
+        let mut buf = String::new();
+        if file.take(64 * 1024).read_to_string(&mut buf).is_ok()
+            && let Some(front_name) = parse_frontmatter_name(&buf)
+        {
+            let s = slugify(&front_name);
+            if !s.is_empty() {
+                return s;
+            }
         }
     }
     parent_dir
@@ -513,6 +586,31 @@ fn infer_skill_slug(skill_md: &Path, parent_dir: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(slugify)
         .unwrap_or_default()
+}
+
+fn swap_dir_atomically(staging: &Path, target: &Path) -> anyhow::Result<()> {
+    let backup = if target.exists() {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let seq = SKILL_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bak = parent.join(format!(".skill-backup-{}-{seq}", std::process::id()));
+        std::fs::rename(target, &bak)
+            .with_context(|| format!("backing up {}", target.display()))?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    if let Err(err) = std::fs::rename(staging, target) {
+        if let Some(ref bak) = backup {
+            let _ = std::fs::rename(bak, target);
+        }
+        return Err(err).with_context(|| format!("installing skill into {}", target.display()));
+    }
+
+    if let Some(bak) = backup {
+        let _ = std::fs::remove_dir_all(&bak);
+    }
+    Ok(())
 }
 
 fn parse_frontmatter_name(raw: &str) -> Option<String> {

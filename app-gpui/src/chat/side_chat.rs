@@ -68,18 +68,24 @@ pub(super) fn build_side_chat_context(blocks: &[ChatBlock], focus_excerpt: Optio
     if let Some(ex) = focus_excerpt.filter(|s| !s.trim().is_empty()) {
         sections.push(format!("Focused passage:\n{}", ex.trim()));
     }
+    let clamp_text = |s: &str, max_chars: usize| -> String {
+        let trimmed = s.trim();
+        if trimmed.chars().count() <= max_chars {
+            trimmed.to_string()
+        } else {
+            let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{}…", cut.trim_end())
+        }
+    };
     let mut recent: Vec<String> = Vec::new();
     for b in blocks.iter().rev() {
         match b {
             ChatBlock::SessionDivider { .. } => break,
             ChatBlock::User { text, .. } if !text.trim().is_empty() => {
-                recent.push(format!("User: {}", minimap::strip_markdown_preview(text, 420)));
+                recent.push(format!("User: {}", clamp_text(text, 420)));
             }
             ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => {
-                recent.push(format!(
-                    "Assistant: {}",
-                    minimap::strip_markdown_preview(text, 620)
-                ));
+                recent.push(format!("Assistant: {}", clamp_text(text, 620)));
             }
             _ => {}
         }
@@ -132,7 +138,14 @@ impl ChatWindow {
             self.side_chat_focus = Some(minimap::strip_markdown_preview(&ex, 480));
         }
         if let Some(q) = initial_question.filter(|s| !s.trim().is_empty()) {
-            self.send_side_chat_question(q, cx);
+            if self.side_chat_busy {
+                self.side_chat_input.update(cx, |s, cx| {
+                    s.set_value(q, window, cx);
+                    s.focus(window, cx);
+                });
+            } else {
+                self.send_side_chat_question(q, cx);
+            }
         } else {
             self.side_chat_input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -262,18 +275,53 @@ impl ChatWindow {
             self.show_toast("Wait for the current turn to finish before /clear.".into(), None, cx);
             return;
         }
+        // Detach prior session state cleanly (mirroring harness-switch detachment) so checkpoints,
+        // citations, and msg_index values for the new session start cleanly at 0 without colliding
+        // with pre-divider blocks.
+        self.chat_gen += 1;
+        self.loading_chat_gen = None;
+        self.loading_chat_events.clear();
+        self.builtin_msg_count = 0;
+        self.seal_live_blocks();
+        for block in &mut self.blocks {
+            match block {
+                ChatBlock::User { key, msg_index, .. } => {
+                    *key = None;
+                    *msg_index = None;
+                }
+                ChatBlock::Assistant { msg_index, .. } => {
+                    *msg_index = None;
+                }
+                ChatBlock::ToolCall(tc) => {
+                    tc.approval = None;
+                    if matches!(tc.status.as_str(), "waiting for you" | "running…") {
+                        tc.status.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
         let id = self.next_id();
         self.blocks.push(ChatBlock::SessionDivider {
             id,
             label: "New session".into(),
         });
-        // Detach active session so the next message starts a clean model context while keeping
-        // prior messages visible above the divider.
         self.active_session = None;
         self.active_parent_id = None;
         self.usage = None;
         self.checkpoints.clear();
         self.can_redo = false;
+        self.citations_by_msg.clear();
+        self.tasks.clear();
+        self.tasks_expanded = false;
+        self.subagents.clear();
+        self.inspected_subagent = None;
+        self.active_goal = None;
+        self.pending_handoff = None;
+        self.prompt_context_breakdown = None;
+        self.last_turn_metrics = None;
+        self.session_metrics = TurnMetrics::default();
+        self.block_content_tops.borrow_mut().clear();
         self.show_toast(
             "Started a fresh context — earlier messages stay visible above the divider.".into(),
             None,
@@ -344,6 +392,8 @@ impl ChatWindow {
                                         .xsmall()
                                         .label("Clear")
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.side_chat_gen =
+                                                this.side_chat_gen.wrapping_add(1);
                                             this.side_chat_messages.clear();
                                             this.side_chat_focus = None;
                                             this.side_chat_busy = false;

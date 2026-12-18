@@ -220,6 +220,7 @@ impl ChatWindow {
             self.sessions.clear();
             self.sync_session_focus_handles(cx);
             self.archived.clear();
+            self.settled.clear();
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
             self.pending_approvals_by_session.clear();
@@ -499,9 +500,13 @@ impl ChatWindow {
                     .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
             });
 
+            let settled: HashSet<(String, String)> =
+                app.all_settled_chats().into_iter().collect();
+
             let _ = tx.send((
                 sessions,
                 archived,
+                settled,
                 busy_map,
                 provider_auth_errors,
                 active_engine_error,
@@ -512,6 +517,7 @@ impl ChatWindow {
             let Ok((
                 sessions,
                 archived,
+                settled,
                 _snapshot_busy_map,
                 provider_auth_errors,
                 active_engine_error,
@@ -527,6 +533,7 @@ impl ChatWindow {
                 this.sessions = sessions;
                 this.sync_session_focus_handles(cx);
                 this.archived = archived;
+                this.settled = settled;
                 for (provider, needed) in provider_auth_errors {
                     this.provider_auth_needed.insert(provider, needed);
                 }
@@ -705,9 +712,12 @@ impl ChatWindow {
         self.pending_referenced_threads = restored.pending_referenced_threads;
         self.pending_pasted_texts = restored.pending_pasted_texts;
         self.pending_quotes = restored.pending_quotes;
+        self.side_chat_gen = self.side_chat_gen.wrapping_add(1);
         self.side_chat_messages.clear();
         self.side_chat_focus = None;
         self.side_chat_busy = false;
+        self.side_chat_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
@@ -740,6 +750,8 @@ impl ChatWindow {
         self.blocks.clear();
         self.block_content_tops.borrow_mut().clear();
         self.minimap_hover_idx = None;
+        self.minimap_rail_hovered = false;
+        self.minimap_rail_bounds.set(None);
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
         self.clear_file_caches();
@@ -1206,6 +1218,8 @@ impl ChatWindow {
         self.blocks.clear();
         self.block_content_tops.borrow_mut().clear();
         self.minimap_hover_idx = None;
+        self.minimap_rail_hovered = false;
+        self.minimap_rail_bounds.set(None);
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
         self.clear_file_caches();
@@ -1287,6 +1301,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.mark_sidebar_user_action();
         if let Err(e) = self
             .backend
             .app
@@ -1448,7 +1463,9 @@ impl ChatWindow {
             self.renaming_session = None;
         }
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
+        self.mark_sidebar_user_action();
         self.archived.remove(&acp_cleanup_key);
+        self.settled.remove(&acp_cleanup_key);
         self.pinned.remove(&acp_cleanup_key);
         self.mru_sessions
             .retain(|(p, s, _)| !(p == &acp_cleanup_key.0 && s == &acp_cleanup_key.1));
@@ -1931,7 +1948,11 @@ impl ChatWindow {
             let prompt = skills::format_skill_prompt(&skill, &text);
             (display, prompt)
         } else {
-            if text.is_empty() && self.pending_images.is_empty() {
+            if text.is_empty()
+                && self.pending_images.is_empty()
+                && self.pending_pasted_texts.is_empty()
+                && self.pending_quotes.is_empty()
+            {
                 return;
             }
             (text.clone(), text)
@@ -2152,10 +2173,13 @@ impl ChatWindow {
             self.queued_followups.insert(
                 0,
                 QueuedFollowup {
+                    raw_text: String::new(),
                     display_text: pending.display_text,
                     prompt_text: pending.prompt_text,
                     images: pending.images,
                     referenced_threads: pending.referenced_threads,
+                    pasted_texts: Vec::new(),
+                    quotes: Vec::new(),
                     model_id: pending.model_id,
                 },
             );
@@ -2178,6 +2202,7 @@ impl ChatWindow {
         let Some(pid) = self.selected_project.clone() else {
             return;
         };
+        self.mark_sidebar_user_action();
         if let Some(prev) = self.pending_send.take() {
             self.restore_pending_send_if_queued(prev);
         }
@@ -2737,12 +2762,17 @@ impl ChatWindow {
                             }
                             cx.notify();
                         }
-                        Err(_) => {
+                        Err(err) => {
                             if let Some(sid) = &start_session_for_cb {
                                 this.working_since_by_session.remove(sid);
                                 this.working_phase_by_session.remove(sid);
-                                cx.notify();
                             }
+                            this.show_toast(
+                                format!("Background send failed: {err}"),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
                         }
                     }
                     return;
@@ -3156,6 +3186,16 @@ impl ChatWindow {
     }
 
     pub(super) fn fork_at(&mut self, keep_messages: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.fork_at_with_draft(keep_messages, None, window, cx);
+    }
+
+    pub(super) fn fork_at_with_draft(
+        &mut self,
+        keep_messages: usize,
+        initial_draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.engine != ChatEngine::Builtin {
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Chat branching is available in the built-in Entropy harness.".into(),
@@ -3213,6 +3253,20 @@ impl ChatWindow {
                     Ok(new_id) => {
                         this.refresh_sessions(cx);
                         this.show_chat(Some(new_id), window, cx);
+                        if let Some(draft) = initial_draft {
+                            this.prompt_history_idx = None;
+                            this.prompt_history_draft = None;
+                            this.composer.update(cx, |s, cx| {
+                                s.set_value(draft, window, cx);
+                                s.focus(window, cx);
+                            });
+                            this.show_toast(
+                                "Branched from here & loaded prompt into composer.".into(),
+                                None,
+                                cx,
+                            );
+                            cx.notify();
+                        }
                     }
                     Err(err) => {
                         this.blocks.push(ChatBlock::StatusNote {

@@ -933,7 +933,10 @@ fn is_safe_skill_repo_path(path: &Path) -> bool {
             ) {
                 return false;
             }
-            if first && s.starts_with('.') && !matches!(s.as_ref(), ".agents" | ".claude" | ".opencode") {
+            if first
+                && s.starts_with('.')
+                && !matches!(s.as_ref(), ".agents" | ".claude" | ".entropy" | ".opencode")
+            {
                 return false;
             }
             if s.eq_ignore_ascii_case("scripts") || s.eq_ignore_ascii_case("bin") {

@@ -3716,10 +3716,17 @@ impl App {
         self.settings.lock().unwrap().reserved_ram_gb
     }
 
-    /// Effective host RAM reserve in whole GiB (explicit setting or system minimum).
+    /// Effective host RAM reserve in whole GiB (explicit setting or system minimum),
+    /// clamped to this machine's `[min_reserve_gb, max_reserve_gb]` range.
     pub fn effective_reserved_ram_gb(&self) -> u32 {
-        self.reserved_ram_gb()
-            .unwrap_or_else(|| self.hardware.min_reserve_gb())
+        let min_gb = self.hardware.min_reserve_gb();
+        let max_gb = self.hardware.max_reserve_gb();
+        let raw = self.reserved_ram_gb().unwrap_or(min_gb);
+        if max_gb > 0 {
+            raw.clamp(min_gb, max_gb)
+        } else {
+            raw.max(min_gb)
+        }
     }
 
     /// Persists the "Reserve for other apps" memory reserve and refreshes offered/available fits.
@@ -6203,13 +6210,24 @@ impl App {
     pub fn set_chat_settled(&self, project: &str, chat: &str, settled: bool) -> anyhow::Result<()> {
         let mut chats = self.settled_chats.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{project}/{chat}");
-        let changed = if settled { chats.insert(key) } else { chats.remove(&key) };
-        if changed {
-            let payload = serde_json::to_string(&*chats)?;
+        let would_change = if settled {
+            !chats.contains(&key)
+        } else {
+            chats.contains(&key)
+        };
+        if would_change {
+            let mut next = chats.clone();
+            if settled {
+                next.insert(key);
+            } else {
+                next.remove(&key);
+            }
+            let payload = serde_json::to_string(&next)?;
             superviser_core::paths::write_private(
                 &self.paths.settled_chats(),
                 payload.as_bytes(),
             )?;
+            *chats = next;
         }
         Ok(())
     }

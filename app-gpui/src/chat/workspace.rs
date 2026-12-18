@@ -306,7 +306,12 @@ impl ChatWindow {
 
     pub(super) fn queue_followup_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer.read(cx).value().trim().to_string();
-        if raw.is_empty() && self.pending_images.is_empty() && self.active_skill.is_none() {
+        if raw.is_empty()
+            && self.pending_images.is_empty()
+            && self.pending_pasted_texts.is_empty()
+            && self.pending_quotes.is_empty()
+            && self.active_skill.is_none()
+        {
             return;
         }
         let model_id = if let Some(provider) = self.engine.subscription() {
@@ -329,19 +334,28 @@ impl ChatWindow {
             let prompt = skills::format_skill_prompt(&skill, &raw);
             (display, prompt)
         } else {
-            (raw.clone(), raw)
+            (raw.clone(), raw.clone())
         };
         let images = std::mem::take(&mut self.pending_images);
         let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
+        let pasted_texts = std::mem::take(&mut self.pending_pasted_texts);
+        let quotes = std::mem::take(&mut self.pending_quotes);
+        let (display_text, prompt_text) =
+            side_chat::prepend_assistant_quotes(&display_text, &prompt_text, &quotes);
+        let (display_text, prompt_text) =
+            composer_ux::append_pasted_attachments(&display_text, &prompt_text, &pasted_texts);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.attach_notice = None;
         self.queue_paused = false;
         self.queued_followups.push(QueuedFollowup {
+            raw_text: raw,
             display_text,
             prompt_text,
             images,
             referenced_threads,
+            pasted_texts,
+            quotes,
             model_id,
         });
         cx.notify();
@@ -666,6 +680,18 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.rewind_to_checkpoint_with_draft(msg_index, restore_code, branch_chat, None, window, cx);
+    }
+
+    pub(super) fn rewind_to_checkpoint_with_draft(
+        &mut self,
+        msg_index: usize,
+        restore_code: bool,
+        branch_chat: bool,
+        initial_draft: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.rewind_menu_msg = None;
         if self.busy || self.compacting {
             self.blocks.push(ChatBlock::StatusNote {
@@ -725,9 +751,22 @@ impl ChatWindow {
                                         text: "Restored workspace files to before turn 1 and started a fresh chat.".into(),
                                         is_error: false,
                                     });
+                                    if let Some(draft) = initial_draft {
+                                        this.prompt_history_idx = None;
+                                        this.prompt_history_draft = None;
+                                        this.composer.update(cx, |s, cx| {
+                                            s.set_value(draft, window, cx);
+                                            s.focus(window, cx);
+                                        });
+                                        this.show_toast(
+                                            "Branched from here & loaded prompt into composer.".into(),
+                                            None,
+                                            cx,
+                                        );
+                                    }
                                     cx.notify();
                                 } else {
-                                    this.fork_at(msg_index, window, cx);
+                                    this.fork_at_with_draft(msg_index, initial_draft, window, cx);
                                 }
                             } else {
                                 this.blocks.push(ChatBlock::StatusNote {
@@ -763,9 +802,22 @@ impl ChatWindow {
                     text: "Started a fresh chat.".into(),
                     is_error: false,
                 });
+                if let Some(draft) = initial_draft {
+                    self.prompt_history_idx = None;
+                    self.prompt_history_draft = None;
+                    self.composer.update(cx, |s, cx| {
+                        s.set_value(draft, window, cx);
+                        s.focus(window, cx);
+                    });
+                    self.show_toast(
+                        "Branched from here & loaded prompt into composer.".into(),
+                        None,
+                        cx,
+                    );
+                }
                 cx.notify();
             } else {
-                self.fork_at(msg_index, window, cx);
+                self.fork_at_with_draft(msg_index, initial_draft, window, cx);
             }
         }
     }

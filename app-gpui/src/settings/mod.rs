@@ -240,6 +240,8 @@ impl ProjectEditor {
                 != split_tokens(&self.original.blocked_programs.join(", "))
             || self.custom_prompt_input.read(cx).value().trim()
                 != self.original.custom_system_prompt.trim()
+            || (self.memory_raw_mode
+                && self.memory_raw_input.read(cx).value().trim() != self.memory_raw.trim())
     }
 }
 
@@ -463,11 +465,12 @@ pub struct SettingsWindow {
     global_skills: Vec<superviser_backend::skills::Skill>,
     global_skills_loaded: bool,
     skill_editor_open: bool,
-    skill_editor_editing_name: Option<String>,
+    skill_editor_editing_original: Option<superviser_backend::skills::Skill>,
     skill_name_input: Entity<InputState>,
     skill_desc_input: Entity<InputState>,
     skill_instructions_input: Entity<TextareaState>,
     skill_drafting: bool,
+    skill_draft_gen: u64,
     confirm_delete_global_skill: Option<String>,
     skill_import_repo_input: Entity<InputState>,
     skill_import_overwrite: bool,
@@ -1055,11 +1058,12 @@ impl SettingsWindow {
             global_skills: Vec::new(),
             global_skills_loaded: false,
             skill_editor_open: false,
-            skill_editor_editing_name: None,
+            skill_editor_editing_original: None,
             skill_name_input,
             skill_desc_input,
             skill_instructions_input,
             skill_drafting: false,
+            skill_draft_gen: 0,
             confirm_delete_global_skill: None,
             skill_import_repo_input,
             skill_import_overwrite: false,
@@ -1650,6 +1654,7 @@ impl SettingsWindow {
         if tab_changed {
             self.scroll_handle
                 .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+            self.show_memory_reserve_popover = false;
             if self.active_tab == SettingsTab::Connect {
                 self.reveal_key = false;
             }
@@ -1664,6 +1669,7 @@ impl SettingsWindow {
         }
         if next == SettingsTab::Projects {
             self.sync_projects_editor(window, cx);
+            self.refresh_project_editor_memory_in(window, cx);
         }
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
@@ -1673,9 +1679,12 @@ impl SettingsWindow {
             self.refresh_speech_tab_data(false, cx);
         }
         if next == SettingsTab::Memory {
-            self.refresh_global_memory(cx);
+            self.refresh_global_memory_in(window, cx);
         }
-        if next == SettingsTab::Knowledge && !self.global_skills_loaded {
+        if next == SettingsTab::Knowledge
+            && (!self.global_skills_loaded
+                || self.knowledge_sub_tab == knowledge_tab::KnowledgeSubTab::Skills)
+        {
             self.refresh_global_skills(cx);
         }
         if switched_to_knowledge
@@ -2262,6 +2271,26 @@ impl SettingsWindow {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .weather_location_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .custom_feed_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .custom_feed_url_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .speech_vocab_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .global_prompt_input
                 .read(cx)
                 .focus_handle(cx)
@@ -2417,7 +2446,22 @@ impl SettingsWindow {
             && self.editing_project.is_some()
         {
             cx.stop_propagation();
-            self.save_editing_project(window, cx);
+            let save_raw_mem = self.editing_project.as_ref().is_some_and(|ed| {
+                ed.tab == ProjectEditorTab::Memory
+                    && ed.memory_raw_mode
+                    && ed.memory_raw_input.read(cx).value().trim() != ed.memory_raw.trim()
+            });
+            if save_raw_mem {
+                self.save_project_editor_memory_raw(window, cx);
+            }
+            if !save_raw_mem
+                || self
+                    .editing_project
+                    .as_ref()
+                    .is_some_and(|ed| ed.is_dirty(cx))
+            {
+                self.save_editing_project(window, cx);
+            }
         }
     }
 
@@ -2426,6 +2470,7 @@ impl SettingsWindow {
     }
 
     pub fn focus_models_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.surface = SettingsSurface::Settings;
         self.active_tab = SettingsTab::Models;
         self.last_settings_tab = SettingsTab::Models;
         if self.models_view == ModelsView::Cloud {
@@ -2436,6 +2481,17 @@ impl SettingsWindow {
     }
 
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Cancel active inline memory edits / clear confirmations before double-Esc project discard.
+        if self.active_tab == SettingsTab::Projects
+            && self.editing_project.as_mut().is_some_and(|ed| {
+                ed.memory_edit_index.take().is_some()
+                    || std::mem::take(&mut ed.confirm_clear_memory)
+            })
+        {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
         let project_dirty = self.active_tab == SettingsTab::Projects
             && self
                 .editing_project
@@ -2459,11 +2515,31 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
+        let dismissed_tab_local = match self.active_tab {
+            SettingsTab::Memory => {
+                std::mem::take(&mut self.confirm_clear_global_memory)
+                    || self.global_memory_edit_index.take().is_some()
+            }
+            SettingsTab::Knowledge
+                if self.knowledge_sub_tab == knowledge_tab::KnowledgeSubTab::Skills =>
+            {
+                let closed_editor = std::mem::take(&mut self.skill_editor_open);
+                if closed_editor {
+                    self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
+                    self.skill_drafting = false;
+                    self.skill_editor_editing_original = None;
+                }
+                closed_editor || self.confirm_delete_global_skill.take().is_some()
+            }
+            SettingsTab::Models => std::mem::take(&mut self.show_memory_reserve_popover),
+            _ => false,
+        };
         if self.show_shortcuts_help {
             self.show_shortcuts_help = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
-        } else if self.notice.take().is_some()
+        } else if dismissed_tab_local
+            || self.notice.take().is_some()
             || self.confirm_delete_model.take().is_some()
             || self.confirm_remove_addon.take().is_some()
             || self.confirm_delete_project.take().is_some()
@@ -2473,10 +2549,6 @@ impl SettingsWindow {
             || self.confirm_delete_pack.take().is_some()
             || self.confirm_clean_old_knowledge.take().is_some()
             || self.confirm_delete_knowledge_snapshot.take().is_some()
-            || self.confirm_delete_global_skill.take().is_some()
-            || std::mem::take(&mut self.confirm_clear_global_memory)
-            || self.global_memory_edit_index.take().is_some()
-            || std::mem::take(&mut self.skill_editor_open)
             || self.pending_knowledge_swap.take().is_some()
             || self.pending_load.take().is_some()
             || std::mem::take(&mut self.confirm_clear_convs)
@@ -2485,12 +2557,8 @@ impl SettingsWindow {
             || std::mem::take(&mut self.confirm_quit_app)
             || std::mem::take(&mut self.confirm_clear_guard_feed)
             || std::mem::take(&mut self.confirm_reset_stats)
-            || std::mem::take(&mut self.show_memory_reserve_popover)
             || self.pending_core_folder_warning.take().is_some()
             || self.pending_related_core_folder_warning.take().is_some()
-            || self.editing_project.as_mut().is_some_and(|ed| {
-                ed.memory_edit_index.take().is_some() || std::mem::take(&mut ed.confirm_clear_memory)
-            })
         {
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -2517,6 +2585,7 @@ impl SettingsWindow {
             self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.active_tab == SettingsTab::Knowledge
+            && self.knowledge_sub_tab == knowledge_tab::KnowledgeSubTab::WikiDocs
             && !self.knowledge_search_input.read(cx).value().trim().is_empty()
         {
             self.knowledge_search_input
@@ -3432,8 +3501,7 @@ impl SettingsWindow {
 
         let active_summary = options
             .iter()
-            .find(|o| o.reserve_gb == reserve_gb)
-            .or_else(|| options.first())
+            .min_by_key(|o| o.reserve_gb.abs_diff(reserve_gb))
             .map(|o| o.summary)
             .unwrap_or("Controls how much memory stays free for other apps.");
 
@@ -4382,7 +4450,7 @@ impl SettingsWindow {
                 LoadState::Loading { progress, stage } => Some((
                     m.id,
                     m.name,
-                    progress.unwrap_or(0.04).clamp(0.02, 0.99),
+                    progress.filter(|v| v.is_finite()).unwrap_or(0.04).clamp(0.02, 0.99),
                     stage.unwrap_or_else(|| "Loading model…".into()),
                 )),
                 _ => None,

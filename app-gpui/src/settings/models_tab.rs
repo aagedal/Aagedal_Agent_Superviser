@@ -3617,8 +3617,7 @@ impl SettingsWindow {
                     .collect();
                 let active_summary = options
                     .iter()
-                    .find(|o| o.reserve_gb == reserve_gb)
-                    .or_else(|| options.first())
+                    .min_by_key(|o| o.reserve_gb.abs_diff(reserve_gb))
                     .map(|o| o.summary)
                     .unwrap_or(
                         "Controls how much memory stays free for other apps and maximizes context automatically.",
@@ -3732,10 +3731,17 @@ impl SettingsWindow {
                                 ),
                             ),
                     )
-                    .child(div().text_xs().text_color(p.muted).child(format!(
-                        "{active_summary} Affects Discover model fit and automatically maximizes each model's context within the remaining {} AI budget.",
-                        gib(model_hw.model_budget)
-                    )))
+                    .child(div().text_xs().text_color(p.muted).child(if has_discrete {
+                        format!(
+                            "{active_summary} Controls host RAM available for KV-cache offload & prompt cache ({} free for AI).",
+                            gib(model_hw.ram_budget)
+                        )
+                    } else {
+                        format!(
+                            "{active_summary} Affects Discover model fit and automatically maximizes each model's context within the remaining {} AI budget.",
+                            gib(model_hw.model_budget)
+                        )
+                    }))
                     .when(!estimated_contexts.is_empty(), |card| {
                         card.child(
                             h_flex()

@@ -5,6 +5,7 @@
 //! a project disables `include_global_memory`). Project memory captures repository-specific facts
 //! and integrates seamlessly with Entropy's `/memory` and `/learn` flows.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
@@ -13,6 +14,9 @@ use superviser_core::paths::write_private;
 /// Hard character budget for a single `MEMORY.md` file (~750 tokens), matching Entropy's compact
 /// project memory budget so idle prompt overhead stays small.
 pub const MAX_MEMORY_CHARS: usize = 3_000;
+
+/// Maximum raw file size we will ever read from a `MEMORY.md` file (256 KiB).
+const MAX_MEMORY_READ_BYTES: u64 = 256 * 1024;
 
 /// Default Markdown heading written to `<data_dir>/MEMORY.md`.
 pub const GLOBAL_MEMORY_HEADER: &str = "Global Memory";
@@ -30,10 +34,93 @@ pub fn project_memory_path(project_root: &Path) -> PathBuf {
     entropy::project_memory_path(project_root)
 }
 
+/// Rejects symlinks on `path` itself and its immediate parent directory (`.entropy` / `<data_dir>`)
+/// so untrusted repositories cannot redirect `MEMORY.md` reads, writes, or deletes outside their root.
+fn ensure_no_symlink_memory_path(path: &Path) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!("Refusing to access memory through symlinked directory {}", parent.display());
+                }
+                if !meta.is_dir() {
+                    bail!("Memory parent {} is not a directory", parent.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("checking {}", parent.display()));
+            }
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("Refusing to access symlinked memory file {}", path.display());
+            }
+            if !meta.is_file() {
+                bail!("Memory path {} is not a regular file", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("checking {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Reads an existing `MEMORY.md` file safely (rejecting symlinks, non-regular files, oversized
+/// files, and invalid UTF-8). Returns `Ok(None)` **only** when the file does not exist.
+fn read_existing_memory_for_write(path: &Path) -> anyhow::Result<Option<String>> {
+    ensure_no_symlink_memory_path(path)?;
+    let lstat = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("Memory path {} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != lstat.dev() || meta.ino() != lstat.ino() {
+            bail!(
+                "Memory path {} changed while opening (possible symlink swap)",
+                path.display()
+            );
+        }
+    }
+    let _ = lstat;
+    let mut buf = Vec::new();
+    file.take(MAX_MEMORY_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if buf.len() as u64 > MAX_MEMORY_READ_BYTES {
+        bail!(
+            "Memory file {} exceeds {} KiB safety limit",
+            path.display(),
+            MAX_MEMORY_READ_BYTES / 1024
+        );
+    }
+    let text = String::from_utf8(buf)
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
 /// Loads a `MEMORY.md` file if present and non-empty, trimmed and clamped to [`MAX_MEMORY_CHARS`]
-/// at a UTF-8 character boundary.
+/// at a UTF-8 character boundary. Rejects symlinks and oversized files.
 pub fn load_memory_file(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = read_existing_memory_for_write(path).ok()??;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -53,7 +140,11 @@ pub fn load_global_memory(data_dir: &Path) -> Option<String> {
 pub fn parse_memory_notes(raw: &str) -> Vec<String> {
     raw.lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !matches!(*line, "-" | "*" | "•")
+        })
         .map(|line| {
             line.strip_prefix("- ")
                 .or_else(|| line.strip_prefix("* "))
@@ -107,7 +198,9 @@ pub fn append_memory_note(
     if cleaned.is_empty() {
         bail!("Memory note cannot be empty.");
     }
-    let mut notes = load_memory_notes(path);
+    let mut notes = read_existing_memory_for_write(path)?
+        .map(|raw| parse_memory_notes(&raw))
+        .unwrap_or_default();
     let needle = cleaned.to_ascii_lowercase();
     if notes.iter().any(|n| n.to_ascii_lowercase() == needle) {
         return Ok((path.to_path_buf(), false));
@@ -135,7 +228,9 @@ pub fn update_memory_note_at(
     if cleaned.is_empty() {
         bail!("Memory note cannot be empty.");
     }
-    let mut notes = load_memory_notes(path);
+    let mut notes = read_existing_memory_for_write(path)?
+        .map(|raw| parse_memory_notes(&raw))
+        .unwrap_or_default();
     if index >= notes.len() {
         return Ok(false);
     }
@@ -161,7 +256,9 @@ pub fn update_memory_note_at(
 
 /// Removes the note at `index` from `path` (deleting the file if no notes remain).
 pub fn remove_memory_note_at(path: &Path, header: &str, index: usize) -> anyhow::Result<bool> {
-    let mut notes = load_memory_notes(path);
+    let mut notes = read_existing_memory_for_write(path)?
+        .map(|raw| parse_memory_notes(&raw))
+        .unwrap_or_default();
     if index >= notes.len() {
         return Ok(false);
     }
@@ -195,7 +292,9 @@ pub fn save_raw_memory(path: &Path, content: &str) -> anyhow::Result<PathBuf> {
 }
 
 /// Removes a `MEMORY.md` file if it exists. Returns `true` if a file was removed.
+/// Refuses to follow symlinks on the file or its parent directory.
 pub fn clear_memory_file(path: &Path) -> anyhow::Result<bool> {
+    ensure_no_symlink_memory_path(path)?;
     match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -299,10 +398,12 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn write_memory_file(path: &Path, content: &str) -> anyhow::Result<()> {
+    ensure_no_symlink_memory_path(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
+    ensure_no_symlink_memory_path(path)?;
     write_private(path, content.as_bytes())
         .with_context(|| format!("failed to write {}", path.display()))
 }
@@ -373,6 +474,42 @@ mod tests {
 
         save_raw_memory(&path, "   \n  ").unwrap();
         assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_without_wiping_and_ignores_bare_bullets() {
+        assert!(parse_memory_notes("# Global Memory\n\n-\n*\n•\n").is_empty());
+
+        let dir = temp_dir("utf8");
+        let path = global_memory_path(&dir);
+        std::fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(load_memory_file(&path).is_none());
+        assert!(append_global_memory(&dir, "new note").is_err());
+        // Original bytes must remain untouched (no silent wipe).
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xff, 0xfe, 0xfd]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_memory_file_and_parent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink");
+        let victim = dir.join("secret.txt");
+        std::fs::write(&victim, "TOP_SECRET").unwrap();
+
+        let proj = dir.join("repo");
+        std::fs::create_dir_all(proj.join(".entropy")).unwrap();
+        let mem = proj.join(".entropy/MEMORY.md");
+        symlink(&victim, &mem).unwrap();
+
+        assert!(load_memory_file(&mem).is_none());
+        assert!(clear_memory_file(&mem).is_err());
+        assert!(save_raw_memory(&mem, "- note").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "TOP_SECRET");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

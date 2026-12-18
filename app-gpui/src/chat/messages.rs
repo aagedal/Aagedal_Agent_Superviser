@@ -2043,6 +2043,9 @@ impl ChatWindow {
                                                                     this.expanded_user_prompts
                                                                         .insert(block_idx);
                                                                 }
+                                                                this.block_content_tops
+                                                                    .borrow_mut()
+                                                                    .clear();
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -2083,24 +2086,28 @@ impl ChatWindow {
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if let Some(cp) = rewind_cp {
-                                                    this.rewind_to_checkpoint(cp, false, true, window, cx);
+                                                    this.rewind_to_checkpoint_with_draft(
+                                                        cp,
+                                                        false,
+                                                        true,
+                                                        Some(edit_text.clone()),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.prompt_history_idx = None;
+                                                    this.prompt_history_draft = None;
+                                                    this.composer.update(cx, |s, cx| {
+                                                        s.set_value(edit_text.clone(), window, cx);
+                                                        s.focus(window, cx);
+                                                    });
+                                                    this.show_toast(
+                                                        "Prompt loaded into composer — edit and send.".into(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
                                                 }
-                                                this.prompt_history_idx = None;
-                                                this.prompt_history_draft = None;
-                                                this.composer.update(cx, |s, cx| {
-                                                    s.set_value(edit_text.clone(), window, cx);
-                                                    s.focus(window, cx);
-                                                });
-                                                this.show_toast(
-                                                    if rewind_cp.is_some() {
-                                                        "Branched from here & loaded prompt into composer.".into()
-                                                    } else {
-                                                        "Prompt loaded into composer — edit and send.".into()
-                                                    },
-                                                    None,
-                                                    cx,
-                                                );
-                                                cx.notify();
                                             })),
                                     )
                                 })
@@ -3365,7 +3372,15 @@ impl ChatWindow {
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 cx.stop_propagation();
                 this.mark_sidebar_user_action();
-                this.open_session(pid_drop.clone(), sid_drop.clone(), eng_drop, window, cx);
+                if this.active_presentation.is_some() {
+                    this.close_presentation(window, cx);
+                }
+                let already_open = this.selected_project.as_deref() == Some(pid_drop.as_str())
+                    && this.active_session.as_deref() == Some(sid_drop.as_str())
+                    && this.engine == eng_drop;
+                if !already_open {
+                    this.open_session(pid_drop.clone(), sid_drop.clone(), eng_drop, window, cx);
+                }
                 this.handle_dropped_external_paths(paths.paths(), window, cx);
             }))
             .px_2p5()
@@ -3869,6 +3884,9 @@ impl ChatWindow {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
+                                            if this.sidebar_click_guarded() {
+                                                return;
+                                            }
                                             this.settle_chat(
                                                 pid_s.clone(),
                                                 sid_s.clone(),
@@ -3898,6 +3916,9 @@ impl ChatWindow {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            if this.sidebar_click_guarded() {
+                                                return;
+                                            }
                                             this.toggle_pin_chat(pid_p.clone(), sid_p.clone(), cx);
                                         })),
                                 )
@@ -3912,6 +3933,9 @@ impl ChatWindow {
                                     .tooltip("Rename thread (⌘⇧U)")
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        if this.sidebar_click_guarded() {
+                                            return;
+                                        }
                                         this.begin_rename_session(
                                             pid_ren.clone(),
                                             sid_ren.clone(),
@@ -3936,6 +3960,9 @@ impl ChatWindow {
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        if this.sidebar_click_guarded() {
+                                            return;
+                                        }
                                         this.archive_chat(
                                             pid_arch.clone(),
                                             sid_arch.clone(),
@@ -3953,6 +3980,9 @@ impl ChatWindow {
                                     .tooltip("Delete chat")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        if this.sidebar_click_guarded() {
+                                            return;
+                                        }
                                         this.confirm_delete_chat = Some((
                                             pid_del.clone(),
                                             sid_del.clone(),

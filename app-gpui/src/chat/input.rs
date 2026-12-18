@@ -75,7 +75,8 @@ impl ChatWindow {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(SHIFT_GUARD_MS))
     }
 
-    /// Opens the `n`-th visible non-archived/non-settled sidebar thread (0-based, for `⌘1`–`⌘9`).
+    /// Opens the `n`-th visible non-archived/non-settled sidebar thread (0-based, for `⌘1`–`⌘9`),
+    /// matching the exact top-to-bottom visual row order (Pinned → Active → expanded Working shelf).
     pub(super) fn jump_to_visible_thread_index(
         &mut self,
         idx: usize,
@@ -203,6 +204,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_sidebar_search(&mut self, cx: &mut Context<Self>) {
+        self.mark_sidebar_user_action();
         self.sidebar_search_gen += 1;
         let mine = self.sidebar_search_gen;
         let query = self.sidebar_search.read(cx).value().trim().to_string();
@@ -240,6 +242,7 @@ impl ChatWindow {
                 if this.sidebar_search_gen != mine {
                     return;
                 }
+                this.mark_sidebar_user_action();
                 this.sidebar_search_hits = hits
                     .into_iter()
                     .map(|(pid, hit)| ((pid, hit.chat_id.clone()), hit))
@@ -313,21 +316,86 @@ impl ChatWindow {
             .unwrap_or_else(|| s.title.clone())
     }
 
-    pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
-        let (active, archived) = self.filtered_sessions(cx);
+    /// Partitions filtered sessions into `(pinned, active, working, settled, archived, group_by_project, search_empty)`
+    /// using the exact same rules for both sidebar rendering and keyboard navigation (`⌘1`–`⌘9`).
+    pub(super) fn partition_sidebar_sessions(
+        &self,
+        cx: &App,
+    ) -> (
+        SessionTree,
+        SessionTree,
+        SessionTree,
+        SessionTree,
+        SessionTree,
+        bool,
+        bool,
+    ) {
+        let (all_active_sessions, archived_sessions) = self.filtered_sessions(cx);
         let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
-        let group_by_project =
-            self.sidebar_group_by_project && search_empty && self.filter_project.is_none();
+        let group_by_project = self.sidebar_group_by_project
+            && search_empty
+            && self.filter_project.is_none()
+            && self.sidebar_filter == SidebarFilter::All;
+        let use_working_shelf = !group_by_project
+            && search_empty
+            && self.sidebar_filter == SidebarFilter::All;
+        let mut pinned_sessions: SessionTree = Vec::new();
+        let mut active_sessions: SessionTree = Vec::new();
+        let mut working_sessions: SessionTree = Vec::new();
+        let mut settled_sessions: SessionTree = Vec::new();
+        for (s, depth) in all_active_sessions {
+            let needs_attention_now = self
+                .pending_approvals_by_session
+                .get(&s.id)
+                .is_some_and(|l| !l.is_empty())
+                || self.errored_sessions.contains(&s.id);
+            let is_running_now = self.working_since_by_session.contains_key(&s.id);
+            let route_to_settled = self.is_settled(&s.project_id, &s.id)
+                && !(self.sidebar_filter == SidebarFilter::Attention && needs_attention_now)
+                && !(self.sidebar_filter == SidebarFilter::Active
+                    && (is_running_now || needs_attention_now));
+            if route_to_settled {
+                settled_sessions.push((s, 0));
+            } else if self.is_pinned(&s.project_id, &s.id) {
+                pinned_sessions.push((s, 0));
+            } else {
+                let is_bg_working =
+                    use_working_shelf && is_running_now && !needs_attention_now;
+                if is_bg_working {
+                    working_sessions.push((s, 0));
+                } else {
+                    active_sessions.push((s, depth));
+                }
+            }
+        }
+        (
+            pinned_sessions,
+            active_sessions,
+            working_sessions,
+            settled_sessions,
+            archived_sessions,
+            group_by_project,
+            search_empty,
+        )
+    }
 
-        let mut out: Vec<SessionMeta> = if group_by_project {
-            // Match the exact visual grouping order rendered in the sidebar, skipping collapsed groups.
+    pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
+        let (pinned, active, working, settled, archived, group_by_project, search_empty) =
+            self.partition_sidebar_sessions(cx);
+        let mut out: Vec<SessionMeta> = Vec::with_capacity(
+            pinned.len() + active.len() + working.len() + settled.len() + archived.len(),
+        );
+        // 1. Pinned threads always appear at the top.
+        out.extend(pinned.into_iter().map(|(s, _)| s));
+
+        // 2. Active threads in exact rendered order (grouped by project or flat).
+        if group_by_project {
             let mut project_order: Vec<String> = Vec::new();
             for (s, _) in &active {
                 if !project_order.iter().any(|pid| pid == &s.project_id) {
                     project_order.push(s.project_id.clone());
                 }
             }
-            let mut grouped = Vec::with_capacity(active.len());
             for pid in project_order {
                 let has_draft_here = self.active_session.is_none()
                     && self.draft_open
@@ -337,15 +405,34 @@ impl ChatWindow {
                 }
                 for (s, _) in &active {
                     if s.project_id == pid {
-                        grouped.push(s.clone());
+                        out.push(s.clone());
                     }
                 }
             }
-            grouped
         } else {
-            active.into_iter().map(|(s, _)| s).collect()
-        };
+            out.extend(active.into_iter().map(|(s, _)| s));
+        }
 
+        // 3. Working shelf (when expanded).
+        let working_expanded = self.show_working_shelf
+            || working
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        if working_expanded {
+            out.extend(working.into_iter().map(|(s, _)| s));
+        }
+
+        // 4. Settled shelf (when expanded).
+        let settled_expanded = self.show_settled
+            || !search_empty
+            || settled
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        if settled_expanded {
+            out.extend(settled.into_iter().map(|(s, _)| s));
+        }
+
+        // 5. Archived shelf (when expanded).
         let archived_expanded = self.show_archived
             || archived
                 .iter()
@@ -1413,7 +1500,7 @@ impl ChatWindow {
                     _ => {}
                 }
             }
-            return true;
+            return !mods.platform && !mods.control;
         }
 
         // -2.8. Command Palette (`⌘K`) navigation and key trapping.
@@ -1823,6 +1910,8 @@ impl ChatWindow {
         // leaving bare Tab free for standard focus traversal.
         let has_draft = !self.composer.read(cx).value().trim().is_empty()
             || !self.pending_images.is_empty()
+            || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty()
             || self.active_skill.is_some();
         if composer_focused
             && self.busy
@@ -1838,8 +1927,17 @@ impl ChatWindow {
 
         // 1b-ter. Prompt Stash (`⌘S` in composer), stash drawer navigation, `⌥↑` pop queued follow-up,
         // and `⌘↵` Background Start / Send & Next.
-        if self.show_stash_drawer && !self.prompt_stash.is_empty() && !mods.platform && !mods.control && !mods.alt {
+        let allow_stash_nav =
+            composer_focused || !self.is_any_text_input_focused(window, cx);
+        if self.show_stash_drawer
+            && allow_stash_nav
+            && !self.prompt_stash.is_empty()
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+        {
             let len = self.prompt_stash.len();
+            let composer_empty = self.composer.read(cx).value().is_empty();
             match key {
                 "down" => {
                     self.stash_selected = (self.stash_selected + 1) % len;
@@ -1851,12 +1949,12 @@ impl ChatWindow {
                     cx.notify();
                     return true;
                 }
-                "enter" if !mods.shift => {
+                "enter" if !mods.shift && (!composer_focused || composer_empty) => {
                     let sel = self.stash_selected;
                     self.restore_stashed_prompt(sel, window, cx);
                     return true;
                 }
-                "backspace" | "delete" if composer_focused && self.composer.read(cx).value().is_empty() => {
+                "backspace" | "delete" if composer_focused && composer_empty => {
                     let sel = self.stash_selected;
                     self.delete_stashed_prompt(sel, cx);
                     return true;
@@ -1900,6 +1998,7 @@ impl ChatWindow {
             let has_draft = !self.composer.read(cx).value().trim().is_empty()
                 || !self.pending_images.is_empty()
                 || !self.pending_pasted_texts.is_empty()
+                || !self.pending_quotes.is_empty()
                 || self.active_skill.is_some();
             if has_draft {
                 self.send_background_or_next(window, cx);
@@ -2029,6 +2128,8 @@ impl ChatWindow {
                     self.composer.update(cx, |s, cx| s.set_value("", window, cx));
                     self.pending_images.clear();
                     self.pending_referenced_threads.clear();
+                    self.pending_pasted_texts.clear();
+                    self.pending_quotes.clear();
                     self.active_skill = None;
                     self.attach_notice = None;
                 }
@@ -2078,6 +2179,12 @@ impl ChatWindow {
         }
         if self.inspected_image.is_some() {
             self.inspected_image = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.show_recent_switcher {
+            self.show_recent_switcher = false;
             self.focus_composer(window, cx);
             cx.notify();
             return;
@@ -2209,6 +2316,8 @@ impl ChatWindow {
             self.show_diff_drawer = false;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.show_side_chat {
+            self.close_side_chat(window, cx);
         } else if self.desk_renaming_speaker.take().is_some()
             || self.desk_editing_segment.take().is_some()
         {

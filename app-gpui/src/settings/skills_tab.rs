@@ -39,8 +39,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
+        self.skill_drafting = false;
         self.skill_editor_open = true;
-        self.skill_editor_editing_name = None;
+        self.skill_editor_editing_original = None;
         self.confirm_delete_global_skill = None;
         self.skill_name_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
@@ -58,8 +60,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
+        self.skill_drafting = false;
         self.skill_editor_open = true;
-        self.skill_editor_editing_name = Some(skill.name.clone());
+        self.skill_editor_editing_original = Some(skill.clone());
         self.confirm_delete_global_skill = None;
         let name = skill.name.clone();
         let desc = skill.description.clone();
@@ -88,7 +92,8 @@ impl SettingsWindow {
             .value()
             .trim()
             .to_string();
-        if slugify(&name).is_empty() {
+        let slug = slugify(&name);
+        if slug.is_empty() {
             self.set_notice(
                 "Enter a skill name (letters, numbers, or hyphens).".to_string(),
                 true,
@@ -105,8 +110,27 @@ impl SettingsWindow {
             return;
         }
         let data_dir = self.backend.app.paths.data.clone();
+        let editing_original = self.skill_editor_editing_original.clone();
+        // Prevent silently clobbering another existing non-built-in skill on slug collision.
+        let collides_with_other = self.global_skills.iter().any(|existing| {
+            !is_builtin_skill(existing, &data_dir)
+                && existing.name == slug
+                && editing_original
+                    .as_ref()
+                    .is_none_or(|orig| orig.name != slug)
+        });
+        if collides_with_other {
+            self.set_notice(
+                format!(
+                    "A global skill named `/{slug}` already exists. Choose another name or edit it directly."
+                ),
+                true,
+                cx,
+            );
+            return;
+        }
         let desc_final = if description.is_empty() {
-            format!("Reusable workflow for /{}.", slugify(&name))
+            format!("Reusable workflow for /{slug}.")
         } else {
             description
         };
@@ -119,8 +143,17 @@ impl SettingsWindow {
             &instructions,
         ) {
             Ok(saved) => {
+                // Clean up the old non-built-in skill file when renaming an existing skill.
+                if let Some(old) = editing_original
+                    && !is_builtin_skill(&old, &data_dir)
+                    && old.path != saved.path
+                {
+                    let _ = delete_skill(&old);
+                }
+                self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
+                self.skill_drafting = false;
                 self.skill_editor_open = false;
-                self.skill_editor_editing_name = None;
+                self.skill_editor_editing_original = None;
                 self.skill_name_input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.skill_desc_input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.skill_instructions_input
@@ -168,6 +201,8 @@ impl SettingsWindow {
             return;
         }
 
+        self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
+        let my_gen = self.skill_draft_gen;
         self.skill_drafting = true;
         cx.notify();
 
@@ -180,30 +215,45 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.skill_drafting = false;
-                    match res {
-                        Ok((slug, desc, body)) => {
-                            if this.skill_name_input.read(cx).value().trim().is_empty() {
-                                this.skill_name_input
-                                    .update(cx, |s, cx| s.set_value(slug, window, cx));
-                            }
+            let res = rx.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.skill_draft_gen != my_gen {
+                    return;
+                }
+                this.skill_drafting = false;
+                if !this.skill_editor_open {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Ok((slug, desc, body))) => {
+                        if !slug.trim().is_empty()
+                            && this.skill_name_input.read(cx).value().trim().is_empty()
+                        {
+                            this.skill_name_input
+                                .update(cx, |s, cx| s.set_value(slug, window, cx));
+                        }
+                        if !desc.trim().is_empty() {
                             this.skill_desc_input
                                 .update(cx, |s, cx| s.set_value(desc, window, cx));
-                            this.skill_instructions_input
-                                .update(cx, |s, cx| s.set_value(body, window, cx));
-                            this.set_notice(
-                                "Drafted skill — review and click Save skill.".to_string(),
-                                false,
-                                cx,
-                            );
                         }
-                        Err(err) => this.set_notice(err, true, cx),
+                        this.skill_instructions_input
+                            .update(cx, |s, cx| s.set_value(body, window, cx));
+                        this.set_notice(
+                            "Drafted skill — review and click Save skill.".to_string(),
+                            false,
+                            cx,
+                        );
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(Err(err)) => this.set_notice(err, true, cx),
+                    Err(_) => this.set_notice(
+                        "Skill drafting task exited unexpectedly.".to_string(),
+                        true,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -249,38 +299,42 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.skill_importing = false;
-                    match res {
-                        Ok(report) => {
-                            this.refresh_global_skills(cx);
-                            let mut parts = Vec::new();
-                            if !report.installed.is_empty() {
-                                parts.push(format!(
-                                    "Installed {} skill{} from {repo_label}",
-                                    report.installed.len(),
-                                    if report.installed.len() == 1 { "" } else { "s" }
-                                ));
-                            }
-                            if !report.skipped_existing.is_empty() {
-                                parts.push(format!(
-                                    "{} already installed (enable Overwrite to update)",
-                                    report.skipped_existing.len()
-                                ));
-                            }
-                            let msg = if parts.is_empty() {
-                                format!("No new skills installed from {repo_label}.")
-                            } else {
-                                format!("{}.", parts.join(" · "))
-                            };
-                            this.set_notice(msg, false, cx);
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.skill_importing = false;
+                match res {
+                    Ok(Ok(report)) => {
+                        this.refresh_global_skills(cx);
+                        let mut parts = Vec::new();
+                        if !report.installed.is_empty() {
+                            parts.push(format!(
+                                "Installed {} skill{} from {repo_label}",
+                                report.installed.len(),
+                                if report.installed.len() == 1 { "" } else { "s" }
+                            ));
                         }
-                        Err(err) => this.set_notice(err, true, cx),
+                        if !report.skipped_existing.is_empty() {
+                            parts.push(format!(
+                                "{} already installed (enable Overwrite to update)",
+                                report.skipped_existing.len()
+                            ));
+                        }
+                        let msg = if parts.is_empty() {
+                            format!("No new skills installed from {repo_label}.")
+                        } else {
+                            format!("{}.", parts.join(" · "))
+                        };
+                        this.set_notice(msg, false, cx);
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(Err(err)) => this.set_notice(err, true, cx),
+                    Err(_) => this.set_notice(
+                        format!("Skill import from {repo_label} exited unexpectedly."),
+                        true,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -307,35 +361,53 @@ impl SettingsWindow {
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(res) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.skill_importing = false;
-                    match res {
-                        Ok(msg) => {
-                            this.refresh_global_skills(cx);
-                            let first_line = msg
-                                .lines()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("Imported skills.")
-                                .to_string();
-                            this.set_notice(first_line, false, cx);
-                        }
-                        Err(err) => this.set_notice(err, true, cx),
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.skill_importing = false;
+                match res {
+                    Ok(Ok(msg)) => {
+                        this.refresh_global_skills(cx);
+                        let first_line = msg
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Imported skills.")
+                            .to_string();
+                        this.set_notice(first_line, false, cx);
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(Err(err)) => this.set_notice(err, true, cx),
+                    Err(_) => this.set_notice(
+                        "Skill import task exited unexpectedly.".to_string(),
+                        true,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
     pub(super) fn choose_local_skill_folder_to_import(&mut self, cx: &mut Context<Self>) {
+        if self.skill_importing {
+            return;
+        }
         let entity = cx.entity().downgrade();
         let backend = self.backend.clone();
         let overwrite = self.skill_import_overwrite;
         choose_folder(
             "Choose a folder containing SKILL.md skill(s)",
             move |path, cx| {
+                let mut started = false;
+                let _ = entity.update(cx, |this, cx| {
+                    if !this.skill_importing {
+                        this.skill_importing = true;
+                        started = true;
+                        cx.notify();
+                    }
+                });
+                if !started {
+                    return;
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let data_dir = backend.app.paths.data.clone();
                 backend.tokio.spawn(async move {
@@ -348,31 +420,36 @@ impl SettingsWindow {
                     let _ = tx.send(res);
                 });
                 cx.spawn(async move |cx| {
-                    if let Ok(res) = rx.await {
-                        let _ = entity.update(cx, |this, cx| {
-                            match res {
-                                Ok(report) => {
-                                    this.refresh_global_skills(cx);
-                                    let msg = if report.installed.is_empty() {
-                                        format!(
-                                            "Skipped {} existing skill(s) — enable Overwrite to replace.",
-                                            report.skipped_existing.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Imported {} skill{} ({}).",
-                                            report.installed.len(),
-                                            if report.installed.len() == 1 { "" } else { "s" },
-                                            report.installed.join(", ")
-                                        )
-                                    };
-                                    this.set_notice(msg, false, cx);
-                                }
-                                Err(err) => this.set_notice(err, true, cx),
+                    let res = rx.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.skill_importing = false;
+                        match res {
+                            Ok(Ok(report)) => {
+                                this.refresh_global_skills(cx);
+                                let msg = if report.installed.is_empty() {
+                                    format!(
+                                        "Skipped {} existing skill(s) — enable Overwrite to replace.",
+                                        report.skipped_existing.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Imported {} skill{} ({}).",
+                                        report.installed.len(),
+                                        if report.installed.len() == 1 { "" } else { "s" },
+                                        report.installed.join(", ")
+                                    )
+                                };
+                                this.set_notice(msg, false, cx);
                             }
-                            cx.notify();
-                        });
-                    }
+                            Ok(Err(err)) => this.set_notice(err, true, cx),
+                            Err(_) => this.set_notice(
+                                "Local skill import exited unexpectedly.".to_string(),
+                                true,
+                                cx,
+                            ),
+                        }
+                        cx.notify();
+                    });
                 })
                 .detach();
             },
@@ -407,8 +484,8 @@ impl SettingsWindow {
             .gap_4()
             // Inline Custom Skill Creator / Editor
             .when(self.skill_editor_open, |col| {
-                let heading = match &self.skill_editor_editing_name {
-                    Some(name) => format!("Edit global skill /{name}"),
+                let heading = match &self.skill_editor_editing_original {
+                    Some(orig) => format!("Edit global skill /{}", orig.name),
                     None => "Create custom global skill".to_string(),
                 };
                 col.child(
@@ -473,8 +550,11 @@ impl SettingsWindow {
                                                 .ghost()
                                                 .label("Cancel")
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.skill_draft_gen =
+                                                        this.skill_draft_gen.wrapping_add(1);
+                                                    this.skill_drafting = false;
                                                     this.skill_editor_open = false;
-                                                    this.skill_editor_editing_name = None;
+                                                    this.skill_editor_editing_original = None;
                                                     cx.notify();
                                                 })),
                                         ),

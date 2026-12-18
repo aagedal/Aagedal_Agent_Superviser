@@ -126,14 +126,18 @@ impl MlxConfig {
             bail!("config.json has no model_type or architectures");
         }
 
-        let context_length = u64_field(text, "max_position_embeddings")
-            .or_else(|| u64_field(obj, "max_position_embeddings"))
-            .or_else(|| u64_field(text, "max_sequence_length"))
-            .or_else(|| u64_field(obj, "max_sequence_length"))
-            .or_else(|| u64_field(text, "n_positions"))
-            .or_else(|| u64_field(text, "seq_length"))
-            .or_else(|| u64_field(text, "model_max_length"))
-            .or_else(|| u64_field(obj, "model_max_length"));
+        const MAX_REASONABLE_CONTEXT: u64 = 64_000_000;
+        let ctx_field = |map: &serde_json::Map<String, Value>, key: &str| {
+            u64_field(map, key).filter(|&n| (1..=MAX_REASONABLE_CONTEXT).contains(&n))
+        };
+        let context_length = ctx_field(text, "max_position_embeddings")
+            .or_else(|| ctx_field(obj, "max_position_embeddings"))
+            .or_else(|| ctx_field(text, "max_sequence_length"))
+            .or_else(|| ctx_field(obj, "max_sequence_length"))
+            .or_else(|| ctx_field(text, "n_positions"))
+            .or_else(|| ctx_field(text, "seq_length"))
+            .or_else(|| ctx_field(text, "model_max_length"))
+            .or_else(|| ctx_field(obj, "model_max_length"));
 
         let (bits, quant_label) = detect_quant(obj, text, name_hint);
         let kv = estimate_kv_cache(text, obj, &arch);
@@ -187,7 +191,11 @@ fn u64_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
     map.get(key).and_then(|v| {
         v.as_u64()
             .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
-            .or_else(|| v.as_f64().filter(|&f| f.is_finite() && f >= 0.0).map(|f| f as u64))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|&f| f.is_finite() && f >= 0.0 && f < (u64::MAX as f64) && f.fract() == 0.0)
+                    .map(|f| f as u64)
+            })
     })
 }
 
@@ -350,10 +358,14 @@ fn estimate_kv_cache(
         .or_else(|| u64_field(root, "swa_head_dim"))
         .unwrap_or(head_dim);
     let window = u64_field(text, "sliding_window")
-        .or_else(|| u64_field(root, "sliding_window"))
-        .or_else(|| u64_field(text, "sliding_window_size"))
-        .or_else(|| u64_field(root, "sliding_window_size"));
-    let window_cells = window.and_then(|w| w.checked_add(SWA_BATCH));
+        .filter(|&w| w > 0)
+        .or_else(|| u64_field(root, "sliding_window").filter(|&w| w > 0))
+        .or_else(|| u64_field(text, "sliding_window_size").filter(|&w| w > 0))
+        .or_else(|| u64_field(root, "sliding_window_size").filter(|&w| w > 0));
+    let window_cells = match window {
+        Some(w) => Some(w.checked_add(SWA_BATCH)?),
+        None => None,
+    };
 
     // Explicit local sliding-window layer indices (e.g. `inkling2_loop` `local_layer_ids`).
     let local_layer_ids: Option<std::collections::HashSet<usize>> = text
@@ -2609,5 +2621,28 @@ mod tests {
             "unexpected activate: {updated_activate}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_hf_sentinel_model_max_length_and_zero_sliding_window() {
+        let json = r#"{
+            "model_type": "qwen2",
+            "model_max_length": 1000000000000000019884624838656,
+            "num_hidden_layers": 4,
+            "hidden_size": 512,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "sliding_window": 0,
+            "sliding_window_size": 1024,
+            "local_layer_ids": [0, 1]
+        }"#;
+        let val: Value = serde_json::from_str(json).unwrap();
+        let cfg = MlxConfig::parse(&val, "test-model").expect("valid config");
+        assert_eq!(cfg.context_length, None, "HF 1e30 sentinel must not saturate to u64::MAX");
+        let kv = cfg.kv.expect("kv estimate");
+        // Layers 0, 1 use sliding_window_size=1024 (+ 512 batch = 1536 cells), layers 2, 3 full attention.
+        assert!(kv.fixed > 0, "sliding_window: 0 must not shadow sliding_window_size");
+        assert!(kv.per_token > 0);
     }
 }

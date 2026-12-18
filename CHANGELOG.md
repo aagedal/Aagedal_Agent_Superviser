@@ -2,6 +2,24 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [0.7.0] - 2026-12-18
+
+### T3 Code-Inspired Thread, Sidebar & Chat UX Upgrades
+- **Thread Chapter Indicator (`TimelineMinimap`)**: Adds a vertical turn rail in the chat timeline gutter with fisheye hover magnification, floating turn preview cards (user prompt + final assistant reply), pixel-exact block coordinate tracking (`block_content_tops`), live in-view band highlighting, click-to-jump (also upgrading `⌘⌥F` transcript find), Previous/Next turn buttons, and `⌘⇧[` / `⌘⇧]` shortcuts (#91).
+- **Sidebar Inbox Overhaul**: Adds persisted **Settle** ("done for now", `settled-chats.json`) with a collapsible `SETTLED` shelf, Undo toast, `s` shortcut, and automatic reactivation; a collapsible `WORKING` shelf for background-running threads; a 500ms **Sidebar Shift Guard** protecting rows and inline actions from accidental clicks during background reorders; warm **Unsent Draft** highlights; rich thread hover cards; `⌘1`–`⌘9` direct thread jump shortcuts aligned to visual row order; and drag-and-drop file attachment directly onto any sidebar row (#91).
+- **Whole-Turn Folding & Tool Visibility Modes**: Adds whole-turn folding for completed multi-step and steered turns (preserving live turns, approvals, errors, guard notes, `/clear` dividers, and Find hits), tool visibility modes (`Show all` / `Hide successful` / `Hide all` / `Zen`) in the Command Palette with a header chip, and auto-folding for tall user prompts (#91).
+- **Composer Ergonomics, Quote Chips, `/btw` Side Chat & `/clear` Divider**: Adds **Prompt Stash** (`⌘S`) with an interactive stash drawer, **Large-Paste-to-Attachment Guard** (`≥ 32 KiB`), `⌥↑` queue pop, `⌘↵` Background Start / Send & Next, **Edit from here** checkpoint branching, visual `Ctrl+Tab` Recent Thread Switcher, clickable **Quote / Cite** chips on assistant replies, a tool-free right-hand **`/btw` / `/side` Side Chat drawer** with one-click **Add to chat**, and an in-thread **`/clear` session divider** (#91).
+
+### Settings, Skills, Memory & Context Estimation
+- **Global & Project Memory Settings**: Adds top-level **Settings → Memory** (`<data_dir>/MEMORY.md`, auto-injected into built-in agent turns) and **Projects → [Project] → Memory** (`<project>/.entropy/MEMORY.md` plus a per-project **Include global memory** toggle) with quick-add bullets, inline edit/delete, raw Markdown editing, clear-all confirmation, and a live char/token budget pill (#90).
+- **Split Knowledge Tab & Curated Skill Packs**: Splits Settings → Knowledge into **Wiki & Docs**, **Live Data** (RSS News & Open-Meteo Weather), and **Skills** (custom `SKILL.md` editor with AI drafting, local/GitHub/cross-harness import, and one-click curated skill packs starting with `t3dotgg/tstack`), and fixes remove-project confirmation banner wrapping on narrow windows (#90).
+- **Reserve Context Estimation & Inkling 2 Mini MLX Fix**: Adds `ContextEstimate` / `ContextLimiter` separating KV-cache memory capacity from model native context and user caps in the **Reserve for other apps** popover and Engine Settings card, and fixes `inkling2_loop` MLX `config.json` parsing for `1M` context and looped/sliding-window KV sizing (#90).
+
+### Code Review & Security Hardening
+- **Memory & Skills safety**: Hardened `memory.rs` against symlinked `.entropy`/`MEMORY.md` paths and silent wipes on invalid UTF-8; replaced predictable `/tmp` staging and CLI flag-string construction in `skills.rs` with private `0o700` staging directories, atomic skill swaps, and typed `SkillImportOptions`; allowed `.entropy/skills/` in GitHub skill repos; and prevented silent slug-collision overwrites and orphaned renames in Settings → Skills.
+- **MLX & Context Estimation correctness**: Guarded `MlxConfig::parse` against Hugging Face `1e30` `model_max_length` sentinels and `sliding_window: 0` shadowing, and fixed `CatalogModel::estimate_context` limiter classification under `Auto` KV/offload policies and clamped reserve values.
+- **Chat UX reliability**: Fixed large-paste/quote-only sends and follow-up queuing, async fork draft preservation in **Edit from here**, full session/checkpoint/context/handoff detachment on `/clear`, `/btw` cross-thread reply cancellation and strictly alternating history normalization, expanded fold visibility under `Zen`/`HideAll`, `Escape` dismissal for Side Chat and Settings sub-tabs, and `⌘1`–`⌘9` visual sidebar order parity.
+
 ## [0.6.0] - 2026-12-17
 
 ### Built-in Entropy (`v0.14.0`) Harness Upgrade
