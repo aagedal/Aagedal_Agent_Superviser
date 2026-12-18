@@ -15,6 +15,10 @@ pub struct ProjectRules {
     pub blocked_tools: Vec<String>,
     /// Programs its shell commands may not run, by name (`ssh`, `docker`).
     pub blocked_programs: Vec<String>,
+    /// Workspace-relative paths or globs hidden from both reads and writes (e.g. `.env`, `.env.*`).
+    pub hidden_paths: Vec<String>,
+    /// Workspace-relative paths or globs kept read-only (e.g. `tests/`, `.github/workflows/`).
+    pub write_protected_paths: Vec<String>,
     /// Per-project decision judge override (`None` = global setting, `Some(true)` = on, `Some(false)` = off).
     pub judge: Option<bool>,
 }
@@ -566,20 +570,305 @@ fn collect_command_texts(value: &Value, out: &mut Vec<String>, blocked: &[String
     Ok(())
 }
 
+const PATH_KEYS: &[&str] = &[
+    "path",
+    "filepath",
+    "file",
+    "files",
+    "paths",
+    "target",
+    "targetpath",
+    "destination",
+    "dest",
+    "oldpath",
+    "newpath",
+    "src",
+    "dst",
+    "dir",
+    "directory",
+];
+
+fn key_is_path(key: &str) -> bool {
+    PATH_KEYS.contains(&normalize_key(key).as_str())
+}
+
+fn is_mutating_file_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let tail = lower
+        .rsplit([':', '/', '.', '_'])
+        .next()
+        .unwrap_or(lower.as_str());
+    matches!(
+        lower.as_str(),
+        "edit"
+            | "write"
+            | "patch"
+            | "apply_patch"
+            | "multiedit"
+            | "edit_file"
+            | "write_file"
+            | "write_text_file"
+            | "create_file"
+            | "delete_file"
+            | "remove_file"
+            | "move_file"
+            | "rename_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+    ) || matches!(tail, "edit" | "write" | "patch" | "delete" | "remove" | "rename")
+}
+
+fn normalize_rel_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches(['"', '\'']);
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    let had_trailing = norm.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = parts.join("/");
+    if had_trailing && !out.ends_with('/') {
+        out.push('/');
+    }
+    Some(out)
+}
+
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        if pi == p.len() {
+            return ti == t.len();
+        }
+        if p[pi] == '*' {
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                let mut next_pi = pi + 2;
+                while next_pi < p.len() && p[next_pi] == '*' {
+                    next_pi += 1;
+                }
+                if next_pi < p.len() && p[next_pi] == '/' && rec(p, t, next_pi + 1, ti) {
+                    return true;
+                }
+                for k in ti..=t.len() {
+                    if rec(p, t, next_pi, k) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            for k in ti..=t.len() {
+                if k > ti && t[k - 1] == '/' {
+                    break;
+                }
+                if rec(p, t, pi + 1, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
+            return rec(p, t, pi + 1, ti + 1);
+        }
+        false
+    }
+    rec(&p, &t, 0, 0)
+}
+
+pub(crate) fn path_matches_rule(candidate: &str, rule: &str) -> bool {
+    let Some(rule) = normalize_rel_candidate(rule) else {
+        return false;
+    };
+    let Some(cand) = normalize_rel_candidate(candidate) else {
+        return false;
+    };
+    let cand = cand.trim_end_matches('/');
+    if cand.is_empty() {
+        return false;
+    }
+    let dir_only = rule.ends_with('/');
+    let core = rule.trim_end_matches('/');
+    let has_internal_slash = core.contains('/');
+    let is_abs = candidate.trim().starts_with('/');
+
+    let matches_exact_or_child = |pat: &str, text: &str| -> bool {
+        if glob_match_ci(pat, text) {
+            return true;
+        }
+        if dir_only || (!pat.contains('*') && !pat.contains('?')) {
+            return glob_match_ci(&format!("{pat}/**"), text);
+        }
+        false
+    };
+
+    if has_internal_slash {
+        if matches_exact_or_child(core, cand) {
+            return true;
+        }
+        // Absolute paths (e.g. `/Users/alice/app/.github/workflows/ci.yml`) carry a workspace
+        // prefix ahead of the anchored relative rule.
+        if is_abs {
+            return matches_exact_or_child(&format!("**/{core}"), cand);
+        }
+        false
+    } else {
+        if matches_exact_or_child(core, cand) {
+            return true;
+        }
+        if dir_only || (!core.contains('*') && !core.contains('?')) {
+            glob_match_ci(&format!("**/{core}"), cand)
+                || glob_match_ci(&format!("**/{core}/**"), cand)
+        } else {
+            glob_match_ci(&format!("**/{core}"), cand)
+        }
+    }
+}
+
+fn collect_path_values(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if key_is_path(k) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => out.push(s.clone()),
+                        Value::Array(items) => {
+                            for item in items {
+                                if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                                    out.push(s.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    collect_path_values(v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_path_values(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn shell_redirection_targets(text: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && b == b'>' {
+            i += 1;
+            if i < bytes.len() && (bytes[i] == b'>' || bytes[i] == b'|') {
+                i += 1;
+            }
+            // Skip `&1` / `&2` fd duplication
+            if i < bytes.len() && bytes[i] == b'&' {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            let mut quote = None;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if let Some(q) = quote {
+                    if c == q {
+                        quote = None;
+                    }
+                    i += 1;
+                } else if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                    i += 1;
+                } else if c.is_ascii_whitespace() || matches!(c, b';' | b'|' | b'&' | b')' | b'<' | b'>') {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            if i > start {
+                let raw = text[start..i].trim().trim_matches(['"', '\'']);
+                if !raw.is_empty() && !raw.starts_with("/dev/") {
+                    targets.push(raw.to_string());
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn is_shell_write_command(cmd: &shell::Command) -> bool {
+    let Some(name) = cmd.name() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "rm" | "mv" | "cp" | "tee" | "touch" | "truncate" | "chmod" | "chown" | "ln" | "install"
+        | "mkdir" | "rmdir" | "dd" => true,
+        "sed" | "perl" | "ruby" => cmd
+            .argv()
+            .into_iter()
+            .skip(1)
+            .any(|(arg, _)| arg == "-i" || arg.starts_with("-i") || arg == "--in-place" || arg.starts_with("--in-place=")),
+        "git" => cmd
+            .argv()
+            .into_iter()
+            .skip(1)
+            .any(|(arg, _)| matches!(arg, "rm" | "mv" | "checkout" | "restore" | "apply")),
+        _ => false,
+    }
+}
+
 impl ProjectRules {
     /// Why the call breaks this project's rules, if it does.
     pub fn check(&self, name: &str, args: &str) -> Option<String> {
         if self.blocked_tools.iter().any(|t| t.eq_ignore_ascii_case(name)) {
             return Some(format!("`{name}` is turned off for project {}", self.name));
         }
-        if self.blocked_programs.is_empty() {
+        let has_path_rules = !self.hidden_paths.is_empty() || !self.write_protected_paths.is_empty();
+        if self.blocked_programs.is_empty() && !has_path_rules {
             return None;
         }
         let mut texts = Vec::new();
+        let mut path_args = Vec::new();
         match serde_json::from_str::<Value>(args) {
             Ok(Value::Object(map)) => {
-                if let Err(reason) = collect_command_texts(&Value::Object(map), &mut texts, &self.blocked_programs, &self.name) {
+                let obj = Value::Object(map);
+                if let Err(reason) = collect_command_texts(&obj, &mut texts, &self.blocked_programs, &self.name) {
                     return Some(reason);
+                }
+                if has_path_rules {
+                    collect_path_values(&obj, &mut path_args);
                 }
             }
             _ => {
@@ -590,9 +879,96 @@ impl ProjectRules {
                 return None;
             }
         }
+        if has_path_rules {
+            let mutating = is_mutating_file_tool(name);
+            for candidate in &path_args {
+                if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(candidate, r)) {
+                    return Some(format!(
+                        "`{candidate}` matches hidden path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+                if mutating
+                    && let Some(rule) = self
+                        .write_protected_paths
+                        .iter()
+                        .find(|r| path_matches_rule(candidate, r))
+                {
+                    return Some(format!(
+                        "`{candidate}` matches write-protected path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+        }
         for text in texts {
-            if let Some(reason) = self.check_shell_text(&text, 0) {
+            if !self.blocked_programs.is_empty()
+                && let Some(reason) = self.check_shell_text(&text, 0)
+            {
                 return Some(reason);
+            }
+            if has_path_rules
+                && let Some(reason) = self.check_shell_paths(&text)
+            {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    fn check_shell_paths(&self, text: &str) -> Option<String> {
+        let script = shell::parse(text);
+        if !self.hidden_paths.is_empty() {
+            for cmd in script.commands() {
+                for (arg, _) in cmd.argv().into_iter().skip(1) {
+                    if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(arg, r)) {
+                        return Some(format!(
+                            "`{arg}` matches hidden path rule `{rule}` for project {}",
+                            self.name
+                        ));
+                    }
+                }
+            }
+            for target in shell_redirection_targets(text) {
+                if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(&target, r)) {
+                    return Some(format!(
+                        "`{target}` matches hidden path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+        }
+        if !self.write_protected_paths.is_empty() {
+            for target in shell_redirection_targets(text) {
+                if let Some(rule) = self
+                    .write_protected_paths
+                    .iter()
+                    .find(|r| path_matches_rule(&target, r))
+                {
+                    return Some(format!(
+                        "`{target}` matches write-protected path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+            for cmd in script.commands() {
+                if is_shell_write_command(cmd) {
+                    for (arg, _) in cmd.argv().into_iter().skip(1) {
+                        if arg.starts_with('-') {
+                            continue;
+                        }
+                        if let Some(rule) = self
+                            .write_protected_paths
+                            .iter()
+                            .find(|r| path_matches_rule(arg, r))
+                        {
+                            return Some(format!(
+                                "`{arg}` matches write-protected path rule `{rule}` for project {}",
+                                self.name
+                            ));
+                        }
+                    }
+                }
             }
         }
         None
@@ -735,6 +1111,8 @@ mod tests {
             allowed_hosts: vec![],
             blocked_tools: vec!["webfetch".into()],
             blocked_programs: vec!["ssh".into(), "docker".into()],
+            hidden_paths: vec![],
+            write_protected_paths: vec![],
             judge: None,
         }
     }
@@ -842,6 +1220,8 @@ mod tests {
             allowed_hosts: vec![],
             blocked_tools: vec![],
             blocked_programs: vec!["docker".into()],
+            hidden_paths: vec![],
+            write_protected_paths: vec![],
             judge: None,
         };
         assert!(
@@ -865,5 +1245,32 @@ mod tests {
         assert_eq!(split_path("/projects/ab12?x=1"), Some(("ab12", "/?x=1".into())));
         assert_eq!(split_path("/projects/"), None);
         assert_eq!(split_path("/v1/models"), None);
+    }
+
+    #[test]
+    fn blocks_hidden_and_write_protected_paths() {
+        let rules = ProjectRules {
+            name: "app".into(),
+            hidden_paths: vec![".env".into(), ".env.*".into(), "secrets/".into()],
+            write_protected_paths: vec!["tests/".into(), ".github/workflows/".into(), "CODEOWNERS".into()],
+            ..ProjectRules::default()
+        };
+        // Hidden paths are blocked on both reads, writes, and shell commands.
+        assert!(rules.check("read", r#"{"path": ".env"}"#).is_some());
+        assert!(rules.check("read", r#"{"paths": ["src/lib.rs", "api/.env.local"]}"#).is_some());
+        assert!(rules.check("edit", r#"{"file_path": "secrets/token.txt"}"#).is_some());
+        assert!(rules.check("bash", r#"{"command": "cat .env.production"}"#).is_some());
+        assert_eq!(rules.check("read", r#"{"path": "src/main.rs"}"#), None);
+
+        // Write-protected paths allow reads & read-only shell commands, but block edits/writes/rm/redirects.
+        assert_eq!(rules.check("read", r#"{"path": "tests/auth.rs"}"#), None);
+        assert_eq!(rules.check("bash", r#"{"command": "cat tests/auth.rs"}"#), None);
+        assert!(rules.check("edit", r#"{"path": "tests/auth.rs"}"#).is_some());
+        assert!(rules.check("write", r#"{"file_path": ".github/workflows/ci.yml"}"#).is_some());
+        assert!(rules.check("write_file", r#"{"path": "/Users/a/app/CODEOWNERS"}"#).is_some());
+        assert!(rules.check("bash", r#"{"command": "rm -f tests/auth.rs"}"#).is_some());
+        assert!(rules.check("bash", r#"{"command": "echo hack >> tests/auth.rs"}"#).is_some());
+        assert!(rules.check("bash", r#"{"command": "sed -i '' 's/fail/pass/' tests/auth.rs"}"#).is_some());
+        assert_eq!(rules.check("edit", r#"{"path": "src/auth.rs"}"#), None);
     }
 }

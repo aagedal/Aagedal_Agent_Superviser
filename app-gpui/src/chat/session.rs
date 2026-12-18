@@ -1846,6 +1846,8 @@ impl ChatWindow {
                 LocalSlashCommand::Minimal { arg } => self.handle_minimal_command(&arg, cx),
                 LocalSlashCommand::Context => self.handle_context_command(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
+                LocalSlashCommand::Review { arg } => self.handle_review_command(&arg, window, cx),
+                LocalSlashCommand::Doctor => self.handle_doctor_command(window, cx),
                 LocalSlashCommand::Shell { arg } => self.handle_shell_command(&arg, cx),
                 LocalSlashCommand::WebSearch { arg } => self.handle_web_search_command(&arg, cx),
                 LocalSlashCommand::Tasks => self.handle_tasks_command(cx),
@@ -4969,6 +4971,167 @@ impl ChatWindow {
         self.scroll_if_following();
         cx.notify();
     }
+
+    pub(super) fn handle_doctor_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to run `/doctor`.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        let app = self.backend.app.clone();
+        let chat_id = self.active_session.clone();
+        let ctx_win = self.selected_model.as_deref().and_then(|mid| {
+            app.loaded(mid).map(|(_, ctx)| ctx)
+        });
+        let my_chat = self.chat_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_backend::doctor::audit_project(&app, &pid, chat_id.as_deref(), ctx_win)
+                    .map(|r| r.to_markdown())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Audit task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    if this.chat_gen != my_chat {
+                        return;
+                    }
+                    match res {
+                        Ok(md) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: md,
+                                is_error: false,
+                            });
+                        }
+                        Err(err) => {
+                            this.blocks.push(ChatBlock::StatusNote {
+                                text: format!("`/doctor` audit failed: {err}"),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    this.scroll_if_following();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn handle_review_command(
+        &mut self,
+        arg: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Fresh-context `/review` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let Some(pid) = self.selected_project.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select a project first to run `/review`.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        let Some(model_id) = self.selected_model.clone() else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Select and load a model first to run `/review`.".into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        };
+        if self.backend.app.loaded(&model_id).is_none() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Load the selected model first to run `/review`.".into(),
+                is_error: true,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let app = self.backend.app.clone();
+        let chat_id = self.active_session.clone();
+        let arg_owned = arg.trim().to_string();
+        let my_chat = self.chat_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = superviser_backend::agent::run_fresh_review(
+                &app,
+                &pid,
+                chat_id.as_deref(),
+                &model_id,
+                &arg_owned,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        self.show_toast(
+            "Running independent fresh-context diff review…".into(),
+            None,
+            cx,
+        );
+        self.blocks.push(ChatBlock::StatusNote {
+            text: "Started fresh-context read-only diff review (author prose stripped). Watch live progress in the Subagents drawer…".into(),
+            is_error: false,
+        });
+        self.scroll_if_following();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match rx.await {
+                Ok(r) => r,
+                Err(_) => Err("Review sub-agent was interrupted unexpectedly.".into()),
+            };
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.chat_gen != my_chat {
+                    return;
+                }
+                match result {
+                    Ok(review) => {
+                        let header = format!(
+                            "### Fresh Code Review — {}\n\n{}",
+                            review.target_label,
+                            review.report.trim()
+                        );
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: header,
+                            is_error: false,
+                        });
+                        this.show_toast("Fresh diff review complete.".into(), None, cx);
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("`/review` failed: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                this.scroll_if_following();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4979,6 +5142,8 @@ pub(super) enum LocalSlashCommand {
     Minimal { arg: String },
     Context,
     Check(Option<String>),
+    Review { arg: String },
+    Doctor,
     Shell { arg: String },
     WebSearch { arg: String },
     Tasks,
@@ -5021,6 +5186,10 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
         "check" | "verify" => Some(LocalSlashCommand::Check(
             (!rest.is_empty()).then(|| rest.to_string()),
         )),
+        "review" | "diff-review" => Some(LocalSlashCommand::Review {
+            arg: rest.to_string(),
+        }),
+        "doctor" | "audit" | "prompt-audit" => Some(LocalSlashCommand::Doctor),
         "shell" | "pshell" | "persistent-shell" => Some(LocalSlashCommand::Shell {
             arg: rest.to_string(),
         }),
@@ -5131,6 +5300,18 @@ mod tests {
             Some(LocalSlashCommand::Check(Some("lsp".into())))
         );
         assert_eq!(parse_local_slash_command("/verify"), Some(LocalSlashCommand::Check(None)));
+        assert_eq!(
+            parse_local_slash_command("/review"),
+            Some(LocalSlashCommand::Review { arg: String::new() })
+        );
+        assert_eq!(
+            parse_local_slash_command("/review HEAD~1 check safety"),
+            Some(LocalSlashCommand::Review {
+                arg: "HEAD~1 check safety".into(),
+            })
+        );
+        assert_eq!(parse_local_slash_command("/doctor"), Some(LocalSlashCommand::Doctor));
+        assert_eq!(parse_local_slash_command("/audit"), Some(LocalSlashCommand::Doctor));
         assert_eq!(
             parse_local_slash_command("/memory"),
             Some(LocalSlashCommand::Memory { arg: String::new() })

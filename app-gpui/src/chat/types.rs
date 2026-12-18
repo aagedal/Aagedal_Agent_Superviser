@@ -769,6 +769,8 @@ pub(super) enum SlashMenuItem {
     Minimal,
     Context,
     Check,
+    Review,
+    Doctor,
     Shell,
     WebSearch,
     Tasks,
