@@ -5,7 +5,8 @@ set -euo pipefail
 # containing:
 #   - `python/`  standalone relocatable CPython 3.12 + `mlx-lm` (installed via `uv`)
 #   - `uv`       standalone arm64 `uv` binary (used for fast offline-free weekly updates)
-#   - `VERSION`  installed `mlx-lm` version string (e.g. `0.30.4`)
+#   - `VERSION`      installed `mlx-lm` version string (e.g. `0.32.3.dev0`)
+#   - `MLX_VERSION`  installed core `mlx` version string (e.g. `0.33.0`)
 #
 # Reuses existing files if `app-gpui/binaries/.mlx.stamp` matches unless `--refresh` is passed.
 # Skips cleanly on non-Apple-Silicon targets (MLX requires Apple Silicon).
@@ -30,6 +31,8 @@ UV_URL_ARM64="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${
 UV_SHA256_URL="${UV_URL_ARM64}.sha256"
 # Pin upstream mlx-lm commit with Qwen4 (`qwen4_exp`) support until PyPI publishes mlx-lm >= 0.32.3.
 MLX_LM_SPEC="${MLX_LM_SPEC:-mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca}"
+# Require core mlx >= 0.33.0 (improved Metal qmv/qmm/FP4 kernels, M1/M2 SDPA fixes, sliding-window attention).
+MLX_SPEC="${MLX_SPEC:-mlx>=0.33.0}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -84,14 +87,17 @@ if [ "$REFRESH" -eq 0 ] \
   && [ -x "$DEST/python/bin/python3" ] \
   && [ -x "$DEST/uv" ] \
   && [ -f "$DEST/VERSION" ] \
+  && [ -f "$DEST/MLX_VERSION" ] \
   && [ -f "$STAMP" ] \
   && grep -qxF "target=$TARGET" "$STAMP" \
   && grep -qxF "python=$PYTHON_VERSION" "$STAMP" \
   && grep -qxF "uv=$UV_VERSION" "$STAMP" \
   && grep -qxF "spec=$MLX_LM_SPEC" "$STAMP" \
+  && grep -qxF "mlx_spec=$MLX_SPEC" "$STAMP" \
   && grep -qxF "lock_sha256=$LOCK_SHA256" "$STAMP"; then
   CACHED_VER="$(tr -d '\r\n' < "$DEST/VERSION")"
-  echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER)"
+  CACHED_MLX_VER="$(tr -d '\r\n' < "$DEST/MLX_VERSION")"
+  echo "Using cached MLX runtime in $DEST (mlx-lm $CACHED_VER, mlx $CACHED_MLX_VER)"
   exit 0
 fi
 
@@ -153,20 +159,24 @@ fi
 
 # Install mlx-lm directly into the standalone Python tree (no pyvenv.cfg, zero build-machine paths).
 # If a hash-locked requirements file exists at app-gpui/mlx-requirements.lock, enforce --require-hashes.
-echo "Installing ${MLX_LM_SPEC} into standalone Python..."
+echo "Installing ${MLX_LM_SPEC} and ${MLX_SPEC} into standalone Python..."
 if [ -f "$ROOT/app-gpui/mlx-requirements.lock" ]; then
   "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --no-compile --require-hashes -r "$ROOT/app-gpui/mlx-requirements.lock"
 else
-  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile "$MLX_LM_SPEC"
+  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile "$MLX_LM_SPEC" "$MLX_SPEC"
 fi
 
-# Verify relocatable import and record installed mlx-lm version.
+# Verify relocatable import and record installed mlx-lm and core mlx versions.
 MLX_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx-lm"))')"
 if [ -z "$MLX_VERSION" ]; then
   echo "Could not determine installed mlx-lm version." >&2
   exit 1
 fi
 printf '%s\n' "$MLX_VERSION" > "$STAGE/VERSION"
+MLX_CORE_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx"))' 2>/dev/null || true)"
+if [ -n "$MLX_CORE_VERSION" ]; then
+  printf '%s\n' "$MLX_CORE_VERSION" > "$STAGE/MLX_VERSION"
+fi
 
 # Prune build-only files, caches, GUI toolkits, and static archives to keep the bundle lean
 # and cleanly signable/notarizable on macOS.
@@ -202,8 +212,10 @@ target=$TARGET
 python=$PYTHON_VERSION
 uv=$UV_VERSION
 spec=$MLX_LM_SPEC
+mlx_spec=$MLX_SPEC
 lock_sha256=$LOCK_SHA256
 mlx_lm=$MLX_VERSION
+mlx=$MLX_CORE_VERSION
 EOF
 
-echo "Bundled MLX runtime (mlx-lm $MLX_VERSION, Python $PYTHON_VERSION) into $DEST"
+echo "Bundled MLX runtime (mlx-lm $MLX_VERSION, mlx ${MLX_CORE_VERSION:-unknown}, Python $PYTHON_VERSION) into $DEST"
