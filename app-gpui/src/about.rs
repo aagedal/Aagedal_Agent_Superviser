@@ -240,7 +240,7 @@ impl Render for AboutWindow {
                     div()
                         .min_w_0()
                         .text_xs()
-                        .font_family("Menlo")
+                        .font_family(crate::design::font::MONO)
                         .text_color(p.text)
                         .truncate()
                         .child(value),
@@ -300,7 +300,7 @@ impl Render for AboutWindow {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .text_color(p.muted)
                                     .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                             ),

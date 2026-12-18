@@ -141,6 +141,7 @@ pub(super) struct QueuedFollowup {
     pub(super) referenced_threads: Vec<ReferencedThread>,
     pub(super) pasted_texts: Vec<super::composer_ux::PastedTextAttachment>,
     pub(super) quotes: Vec<super::side_chat::AssistantQuote>,
+    pub(super) active_skill: Option<Skill>,
     pub(super) model_id: String,
 }
 
@@ -711,10 +712,14 @@ pub(super) enum ChatBlock {
 }
 
 pub(super) struct PendingSend {
+    pub(super) raw_text: String,
     pub(super) display_text: String,
     pub(super) prompt_text: String,
     pub(super) images: Vec<AttachedImage>,
     pub(super) referenced_threads: Vec<ReferencedThread>,
+    pub(super) pasted_texts: Vec<super::composer_ux::PastedTextAttachment>,
+    pub(super) quotes: Vec<super::side_chat::AssistantQuote>,
+    pub(super) active_skill: Option<Skill>,
     pub(super) model_id: String,
     pub(super) model_name: String,
     pub(super) unload_ids: Vec<String>,

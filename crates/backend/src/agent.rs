@@ -732,6 +732,7 @@ pub fn estimate_prompt_context_breakdown(
                     root: main.clone(),
                     worktree_path: wt_path,
                     from_mcp: false,
+                    trusted_host_client: true,
                 },
             ));
             system_prompt.push_str(&provider.prompt_guidance());
@@ -1214,9 +1215,48 @@ pub struct Chats {
     /// Opt-in per-chat `PersistentShellRunner` instances preserving `cwd`/exported env across turns,
     /// keyed by chat id alongside a fingerprint of `(main_dir, sandbox_profile_sha256)`.
     persistent_shells: Mutex<HashMap<String, (String, Arc<PersistentShellRunner>)>>,
+    /// Shared host-side approval ledger so explicit user clicks on built-in Entropy tool approval
+    /// prompts record single-use explicit grants for cross-project thread/automation tools.
+    mcp_caps: Option<Arc<crate::state::McpCapabilities>>,
+    /// Shared automation store used to resolve target `project_id` when the user approves a
+    /// built-in `automation_update`/`automation_delete`/`automation_run_now` tool call.
+    automations: Option<Arc<crate::automations::AutomationManager>>,
 }
 
 impl Chats {
+    pub(crate) fn with_approval_hooks(
+        mcp_caps: Arc<crate::state::McpCapabilities>,
+        automations: Arc<crate::automations::AutomationManager>,
+    ) -> Self {
+        Self {
+            mcp_caps: Some(mcp_caps),
+            automations: Some(automations),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_pending_approval_for_test(
+        &self,
+        project_id: &str,
+        chat_id: &str,
+        call: &str,
+        name: &str,
+        arguments: &str,
+    ) {
+        self.chat_projects
+            .lock()
+            .unwrap()
+            .insert(chat_id.to_string(), project_id.to_string());
+        self.pending_approvals.lock().unwrap().insert(
+            (chat_id.to_string(), call.to_string()),
+            PendingToolApproval {
+                call: call.to_string(),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            },
+        );
+    }
     fn session_for(&self, chat: &str) -> Arc<SessionManager> {
         let mut map = self.sessions.lock().unwrap();
         map.entry(chat.to_string())
@@ -1648,10 +1688,30 @@ impl Chats {
             ApprovalScope::Tool(tool_name) => (None, Some(tool_name), false),
             ApprovalScope::Session => (None, None, true),
         };
-        self.pending_approvals
+        let pending = self
+            .pending_approvals
             .lock()
             .unwrap()
             .remove(&(chat.to_string(), call.to_string()));
+        if allow
+            && let Some(ref approval) = pending
+            && let Some(ref mcp_caps) = self.mcp_caps
+            && let Some(project_id) = self.chat_projects.lock().unwrap().get(chat).cloned()
+            && let Some((tool_name, target_project)) = extract_builtin_approval_target(
+                &approval.name,
+                &approval.arguments,
+                &project_id,
+                self.automations.as_deref(),
+            )
+        {
+            mcp_caps.record_approval(
+                &project_id,
+                chat,
+                &tool_name,
+                target_project.as_deref(),
+                true,
+            );
+        }
         let _ = session.answer_checked_with_overrides(
             chat,
             call,
@@ -1689,6 +1749,44 @@ impl Chats {
         for session in all {
             session.clear_session_approvals();
         }
+    }
+}
+
+fn extract_builtin_approval_target(
+    tool_name: &str,
+    arguments: &str,
+    caller_project_id: &str,
+    automations: Option<&crate::automations::AutomationManager>,
+) -> Option<(String, Option<String>)> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        crate::threads::TOOL_THREAD_READ
+        | crate::threads::TOOL_THREAD_MESSAGE
+        | crate::threads::TOOL_THREAD_CREATE
+        | crate::automations::TOOL_AUTOMATION_CREATE => {
+            let parsed: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+            let target_proj = parsed
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(caller_project_id)
+                .to_string();
+            Some((lower, Some(target_proj)))
+        }
+        crate::automations::TOOL_AUTOMATION_UPDATE
+        | crate::automations::TOOL_AUTOMATION_DELETE
+        | crate::automations::TOOL_AUTOMATION_RUN_NOW => {
+            let parsed: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let target_proj = automations?.get(id)?.project_id;
+            Some((lower, Some(target_proj)))
+        }
+        _ => None,
     }
 }
 
@@ -2896,10 +2994,19 @@ async fn run_project_turn(
                 let main_c = main.clone();
                 let rel_c = related.clone();
                 let net = project.network;
+                let hidden_paths = project.hidden_paths.clone();
+                let write_protected_paths = project.write_protected_paths.clone();
                 let bus = app.bus.clone();
                 let cid = chat.id.clone();
                 let vm = tokio::task::spawn_blocking(move || -> anyhow::Result<ShellVm> {
-                    let vm = ShellVm::new(&paths, &main_c, &rel_c, net)?;
+                    let vm = ShellVm::new_with_rules(
+                        &paths,
+                        &main_c,
+                        &rel_c,
+                        net,
+                        &hidden_paths,
+                        &write_protected_paths,
+                    )?;
                     if !vm.has_image() {
                         bus.emit(AppEvent::Chat(ChatEvent::Notice {
                             chat: cid,
@@ -3260,6 +3367,7 @@ async fn run_project_turn(
                 root: main.clone(),
                 worktree_path: wt_path,
                 from_mcp: false,
+                trusted_host_client: true,
             },
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);

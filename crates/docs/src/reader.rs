@@ -304,8 +304,12 @@ fn build_summary(path: &Path, kind: DocumentKind, units: &[DocumentUnit]) -> Doc
 
 const MAX_PDF_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_IMAGE_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_PDF_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SPREADSHEET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP_ARCHIVE_ENTRIES: usize = 10_000;
 
 fn extract_pdf_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    check_file_size_limit(path, MAX_PDF_FILE_BYTES, "PDF")?;
     let pages = pdf_extract::extract_text_by_pages(path)
         .with_context(|| format!("extracting text from PDF {}", path.display()))?;
     let page_images = collect_pdf_page_image_refs(path);
@@ -544,6 +548,7 @@ fn extract_pdf_image(
     page_num: usize,
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
+    check_file_size_limit(path, MAX_PDF_FILE_BYTES, "PDF")?;
     let doc = PdfDocument::load(path)
         .with_context(|| format!("opening PDF {} for image extraction", path.display()))?;
     let pages = doc.get_pages();
@@ -1783,10 +1788,22 @@ fn extract_drawingml_content(
 // ---------------------------------------------------------------------------
 
 fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "Spreadsheet")?;
+    let is_zip_spreadsheet = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("xlsx")
+                || e.eq_ignore_ascii_case("ods")
+                || e.eq_ignore_ascii_case("xlsb")
+        });
+    if is_zip_spreadsheet {
+        validate_zip_archive_limits(path, "Spreadsheet")?;
+    }
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("opening spreadsheet {}", path.display()))?;
     let sheet_names = wb.sheet_names().to_vec();
-    let xlsx_sheet_images = collect_xlsx_sheet_image_refs(path);
+    let xlsx_sheet_images = collect_xlsx_sheet_image_refs(path)?;
     let mut units = Vec::with_capacity(sheet_names.len());
     const CHUNK_ROWS: usize = 200;
     const MAX_TOTAL_ROWS_PER_SHEET: usize = 50_000;
@@ -1900,15 +1917,33 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
     Ok(units)
 }
 
+type XlsxSheetMediaMap = HashMap<String, Vec<(String, Option<String>)>>;
+
 fn collect_xlsx_sheet_media_entries(
     archive: &mut zip::ZipArchive<File>,
-) -> HashMap<String, Vec<(String, Option<String>)>> {
-    let mut out: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
-    let Ok(Some(wb_xml)) = read_zip_entry_string(archive, "xl/workbook.xml") else {
-        return out;
+) -> anyhow::Result<XlsxSheetMediaMap> {
+    collect_xlsx_sheet_media_entries_with_budget(archive, MAX_ARCHIVE_TOTAL_BYTES)
+}
+
+fn collect_xlsx_sheet_media_entries_with_budget(
+    archive: &mut zip::ZipArchive<File>,
+    max_total_bytes: usize,
+) -> anyhow::Result<XlsxSheetMediaMap> {
+    let mut out: XlsxSheetMediaMap = HashMap::new();
+    let mut total_bytes = 0usize;
+    let Some(wb_xml) =
+        read_zip_entry_string_budgeted(archive, "xl/workbook.xml", &mut total_bytes, max_total_bytes)?
+    else {
+        return Ok(out);
     };
-    let Ok(Some(wb_rels_xml)) = read_zip_entry_string(archive, "xl/_rels/workbook.xml.rels") else {
-        return out;
+    let Some(wb_rels_xml) = read_zip_entry_string_budgeted(
+        archive,
+        "xl/_rels/workbook.xml.rels",
+        &mut total_bytes,
+        max_total_bytes,
+    )?
+    else {
+        return Ok(out);
     };
     let wb_rels = parse_ooxml_rels(&wb_rels_xml);
     let sheets = parse_xlsx_workbook_sheets(&wb_xml);
@@ -1919,7 +1954,13 @@ fn collect_xlsx_sheet_media_entries(
         };
         let sheet_path = resolve_ooxml_target("xl/workbook.xml", target);
         let sheet_rels_path = ooxml_rels_path_for(&sheet_path);
-        let Ok(Some(sheet_rels_xml)) = read_zip_entry_string(archive, &sheet_rels_path) else {
+        let Some(sheet_rels_xml) = read_zip_entry_string_budgeted(
+            archive,
+            &sheet_rels_path,
+            &mut total_bytes,
+            max_total_bytes,
+        )?
+        else {
             continue;
         };
         let drawing_targets: Vec<String> = parse_ooxml_rels(&sheet_rels_xml)
@@ -1931,11 +1972,23 @@ fn collect_xlsx_sheet_media_entries(
         let mut entries = Vec::new();
         for drawing_path in drawing_targets {
             let draw_rels_path = ooxml_rels_path_for(&drawing_path);
-            let Ok(Some(draw_rels_xml)) = read_zip_entry_string(archive, &draw_rels_path) else {
+            let Some(draw_rels_xml) = read_zip_entry_string_budgeted(
+                archive,
+                &draw_rels_path,
+                &mut total_bytes,
+                max_total_bytes,
+            )?
+            else {
                 continue;
             };
             let img_rels = build_ooxml_image_rels_map(&drawing_path, &draw_rels_xml);
-            let Ok(Some(draw_xml)) = read_zip_entry_string(archive, &drawing_path) else {
+            let Some(draw_xml) = read_zip_entry_string_budgeted(
+                archive,
+                &drawing_path,
+                &mut total_bytes,
+                max_total_bytes,
+            )?
+            else {
                 continue;
             };
             if let Ok((_, blips)) = extract_drawingml_content(&draw_xml) {
@@ -1950,7 +2003,7 @@ fn collect_xlsx_sheet_media_entries(
             out.insert(sheet_name, entries);
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_xlsx_workbook_sheets(xml: &str) -> Vec<(String, String)> {
@@ -1987,21 +2040,23 @@ fn parse_xlsx_workbook_sheets(xml: &str) -> Vec<(String, String)> {
     out
 }
 
-fn collect_xlsx_sheet_image_refs(path: &Path) -> HashMap<String, Vec<DocumentImageRef>> {
+fn collect_xlsx_sheet_image_refs(
+    path: &Path,
+) -> anyhow::Result<HashMap<String, Vec<DocumentImageRef>>> {
     let is_xlsx = path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
     if !is_xlsx {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let Ok(file) = File::open(path) else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
     let Ok(mut archive) = zip::ZipArchive::new(file) else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
-    let media_map = collect_xlsx_sheet_media_entries(&mut archive);
+    let media_map = collect_xlsx_sheet_media_entries(&mut archive)?;
     let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
     let mut out = HashMap::new();
     for (sheet_name, media_list) in media_map {
@@ -2017,7 +2072,7 @@ fn collect_xlsx_sheet_image_refs(path: &Path) -> HashMap<String, Vec<DocumentIma
             out.insert(sheet_name, refs);
         }
     }
-    out
+    Ok(out)
 }
 
 fn extract_xlsx_image(
@@ -2055,7 +2110,7 @@ fn extract_xlsx_image(
         File::open(path).with_context(|| format!("opening XLSX file {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
         .with_context(|| format!("reading XLSX zip archive {}", path.display()))?;
-    let media_map = collect_xlsx_sheet_media_entries(&mut archive);
+    let media_map = collect_xlsx_sheet_media_entries(&mut archive)?;
     let entries = media_map
         .get(sheet_name)
         .map(Vec::as_slice)
@@ -2264,6 +2319,76 @@ fn parse_csv_records(raw: &str, delim: char) -> Vec<Vec<String>> {
 const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CSV_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+fn check_file_size_limit(path: &Path, max_bytes: u64, label: &str) -> anyhow::Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("reading metadata for {label} file {}", path.display()))?;
+    if meta.len() > max_bytes {
+        bail!(
+            "{label} file {} exceeds safety limit ({} MiB)",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        );
+    }
+    Ok(())
+}
+
+fn validate_zip_archive_limits(path: &Path, label: &str) -> anyhow::Result<()> {
+    let file = File::open(path)
+        .with_context(|| format!("opening {label} archive {}", path.display()))?;
+    let archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading {label} zip archive {}", path.display()))?;
+    let entry_count = archive.len();
+    if entry_count > MAX_ZIP_ARCHIVE_ENTRIES {
+        bail!(
+            "{label} archive contains too many entries ({entry_count} > {MAX_ZIP_ARCHIVE_ENTRIES})"
+        );
+    }
+    let mut total_uncompressed: u64 = 0;
+    for i in 0..entry_count {
+        let entry = archive
+            .by_index_data(i)
+            .with_context(|| format!("inspecting {label} archive central directory entry {i}"))?;
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > MAX_ARCHIVE_TOTAL_BYTES as u64 {
+            bail!(
+                "{label} archive declared uncompressed size exceeds safety limit ({} MiB)",
+                MAX_ARCHIVE_TOTAL_BYTES / (1024 * 1024)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_zip_entry_string_budgeted(
+    archive: &mut zip::ZipArchive<File>,
+    name: &str,
+    total_bytes: &mut usize,
+    max_total_bytes: usize,
+) -> anyhow::Result<Option<String>> {
+    let remaining = max_total_bytes.saturating_sub(*total_bytes);
+    let cap = (remaining as u64).min(MAX_ZIP_ENTRY_BYTES);
+    match archive.by_name(name) {
+        Ok(entry) => {
+            let mut limited = entry.take(cap + 1);
+            let mut bytes = Vec::new();
+            limited.read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > cap {
+                bail!(
+                    "Archive entry '{name}' exceeds safety decompression limit ({} MiB total / {} MiB entry)",
+                    max_total_bytes / (1024 * 1024),
+                    MAX_ZIP_ENTRY_BYTES / (1024 * 1024)
+                );
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            let s = String::from_utf8(bytes)
+                .with_context(|| format!("decoding UTF-8 archive entry '{name}'"))?;
+            Ok(Some(s))
+        }
+        Err(zip::result::ZipError::FileNotFound) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
 
 fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String) {
     if let Ok(Some(ch)) = e.resolve_char_ref() {
@@ -3478,5 +3603,116 @@ Line B</w:t></w:r></w:p></w:tc>
             err.to_string().contains("safety decompression limit"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn rejects_oversized_pdf_and_spreadsheet_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-docs-size-caps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_pdf = dir.join("huge.pdf");
+        let pdf_file = File::create(&big_pdf).unwrap();
+        pdf_file.set_len(MAX_PDF_FILE_BYTES + 1).unwrap();
+        drop(pdf_file);
+        let pdf_err = inspect_document(&big_pdf).expect_err("oversized PDF must be rejected");
+        assert!(pdf_err.to_string().contains("exceeds safety limit"), "{pdf_err:#}");
+
+        let big_xlsx = dir.join("huge.xlsx");
+        let xlsx_file = File::create(&big_xlsx).unwrap();
+        xlsx_file.set_len(MAX_SPREADSHEET_FILE_BYTES + 1).unwrap();
+        drop(xlsx_file);
+        let xlsx_err =
+            inspect_document(&big_xlsx).expect_err("oversized spreadsheet must be rejected");
+        assert!(xlsx_err.to_string().contains("exceeds safety limit"), "{xlsx_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_spreadsheet_zip_bombs_and_enforces_xlsx_media_budget() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-docs-zip-bomb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Declared central-directory uncompressed size > MAX_ARCHIVE_TOTAL_BYTES (.xlsx and .ods).
+        for ext in ["xlsx", "ods"] {
+            let bomb_path = dir.join(format!("declared-bomb.{ext}"));
+            {
+                let mut zw = zip::ZipWriter::new(File::create(&bomb_path).unwrap());
+                zw.start_file("content.xml", SimpleFileOptions::default()).unwrap();
+                zw.write_all(b"tiny").unwrap();
+                zw.finish().unwrap();
+            }
+            let mut raw = std::fs::read(&bomb_path).unwrap();
+            let cd_pos = raw
+                .windows(4)
+                .position(|w| w == [0x50, 0x4B, 0x01, 0x02])
+                .expect("ZIP central directory signature");
+            let bomb_size = (MAX_ARCHIVE_TOTAL_BYTES as u32) + 1;
+            raw[cd_pos + 24..cd_pos + 28].copy_from_slice(&bomb_size.to_le_bytes());
+            std::fs::write(&bomb_path, raw).unwrap();
+
+            let err = inspect_document(&bomb_path)
+                .expect_err("ZIP bomb declared uncompressed size must be rejected");
+            assert!(
+                err.to_string().contains("declared uncompressed size exceeds safety limit"),
+                "{ext}: {err:#}"
+            );
+        }
+
+        // 2. Excess central-directory entry count > MAX_ZIP_ARCHIVE_ENTRIES.
+        let many_entries = dir.join("many-entries.xlsx");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&many_entries).unwrap());
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for i in 0..=MAX_ZIP_ARCHIVE_ENTRIES {
+                zw.start_file(format!("e{i}"), opts).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let entries_err = inspect_document(&many_entries)
+            .expect_err("ZIP with too many entries must be rejected");
+        assert!(
+            entries_err.to_string().contains("too many entries"),
+            "{entries_err:#}"
+        );
+
+        // 3. Shared cumulative byte budget in `collect_xlsx_sheet_media_entries_with_budget`.
+        let budget_xlsx = dir.join("budget.xlsx");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&budget_xlsx).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(
+                br#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            )
+            .unwrap();
+            zw.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zw.write_all(
+                br#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let mut archive = zip::ZipArchive::new(File::open(&budget_xlsx).unwrap()).unwrap();
+        // Combined XML size is ~310 bytes, so a 200-byte cumulative budget must reject it.
+        let budget_err = collect_xlsx_sheet_media_entries_with_budget(&mut archive, 200)
+            .expect_err("cumulative media XML budget exceeded must fail");
+        assert!(
+            budget_err.to_string().contains("exceeds safety decompression limit"),
+            "{budget_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

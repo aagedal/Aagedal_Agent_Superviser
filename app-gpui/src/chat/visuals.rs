@@ -800,7 +800,7 @@ pub(super) fn render_visual_card(
                             div()
                                 .text_size(px(21.0))
                                 .font_weight(gpui_kit::FontWeight::BOLD)
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(val_color)
                                 .child(kpi.value.clone()),
                         )
@@ -1039,7 +1039,7 @@ fn render_hbar_body(chart_id: usize, chart: &ChartSpec, p: Palette, is_dark: boo
                                             .min_w_0()
                                             .text_size(px(10.0))
                                             .font_weight(gpui_kit::FontWeight::BOLD)
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(badge_fg)
                                             .truncate()
                                             .child(badge),
@@ -1062,7 +1062,7 @@ fn render_hbar_body(chart_id: usize, chart: &ChartSpec, p: Palette, is_dark: boo
                         .flex_shrink_0()
                         .text_right()
                         .text_xs()
-                        .font_family("Menlo")
+                        .font_family(crate::design::font::MONO)
                         .text_color(p.text.opacity(0.9))
                         .truncate()
                         .child(val_text),
@@ -1251,7 +1251,7 @@ fn render_pie_body(
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(p.muted)
                                 .child(format!("{} ({pct}%)", row.display)),
                         )
@@ -1415,7 +1415,7 @@ fn render_table_card(
                                                                 .border_color(tone_col.opacity(0.4))
                                                                 .text_size(px(10.0))
                                                                 .font_weight(gpui_kit::FontWeight::BOLD)
-                                                                .font_family("Menlo")
+                                                                .font_family(crate::design::font::MONO)
                                                                 .text_color(tone_col)
                                                                 .child(badge.clone()),
                                                         ),
@@ -1437,7 +1437,7 @@ fn render_table_card(
                                                                     gpui_kit::FontWeight::MEDIUM
                                                                 })
                                                             })
-                                                            .when(c.mono, |d| d.font_family("Menlo"))
+                                                            .when(c.mono, |d| d.font_family(crate::design::font::MONO))
                                                             .text_color(text_col)
                                                             .child(text.clone()),
                                                     );
@@ -1446,7 +1446,7 @@ fn render_table_card(
                                                     box_ = box_.child(
                                                         div()
                                                             .text_size(px(10.5))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
                                                             .child(detail.clone()),
                                                     );

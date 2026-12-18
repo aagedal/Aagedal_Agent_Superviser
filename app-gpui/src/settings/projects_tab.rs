@@ -1242,7 +1242,7 @@ impl SettingsWindow {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(if name_validation_err.is_some() {
                                                         p.bad
                                                     } else {
@@ -1495,7 +1495,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .truncate()
                                             .child(main_path),
@@ -1758,7 +1758,7 @@ impl SettingsWindow {
                                     .disabled(!is_dirty)
                                     .label("Save changes")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_editing_project(window, cx);
+                                        this.save_editing_project_with_memory(window, cx);
                                     })),
                             ),
                     ),
@@ -2091,7 +2091,7 @@ impl SettingsWindow {
                                     .flex_1()
                                     .min_w_0()
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .truncate()
                                     .child(proj.main().display().to_string()),
                             )
@@ -2127,7 +2127,7 @@ impl SettingsWindow {
                                     .flex_1()
                                     .min_w_0()
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .truncate()
                                     .child(folder.path.display().to_string()),
                             )
@@ -2236,7 +2236,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.text)
                                             .child(dirs_list),
                                     )
@@ -3049,7 +3049,7 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .text_color(p.muted)
                                     .child("rm -rf / or ~ · git push --force / -f · git reset --hard · git clean -f · curl/wget | sh · sudo · mkfs.* · dd if="),
                             ),

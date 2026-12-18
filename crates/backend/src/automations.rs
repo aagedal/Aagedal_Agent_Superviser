@@ -2110,16 +2110,15 @@ fn enforce_automation_mutation_approval(
         if !ctx.trusted_host_client {
             bail!("Sandboxed agents cannot modify automations in another project.");
         }
-        if caller_approvals_never
-            || app.chats.is_auto_allow_session_for(&ctx.session_id)
-            || app
-                .chats
-                .session_allowed_tools_for(&ctx.session_id)
-                .iter()
-                .any(|t| t == tool_name)
-        {
+        if !app.mcp_caps.consume_approval(
+            &ctx.project_id,
+            &ctx.session_id,
+            tool_name,
+            Some(target_project),
+            true,
+        ) {
             bail!(
-                "Refusing automatic cross-project `{tool_name}` for `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
+                "Refusing unapproved cross-project `{tool_name}` for `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
             );
         }
     }
@@ -2837,6 +2836,112 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Nightly audit");
         assert!(matches!(list[0].created_by, AutomationCreator::Agent { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_cross_project_automation_mutations_require_and_accept_explicit_approval() {
+        let dir = temp_dir("builtin-cross-proj");
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap(),
+        );
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let mut proj_a = superviser_core::project::Project::new(proj_a_dir);
+        proj_a.approvals = superviser_core::project::Approvals::Never;
+        let proj_b = superviser_core::project::Project::new(proj_b_dir);
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+
+        let ctx = AutomationToolContext {
+            project_id: proj_a.id.clone(),
+            session_id: "builtin-sess-a".into(),
+            harness: "builtin".into(),
+            model_id: None,
+            from_mcp: false,
+            trusted_host_client: true,
+            read_only: false,
+        };
+
+        let create_args = json!({
+            "project_id": proj_b.id,
+            "name": "Cross-project audit",
+            "prompt": "Check tests",
+            "schedule_type": "daily",
+            "time": "09:00"
+        });
+
+        // 1. Unapproved cross-project automation_create under Approvals::Never MUST fail closed.
+        assert!(
+            execute_automation_tool(&app, &ctx, TOOL_AUTOMATION_CREATE, &create_args)
+                .await
+                .is_err()
+        );
+        assert!(app.automations.list_for_project(&proj_b.id).is_empty());
+
+        // 2. Explicit user approval via built-in Chats::answer_with_scope allows one call.
+        app.chats.record_pending_approval_for_test(
+            &proj_a.id,
+            &ctx.session_id,
+            "call-auto-create",
+            TOOL_AUTOMATION_CREATE,
+            &create_args.to_string(),
+        );
+        app.chats.answer_with_scope(
+            &ctx.session_id,
+            "call-auto-create",
+            true,
+            crate::agent::ApprovalScope::Once,
+        );
+        let created_out = execute_automation_tool(&app, &ctx, TOOL_AUTOMATION_CREATE, &create_args)
+            .await
+            .unwrap();
+        assert!(created_out.contains("Cross-project audit"));
+        let list_b = app.automations.list_for_project(&proj_b.id);
+        assert_eq!(list_b.len(), 1);
+        let auto_id = list_b[0].id.clone();
+
+        // Single-use grant is consumed; second unapproved call fails closed.
+        assert!(
+            execute_automation_tool(&app, &ctx, TOOL_AUTOMATION_CREATE, &create_args)
+                .await
+                .is_err()
+        );
+
+        // 3. Cross-project automation_update resolves target project from automation ID.
+        let update_args = json!({
+            "id": auto_id,
+            "enabled": false
+        });
+        assert!(
+            execute_automation_tool(&app, &ctx, TOOL_AUTOMATION_UPDATE, &update_args)
+                .await
+                .is_err()
+        );
+        app.chats.record_pending_approval_for_test(
+            &proj_a.id,
+            &ctx.session_id,
+            "call-auto-update",
+            TOOL_AUTOMATION_UPDATE,
+            &update_args.to_string(),
+        );
+        app.chats.answer_with_scope(
+            &ctx.session_id,
+            "call-auto-update",
+            true,
+            crate::agent::ApprovalScope::Once,
+        );
+        execute_automation_tool(&app, &ctx, TOOL_AUTOMATION_UPDATE, &update_args)
+            .await
+            .unwrap();
+        assert!(!app.automations.get(&auto_id).unwrap().enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

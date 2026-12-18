@@ -151,32 +151,52 @@ impl SettingsWindow {
             return;
         }
         let data_dir = self.backend.app.paths.data.clone();
-        match append_global_memory(&data_dir, &text) {
-            Ok((_, added)) => {
-                self.global_memory_add_input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let (_, added) = append_global_memory(&data_dir, &text)?;
                 let raw = load_global_memory(&data_dir).unwrap_or_default();
-                self.global_memory_notes = parse_memory_notes(&raw);
-                self.global_memory_raw = raw.clone();
-                self.global_memory_raw_input.update(cx, |s, cx| {
-                    s.set_value(raw, window, cx);
-                });
-                self.global_memory_loaded = true;
-                self.confirm_clear_global_memory = false;
-                self.set_notice(
-                    if added {
-                        "Saved to global memory.".to_string()
-                    } else {
-                        "That note is already in global memory.".to_string()
-                    },
-                    false,
-                    cx,
-                );
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                let notes = parse_memory_notes(&raw);
+                Ok::<_, anyhow::Error>((added, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving global memory failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((added, raw, notes)) => {
+                        this.global_memory_add_input.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                        });
+                        this.global_memory_notes = notes;
+                        this.global_memory_raw = raw.clone();
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value(raw, window, cx);
+                        });
+                        this.global_memory_loaded = true;
+                        this.confirm_clear_global_memory = false;
+                        this.set_notice(
+                            if added {
+                                "Saved to global memory.".to_string()
+                            } else {
+                                "That note is already in global memory.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn save_global_memory_edit(
@@ -189,20 +209,48 @@ impl SettingsWindow {
         };
         let updated = self.global_memory_edit_input.read(cx).value().trim().to_string();
         let data_dir = self.backend.app.paths.data.clone();
-        match update_global_memory_at(&data_dir, idx, &updated) {
-            Ok(_) => {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let changed = update_global_memory_at(&data_dir, idx, &updated)?;
                 let raw = load_global_memory(&data_dir).unwrap_or_default();
-                self.global_memory_notes = parse_memory_notes(&raw);
-                self.global_memory_raw = raw.clone();
-                self.global_memory_raw_input.update(cx, |s, cx| {
-                    s.set_value(raw, window, cx);
-                });
-                self.global_memory_edit_index = None;
-                self.set_notice("Updated global memory note.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                let notes = parse_memory_notes(&raw);
+                Ok::<_, anyhow::Error>((changed, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("updating global memory failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((changed, raw, notes)) => {
+                        this.global_memory_notes = notes;
+                        this.global_memory_raw = raw.clone();
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value(raw, window, cx);
+                        });
+                        this.global_memory_edit_index = None;
+                        this.set_notice(
+                            if changed {
+                                "Updated global memory note.".to_string()
+                            } else {
+                                "Global memory changed on disk; refreshed list.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn remove_global_memory_note(
@@ -212,27 +260,56 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let data_dir = self.backend.app.paths.data.clone();
-        match remove_global_memory_at(&data_dir, idx) {
-            Ok(_) => {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let removed = remove_global_memory_at(&data_dir, idx)?;
                 let raw = load_global_memory(&data_dir).unwrap_or_default();
-                self.global_memory_notes = parse_memory_notes(&raw);
-                self.global_memory_raw = raw.clone();
-                self.global_memory_raw_input.update(cx, |s, cx| {
-                    s.set_value(raw, window, cx);
-                });
-                if let Some(edit_idx) = self.global_memory_edit_index {
-                    if edit_idx == idx {
-                        self.global_memory_edit_index = None;
-                    } else if edit_idx > idx {
-                        self.global_memory_edit_index = Some(edit_idx - 1);
+                let notes = parse_memory_notes(&raw);
+                Ok::<_, anyhow::Error>((removed, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("removing global memory note failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((removed, raw, notes)) => {
+                        this.global_memory_notes = notes;
+                        this.global_memory_raw = raw.clone();
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value(raw, window, cx);
+                        });
+                        if let Some(edit_idx) = this.global_memory_edit_index {
+                            if !removed || edit_idx == idx || edit_idx >= this.global_memory_notes.len()
+                            {
+                                this.global_memory_edit_index = None;
+                            } else if edit_idx > idx {
+                                this.global_memory_edit_index = Some(edit_idx - 1);
+                            }
+                        }
+                        this.confirm_clear_global_memory = false;
+                        this.set_notice(
+                            if removed {
+                                "Removed global memory note.".to_string()
+                            } else {
+                                "Global memory changed on disk; refreshed list.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
                     }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.confirm_clear_global_memory = false;
-                self.set_notice("Removed global memory note.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn save_global_memory_raw_from_input(
@@ -242,20 +319,42 @@ impl SettingsWindow {
     ) {
         let content = self.global_memory_raw_input.read(cx).value().to_string();
         let data_dir = self.backend.app.paths.data.clone();
-        match save_global_memory_raw(&data_dir, &content) {
-            Ok(_) => {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                save_global_memory_raw(&data_dir, &content)?;
                 let raw = load_global_memory(&data_dir).unwrap_or_default();
-                self.global_memory_notes = parse_memory_notes(&raw);
-                self.global_memory_raw = raw.clone();
-                self.global_memory_raw_input.update(cx, |s, cx| {
-                    s.set_value(raw, window, cx);
-                });
-                self.global_memory_loaded = true;
-                self.set_notice("Saved global MEMORY.md.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                let notes = parse_memory_notes(&raw);
+                Ok::<_, anyhow::Error>((raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving global MEMORY.md failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((raw, notes)) => {
+                        this.global_memory_notes = notes;
+                        this.global_memory_raw = raw.clone();
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value(raw, window, cx);
+                        });
+                        this.global_memory_loaded = true;
+                        this.global_memory_edit_index = None;
+                        this.confirm_clear_global_memory = false;
+                        this.set_notice("Saved global MEMORY.md.".to_string(), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn clear_global_memory_confirmed(
@@ -264,20 +363,36 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let data_dir = self.backend.app.paths.data.clone();
-        match clear_global_memory(&data_dir) {
-            Ok(_) => {
-                self.global_memory_notes.clear();
-                self.global_memory_raw.clear();
-                self.global_memory_raw_input.update(cx, |s, cx| {
-                    s.set_value("", window, cx);
-                });
-                self.global_memory_edit_index = None;
-                self.confirm_clear_global_memory = false;
-                self.set_notice("Cleared global memory.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || clear_global_memory(&data_dir))
+                .await
+                .map_err(|e| anyhow::anyhow!("clearing global memory failed: {e}"))
+                .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(_) => {
+                        this.global_memory_notes.clear();
+                        this.global_memory_raw.clear();
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                        });
+                        this.global_memory_edit_index = None;
+                        this.confirm_clear_global_memory = false;
+                        this.set_notice("Cleared global memory.".to_string(), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ── Project Memory actions (for `editing_project`) ───────────────────────
@@ -298,31 +413,54 @@ impl SettingsWindow {
         if text.is_empty() {
             return;
         }
-        let path = project_memory_path(&project_root);
-        match append_memory_note(&path, PROJECT_MEMORY_HEADER, &text) {
-            Ok((_, added)) => {
+        let root_for_task = project_root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let path = project_memory_path(&root_for_task);
+                let (_, added) = append_memory_note(&path, PROJECT_MEMORY_HEADER, &text)?;
                 let raw = load_memory_file(&path).unwrap_or_default();
                 let notes = parse_memory_notes(&raw);
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.memory_add_input.update(cx, |s, cx| s.set_value("", window, cx));
-                    ed.memory_raw_input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
-                    ed.memory_raw = raw;
-                    ed.memory_notes = notes;
-                    ed.confirm_clear_memory = false;
+                Ok::<_, anyhow::Error>((added, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving project memory failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((added, raw, notes)) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.main() == project_root
+                        {
+                            ed.memory_add_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            ed.memory_raw_input
+                                .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                            ed.memory_raw = raw;
+                            ed.memory_notes = notes;
+                            ed.confirm_clear_memory = false;
+                        }
+                        this.set_notice(
+                            if added {
+                                "Saved to project memory.".to_string()
+                            } else {
+                                "That note is already in project memory.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.set_notice(
-                    if added {
-                        "Saved to project memory.".to_string()
-                    } else {
-                        "That note is already in project memory.".to_string()
-                    },
-                    false,
-                    cx,
-                );
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn save_project_editor_memory_edit(
@@ -339,22 +477,53 @@ impl SettingsWindow {
         }) else {
             return;
         };
-        match update_project_memory_at(&project_root, idx, &updated) {
-            Ok(_) => {
-                let path = project_memory_path(&project_root);
+        let root_for_task = project_root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let changed = update_project_memory_at(&root_for_task, idx, &updated)?;
+                let path = project_memory_path(&root_for_task);
                 let raw = load_memory_file(&path).unwrap_or_default();
                 let notes = parse_memory_notes(&raw);
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.memory_raw_input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
-                    ed.memory_raw = raw;
-                    ed.memory_notes = notes;
-                    ed.memory_edit_index = None;
+                Ok::<_, anyhow::Error>((changed, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("updating project memory failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((changed, raw, notes)) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.main() == project_root
+                        {
+                            ed.memory_raw_input
+                                .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                            ed.memory_raw = raw;
+                            ed.memory_notes = notes;
+                            ed.memory_edit_index = None;
+                        }
+                        this.set_notice(
+                            if changed {
+                                "Updated project memory note.".to_string()
+                            } else {
+                                "Project memory changed on disk; refreshed list.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.set_notice("Updated project memory note.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn remove_project_editor_memory_note(
@@ -370,29 +539,63 @@ impl SettingsWindow {
         else {
             return;
         };
-        match remove_project_memory_at(&project_root, idx) {
-            Ok(_) => {
-                let path = project_memory_path(&project_root);
+        let root_for_task = project_root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let removed = remove_project_memory_at(&root_for_task, idx)?;
+                let path = project_memory_path(&root_for_task);
                 let raw = load_memory_file(&path).unwrap_or_default();
                 let notes = parse_memory_notes(&raw);
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.memory_raw_input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
-                    ed.memory_raw = raw;
-                    ed.memory_notes = notes;
-                    if let Some(edit_idx) = ed.memory_edit_index {
-                        if edit_idx == idx {
-                            ed.memory_edit_index = None;
-                        } else if edit_idx > idx {
-                            ed.memory_edit_index = Some(edit_idx - 1);
+                Ok::<_, anyhow::Error>((removed, raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("removing project memory note failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((removed, raw, notes)) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.main() == project_root
+                        {
+                            ed.memory_raw_input
+                                .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                            ed.memory_raw = raw;
+                            ed.memory_notes = notes;
+                            if let Some(edit_idx) = ed.memory_edit_index {
+                                if !removed
+                                    || edit_idx == idx
+                                    || edit_idx >= ed.memory_notes.len()
+                                {
+                                    ed.memory_edit_index = None;
+                                } else if edit_idx > idx {
+                                    ed.memory_edit_index = Some(edit_idx - 1);
+                                }
+                            }
+                            ed.confirm_clear_memory = false;
                         }
+                        this.set_notice(
+                            if removed {
+                                "Removed project memory note.".to_string()
+                            } else {
+                                "Project memory changed on disk; refreshed list.".to_string()
+                            },
+                            false,
+                            cx,
+                        );
                     }
-                    ed.confirm_clear_memory = false;
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.set_notice("Removed project memory note.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn save_project_editor_memory_raw(
@@ -408,21 +611,46 @@ impl SettingsWindow {
         }) else {
             return;
         };
-        match save_project_memory_raw(&project_root, &content) {
-            Ok(_) => {
-                let path = project_memory_path(&project_root);
+        let root_for_task = project_root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                save_project_memory_raw(&root_for_task, &content)?;
+                let path = project_memory_path(&root_for_task);
                 let raw = load_memory_file(&path).unwrap_or_default();
                 let notes = parse_memory_notes(&raw);
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.memory_raw_input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
-                    ed.memory_raw = raw;
-                    ed.memory_notes = notes;
+                Ok::<_, anyhow::Error>((raw, notes))
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving project MEMORY.md failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok((raw, notes)) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.main() == project_root
+                        {
+                            ed.memory_raw_input
+                                .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                            ed.memory_raw = raw;
+                            ed.memory_notes = notes;
+                            ed.memory_edit_index = None;
+                            ed.confirm_clear_memory = false;
+                        }
+                        this.set_notice("Saved project MEMORY.md.".to_string(), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.set_notice("Saved project MEMORY.md.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn clear_project_editor_memory_confirmed(
@@ -437,21 +665,42 @@ impl SettingsWindow {
         else {
             return;
         };
-        let path = project_memory_path(&project_root);
-        match clear_memory_file(&path) {
-            Ok(_) => {
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.memory_notes.clear();
-                    ed.memory_raw.clear();
-                    ed.memory_raw_input.update(cx, |s, cx| s.set_value("", window, cx));
-                    ed.memory_edit_index = None;
-                    ed.confirm_clear_memory = false;
+        let root_for_task = project_root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let path = project_memory_path(&root_for_task);
+                clear_memory_file(&path)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("clearing project memory failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(_) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.main() == project_root
+                        {
+                            ed.memory_notes.clear();
+                            ed.memory_raw.clear();
+                            ed.memory_raw_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            ed.memory_edit_index = None;
+                            ed.confirm_clear_memory = false;
+                        }
+                        this.set_notice("Cleared project memory.".to_string(), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.set_notice("Cleared project memory.".to_string(), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // ── Settings → Memory tab ────────────────────────────────────────────────
@@ -637,7 +886,7 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .text_color(p.muted)
                                     .child(mem_path.display().to_string()),
                             )
@@ -808,7 +1057,7 @@ impl SettingsWindow {
                                     .items_center()
                                     .gap_2()
                                     .child(div().text_xs().text_color(p.muted).child(
-                                        "Stored as plain Markdown; injected automatically on built-in agent turns.",
+                                        "Stored as plain Markdown; injected automatically on built-in agent turns. Note: Notes-view edits normalize headings into a flat bullet list.",
                                     ))
                                     .child(
                                         h_flex()
@@ -977,7 +1226,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .child(mem_path.display().to_string()),
                                     ),
@@ -1242,7 +1491,7 @@ impl SettingsWindow {
                                     .items_center()
                                     .gap_2()
                                     .child(div().text_xs().text_color(p.muted).child(
-                                        "Saved directly to `.entropy/MEMORY.md`.",
+                                        "Saved directly to `.entropy/MEMORY.md`. Note: Notes-view or `/memory` edits normalize headings into a flat bullet list.",
                                     ))
                                     .child(
                                         h_flex()

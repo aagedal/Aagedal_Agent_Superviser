@@ -1797,7 +1797,7 @@ impl ChatWindow {
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(if is_cur { p.accent } else { p.text })
                                         .truncate()
                                         .child(br.name.clone()),
@@ -1939,7 +1939,7 @@ impl ChatWindow {
                                         h_flex()
                                             .gap_1()
                                             .text_size(px(11.0))
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .child(
                                                 div()
                                                     .text_color(p.good)
@@ -2417,7 +2417,7 @@ impl ChatWindow {
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .font_family("Menlo")
+                                                        .font_family(crate::design::font::MONO)
                                                         .text_color(if is_checked {
                                                             p.text
                                                         } else {
@@ -4378,7 +4378,7 @@ impl ChatWindow {
                                                             div()
                                                                 .flex_shrink_0()
                                                                 .text_xs()
-                                                                .font_family("Menlo")
+                                                                .font_family(crate::design::font::MONO)
                                                                 .text_color(p.muted)
                                                                 .child(sc),
                                                         )
@@ -4431,7 +4431,7 @@ impl ChatWindow {
                                                     .child(
                                                         div()
                                                             .text_xs()
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
                                                             .child("⌘⇧O"),
                                                     ),
@@ -4671,7 +4671,7 @@ impl ChatWindow {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .text_xs()
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.muted)
                                                     .truncate()
                                                     .child(preview_path),
@@ -4831,6 +4831,7 @@ impl ChatWindow {
                 &[
                     ("⌘K", "Command Palette (> commands, # threads, @ projects, ! models)"),
                     ("Ctrl+Tab / Ctrl+⇧Tab", "MRU quick-switch between recent threads"),
+                    ("⌘1–⌘9", "Jump directly to visible sidebar thread 1–9"),
                     ("⌘N / ⌘⇧N", "Quick new chat in current project / choose project"),
                     ("⌘B", "Show or hide sidebar (drag edge to resize)"),
                     ("⌘F", "Search threads in sidebar"),
@@ -4839,18 +4840,20 @@ impl ChatWindow {
                     ("↑ / ↓  (in chat list)", "Move between chats (↵ open, p pin, a archive, r rename)"),
                     ("⌘I / ⌘⇧D / ⌘⇧J", "Toggle Inspector / Diff Review / Desk drawer"),
                     ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter / model selector / reasoning effort"),
-                    ("⌘, / ⌘⇧L", "Open Settings / open Learn"),
+                    ("⌘, / ⌘⇧T / ⌘⇧L", "Open Settings / Automations / Learn"),
                 ],
             ),
             (
                 "Composer, Modes & Approvals",
                 &[
                     ("↵ / ⇧↵", "Send message / Insert a new line"),
+                    ("⌘↵  (draft / idle)", "Start in background / send & jump to next thread"),
+                    ("⌘S  (in composer)", "Stash draft prompt (or open stash when empty)"),
                     ("↑ / ↓  (empty composer)", "Cycle previous prompts in this thread"),
                     ("⇧Tab", "Cycle Build / Plan / Desk mode (Local harness)"),
                     ("↑ / ↓ / Tab / ↵", "Navigate / commands & @diff / @problems / @thread / @file"),
                     ("↵  (while busy)", "Steer mid-turn (Local) or queue follow-up (Cloud/ACP)"),
-                    ("⌥↵  (while busy)", "Queue follow-up message for after this turn"),
+                    ("⌥↵ / ⌥↑  (while busy)", "Queue follow-up / pop last queued follow-up to composer"),
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
                     ("⌘⇧V", "Toggle voice dictation into composer"),
                     ("⌘↵ / ⌘⇧↵", "Allow once / Allow always pending tool approval"),
@@ -4867,6 +4870,7 @@ impl ChatWindow {
                     ("⌘⇧G", "Toggle Git commit panel"),
                     ("⌘↵ / ⌘⇧↵  (in Git)", "Commit & Push / Commit only (also saves skill & slide)"),
                     ("⌘⌥F", "Find in current chat transcript (↵ / ⇧↵ step matches)"),
+                    ("⌘⇧[ / ⌘⇧]", "Previous / next turn in transcript"),
                     ("⌘⇧E / ⌘⌥T", "Expand/collapse all tool cards / thinking blocks"),
                     ("⌘⇧↓ / ⌘⇧↑", "Inspect sub-agent (full view on 2nd press) / step back"),
                     ("⌘⌥[ / ⌘⌥] / ⌘⇧K", "Cycle sibling sub-agents / stop inspected sub-agent"),
@@ -5182,7 +5186,7 @@ impl ChatWindow {
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.muted)
                                         .truncate()
                                         .child(path),

@@ -1968,8 +1968,9 @@ impl MlxServer {
                 }
             }
             if let Some(status) = self.child.try_wait()? {
-                self.stopped = true;
+                crate::runtime::kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 if let Ok(log) = crate::runtime::read_log_tail(&self.log_file, 128 * 1024)
                     && let Some(fatal) = parse_fatal_load_error(&log)
                 {
@@ -2026,8 +2027,9 @@ impl MlxServer {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.stopped = true;
+                crate::runtime::kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 false
             }
             Err(_) => false,

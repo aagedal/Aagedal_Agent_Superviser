@@ -83,9 +83,14 @@ import os, plistlib, sys, tomllib
 
 root = sys.argv[1]
 cargo = tomllib.load(open(os.path.join(root, "Cargo.toml"), "rb"))["workspace"]["package"]["version"]
-plist = plistlib.load(open(os.path.join(root, "app-gpui", "Info.plist"), "rb"))["CFBundleShortVersionString"]
-if cargo != plist:
-    sys.exit(f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}")
+info = plistlib.load(open(os.path.join(root, "app-gpui", "Info.plist"), "rb"))
+plist = info["CFBundleShortVersionString"]
+bundle_ver = info["CFBundleVersion"]
+if cargo != plist or cargo != bundle_ver:
+    sys.exit(
+        f"Version mismatch: Cargo.toml={cargo}, "
+        f"CFBundleShortVersionString={plist}, CFBundleVersion={bundle_ver}"
+    )
 print(cargo)
 PY
 )"

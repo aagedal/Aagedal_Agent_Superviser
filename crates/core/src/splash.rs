@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::catalog::{KvType, Sampling};
 use crate::mlx;
-use crate::paths::{self, Paths};
+use crate::paths::Paths;
 use crate::runtime::{
     LoadProgress, kill_process_group_sync, port_owned_by_child, read_log_tail, stop_child_group,
 };
@@ -729,27 +729,14 @@ async fn download_and_activate_splash(
             let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
             copy_dir_recursive(&verify_dir_for_swap, &staging_dir)?;
 
-            let dest_dir = managed_root_for_swap.join(&tag_for_swap);
-            let backup_dir = managed_root_for_swap.join(format!(".backup-{nonce_hex}"));
-            let had_existing = dest_dir.exists();
-            if had_existing {
-                std::fs::rename(&dest_dir, &backup_dir)?;
-            }
-            if let Err(err) = std::fs::rename(&staging_dir, &dest_dir) {
-                if had_existing {
-                    let _ = std::fs::rename(&backup_dir, &dest_dir);
-                }
-                return Err(err.into());
-            }
+            let dest_dir = crate::updates::swap_versioned_dir_and_activate(
+                &managed_root_for_swap,
+                &staging_dir,
+                &tag_for_swap,
+                &nonce_hex,
+                "activating Splash release",
+            )?;
             staging_guard.0 = None;
-            if had_existing {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-            }
-            paths::write_private(
-                &managed_root_for_swap.join("current"),
-                format!("{tag_for_swap}\n").as_bytes(),
-            )
-            .context("activating Splash release")?;
             prune_old_splash_versions(&managed_root_for_swap, &tag_for_swap);
             Ok(Some(dest_dir.join("splash")))
         })
@@ -1095,8 +1082,9 @@ impl SplashServer {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 false
             }
             Err(_) => false,
@@ -1121,8 +1109,9 @@ impl SplashServer {
         let mut last_stage = String::new();
         loop {
             if let Some(status) = self.child.try_wait()? {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
                     bail!("Splash exited while loading ({status}):\n{snippet}");
                 }

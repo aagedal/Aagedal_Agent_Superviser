@@ -26,8 +26,11 @@ jobs:
           python3 - <<'EOF'
           import plistlib, tomllib
           cargo = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          plist = plistlib.load(open("app-gpui/Info.plist", "rb"))["CFBundleShortVersionString"]
-          assert cargo == plist, f"Version mismatch: Cargo.toml={cargo}, app-gpui/Info.plist={plist}"
+          info = plistlib.load(open("app-gpui/Info.plist", "rb"))
+          short_ver = info["CFBundleShortVersionString"]
+          bundle_ver = info["CFBundleVersion"]
+          assert cargo == short_ver, f"Version mismatch: Cargo.toml={cargo}, CFBundleShortVersionString={short_ver}"
+          assert cargo == bundle_ver, f"Version mismatch: Cargo.toml={cargo}, CFBundleVersion={bundle_ver}"
           EOF
 
       - name: Install Rust

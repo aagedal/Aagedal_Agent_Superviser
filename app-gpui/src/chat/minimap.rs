@@ -13,6 +13,12 @@ pub(super) const MINIMAP_MIN_MARK_SPACING_PX: f32 = 5.0;
 pub(super) const MINIMAP_PERSISTENT_GUTTER_PX: f32 = 48.0;
 pub(super) const MINIMAP_TARGET_OFFSET_PX: f32 = 24.0;
 
+#[derive(Clone)]
+pub(super) struct MinimapCacheEntry {
+    pub(super) key: (u64, usize, u64),
+    pub(super) items: Arc<Vec<MinimapItem>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MinimapItem {
     pub(super) turn_idx: usize,
@@ -303,7 +309,85 @@ pub(super) fn resolve_visible_turns(
     (in_view, current)
 }
 
+/// Fast O(1) fingerprint of the tail of `blocks` so the cached minimap invalidates whenever
+/// streaming appends tokens or the trailing block changes, without scanning the whole transcript.
+pub(super) fn minimap_blocks_fingerprint(blocks: &[ChatBlock]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    blocks.len().hash(&mut h);
+    if let Some(last) = blocks.last() {
+        std::mem::discriminant(last).hash(&mut h);
+        match last {
+            ChatBlock::User { text, steered, images, .. } => {
+                text.len().hash(&mut h);
+                steered.hash(&mut h);
+                images.len().hash(&mut h);
+                let tail_start = text.len().saturating_sub(24);
+                text.as_bytes()[tail_start..].hash(&mut h);
+            }
+            ChatBlock::Assistant { id, text, .. } => {
+                id.hash(&mut h);
+                text.len().hash(&mut h);
+                let tail_start = text.len().saturating_sub(24);
+                text.as_bytes()[tail_start..].hash(&mut h);
+            }
+            ChatBlock::Thinking { id, text, .. } => {
+                id.hash(&mut h);
+                text.len().hash(&mut h);
+            }
+            ChatBlock::ToolCall(tc) => {
+                tc.id.hash(&mut h);
+                tc.status.hash(&mut h);
+            }
+            ChatBlock::Compaction { id, .. } | ChatBlock::SessionDivider { id, .. } => {
+                id.hash(&mut h);
+            }
+            ChatBlock::StatusNote { text, is_error } => {
+                text.len().hash(&mut h);
+                is_error.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// Computes `(left_offset_px, root_hit_width_px, wrap_width_px, strip_width_px)` for the minimap
+/// rail. On narrow viewports (`side_gutter < 24px`) while unhovered, keeps the hit zone `<= 18px`
+/// so it never overlaps the message column's `24px` left padding.
+pub(super) fn minimap_layout_widths(side_gutter: f32, is_hovered: bool) -> (f32, f32, f32, f32) {
+    if side_gutter >= MINIMAP_PERSISTENT_GUTTER_PX {
+        let left = (side_gutter - 44.0).clamp(14.0, 40.0);
+        (left, left + 34.0, 32.0, 30.0)
+    } else if side_gutter < 24.0 && !is_hovered {
+        (4.0, 16.0, 12.0, 12.0)
+    } else {
+        let left = if side_gutter < 24.0 { 4.0 } else { 6.0 };
+        (left, left + 34.0, 32.0, 30.0)
+    }
+}
+
 impl ChatWindow {
+    /// Returns cached minimap items keyed by `(chat_gen, blocks.len(), tail_fingerprint)` so
+    /// frames and scroll handlers don't rebuild previews over the whole transcript.
+    pub(super) fn minimap_items_cached(&self) -> Arc<Vec<MinimapItem>> {
+        let key = (
+            self.chat_gen,
+            self.blocks.len(),
+            minimap_blocks_fingerprint(&self.blocks),
+        );
+        if let Some(cached) = self.minimap_items_cache.borrow().as_ref()
+            && cached.key == key
+        {
+            return cached.items.clone();
+        }
+        let built = Arc::new(derive_minimap_items(&self.blocks));
+        *self.minimap_items_cache.borrow_mut() = Some(MinimapCacheEntry {
+            key,
+            items: built.clone(),
+        });
+        built
+    }
+
     /// Scrolls the chat timeline directly to `block_idx`, using measured block coordinates when
     /// available and falling back to a proportional offset otherwise.
     pub(super) fn jump_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
@@ -328,7 +412,7 @@ impl ChatWindow {
 
     /// Steps to the previous (`delta < 0`) or next (`delta > 0`) chapter turn in the active thread.
     pub(super) fn step_chapter(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let items = derive_minimap_items(&self.blocks);
+        let items = self.minimap_items_cached();
         if items.len() < MINIMAP_MIN_ITEMS {
             return false;
         }
@@ -364,7 +448,7 @@ impl ChatWindow {
         is_dark: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let items = derive_minimap_items(&self.blocks);
+        let items = self.minimap_items_cached();
         if items.len() < MINIMAP_MIN_ITEMS {
             return None;
         }
@@ -379,13 +463,10 @@ impl ChatWindow {
         let has_persistent_gutter = side_gutter >= MINIMAP_PERSISTENT_GUTTER_PX;
         let is_hovered = self.minimap_rail_hovered || self.minimap_hover_idx.is_some();
 
-        // When narrow, keep a slim edge hit strip on the far left; when wide, align cleanly in
-        // the left gutter beside the centered message column.
-        let left_offset_px = if has_persistent_gutter {
-            (side_gutter - 44.0).clamp(14.0, 40.0)
-        } else {
-            6.0
-        };
+        // When narrow (`side_gutter < 24px`), keep the unhovered hit zone <= 18px so it never
+        // overlaps message text inside the 24px column padding; expand smoothly on hover.
+        let (left_offset_px, root_hit_w, wrap_w, strip_w) =
+            minimap_layout_widths(side_gutter, is_hovered);
         let rail_h = minimap_rail_height_px(items.len(), viewport_h);
         let mark_count = resolve_mark_count(items.len(), rail_h);
 
@@ -399,6 +480,7 @@ impl ChatWindow {
             content_h,
         );
         drop(tops);
+        *self.minimap_last_visible_turns.borrow_mut() = (in_view.clone(), current_idx);
 
         // Group items onto visual marks when the rail is dense.
         let mut mark_in_view = vec![false; mark_count];
@@ -536,14 +618,14 @@ impl ChatWindow {
                 .left_0()
                 .top_0()
                 .bottom_0()
-                .w(px(left_offset_px + 34.0))
+                .w(px(root_hit_w))
                 .child(
                     v_flex()
                         .id("timeline-minimap-rail-wrap")
                         .absolute()
                         .left(px(left_offset_px))
                         .top(px((rail_center_top - 26.0).max(8.0)))
-                        .w(px(32.0))
+                        .w(px(wrap_w))
                         .gap_1()
                         .items_start()
                         .opacity(rail_opacity)
@@ -589,7 +671,7 @@ impl ChatWindow {
                             div()
                                 .id("timeline-minimap-strip")
                                 .relative()
-                                .w(px(30.0))
+                                .w(px(strip_w))
                                 .h(px(rail_h))
                                 .cursor_pointer()
                                 .on_mouse_move(cx.listener(
@@ -772,5 +854,26 @@ mod tests {
         let (in_view, current) = resolve_visible_turns(&items, blocks.len(), &tops, 950.0, 1600.0, 2000.0);
         assert_eq!(in_view, vec![true, true, true]);
         assert_eq!(current, Some(1));
+    }
+
+    #[test]
+    fn narrow_gutter_slims_unhovered_minimap_hit_zone() {
+        let (_, hit_narrow, _, _) = minimap_layout_widths(0.0, false);
+        assert!(hit_narrow <= 18.0);
+        let (_, hit_narrow_hover, _, _) = minimap_layout_widths(0.0, true);
+        assert!(hit_narrow_hover > hit_narrow);
+        let (_, hit_wide, _, _) = minimap_layout_widths(64.0, false);
+        assert!(hit_wide > 40.0);
+    }
+
+    #[test]
+    fn minimap_fingerprint_changes_on_streaming_tail_update() {
+        let mut blocks = vec![user_block("Hi"), assistant_block(1, "Hel")];
+        let fp1 = minimap_blocks_fingerprint(&blocks);
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            text.push_str("lo world");
+        }
+        let fp2 = minimap_blocks_fingerprint(&blocks);
+        assert_ne!(fp1, fp2);
     }
 }

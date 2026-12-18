@@ -76,6 +76,155 @@ fn reject_if_symlink(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+pub(crate) fn project_roots(project: &Project) -> Vec<PathBuf> {
+    project.folders.iter().map(|f| f.path.clone()).collect()
+}
+
+pub(crate) fn check_project_read_path(project: &Project, path: &Path) -> anyhow::Result<()> {
+    let roots = project_roots(project);
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        path,
+        &roots,
+        &project.hidden_paths,
+    ) {
+        bail!(
+            "Blocked by project {}: `{}` matches hidden path rule `{rule}` (no read/write).",
+            project.name,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_project_write_path(project: &Project, path: &Path) -> anyhow::Result<()> {
+    check_project_read_path(project, path)?;
+    let roots = project_roots(project);
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        path,
+        &roots,
+        &project.write_protected_paths,
+    ) {
+        bail!(
+            "Blocked by project {}: `{}` matches write-protected path rule `{rule}` (read-only).",
+            project.name,
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn project_candidate_path(project: &Project, raw: &str) -> PathBuf {
+    let path = Path::new(raw.trim());
+    let vm_path = (project.isolation == superviser_core::sandbox::Isolation::LinuxVm)
+        .then(|| {
+            superviser_core::sandbox::container::host_path(
+                project.main(),
+                project.related(),
+                path,
+            )
+        })
+        .flatten();
+    vm_path.unwrap_or_else(|| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            project.main().join(path)
+        }
+    })
+}
+
+/// Rejects symlinks anywhere from a project folder root down to `candidate` (including
+/// symlinked parent segments inside the project), while allowing symlinks above the project
+/// root (such as `/var` -> `/private/var` on macOS).
+pub(crate) fn reject_symlinks_under_project(
+    project: &Project,
+    candidate: &Path,
+) -> anyhow::Result<()> {
+    let mut root_pairs: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    for f in &project.folders {
+        if let Ok(canon) = std::fs::canonicalize(&f.path) {
+            root_pairs.push((f.path.clone(), normalize_lexical(&f.path), canon));
+        }
+    }
+
+    let find_best_prefix = |target: &Path| -> Option<(PathBuf, PathBuf)> {
+        let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+        for (raw_r, norm_r, canon_r) in &root_pairs {
+            for prefix in [raw_r, norm_r, canon_r] {
+                if let Ok(rel) = target.strip_prefix(prefix) {
+                    let score = prefix.as_os_str().len();
+                    if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
+                        best = Some((score, canon_r.clone(), rel.to_path_buf()));
+                    }
+                }
+            }
+        }
+        best.map(|(_, canon_r, rel)| (canon_r, rel))
+    };
+
+    // Pass 1: inspect raw components before lexical `..` collapse so a symlinked directory
+    // followed by `..` (e.g. `sym_dir/../file`) is detected and rejected immediately.
+    if let Some((canon_root, rel)) = find_best_prefix(candidate) {
+        let mut cur = canon_root.clone();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    reject_if_symlink(&cur)?;
+                }
+                std::path::Component::ParentDir => {
+                    if cur == canon_root {
+                        break;
+                    }
+                    cur.pop();
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    bail!("Refusing invalid path component in {}", candidate.display());
+                }
+            }
+        }
+    }
+
+    // Pass 2: walk the lexically normalized path under the owning project root.
+    let norm_cand = normalize_lexical(candidate);
+    let Some((canon_root, norm_rel)) = find_best_prefix(&norm_cand) else {
+        reject_if_symlink(candidate)?;
+        bail!(
+            "Path '{}' is outside this project's allowed folders.",
+            candidate.display()
+        );
+    };
+    let mut cur = canon_root;
+    for comp in norm_rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                reject_if_symlink(&cur)?;
+            }
+            _ => bail!("Refusing invalid path component in {}", candidate.display()),
+        }
+    }
+    Ok(())
+}
+
 fn ensure_project_subdir(project_root: &Path, subdir: &str, create: bool) -> anyhow::Result<PathBuf> {
     let canon_root = std::fs::canonicalize(project_root)
         .with_context(|| format!("locating project root {}", project_root.display()))?;
@@ -868,9 +1017,13 @@ fn resolve_project_doc(project: &Project, args: &Value) -> anyhow::Result<PathBu
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Missing required `path` argument."))?;
+    let candidate = project_candidate_path(project, raw);
+    reject_symlinks_under_project(project, &candidate)?;
+    check_project_read_path(project, &candidate)?;
     let resolved = project.find(raw).ok_or_else(|| {
         anyhow::anyhow!("Document '{raw}' was not found inside this project's allowed folders.")
     })?;
+    check_project_read_path(project, &resolved)?;
     if !resolved.is_file() {
         bail!("'{}' is not a file.", resolved.display());
     }
@@ -890,10 +1043,13 @@ fn resolve_project_image(project: &Project, args: &Value) -> anyhow::Result<Path
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("Missing required `path` argument."))?;
+    let candidate = project_candidate_path(project, raw);
+    reject_symlinks_under_project(project, &candidate)?;
+    check_project_read_path(project, &candidate)?;
     let resolved = project.find(raw).ok_or_else(|| {
         anyhow::anyhow!("Image '{raw}' was not found inside this project's allowed folders.")
     })?;
-    reject_if_symlink(&resolved)?;
+    check_project_read_path(project, &resolved)?;
     if !resolved.is_file() {
         bail!("'{}' is not a file.", resolved.display());
     }
@@ -906,13 +1062,18 @@ fn resolve_project_image(project: &Project, args: &Value) -> anyhow::Result<Path
     Ok(resolved)
 }
 
-fn validate_deck_slide_images(project_root: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
+fn validate_deck_slide_images(project: &Project, deck: &PresentationDeck) -> anyhow::Result<()> {
+    let project_root = project.main();
     let canon_root = std::fs::canonicalize(project_root)
         .with_context(|| format!("locating project root {}", project_root.display()))?;
     for (idx, slide) in deck.slides.iter().enumerate() {
         for img_path in slide.image_paths() {
             let rel = Path::new(img_path.trim());
             let joined = canon_root.join(rel);
+            reject_symlinks_under_project(project, &joined).with_context(|| {
+                format!("Slide {} image '{}' failed symlink validation", idx + 1, img_path)
+            })?;
+            check_project_read_path(project, &joined)?;
             let meta = std::fs::symlink_metadata(&joined).with_context(|| {
                 format!(
                     "Slide {} image '{}' was not found inside the project workspace.",
@@ -943,6 +1104,7 @@ fn validate_deck_slide_images(project_root: &Path, deck: &PresentationDeck) -> a
                     img_path
                 );
             }
+            check_project_read_path(project, &canon)?;
             if !is_supported_image_file(&canon) {
                 bail!(
                     "Slide {} image '{}' is not a supported image format (png, jpg, jpeg, webp, gif, bmp, tif, tiff, avif, jxl).",
@@ -1176,9 +1338,17 @@ fn exec_read_document_image(provider: &DocsToolProvider, args: &Value) -> anyhow
             "image/jxl" => "jxl",
             _ => "png",
         };
+        let planned_dest = provider
+            .project
+            .main()
+            .join("presentations")
+            .join("assets")
+            .join(format!("{slug}.{ext}"));
+        check_project_write_path(&provider.project, &planned_dest)?;
         let pres_dir = ensure_project_subdir(provider.project.main(), "presentations", true)?;
         let assets_dir = ensure_project_subdir(&pres_dir, "assets", true)?;
         let dest = assets_dir.join(format!("{slug}.{ext}"));
+        check_project_write_path(&provider.project, &dest)?;
         atomic_write_file_with(&dest, |tmp| {
             std::fs::write(tmp, &extracted.bytes)
                 .with_context(|| format!("writing extracted image {}", dest.display()))
@@ -1245,7 +1415,7 @@ fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow
     let deck: PresentationDeck = serde_json::from_value(args.clone())
         .context("parsing presentation deck specification")?;
     superviser_docs::validate_deck(&deck)?;
-    validate_deck_slide_images(provider.project.main(), &deck)?;
+    validate_deck_slide_images(&provider.project, &deck)?;
     let export_pdf = args
         .get("export_pdf")
         .and_then(|v| v.as_bool())
@@ -1258,13 +1428,30 @@ fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow
         .unwrap_or(&deck.title);
     let slug = slugify_name(slug_src);
 
+    let planned_deck = provider
+        .project
+        .main()
+        .join("presentations")
+        .join(format!("{slug}.deck.json"));
+    check_project_write_path(&provider.project, &planned_deck)?;
+    if export_pdf {
+        let planned_pdf = provider
+            .project
+            .main()
+            .join("presentations")
+            .join(format!("{slug}.pdf"));
+        check_project_write_path(&provider.project, &planned_pdf)?;
+    }
+
     let pres_dir = ensure_project_subdir(provider.project.main(), "presentations", true)?;
     let deck_path = pres_dir.join(format!("{slug}.deck.json"));
+    check_project_write_path(&provider.project, &deck_path)?;
     atomic_write_file_with(&deck_path, |tmp| save_deck(tmp, &deck))?;
 
     let mut pdf_rel = None;
     if export_pdf {
         let pdf_path = pres_dir.join(format!("{slug}.pdf"));
+        check_project_write_path(&provider.project, &pdf_path)?;
         atomic_write_file_with(&pdf_path, |tmp| {
             export_deck_to_pdf_with_base(tmp, &deck, Some(provider.project.main()))
         })?;
@@ -1311,8 +1498,15 @@ fn exec_export_docx(provider: &DocsToolProvider, args: &Value) -> anyhow::Result
         raw_name
     };
     let slug = slugify_name(stem);
+    let planned_docx = provider
+        .project
+        .main()
+        .join("documents")
+        .join(format!("{slug}.docx"));
+    check_project_write_path(&provider.project, &planned_docx)?;
     let docs_dir = ensure_project_subdir(provider.project.main(), "documents", true)?;
     let out_path = docs_dir.join(format!("{slug}.docx"));
+    check_project_write_path(&provider.project, &out_path)?;
     atomic_write_file_with(&out_path, |tmp| export_markdown_to_docx(tmp, title, markdown))?;
     provider.bus.emit(AppEvent::Docs);
 
@@ -1458,5 +1652,126 @@ mod tests {
         assert!(list_project_presentations(&proj).is_empty());
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn docs_tools_enforce_hidden_and_write_protected_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-backend-docs-policy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("secrets")).unwrap();
+        std::fs::create_dir_all(base.join("public")).unwrap();
+        std::fs::write(base.join("secrets/ledger.csv"), "a,b\n1,2\n").unwrap();
+        std::fs::write(base.join("public/ok.csv"), "a,b\n1,2\n").unwrap();
+        // Minimal 1x1 PNG header bytes (just enough to exist as a file for path checks)
+        std::fs::write(base.join("secrets/pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+        let mut project = Project::new(base.clone());
+        project.hidden_paths = vec!["secrets/".into()];
+        project.write_protected_paths = vec!["presentations/".into(), "documents/".into()];
+        let provider =
+            DocsToolProvider::new(project, EventBus::new(), false, Arc::new(AtomicU32::new(1)));
+
+        // Reading hidden CSV and inspecting hidden image MUST be blocked.
+        let err_doc = resolve_project_doc(&provider.project, &json!({ "path": "secrets/ledger.csv" }))
+            .unwrap_err()
+            .to_string();
+        assert!(err_doc.contains("hidden path rule"), "got: {err_doc}");
+        assert!(resolve_project_doc(&provider.project, &json!({ "path": "public/ok.csv" })).is_ok());
+
+        let err_img =
+            resolve_project_image(&provider.project, &json!({ "path": "secrets/pic.png" }))
+                .unwrap_err()
+                .to_string();
+        assert!(err_img.contains("hidden path rule"), "got: {err_img}");
+
+        // Embedding a hidden image in a slide deck MUST be rejected by validate_deck_slide_images.
+        let deck_with_hidden_img: PresentationDeck = serde_json::from_value(json!({
+            "title": "Hidden Img Deck",
+            "slides": [{
+                "layout": "image",
+                "title": "Secret",
+                "image": { "path": "secrets/pic.png" }
+            }]
+        }))
+        .unwrap();
+        let err_slide = validate_deck_slide_images(&provider.project, &deck_with_hidden_img)
+            .unwrap_err()
+            .to_string();
+        assert!(err_slide.contains("hidden path rule"), "got: {err_slide}");
+
+        // Writing presentations/ or documents/ when write-protected MUST be blocked before creating dirs.
+        let pres_err = exec_create_presentation(
+            &provider,
+            &json!({
+                "title": "Blocked Deck",
+                "slides": [{ "layout": "title", "title": "Blocked" }]
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pres_err.contains("write-protected"), "got: {pres_err}");
+        assert!(!base.join("presentations").exists());
+
+        let docx_err = exec_export_docx(
+            &provider,
+            &json!({
+                "filename": "report.docx",
+                "markdown": "# Report\n\nBody"
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(docx_err.contains("write-protected"), "got: {docx_err}");
+        assert!(!base.join("documents").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docs_resolve_rejects_symlinks_and_symlinked_parent_segments() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "superviser-backend-docs-parent-sym-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("project");
+        std::fs::create_dir_all(proj.join("secrets")).unwrap();
+        std::fs::write(proj.join("secrets/data.csv"), "a,b\n1,2\n").unwrap();
+        std::fs::write(proj.join("secrets/pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
+
+        // Direct file symlink inside project pointing to hidden file.
+        symlink(proj.join("secrets/data.csv"), proj.join("alias.csv")).unwrap();
+        // Symlinked parent directory inside project pointing to hidden dir.
+        symlink(proj.join("secrets"), proj.join("public_link")).unwrap();
+
+        let project = Project::new(proj.clone());
+        assert!(resolve_project_doc(&project, &json!({ "path": "alias.csv" })).is_err());
+        assert!(resolve_project_doc(&project, &json!({ "path": "public_link/data.csv" })).is_err());
+        assert!(resolve_project_image(&project, &json!({ "path": "public_link/pic.png" })).is_err());
+
+        let deck_with_sym_parent: PresentationDeck = serde_json::from_value(json!({
+            "title": "Sym Parent Deck",
+            "slides": [{
+                "layout": "image",
+                "title": "Sym",
+                "image": { "path": "public_link/pic.png" }
+            }]
+        }))
+        .unwrap();
+        assert!(validate_deck_slide_images(&project, &deck_with_sym_parent).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

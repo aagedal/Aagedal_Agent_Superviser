@@ -1299,7 +1299,7 @@ impl MainWindow {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(if copied_url { p.good } else { p.muted })
                                 .child(if copied_url {
                                     "Copied".to_string()

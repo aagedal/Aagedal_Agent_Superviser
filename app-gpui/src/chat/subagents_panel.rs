@@ -983,7 +983,7 @@ impl ChatWindow {
                                                                 .flex_1()
                                                                 .min_w_0()
                                                                 .text_xs()
-                                                                .font_family("Menlo")
+                                                                .font_family(crate::design::font::MONO)
                                                                 .text_color(p.muted)
                                                                 .truncate()
                                                                 .child(step.subject.clone()),
@@ -1029,7 +1029,7 @@ impl ChatWindow {
                                                                     .id(("subagent-step-out", si))
                                                                     .overflow_y_scroll()
                                                                     .text_xs()
-                                                                    .font_family("Menlo")
+                                                                    .font_family(crate::design::font::MONO)
                                                                     .text_color(p.text)
                                                                     .child(out_text),
                                                             )
@@ -1400,7 +1400,7 @@ impl ChatWindow {
                                                                                 .py(px(0.5))
                                                                                 .bg(bg)
                                                                                 .text_size(px(11.0))
-                                                                                .font_family("Menlo")
+                                                                                .font_family(crate::design::font::MONO)
                                                                                 .text_color(fg)
                                                                                 .child(line)
                                                                         },

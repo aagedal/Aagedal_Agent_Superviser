@@ -8,7 +8,8 @@ use super::*;
 use superviser_backend::skills::{
     CURATED_SKILL_COLLECTIONS, Skill, SkillScope, delete_skill, discover_global_skills,
     draft_skill_with_model, global_skills_dir, import_skills_from_source,
-    install_github_skill_repo, install_local_skill_folder, is_builtin_skill, save_skill, slugify,
+    install_github_skill_repo, install_local_skill_folder, is_builtin_skill, save_edited_skill,
+    slugify,
 };
 
 impl SettingsWindow {
@@ -134,35 +135,50 @@ impl SettingsWindow {
         } else {
             description
         };
-        match save_skill(
-            SkillScope::Global,
-            None,
-            &data_dir,
-            &name,
-            &desc_final,
-            &instructions,
-        ) {
-            Ok(saved) => {
-                // Clean up the old non-built-in skill file when renaming an existing skill.
-                if let Some(old) = editing_original
-                    && !is_builtin_skill(&old, &data_dir)
-                    && old.path != saved.path
-                {
-                    let _ = delete_skill(&old);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                save_edited_skill(
+                    editing_original.as_ref(),
+                    SkillScope::Global,
+                    None,
+                    &data_dir,
+                    &name,
+                    &desc_final,
+                    &instructions,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving skill failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(saved) => {
+                        this.skill_draft_gen = this.skill_draft_gen.wrapping_add(1);
+                        this.skill_drafting = false;
+                        this.skill_editor_open = false;
+                        this.skill_editor_editing_original = None;
+                        this.skill_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.skill_desc_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.skill_instructions_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.refresh_global_skills(cx);
+                        this.set_notice(format!("Saved global skill /{}.", saved.name), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
                 }
-                self.skill_draft_gen = self.skill_draft_gen.wrapping_add(1);
-                self.skill_drafting = false;
-                self.skill_editor_open = false;
-                self.skill_editor_editing_original = None;
-                self.skill_name_input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.skill_desc_input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.skill_instructions_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.refresh_global_skills(cx);
-                self.set_notice(format!("Saved global skill /{}.", saved.name), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -261,13 +277,30 @@ impl SettingsWindow {
     pub(super) fn delete_global_skill_confirmed(&mut self, skill: Skill, cx: &mut Context<Self>) {
         self.confirm_delete_global_skill = None;
         let name = skill.name.clone();
-        match delete_skill(&skill) {
-            Ok(()) => {
-                self.refresh_global_skills(cx);
-                self.set_notice(format!("Removed skill /{name}."), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || delete_skill(&skill))
+                .await
+                .map_err(|e| anyhow::anyhow!("removing skill failed: {e}"))
+                .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.refresh_global_skills(cx);
+                        this.set_notice(format!("Removed skill /{name}."), false, cx);
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -648,10 +681,16 @@ impl SettingsWindow {
                                     .icon(IconName::FolderOpen)
                                     .label("Open folder")
                                     .tooltip(format!("Open {} in Finder", skills_dir.display()))
-                                    .on_click(move |_, _, _| {
-                                        let _ = std::fs::create_dir_all(&skills_dir_open);
-                                        open_folder_in_file_manager(&skills_dir_open);
-                                    }),
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let dir = skills_dir_open.clone();
+                                        this.backend.tokio.spawn(async move {
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                let _ = std::fs::create_dir_all(&dir);
+                                                open_folder_in_file_manager(&dir);
+                                            })
+                                            .await;
+                                        });
+                                    })),
                             ),
                     )
                     .when(self.global_skills.is_empty(), |col| {
@@ -699,7 +738,7 @@ impl SettingsWindow {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.text)
                                                     .child(format!("/{}", skill.name)),
                                             )

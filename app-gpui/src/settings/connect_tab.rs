@@ -435,7 +435,7 @@ impl SettingsWindow {
                                         .border_1()
                                         .border_color(p.line)
                                         .text_xs()
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .child(g.snippet),
                                 )
                                 .child(div().text_xs().text_color(p.muted).child(g.notes)),
@@ -486,7 +486,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Menlo")
+                            .font_family(crate::design::font::MONO)
                             .text_color(p.text)
                             .child(text),
                     )
@@ -634,7 +634,7 @@ impl SettingsWindow {
                                     .border_1()
                                     .border_color(p.line)
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .truncate()
                                     .child(base_url),
                             )
@@ -675,7 +675,7 @@ impl SettingsWindow {
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .truncate()
                                             .child(model_alias),
                                     )
@@ -726,7 +726,7 @@ impl SettingsWindow {
                                     .border_1()
                                     .border_color(p.line)
                                     .text_xs()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .truncate()
                                     .child(display_key),
                             )

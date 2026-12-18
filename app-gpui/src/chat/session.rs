@@ -63,6 +63,7 @@ impl ChatWindow {
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
         self.draft_minimal_context_override = None;
+        self.draft_edit_mode_override = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
         self.git_panel = None;
@@ -120,14 +121,7 @@ impl ChatWindow {
             self.show_desk_drawer = false;
         }
         self.refresh_desk_files(cx);
-        self.refresh_workspace_trust();
-        self.refresh_skills();
-        self.refresh_post_edit_check();
-        self.refresh_persistent_shell();
-        self.refresh_minimal_context();
-        self.refresh_edit_mode();
-        self.refresh_custom_agents();
-        self.refresh_web_search();
+        self.refresh_project_config_async(cx);
         self.refresh_project_memory(cx);
         self.refresh_workspace_files(cx);
         self.refresh_isolation_choices(cx);
@@ -221,6 +215,7 @@ impl ChatWindow {
             self.sync_session_focus_handles(cx);
             self.archived.clear();
             self.settled.clear();
+            self.pinned.clear();
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
             self.pending_approvals_by_session.clear();
@@ -502,11 +497,14 @@ impl ChatWindow {
 
             let settled: HashSet<(String, String)> =
                 app.all_settled_chats().into_iter().collect();
+            let pinned: HashSet<(String, String)> =
+                app.all_pinned_chats().into_iter().collect();
 
             let _ = tx.send((
                 sessions,
                 archived,
                 settled,
+                pinned,
                 busy_map,
                 provider_auth_errors,
                 active_engine_error,
@@ -518,6 +516,7 @@ impl ChatWindow {
                 sessions,
                 archived,
                 settled,
+                pinned,
                 _snapshot_busy_map,
                 provider_auth_errors,
                 active_engine_error,
@@ -534,6 +533,7 @@ impl ChatWindow {
                 this.sync_session_focus_handles(cx);
                 this.archived = archived;
                 this.settled = settled;
+                this.pinned = pinned;
                 for (provider, needed) in provider_auth_errors {
                     this.provider_auth_needed.insert(provider, needed);
                 }
@@ -761,6 +761,7 @@ impl ChatWindow {
         self.copied_code_key = None;
         self.draft_persistent_shell_override = None;
         self.draft_minimal_context_override = None;
+        self.draft_edit_mode_override = None;
         self.active_goal = None;
         self.prompt_context_breakdown = None;
         self.draft_web_search_override = None;
@@ -2001,15 +2002,18 @@ impl ChatWindow {
             self.attach_notice = None;
             let images = std::mem::take(&mut self.pending_images);
             let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
-            self.pending_pasted_texts.clear();
-            self.pending_quotes.clear();
+            let pasted_texts = std::mem::take(&mut self.pending_pasted_texts);
+            let quotes = std::mem::take(&mut self.pending_quotes);
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             self.dispatch_steer(
+                raw,
                 display_text,
                 prompt_text,
                 images,
                 referenced_threads,
+                pasted_texts,
+                quotes,
                 model_id,
                 window,
                 cx,
@@ -2019,11 +2023,18 @@ impl ChatWindow {
 
         let images = self.pending_images.clone();
         let referenced_threads = self.pending_referenced_threads.clone();
+        let pasted_texts = self.pending_pasted_texts.clone();
+        let quotes = self.pending_quotes.clone();
+        let active_skill = self.active_skill.clone();
         self.send_or_prompt_room(
+            raw,
             display_text,
             prompt_text,
             images,
             referenced_threads,
+            pasted_texts,
+            quotes,
+            active_skill,
             model_id,
             true,
             window,
@@ -2063,9 +2074,13 @@ impl ChatWindow {
         };
         self.send_or_prompt_room(
             text.clone(),
+            text.clone(),
             text,
             images,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
             model_id,
             false,
             window,
@@ -2078,10 +2093,14 @@ impl ChatWindow {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn send_or_prompt_room(
         &mut self,
+        raw_text: String,
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
         referenced_threads: Vec<ReferencedThread>,
+        pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+        quotes: Vec<side_chat::AssistantQuote>,
+        active_skill: Option<Skill>,
         model_id: String,
         from_composer: bool,
         window: &mut Window,
@@ -2116,10 +2135,14 @@ impl ChatWindow {
                             self.restore_pending_send_if_queued(prev);
                         }
                         self.pending_send = Some(PendingSend {
+                            raw_text,
                             display_text,
                             prompt_text,
                             images,
                             referenced_threads,
+                            pasted_texts,
+                            quotes,
+                            active_skill,
                             model_id,
                             model_name,
                             unload_ids: room.unload,
@@ -2142,26 +2165,29 @@ impl ChatWindow {
             }
         }
 
-        let (images, referenced_threads) = if from_composer {
+        let (images, referenced_threads, pasted_texts, quotes) = if from_composer {
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;
-            self.pending_pasted_texts.clear();
-            self.pending_quotes.clear();
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             (
                 std::mem::take(&mut self.pending_images),
                 std::mem::take(&mut self.pending_referenced_threads),
+                std::mem::take(&mut self.pending_pasted_texts),
+                std::mem::take(&mut self.pending_quotes),
             )
         } else {
-            (images, referenced_threads)
+            (images, referenced_threads, pasted_texts, quotes)
         };
         self.dispatch_send(
+            raw_text,
             display_text,
             prompt_text,
             images,
             referenced_threads,
+            pasted_texts,
+            quotes,
             model_id,
             Vec::new(),
             window,
@@ -2175,13 +2201,14 @@ impl ChatWindow {
             self.queued_followups.insert(
                 0,
                 QueuedFollowup {
-                    raw_text: String::new(),
+                    raw_text: pending.raw_text,
                     display_text: pending.display_text,
                     prompt_text: pending.prompt_text,
                     images: pending.images,
                     referenced_threads: pending.referenced_threads,
-                    pasted_texts: Vec::new(),
-                    quotes: Vec::new(),
+                    pasted_texts: pending.pasted_texts,
+                    quotes: pending.quotes,
+                    active_skill: pending.active_skill,
                     model_id: pending.model_id,
                 },
             );
@@ -2192,10 +2219,13 @@ impl ChatWindow {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_send(
         &mut self,
+        raw_text: String,
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
         referenced_threads: Vec<ReferencedThread>,
+        pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+        quotes: Vec<side_chat::AssistantQuote>,
         model_id: String,
         unload_first: Vec<String>,
         window: &mut Window,
@@ -2277,6 +2307,28 @@ impl ChatWindow {
         let engine = self.engine;
         let pid_task = pid.clone();
         let mut turn_options = self.current_turn_options();
+        // Capture draft-level overrides before spawning so `⌘↵` background starts (which switch
+        // away and clear `self.draft_*_override`) still transfer them to `target_session`.
+        let draft_shell_ov = start_session
+            .is_none()
+            .then(|| self.draft_persistent_shell_override.take())
+            .flatten();
+        let draft_minimal_ov = start_session
+            .is_none()
+            .then(|| self.draft_minimal_context_override.take())
+            .flatten();
+        let draft_edit_mode_ov = start_session
+            .is_none()
+            .then(|| self.draft_edit_mode_override.take())
+            .flatten();
+        let draft_web_search_ov = start_session
+            .is_none()
+            .then(|| self.draft_web_search_override.take())
+            .flatten();
+        let draft_web_search_provider_ov = start_session
+            .is_none()
+            .then(|| self.draft_web_search_provider_override.take())
+            .flatten();
         let acp_reasoning_opt = engine
             .subscription()
             .and_then(|provider| self.resolved_cloud_model(provider))
@@ -2749,6 +2801,26 @@ impl ChatWindow {
                                 this.working_phase_by_session.remove(&target_session);
                             } else {
                                 this.archived.remove(&(pid.clone(), target_session.clone()));
+                                if let Some(ov) = draft_shell_ov {
+                                    this.persistent_shell_overrides
+                                        .insert(target_session.clone(), ov);
+                                }
+                                if let Some(ov) = draft_minimal_ov {
+                                    this.minimal_context_overrides
+                                        .insert(target_session.clone(), ov);
+                                }
+                                if let Some(ov) = draft_edit_mode_ov {
+                                    this.edit_mode_overrides
+                                        .insert(target_session.clone(), ov);
+                                }
+                                if let Some(ov) = draft_web_search_ov {
+                                    this.web_search_overrides
+                                        .insert(target_session.clone(), ov);
+                                }
+                                if let Some(prov) = draft_web_search_provider_ov {
+                                    this.web_search_provider_overrides
+                                        .insert(target_session.clone(), prov);
+                                }
                                 if this.is_backend_session_busy(engine, &target_session) {
                                     this.working_since_by_session
                                         .entry(target_session.clone())
@@ -2814,23 +2886,23 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
-                        if let Some(ov) = this.draft_persistent_shell_override.take() {
+                        if let Some(ov) = draft_shell_ov.or_else(|| this.draft_persistent_shell_override.take()) {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);
                         }
-                        if let Some(ov) = this.draft_minimal_context_override.take() {
+                        if let Some(ov) = draft_minimal_ov.or_else(|| this.draft_minimal_context_override.take()) {
                             this.minimal_context_overrides
                                 .insert(target_session.clone(), ov);
                         }
-                        if let Some(ov) = this.draft_edit_mode_override.take() {
+                        if let Some(ov) = draft_edit_mode_ov.or_else(|| this.draft_edit_mode_override.take()) {
                             this.edit_mode_overrides
                                 .insert(target_session.clone(), ov);
                         }
-                        if let Some(ov) = this.draft_web_search_override.take() {
+                        if let Some(ov) = draft_web_search_ov.or_else(|| this.draft_web_search_override.take()) {
                             this.web_search_overrides
                                 .insert(target_session.clone(), ov);
                         }
-                        if let Some(prov) = this.draft_web_search_provider_override.take() {
+                        if let Some(prov) = draft_web_search_provider_ov.or_else(|| this.draft_web_search_provider_override.take()) {
                             this.web_search_provider_overrides
                                 .insert(target_session.clone(), prov);
                         }
@@ -2881,11 +2953,38 @@ impl ChatWindow {
                                 if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                                     this.pending_handoff = handoff_prefix;
                                 }
+                                if this.active_session.is_none() {
+                                    if this.draft_persistent_shell_override.is_none() {
+                                        this.draft_persistent_shell_override = draft_shell_ov;
+                                    }
+                                    if this.draft_minimal_context_override.is_none() {
+                                        this.draft_minimal_context_override = draft_minimal_ov;
+                                    }
+                                    if this.draft_edit_mode_override.is_none() {
+                                        this.draft_edit_mode_override = draft_edit_mode_ov;
+                                    }
+                                    if this.draft_web_search_override.is_none() {
+                                        this.draft_web_search_override = draft_web_search_ov;
+                                    }
+                                    if this.draft_web_search_provider_override.is_none() {
+                                        this.draft_web_search_provider_override =
+                                            draft_web_search_provider_ov;
+                                    }
+                                }
+                                let restore_text = if pasted_texts.is_empty() && quotes.is_empty() {
+                                    if !raw_text.is_empty() {
+                                        raw_text
+                                    } else {
+                                        display_text.clone()
+                                    }
+                                } else {
+                                    raw_text
+                                };
                                 if this.composer.read(cx).value().trim().is_empty()
-                                    && !display_text.is_empty()
+                                    && !restore_text.is_empty()
                                 {
                                     this.composer.update(cx, |s, cx| {
-                                        s.set_value(display_text.clone(), window, cx)
+                                        s.set_value(restore_text, window, cx)
                                     });
                                 }
                                 if this.pending_images.is_empty() && !images.is_empty() {
@@ -2895,6 +2994,13 @@ impl ChatWindow {
                                     && !referenced_threads.is_empty()
                                 {
                                     this.pending_referenced_threads = referenced_threads;
+                                }
+                                if this.pending_pasted_texts.is_empty() && !pasted_texts.is_empty()
+                                {
+                                    this.pending_pasted_texts = pasted_texts;
+                                }
+                                if this.pending_quotes.is_empty() && !quotes.is_empty() {
+                                    this.pending_quotes = quotes;
                                 }
                                 if let Some(sid) = &this.active_session {
                                     this.working_since_by_session.remove(sid);
@@ -2930,12 +3036,41 @@ impl ChatWindow {
                         if handoff_prefix.is_some() && this.pending_handoff.is_none() {
                             this.pending_handoff = handoff_prefix;
                         }
+                        if this.active_session.is_none() {
+                            if this.draft_persistent_shell_override.is_none() {
+                                this.draft_persistent_shell_override = draft_shell_ov;
+                            }
+                            if this.draft_minimal_context_override.is_none() {
+                                this.draft_minimal_context_override = draft_minimal_ov;
+                            }
+                            if this.draft_edit_mode_override.is_none() {
+                                this.draft_edit_mode_override = draft_edit_mode_ov;
+                            }
+                            if this.draft_web_search_override.is_none() {
+                                this.draft_web_search_override = draft_web_search_ov;
+                            }
+                            if this.draft_web_search_provider_override.is_none() {
+                                this.draft_web_search_provider_override =
+                                    draft_web_search_provider_ov;
+                            }
+                        }
                         this.blocks.retain(|b| {
                             !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
                         });
-                        if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty() {
+                        let restore_text = if pasted_texts.is_empty() && quotes.is_empty() {
+                            if !raw_text.is_empty() {
+                                raw_text
+                            } else {
+                                display_text.clone()
+                            }
+                        } else {
+                            raw_text
+                        };
+                        if this.composer.read(cx).value().trim().is_empty()
+                            && !restore_text.is_empty()
+                        {
                             this.composer.update(cx, |s, cx| {
-                                s.set_value(display_text.clone(), window, cx)
+                                s.set_value(restore_text, window, cx)
                             });
                         }
                         if this.pending_images.is_empty() && !images.is_empty() {
@@ -2945,6 +3080,12 @@ impl ChatWindow {
                             && !referenced_threads.is_empty()
                         {
                             this.pending_referenced_threads = referenced_threads;
+                        }
+                        if this.pending_pasted_texts.is_empty() && !pasted_texts.is_empty() {
+                            this.pending_pasted_texts = pasted_texts;
+                        }
+                        if this.pending_quotes.is_empty() && !quotes.is_empty() {
+                            this.pending_quotes = quotes;
                         }
                         if let Some(sid) = &this.active_session {
                             this.working_since_by_session.remove(sid);
@@ -2967,10 +3108,13 @@ impl ChatWindow {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_steer(
         &mut self,
+        raw_text: String,
         display_text: String,
         prompt_text: String,
         images: Vec<AttachedImage>,
         referenced_threads: Vec<ReferencedThread>,
+        pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+        quotes: Vec<side_chat::AssistantQuote>,
         model_id: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3050,10 +3194,19 @@ impl ChatWindow {
                     this.blocks.retain(|b| {
                         !matches!(b, ChatBlock::User { key: Some(k), .. } if k == &optimistic_key)
                     });
-                    if this.composer.read(cx).value().trim().is_empty() && !display_text.is_empty()
+                    let restore_text = if pasted_texts.is_empty() && quotes.is_empty() {
+                        if !raw_text.is_empty() {
+                            raw_text
+                        } else {
+                            display_text.clone()
+                        }
+                    } else {
+                        raw_text
+                    };
+                    if this.composer.read(cx).value().trim().is_empty() && !restore_text.is_empty()
                     {
                         this.composer.update(cx, |s, cx| {
-                            s.set_value(display_text.clone(), window, cx);
+                            s.set_value(restore_text, window, cx);
                         });
                     }
                     if this.pending_images.is_empty() && !images.is_empty() {
@@ -3061,6 +3214,12 @@ impl ChatWindow {
                     }
                     if this.pending_referenced_threads.is_empty() && !referenced_threads.is_empty() {
                         this.pending_referenced_threads = referenced_threads;
+                    }
+                    if this.pending_pasted_texts.is_empty() && !pasted_texts.is_empty() {
+                        this.pending_pasted_texts = pasted_texts;
+                    }
+                    if this.pending_quotes.is_empty() && !quotes.is_empty() {
+                        this.pending_quotes = quotes;
                     }
                     this.blocks.push(ChatBlock::StatusNote {
                         text: err,
@@ -3689,9 +3848,133 @@ impl ChatWindow {
         }
     }
 
+    /// Offloads project-config filesystem refreshes (workspace trust, skills, post-edit check,
+    /// persistent shell, minimal context, edit mode, custom agents, web search) onto a blocking
+    /// thread pool, guarded by `project_config_gen` so stale results are dropped on rapid switches.
+    pub(super) fn refresh_project_config_async(&mut self, cx: &mut Context<Self>) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
+        let cfg_gen = self.project_config_gen;
+        let root = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+            .map(|p| p.main().to_path_buf());
+        let data_dir = self.backend.app.paths.data.clone();
+        if root.is_none() {
+            self.workspace_trust =
+                superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig;
+            self.cached_post_edit_configured = None;
+            self.cached_post_edit_detected = None;
+            self.cached_post_edit_is_lsp = false;
+            self.cached_persistent_shell_configured = false;
+            self.cached_minimal_context_configured = false;
+            self.cached_edit_mode_configured = EditMode::Replace;
+            self.custom_agents.clear();
+            self.cached_web_search_cfg = WebSearchConfig::default();
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        struct ProjectConfigSnapshot {
+            trust: superviser_backend::agent::ProjectWorkspaceTrustStatus,
+            skills: Vec<Skill>,
+            post_edit_configured: Option<String>,
+            post_edit_detected: Option<String>,
+            post_edit_is_lsp: bool,
+            persistent_shell: bool,
+            minimal_context: bool,
+            edit_mode: EditMode,
+            custom_agents: Vec<CustomAgent>,
+            web_search_cfg: WebSearchConfig,
+        }
+        self.backend.tokio.spawn_blocking(move || {
+            let snapshot = if let Some(root) = root {
+                let trust = superviser_backend::agent::workspace_trust_status(&root);
+                let project_trusted = matches!(
+                    trust,
+                    superviser_backend::agent::ProjectWorkspaceTrustStatus::Trusted { .. }
+                );
+                let skills = skills::discover_with_trust(
+                    Some(root.as_path()),
+                    &data_dir,
+                    project_trusted,
+                );
+                let post_edit_configured =
+                    superviser_backend::agent::configured_post_edit_check(&root);
+                let post_edit_detected =
+                    superviser_backend::agent::detected_post_edit_check(&root);
+                let post_edit_is_lsp =
+                    superviser_backend::agent::configured_post_edit_check_is_lsp(&root);
+                let persistent_shell =
+                    superviser_backend::agent::configured_persistent_shell(&root);
+                let minimal_context =
+                    superviser_backend::agent::configured_minimal_context(&root);
+                let edit_mode = superviser_backend::agent::configured_edit_mode(&root);
+                let custom_agents = superviser_backend::agent::discover_project_agents(&root);
+                let web_search_cfg = superviser_backend::agent::configured_web_search(&root);
+                ProjectConfigSnapshot {
+                    trust,
+                    skills,
+                    post_edit_configured,
+                    post_edit_detected,
+                    post_edit_is_lsp,
+                    persistent_shell,
+                    minimal_context,
+                    edit_mode,
+                    custom_agents,
+                    web_search_cfg,
+                }
+            } else {
+                let skills = skills::discover_with_trust(None, &data_dir, false);
+                ProjectConfigSnapshot {
+                    trust: superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig,
+                    skills,
+                    post_edit_configured: None,
+                    post_edit_detected: None,
+                    post_edit_is_lsp: false,
+                    persistent_shell: false,
+                    minimal_context: false,
+                    edit_mode: EditMode::Replace,
+                    custom_agents: Vec::new(),
+                    web_search_cfg: WebSearchConfig::default(),
+                }
+            };
+            let _ = tx.send(snapshot);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(snap) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.project_config_gen != cfg_gen {
+                    return;
+                }
+                this.workspace_trust = snap.trust;
+                this.skills = snap.skills;
+                if let Some(active) = &this.active_skill
+                    && let Some(updated) =
+                        this.skills.iter().find(|s| s.name == active.name).cloned()
+                {
+                    this.active_skill = Some(updated);
+                } else if this.active_skill.is_some() {
+                    this.active_skill = None;
+                }
+                this.cached_post_edit_configured = snap.post_edit_configured;
+                this.cached_post_edit_detected = snap.post_edit_detected;
+                this.cached_post_edit_is_lsp = snap.post_edit_is_lsp;
+                this.cached_persistent_shell_configured = snap.persistent_shell;
+                this.cached_minimal_context_configured = snap.minimal_context;
+                this.cached_edit_mode_configured = snap.edit_mode;
+                this.custom_agents = snap.custom_agents;
+                this.cached_web_search_cfg = snap.web_search_cfg;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Refreshes the cached configured/auto-detected post-edit checker for the active project
     /// (keeps `render()` completely free of filesystem I/O).
     pub(super) fn refresh_post_edit_check(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(proj) = self
             .selected_project
             .as_deref()
@@ -3735,6 +4018,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_persistent_shell(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(proj) = self
             .selected_project
             .as_deref()
@@ -3769,6 +4053,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_minimal_context(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(pid) = self.selected_project.as_deref() else {
             self.cached_minimal_context_configured = false;
             return;
@@ -3800,19 +4085,6 @@ impl ChatWindow {
     pub(super) fn minimal_context_enabled(&self) -> bool {
         self.current_minimal_context_override()
             .unwrap_or(self.cached_minimal_context_configured)
-    }
-
-    pub(super) fn refresh_edit_mode(&mut self) {
-        let Some(pid) = self.selected_project.as_deref() else {
-            self.cached_edit_mode_configured = EditMode::Replace;
-            return;
-        };
-        let Some(proj) = self.backend.app.project(pid) else {
-            self.cached_edit_mode_configured = EditMode::Replace;
-            return;
-        };
-        self.cached_edit_mode_configured =
-            superviser_backend::agent::configured_edit_mode(proj.main());
     }
 
     pub(super) fn current_edit_mode_override(&self) -> Option<EditMode> {
@@ -3917,6 +4189,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_custom_agents(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(root) = self.project_root() else {
             self.custom_agents.clear();
             return;
@@ -4002,11 +4275,17 @@ impl ChatWindow {
         let prompt = superviser_backend::agent::format_custom_agent_prompt(&agent, task);
         let images = self.pending_images.clone();
         let referenced_threads = self.pending_referenced_threads.clone();
+        let pasted_texts = self.pending_pasted_texts.clone();
+        let quotes = self.pending_quotes.clone();
         self.send_or_prompt_room(
+            display.clone(),
             display,
             prompt,
             images,
             referenced_threads,
+            pasted_texts,
+            quotes,
+            None,
             model_id,
             true,
             window,
@@ -4184,6 +4463,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_web_search(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(proj) = self
             .selected_project
             .as_deref()
@@ -4638,11 +4918,17 @@ impl ChatWindow {
         });
         let images = self.pending_images.clone();
         let referenced_threads = self.pending_referenced_threads.clone();
+        let pasted_texts = self.pending_pasted_texts.clone();
+        let quotes = self.pending_quotes.clone();
         self.send_or_prompt_room(
+            objective.clone(),
             objective.clone(),
             objective,
             images,
             referenced_threads,
+            pasted_texts,
+            quotes,
+            None,
             model_id,
             true,
             window,

@@ -1521,7 +1521,7 @@ impl ChatWindow {
                                                 .rounded(px(4.0))
                                                 .bg(p.good.opacity(0.14))
                                                 .text_size(px(10.0))
-                                                .font_family("Menlo")
+                                                .font_family(crate::design::font::MONO)
                                                 .text_color(p.good)
                                                 .child(spec),
                                         ),

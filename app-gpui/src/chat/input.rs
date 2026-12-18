@@ -445,7 +445,7 @@ impl ChatWindow {
 
     pub(super) fn switch_adjacent_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let visible = self.visible_sessions(cx);
-        if visible.is_empty() {
+        if visible.len() <= 1 {
             return;
         }
         let next_idx = match (
@@ -473,6 +473,11 @@ impl ChatWindow {
             }
         };
         if let Some(target) = visible.get(next_idx).cloned() {
+            if self.selected_project.as_deref() == Some(target.project_id.as_str())
+                && self.active_session.as_deref() == Some(target.id.as_str())
+            {
+                return;
+            }
             self.open_session(target.project_id, target.id, target.engine, window, cx);
         }
     }
@@ -1179,6 +1184,17 @@ impl ChatWindow {
         if self.is_archived(&project_id, &session_id) {
             self.show_archived = true;
         }
+        if self.is_settled(&project_id, &session_id) {
+            self.show_settled = true;
+        }
+        if self.sidebar_filter != SidebarFilter::All {
+            self.sidebar_filter = SidebarFilter::All;
+        }
+        if self.sessions.iter().any(|s| {
+            s.project_id == project_id && s.id == session_id && self.session_is_active_work(s)
+        }) {
+            self.show_working_shelf = true;
+        }
         let current = self
             .sessions
             .iter()
@@ -1536,8 +1552,11 @@ impl ChatWindow {
                 match key {
                     "down" if total > 0 => {
                         self.command_palette_selected = (self.command_palette_selected + 1) % total;
-                        self.command_palette_scroll
-                            .scroll_to_item(self.command_palette_selected);
+                        let visual_idx = command_palette::command_palette_visual_row_index(
+                            &entries,
+                            self.command_palette_selected,
+                        );
+                        self.command_palette_scroll.scroll_to_item(visual_idx);
                         cx.notify();
                         return true;
                     }
@@ -1547,24 +1566,33 @@ impl ChatWindow {
                         } else {
                             self.command_palette_selected - 1
                         };
-                        self.command_palette_scroll
-                            .scroll_to_item(self.command_palette_selected);
+                        let visual_idx = command_palette::command_palette_visual_row_index(
+                            &entries,
+                            self.command_palette_selected,
+                        );
+                        self.command_palette_scroll.scroll_to_item(visual_idx);
                         cx.notify();
                         return true;
                     }
                     "pagedown" if total > 0 => {
                         self.command_palette_selected =
                             (self.command_palette_selected + 6).min(total - 1);
-                        self.command_palette_scroll
-                            .scroll_to_item(self.command_palette_selected);
+                        let visual_idx = command_palette::command_palette_visual_row_index(
+                            &entries,
+                            self.command_palette_selected,
+                        );
+                        self.command_palette_scroll.scroll_to_item(visual_idx);
                         cx.notify();
                         return true;
                     }
                     "pageup" if total > 0 => {
                         self.command_palette_selected =
                             self.command_palette_selected.saturating_sub(6);
-                        self.command_palette_scroll
-                            .scroll_to_item(self.command_palette_selected);
+                        let visual_idx = command_palette::command_palette_visual_row_index(
+                            &entries,
+                            self.command_palette_selected,
+                        );
+                        self.command_palette_scroll.scroll_to_item(visual_idx);
                         cx.notify();
                         return true;
                     }
@@ -1861,8 +1889,57 @@ impl ChatWindow {
             }
         }
 
+        // 1b-ter. Prompt Stash drawer navigation (runs before prompt history cycling so ↑/↓/Enter
+        // navigate and restore stashed prompts even on non-empty threads).
+        let allow_stash_nav =
+            composer_focused || !self.is_any_text_input_focused(window, cx);
+        if self.show_stash_drawer
+            && allow_stash_nav
+            && !self.prompt_stash.is_empty()
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+        {
+            let len = self.prompt_stash.len();
+            let composer_empty = self.composer.read(cx).value().is_empty();
+            match key {
+                "down" => {
+                    self.stash_selected = (self.stash_selected + 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "up" => {
+                    self.stash_selected = (self.stash_selected + len - 1) % len;
+                    cx.notify();
+                    return true;
+                }
+                "enter" if !mods.shift && (!composer_focused || composer_empty) => {
+                    let sel = self.stash_selected;
+                    self.restore_stashed_prompt(sel, window, cx);
+                    return true;
+                }
+                "backspace" | "delete" if composer_focused && composer_empty => {
+                    let sel = self.stash_selected;
+                    self.delete_stashed_prompt(sel, cx);
+                    return true;
+                }
+                "escape" => {
+                    self.show_stash_drawer = false;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         // 1b-bis. Prompt history cycling (↑ / ↓) in an empty composer (or while already browsing history).
-        if composer_focused && !mods.platform && !mods.control && !mods.alt && !mods.shift {
+        if composer_focused
+            && !self.show_stash_drawer
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+        {
             let cur_val = self.composer.read(cx).value().to_string();
             if key == "up" && (cur_val.is_empty() || self.prompt_history_idx.is_some()) {
                 let history: Vec<String> = self
@@ -1946,48 +2023,7 @@ impl ChatWindow {
             return true;
         }
 
-        // 1b-ter. Prompt Stash (`⌘S` in composer), stash drawer navigation, `⌥↑` pop queued follow-up,
-        // and `⌘↵` Background Start / Send & Next.
-        let allow_stash_nav =
-            composer_focused || !self.is_any_text_input_focused(window, cx);
-        if self.show_stash_drawer
-            && allow_stash_nav
-            && !self.prompt_stash.is_empty()
-            && !mods.platform
-            && !mods.control
-            && !mods.alt
-        {
-            let len = self.prompt_stash.len();
-            let composer_empty = self.composer.read(cx).value().is_empty();
-            match key {
-                "down" => {
-                    self.stash_selected = (self.stash_selected + 1) % len;
-                    cx.notify();
-                    return true;
-                }
-                "up" => {
-                    self.stash_selected = (self.stash_selected + len - 1) % len;
-                    cx.notify();
-                    return true;
-                }
-                "enter" if !mods.shift && (!composer_focused || composer_empty) => {
-                    let sel = self.stash_selected;
-                    self.restore_stashed_prompt(sel, window, cx);
-                    return true;
-                }
-                "backspace" | "delete" if composer_focused && composer_empty => {
-                    let sel = self.stash_selected;
-                    self.delete_stashed_prompt(sel, cx);
-                    return true;
-                }
-                "escape" => {
-                    self.show_stash_drawer = false;
-                    cx.notify();
-                    return true;
-                }
-                _ => {}
-            }
-        }
+        // Prompt Stash (`⌘S` in composer), `⌥↑` pop queued follow-up, and `⌘↵` Background Start / Send & Next.
         if composer_focused && mods.platform && !mods.control && !mods.alt && !mods.shift && key == "s" {
             self.handle_prompt_stash_shortcut(window, cx);
             return true;
@@ -2011,6 +2047,9 @@ impl ChatWindow {
             && key == "enter"
             && !self.busy
             && !self.compacting
+            && self.pending_send.is_none()
+            && self.skill_editor.is_none()
+            && self.git_panel.is_none()
             && !self
                 .blocks
                 .iter()
@@ -2028,7 +2067,15 @@ impl ChatWindow {
         }
 
         // 1c-bis. Ctrl+Tab / Ctrl+Shift+Tab visual MRU thread quick-switcher.
-        if mods.control && !mods.platform && !mods.alt && key == "tab" {
+        if mods.control
+            && !mods.platform
+            && !mods.alt
+            && key == "tab"
+            && !self.has_blocking_modal()
+            && self.git_panel.is_none()
+            && self.skill_editor.is_none()
+            && self.renaming_session.is_none()
+        {
             self.open_or_step_recent_switcher(mods.shift, window, cx);
             return true;
         }
@@ -2039,6 +2086,9 @@ impl ChatWindow {
             && !mods.alt
             && !mods.shift
             && !self.has_blocking_modal()
+            && self.git_panel.is_none()
+            && self.skill_editor.is_none()
+            && self.renaming_session.is_none()
             && let Some(digit) = key
                 .chars()
                 .next()
@@ -2155,10 +2205,13 @@ impl ChatWindow {
                     self.attach_notice = None;
                 }
                 self.dispatch_send(
+                    pending.raw_text,
                     pending.display_text,
                     pending.prompt_text,
                     pending.images,
                     pending.referenced_threads,
+                    pending.pasted_texts,
+                    pending.quotes,
                     pending.model_id,
                     pending.unload_ids,
                     window,
@@ -2257,6 +2310,13 @@ impl ChatWindow {
                 cx.notify();
                 return;
             }
+        }
+        // 2b. Prompt Stash drawer.
+        if self.show_stash_drawer {
+            self.show_stash_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
         }
         // 3. Header popovers, inline panels, and nested confirmations before drawers.
         if self.show_model_popover || self.show_reasoning_popover || self.show_context_popover {

@@ -1330,6 +1330,8 @@ impl App {
             .user_agent("AgentSuperviser/internal")
             .build()
             .context("building internal localhost HTTP client")?;
+        let mcp_caps = Arc::new(McpCapabilities::new());
+        let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
         Ok(Self {
             conversations,
             local_http,
@@ -1363,7 +1365,7 @@ impl App {
             judge_installed_cache: Mutex::new(None),
             installed_cache_gen: AtomicU64::new(0),
             project_update_lock: Mutex::new(()),
-            chats: crate::agent::Chats::default(),
+            chats,
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
@@ -1373,7 +1375,7 @@ impl App {
             pr_watcher,
             automations,
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
-            mcp_caps: Arc::new(McpCapabilities::new()),
+            mcp_caps,
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
@@ -6697,8 +6699,9 @@ impl App {
         }
         let mut should_invalidate_managers = false;
         {
-            let mut settings = self.settings.lock().unwrap();
-            match settings.projects.iter_mut().find(|p| p.id == project.id) {
+            let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidate = settings.clone();
+            match candidate.projects.iter_mut().find(|p| p.id == project.id) {
                 Some(existing) => {
                     should_invalidate_managers = existing.isolation != project.isolation
                         || existing.network != project.network
@@ -6706,10 +6709,12 @@ impl App {
                         || existing.main() != project.main();
                     *existing = project.clone();
                 }
-                None => settings.projects.insert(0, project.clone()),
+                None => candidate.projects.insert(0, project.clone()),
             }
+            let text = serde_json::to_string_pretty(&candidate)?;
+            superviser_core::paths::write_private(&self.paths.settings(), text.as_bytes())?;
+            *settings = candidate;
         }
-        self.save_settings()?;
         if should_invalidate_managers {
             self.chats.invalidate_project_managers(&project.id);
         }
@@ -8115,6 +8120,48 @@ mod tests {
         assert!(reloaded.settled_chats("proj-a").is_empty());
         reloaded.set_chat_settled("proj-b", "chat-2", false).unwrap();
         assert!(reloaded.all_settled_chats().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_project_does_not_mutate_memory_when_persistence_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-save-project-rollback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        let initial = Project::new(proj_dir.clone());
+        let saved = app.save_project(initial).unwrap();
+        let original_name = saved.name.clone();
+
+        // Force `write_private(&app.paths.settings(), ...)` to fail by replacing settings.json with a directory.
+        let settings_path = app.paths.settings();
+        let _ = std::fs::remove_file(&settings_path);
+        std::fs::create_dir_all(&settings_path).unwrap();
+
+        let err = app.update_project(&saved.id, |p| {
+            p.name = "Should Not Commit".into();
+        });
+        assert!(err.is_err());
+
+        // In-memory state must remain untouched after persistence failure.
+        let current = app.project(&saved.id).unwrap();
+        assert_eq!(current.name, original_name);
+
+        // Adding a new project must also not leave it in memory on write failure.
+        let proj2_dir = dir.join("proj2");
+        std::fs::create_dir_all(&proj2_dir).unwrap();
+        let p2 = Project::new(proj2_dir);
+        assert!(app.save_project(p2.clone()).is_err());
+        assert!(app.project(&p2.id).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

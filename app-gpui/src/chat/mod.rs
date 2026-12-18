@@ -256,6 +256,7 @@ pub struct ChatWindow {
     edit_mode_overrides: HashMap<String, EditMode>,
     draft_edit_mode_override: Option<EditMode>,
     cached_edit_mode_configured: EditMode,
+    project_config_gen: u64,
     custom_agents: Vec<CustomAgent>,
     active_goal: Option<String>,
     prompt_context_breakdown: Option<PromptContextBreakdown>,
@@ -438,6 +439,8 @@ pub struct ChatWindow {
     transcript_find_idx: usize,
     // Thread chapter indicator (TimelineMinimap) + exact block scroll coordinates
     block_content_tops: std::rc::Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    minimap_items_cache: std::cell::RefCell<Option<minimap::MinimapCacheEntry>>,
+    minimap_last_visible_turns: std::cell::RefCell<(Vec<bool>, Option<usize>)>,
     minimap_hover_idx: Option<usize>,
     minimap_rail_hovered: bool,
     minimap_rail_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
@@ -879,13 +882,13 @@ impl ChatWindow {
         let transcript_find_sub = cx.subscribe_in(
             &transcript_find_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.transcript_find_idx = 0;
-                    this.jump_to_transcript_find_match(cx);
+                    this.jump_to_transcript_find_match(window, cx);
                 }
                 InputEvent::PressEnter { shift, .. } => {
-                    this.step_transcript_find(!*shift, cx);
+                    this.step_transcript_find(!*shift, window, cx);
                 }
                 _ => {}
             },
@@ -1244,6 +1247,7 @@ impl ChatWindow {
             edit_mode_overrides: HashMap::new(),
             draft_edit_mode_override: None,
             cached_edit_mode_configured: EditMode::Replace,
+            project_config_gen: 0,
             custom_agents: Vec::new(),
             active_goal: None,
             prompt_context_breakdown: None,
@@ -1407,6 +1411,8 @@ impl ChatWindow {
             _transcript_find_sub: transcript_find_sub,
             transcript_find_idx: 0,
             block_content_tops: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+            minimap_items_cache: std::cell::RefCell::new(None),
+            minimap_last_visible_turns: std::cell::RefCell::new((Vec::new(), None)),
             minimap_hover_idx: None,
             minimap_rail_hovered: false,
             minimap_rail_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
@@ -1460,12 +1466,7 @@ impl ChatWindow {
             return;
         }
         self.initial_probes_started = true;
-        self.refresh_workspace_trust();
-        self.refresh_skills();
-        self.refresh_post_edit_check();
-        self.refresh_persistent_shell();
-        self.refresh_minimal_context();
-        self.refresh_web_search();
+        self.refresh_project_config_async(cx);
         self.refresh_project_memory(cx);
         self.probe_subscription_providers(cx);
         self.start_system_metrics_polling(cx);
@@ -2329,7 +2330,7 @@ impl ChatWindow {
                                                     .child(
                                                         div()
                                                             .text_size(px(10.5))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
                                                             .truncate()
                                                             .child(path_str),
@@ -2554,7 +2555,7 @@ impl ChatWindow {
                     .hover(move |d| d.bg(p.hover))
                     .items_center()
                     .gap_1()
-                    .font_family("Menlo")
+                    .font_family(crate::design::font::MONO)
                     .text_size(px(11.0))
                     .tooltip(|w, cx| {
                         Tooltip::new("Inspect uncommitted Git changes (⌘⇧D)").build(w, cx)
@@ -4046,9 +4047,13 @@ impl ChatWindow {
                                     let prompt = "Approved. Proceed with implementing the plan.".to_string();
                                     this.send_or_prompt_room(
                                         prompt.clone(),
+                                        prompt.clone(),
                                         prompt,
                                         Vec::new(),
                                         Vec::new(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                        None,
                                         model_id,
                                         false,
                                         window,
@@ -4489,7 +4494,6 @@ impl ChatWindow {
             })
             // Quoted assistant reply chips (clickable to jump back to source block)
             .when(!self.pending_quotes.is_empty(), |card| {
-                let quotes = self.pending_quotes.clone();
                 card.child(
                     h_flex()
                         .flex_shrink_0()
@@ -4508,12 +4512,15 @@ impl ChatWindow {
                                 .text_color(p.muted)
                                 .child("QUOTED"),
                         )
-                        .children(quotes.into_iter().map(|q| {
+                        .children(self.pending_quotes.iter().map(|q| {
                             let rm_id = q.id;
                             let jump_idx = q.source_block_idx;
+                            let source_project_id = q.source_project_id.clone();
+                            let source_session_id = q.source_session_id.clone();
+                            let label = q.label.clone();
                             let tip = format!("“{}” — click to jump to source", q.excerpt);
                             h_flex()
-                                .id(("composer-quote-chip", q.id))
+                                .id(("composer-quote-chip", rm_id))
                                 .cursor_pointer()
                                 .px_2()
                                 .py(px(2.5))
@@ -4526,20 +4533,50 @@ impl ChatWindow {
                                 .border_color(p.accent.opacity(0.32))
                                 .hover(|d| d.bg(p.accent.opacity(0.16)))
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if source_project_id != this.selected_project
+                                        || source_session_id != this.active_session
+                                        || jump_idx >= this.blocks.len()
+                                    {
+                                        this.show_toast(
+                                            "Quoted passage belongs to another thread.".into(),
+                                            None,
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     // Expand any collapsed turn fold containing the quoted block before jumping.
+                                    let mut expanded = false;
                                     let folds = turn_folding::derive_turn_folds(
                                         &this.blocks,
                                         this.busy,
                                         this.tool_visibility,
                                     );
                                     for fold in folds {
-                                        if jump_idx >= fold.start && jump_idx < fold.end {
-                                            this.expanded_turn_folds.insert(fold.turn_key);
-                                            this.block_content_tops.borrow_mut().clear();
+                                        if jump_idx >= fold.start
+                                            && jump_idx < fold.end
+                                            && this.expanded_turn_folds.insert(fold.turn_key)
+                                        {
+                                            expanded = true;
                                         }
                                     }
-                                    this.jump_to_block(jump_idx, cx);
+                                    if expanded {
+                                        this.block_content_tops.borrow_mut().clear();
+                                        cx.notify();
+                                        let target_gen = this.chat_gen;
+                                        let ent = cx.entity().downgrade();
+                                        window.defer(cx, move |_, cx| {
+                                            if let Some(view) = ent.upgrade() {
+                                                view.update(cx, |this, cx| {
+                                                    if this.chat_gen == target_gen {
+                                                        this.jump_to_block(jump_idx, cx);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    } else {
+                                        this.jump_to_block(jump_idx, cx);
+                                    }
                                 }))
                                 .child(
                                     Icon::new(IconName::MessageSquare)
@@ -4555,10 +4592,10 @@ impl ChatWindow {
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(format!("“{}”", q.label)),
+                                        .child(format!("“{label}”")),
                                 )
                                 .child(
-                                    Button::new(("composer-quote-rm", q.id))
+                                    Button::new(("composer-quote-rm", rm_id))
                                         .ghost()
                                         .xsmall()
                                         .label("×")
@@ -4573,7 +4610,6 @@ impl ChatWindow {
             })
             // Large pasted-text attachment chips (>= 32 KiB pastes guarded into clean chips)
             .when(!self.pending_pasted_texts.is_empty(), |card| {
-                let pastes = self.pending_pasted_texts.clone();
                 card.child(
                     h_flex()
                         .flex_shrink_0()
@@ -4592,15 +4628,16 @@ impl ChatWindow {
                                 .text_color(p.muted)
                                 .child("PASTED"),
                         )
-                        .children(pastes.into_iter().map(|att| {
+                        .children(self.pending_pasted_texts.iter().map(|att| {
                             let rm_id = att.id;
                             let size_lbl = att.size_label();
+                            let label = att.label.clone();
                             let tip = format!(
                                 "Pasted text attachment ({size_lbl}, {} lines) — sent cleanly as an attachment",
                                 att.line_count
                             );
                             h_flex()
-                                .id(("composer-paste-chip", att.id))
+                                .id(("composer-paste-chip", rm_id))
                                 .px_2()
                                 .py(px(2.5))
                                 .gap_1()
@@ -4625,10 +4662,10 @@ impl ChatWindow {
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(format!("{} · {size_lbl}", att.label)),
+                                        .child(format!("{label} · {size_lbl}")),
                                 )
                                 .child(
-                                    Button::new(("composer-paste-rm", att.id))
+                                    Button::new(("composer-paste-rm", rm_id))
                                         .ghost()
                                         .xsmall()
                                         .label("×")
@@ -7058,24 +7095,34 @@ impl Render for ChatWindow {
                     .any(|&m| m >= start && m < bi);
                 let inside_expanded_fold = start < expanded_fold_end;
                 if self.tool_visibility == turn_folding::ToolCallVisibility::ShowAll
-                    || is_live
                     || has_find_hit
                     || inside_expanded_fold
                 {
+                    let indices: Vec<usize> = (start..bi).collect();
                     rendered_blocks.push(
-                        self.render_work_group(group_id, slice, is_live, window, cx)
+                        self.render_work_group(group_id, &indices, slice, is_live, window, cx)
                             .into_any_element(),
                     );
                 } else {
-                    let filtered: Vec<ChatBlock> = slice
-                        .iter()
-                        .filter(|b| turn_folding::work_block_visible(b, self.tool_visibility))
-                        .cloned()
-                        .collect();
-                    if !filtered.is_empty() {
+                    let mut filtered_indices = Vec::new();
+                    let mut filtered_blocks = Vec::new();
+                    for (offset, b) in slice.iter().enumerate() {
+                        if turn_folding::work_block_visible(b, self.tool_visibility) {
+                            filtered_indices.push(start + offset);
+                            filtered_blocks.push(b.clone());
+                        }
+                    }
+                    if !filtered_blocks.is_empty() {
                         rendered_blocks.push(
-                            self.render_work_group(group_id, &filtered, false, window, cx)
-                                .into_any_element(),
+                            self.render_work_group(
+                                group_id,
+                                &filtered_indices,
+                                &filtered_blocks,
+                                is_live,
+                                window,
+                                cx,
+                            )
+                            .into_any_element(),
                         );
                     }
                 }
@@ -7090,7 +7137,7 @@ impl Render for ChatWindow {
                 );
                 if !empty_assistant {
                     rendered_blocks.push(
-                        self.render_block(bi, &self.blocks[bi], window, cx)
+                        self.render_block(bi, &self.blocks[bi], &active_find_matches, window, cx)
                             .into_any_element(),
                     );
                 }
@@ -8906,7 +8953,7 @@ impl Render for ChatWindow {
                     })
                     // In-chat transcript find bar (⌘⌥F)
                     .when(self.show_transcript_find, |col| {
-                        col.child(self.render_transcript_find_bar(p, cx))
+                        col.child(self.render_transcript_find_bar(&active_find_matches, p, cx))
                     })
                     .when_some(self.file_open_error.clone(), |col, err| {
                         col.child(
@@ -9254,13 +9301,6 @@ impl Render for ChatWindow {
                         )
                     })
                     .when_some(self.pending_send.as_ref(), |col, pending| {
-                        let display_text = pending.display_text.clone();
-                        let prompt_text = pending.prompt_text.clone();
-                        let images = pending.images.clone();
-                        let referenced_threads = pending.referenced_threads.clone();
-                        let mid = pending.model_id.clone();
-                        let unload_ids = pending.unload_ids.clone();
-                        let from_composer = pending.from_composer;
                         let names = pending.unload_names.join(" and ");
                         let verb = if pending.unload_ids.len() == 1 {
                             "uses"
@@ -9286,9 +9326,11 @@ impl Render for ChatWindow {
                                         .primary()
                                         .small()
                                         .label("Unload & send")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let _ = this.pending_send.take();
-                                            if from_composer {
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let Some(pending) = this.pending_send.take() else {
+                                                return;
+                                            };
+                                            if pending.from_composer {
                                                 this.composer.update(cx, |s, cx| {
                                                     s.set_value("", window, cx);
                                                 });
@@ -9300,12 +9342,15 @@ impl Render for ChatWindow {
                                                 this.attach_notice = None;
                                             }
                                             this.dispatch_send(
-                                                display_text.clone(),
-                                                prompt_text.clone(),
-                                                images.clone(),
-                                                referenced_threads.clone(),
-                                                mid.clone(),
-                                                unload_ids.clone(),
+                                                pending.raw_text,
+                                                pending.display_text,
+                                                pending.prompt_text,
+                                                pending.images,
+                                                pending.referenced_threads,
+                                                pending.pasted_texts,
+                                                pending.quotes,
+                                                pending.model_id,
+                                                pending.unload_ids,
                                                 window,
                                                 cx,
                                             );
@@ -9583,25 +9628,65 @@ impl Render for ChatWindow {
                                                                 if let Some(view) = ent.upgrade() {
                                                                     view.update(cx, |this, cx| {
                                                                         let prev = this.auto_scroll;
-                                                                        let prev_y = this.last_offset_y;
                                                                         this.sync_scroll_state();
-                                                                        let has_minimap = this
-                                                                            .blocks
-                                                                            .iter()
-                                                                            .filter(|b| {
-                                                                                matches!(
-                                                                                    b,
-                                                                                    ChatBlock::User { .. }
-                                                                                )
-                                                                            })
-                                                                            .take(minimap::MINIMAP_MIN_ITEMS)
-                                                                            .count()
-                                                                            >= minimap::MINIMAP_MIN_ITEMS;
-                                                                        let moved = (this.last_offset_y - prev_y)
-                                                                            .abs()
-                                                                            >= px(4.0);
+                                                                        let minimap_changed = {
+                                                                            let items =
+                                                                                this.minimap_items_cached();
+                                                                            if items.len()
+                                                                                < minimap::MINIMAP_MIN_ITEMS
+                                                                            {
+                                                                                false
+                                                                            } else {
+                                                                                let scroll_bounds = this
+                                                                                    .scroll_handle
+                                                                                    .bounds();
+                                                                                let viewport_h =
+                                                                                    scroll_bounds
+                                                                                        .size
+                                                                                        .height
+                                                                                        .as_f32()
+                                                                                        .max(320.0);
+                                                                                let view_top = (-this
+                                                                                    .scroll_handle
+                                                                                    .offset()
+                                                                                    .y
+                                                                                    .as_f32())
+                                                                                .max(0.0);
+                                                                                let view_bottom =
+                                                                                    view_top + viewport_h;
+                                                                                let content_h = this
+                                                                                    .scroll_handle
+                                                                                    .max_offset()
+                                                                                    .y
+                                                                                    .as_f32()
+                                                                                    .max(0.0)
+                                                                                    + viewport_h;
+                                                                                let tops = this
+                                                                                    .block_content_tops
+                                                                                    .borrow();
+                                                                                let vis =
+                                                                                    minimap::resolve_visible_turns(
+                                                                                        &items,
+                                                                                        this.blocks.len(),
+                                                                                        &tops,
+                                                                                        view_top,
+                                                                                        view_bottom,
+                                                                                        content_h,
+                                                                                    );
+                                                                                drop(tops);
+                                                                                let mut prev_vis = this
+                                                                                    .minimap_last_visible_turns
+                                                                                    .borrow_mut();
+                                                                                if *prev_vis != vis {
+                                                                                    *prev_vis = vis;
+                                                                                    true
+                                                                                } else {
+                                                                                    false
+                                                                                }
+                                                                            }
+                                                                        };
                                                                         if this.auto_scroll != prev
-                                                                            || (has_minimap && moved)
+                                                                            || minimap_changed
                                                                         {
                                                                             cx.notify();
                                                                         }
@@ -9816,7 +9901,8 @@ impl Render for ChatWindow {
                     let right_drawer_open = self.show_info_panel
                         || self.inspected_subagent.is_some()
                         || (self.chat_mode.is_desk() && self.show_desk_drawer)
-                        || self.show_diff_drawer;
+                        || self.show_diff_drawer
+                        || self.show_side_chat;
                     root.child(
                         h_flex()
                             .id("chat-toast-pill")
@@ -9825,7 +9911,11 @@ impl Render for ChatWindow {
                             .top(px(54.0))
                             .when(!right_drawer_open, |d| d.right(px(20.0)))
                             .when(right_drawer_open, |d| {
-                                d.left(px(if self.sidebar_collapsed { 20.0 } else { 324.0 }))
+                                d.left(px(if self.sidebar_collapsed {
+                                    20.0
+                                } else {
+                                    sidebar_w + 16.0
+                                }))
                             })
                             .px_3()
                             .py_2()

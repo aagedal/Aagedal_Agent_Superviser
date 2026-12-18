@@ -255,6 +255,241 @@ pub fn save_skill(
     entropy::skills::save_skill_in(&base_dir, scope, name, description, instructions)
 }
 
+/// Saves a new or edited skill while preserving existing harness directories and companion files.
+///
+/// - When `editing_original` is `Some(old)` for a non-built-in skill of the same `scope` and the
+///   normalized slug is unchanged, updates `old.path` atomically in place (never relocating it out
+///   of `~/.config/agents/skills/`, `~/.config/entropy/skills/`, etc., and preserving all sibling
+///   companion files such as `scripts/`).
+/// - When renaming an existing non-built-in skill of the same `scope` to a new slug, stages the
+///   updated `SKILL.md` together with sibling companion files (rejecting any symlinks), atomically
+///   swaps the target directory into place, and removes the old skill directory only when it
+///   resides under the same skills root.
+/// - When creating a new skill or overriding a built-in skill, writes under the default skills root.
+pub fn save_edited_skill(
+    editing_original: Option<&Skill>,
+    scope: SkillScope,
+    project_root: Option<&Path>,
+    data_dir: &Path,
+    name: &str,
+    description: &str,
+    instructions: &str,
+) -> anyhow::Result<Skill> {
+    let default_base_dir = match scope {
+        SkillScope::Project => project_root
+            .context("Select a project first to save a project skill.")?
+            .join(".opencode")
+            .join("skills"),
+        SkillScope::Global => global_skills_dir(data_dir),
+    };
+    save_edited_skill_in(
+        editing_original,
+        &default_base_dir,
+        scope,
+        data_dir,
+        name,
+        description,
+        instructions,
+    )
+}
+
+fn reject_skill_symlink(path: &Path) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("Refusing to operate on symlinked skill path {}.", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
+fn atomic_replace_skill_file(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    reject_skill_symlink(target)?;
+    let parent = target
+        .parent()
+        .context("skill file path has no parent directory")?;
+    reject_skill_symlink(parent)?;
+    let seq = SKILL_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".skill-md-{}-{seq}.tmp", std::process::id()));
+    if let Err(err) = superviser_core::paths::write_private(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("staging {}", target.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", target.display()));
+    }
+    Ok(())
+}
+
+fn copy_companion_files_rejecting_symlinks(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+) -> anyhow::Result<()> {
+    if depth > 4 {
+        return Ok(());
+    }
+    reject_skill_symlink(src)?;
+    std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let src_path = entry.path();
+        if ft.is_symlink() {
+            bail!(
+                "Refusing to copy symlinked companion path {} during skill rename.",
+                src_path.display()
+            );
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if depth == 0 && name_str == "SKILL.md" {
+            continue;
+        }
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            copy_companion_files_rejecting_symlinks(&src_path, &dst_path, depth + 1)?;
+        } else if ft.is_file() {
+            let meta = entry.metadata()?;
+            if meta.len() > MAX_SKILL_FILE_BYTES {
+                bail!(
+                    "Companion file {} exceeds maximum allowed skill file size ({} MiB).",
+                    src_path.display(),
+                    MAX_SKILL_FILE_BYTES / (1024 * 1024)
+                );
+            }
+            let bytes = std::fs::read(&src_path)
+                .with_context(|| format!("reading companion file {}", src_path.display()))?;
+            superviser_core::paths::write_private(&dst_path, &bytes)
+                .with_context(|| format!("writing companion file {}", dst_path.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let was_exec = (meta.permissions().mode() & 0o111) != 0;
+                let is_script = was_exec
+                    || bytes.starts_with(b"#!")
+                    || src
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| {
+                            n.eq_ignore_ascii_case("scripts") || n.eq_ignore_ascii_case("bin")
+                        });
+                if is_script {
+                    let _ = std::fs::set_permissions(
+                        &dst_path,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_edited_skill_in(
+    editing_original: Option<&Skill>,
+    default_base_dir: &Path,
+    scope: SkillScope,
+    data_dir: &Path,
+    name: &str,
+    description: &str,
+    instructions: &str,
+) -> anyhow::Result<Skill> {
+    let slug = slugify(name);
+    if slug.is_empty() {
+        bail!("Skill name must contain at least one letter or number.");
+    }
+
+    let Some(old) = editing_original
+        .filter(|orig| !is_builtin_skill(orig, data_dir) && orig.scope == scope)
+    else {
+        return entropy::skills::save_skill_in(
+            default_base_dir,
+            scope,
+            name,
+            description,
+            instructions,
+        );
+    };
+
+    if old.path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+        bail!(
+            "Refusing to edit unexpected skill path {}.",
+            old.path.display()
+        );
+    }
+    let old_skill_dir = old
+        .path
+        .parent()
+        .context("existing skill path has no parent directory")?;
+    reject_skill_symlink(old_skill_dir)?;
+    reject_skill_symlink(&old.path)?;
+
+    if old.name == slug {
+        // Edit in place: render validated SKILL.md via entropy::skills into a private temp stage,
+        // then atomically replace `old.path` inside its existing directory so companion files and
+        // original harness location are preserved.
+        let render_stage = create_private_stage_dir(old_skill_dir, "skill-render")?;
+        let mut rendered = entropy::skills::save_skill_in(
+            &render_stage.0,
+            scope,
+            name,
+            description,
+            instructions,
+        )?;
+        let bytes = std::fs::read(&rendered.path)
+            .with_context(|| format!("reading staged {}", rendered.path.display()))?;
+        drop(render_stage);
+        atomic_replace_skill_file(&old.path, &bytes)?;
+        rendered.path = old.path.clone();
+        return Ok(rendered);
+    }
+
+    // Rename: stage updated SKILL.md + sibling companion files (rejecting symlinks), swap target
+    // atomically, and remove old skill directory only when it resides under the same skills root.
+    std::fs::create_dir_all(default_base_dir)
+        .with_context(|| format!("creating {}", default_base_dir.display()))?;
+    reject_skill_symlink(default_base_dir)?;
+    let target_dir = default_base_dir.join(&slug);
+    reject_skill_symlink(&target_dir)?;
+
+    let staging = create_private_stage_dir(default_base_dir, &format!("rename-{slug}"))?;
+    copy_companion_files_rejecting_symlinks(old_skill_dir, &staging.0, 0)?;
+
+    let render_stage = create_private_stage_dir(default_base_dir, &format!("render-{slug}"))?;
+    let mut rendered =
+        entropy::skills::save_skill_in(&render_stage.0, scope, name, description, instructions)?;
+    let bytes = std::fs::read(&rendered.path)
+        .with_context(|| format!("reading staged {}", rendered.path.display()))?;
+    drop(render_stage);
+
+    superviser_core::paths::write_private(&staging.0.join("SKILL.md"), &bytes)
+        .with_context(|| format!("writing staged SKILL.md for `{slug}`"))?;
+
+    swap_dir_atomically(&staging.0, &target_dir)?;
+
+    if let (Some(old_root), Ok(canon_target_root), Ok(canon_target_dir)) = (
+        old_skill_dir.parent(),
+        std::fs::canonicalize(default_base_dir),
+        std::fs::canonicalize(&target_dir),
+    ) && let Ok(canon_old_root) = std::fs::canonicalize(old_root)
+        && let Ok(canon_old_dir) = std::fs::canonicalize(old_skill_dir)
+        && canon_old_root == canon_target_root
+        && canon_old_dir != canon_target_dir
+        && canon_old_dir.parent() == Some(canon_target_root.as_path())
+    {
+        let _ = std::fs::remove_dir_all(&canon_old_dir);
+    }
+
+    rendered.path = target_dir.join("SKILL.md");
+    Ok(rendered)
+}
+
 /// Uses the currently loaded model (in a separate, tool-free side request) to draft a reusable
 /// skill from a short idea/goal. Returns `(slug_name, description, instructions)`.
 pub async fn draft_skill_with_model(
@@ -781,6 +1016,176 @@ mod tests {
 
         delete_skill(mine).unwrap();
         assert!(!saved.path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn in_place_edit_stays_in_original_harness_dir_and_preserves_companions() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-skills-inplace-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let agents_root = base.join("agents-skills");
+        let opencode_root = base.join("opencode-skills");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(agents_root.join("deploy-helper/scripts")).unwrap();
+        std::fs::create_dir_all(&opencode_root).unwrap();
+
+        let original_skill_md = agents_root.join("deploy-helper/SKILL.md");
+        std::fs::write(
+            &original_skill_md,
+            "---\nname: deploy-helper\ndescription: Old desc\n---\n\nOld instructions.\n",
+        )
+        .unwrap();
+        let companion_script = agents_root.join("deploy-helper/scripts/run.sh");
+        std::fs::write(&companion_script, "#!/bin/sh\necho ok\n").unwrap();
+
+        let original = Skill {
+            name: "deploy-helper".into(),
+            description: "Old desc".into(),
+            instructions: "Old instructions.".into(),
+            path: original_skill_md.clone(),
+            scope: SkillScope::Global,
+        };
+
+        let edited = save_edited_skill_in(
+            Some(&original),
+            &opencode_root,
+            SkillScope::Global,
+            &data_dir,
+            "deploy-helper",
+            "Updated desc",
+            "Updated instructions.",
+        )
+        .unwrap();
+
+        // Must remain in `agents-skills/deploy-helper/SKILL.md`, NOT relocate to `opencode-skills`.
+        assert_eq!(edited.path, original_skill_md);
+        assert!(!opencode_root.join("deploy-helper").exists());
+        assert!(companion_script.is_file());
+        let updated_raw = std::fs::read_to_string(&original_skill_md).unwrap();
+        assert!(updated_raw.contains("Updated desc"));
+        assert!(updated_raw.contains("Updated instructions."));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_preserves_companion_scripts_respects_root_boundary_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-skills-rename-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let opencode_root = base.join("opencode-skills");
+        let agents_root = base.join("agents-skills");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(opencode_root.join("old-name/scripts")).unwrap();
+        std::fs::create_dir_all(agents_root.join("ext-skill/scripts")).unwrap();
+
+        // 1. Rename within the SAME skills root preserves companion scripts and removes old dir.
+        let old_md = opencode_root.join("old-name/SKILL.md");
+        std::fs::write(
+            &old_md,
+            "---\nname: old-name\ndescription: Old\n---\n\nOld body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            opencode_root.join("old-name/scripts/check.py"),
+            "#!/usr/bin/env python3\nprint('hi')\n",
+        )
+        .unwrap();
+        let old_skill = Skill {
+            name: "old-name".into(),
+            description: "Old".into(),
+            instructions: "Old body.".into(),
+            path: old_md,
+            scope: SkillScope::Global,
+        };
+
+        let renamed = save_edited_skill_in(
+            Some(&old_skill),
+            &opencode_root,
+            SkillScope::Global,
+            &data_dir,
+            "new-name",
+            "New desc",
+            "New body.",
+        )
+        .unwrap();
+        assert_eq!(renamed.name, "new-name");
+        assert_eq!(renamed.path, opencode_root.join("new-name/SKILL.md"));
+        assert!(!opencode_root.join("old-name").exists());
+        assert!(opencode_root.join("new-name/scripts/check.py").is_file());
+        let new_raw = std::fs::read_to_string(&renamed.path).unwrap();
+        assert!(new_raw.contains("New body."));
+
+        // 2. Rename from a DIFFERENT harness skills root copies companions into target root
+        //    but does NOT delete the original directory in the other harness root.
+        let ext_md = agents_root.join("ext-skill/SKILL.md");
+        std::fs::write(
+            &ext_md,
+            "---\nname: ext-skill\ndescription: Ext\n---\n\nExt body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents_root.join("ext-skill/scripts/tool.sh"),
+            "#!/bin/sh\necho ext\n",
+        )
+        .unwrap();
+        let ext_skill = Skill {
+            name: "ext-skill".into(),
+            description: "Ext".into(),
+            instructions: "Ext body.".into(),
+            path: ext_md.clone(),
+            scope: SkillScope::Global,
+        };
+        let ext_renamed = save_edited_skill_in(
+            Some(&ext_skill),
+            &opencode_root,
+            SkillScope::Global,
+            &data_dir,
+            "ext-renamed",
+            "Ext renamed",
+            "Ext renamed body.",
+        )
+        .unwrap();
+        assert_eq!(ext_renamed.path, opencode_root.join("ext-renamed/SKILL.md"));
+        assert!(opencode_root.join("ext-renamed/scripts/tool.sh").is_file());
+        // Original in agents_root MUST remain untouched!
+        assert!(ext_md.is_file());
+        assert!(agents_root.join("ext-skill/scripts/tool.sh").is_file());
+
+        // 3. Symlinked companion file inside skill directory MUST be rejected during rename.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let secret = base.join("outside.txt");
+            std::fs::write(&secret, "secret").unwrap();
+            symlink(&secret, opencode_root.join("new-name/scripts/leak.txt")).unwrap();
+            let err = save_edited_skill_in(
+                Some(&renamed),
+                &opencode_root,
+                SkillScope::Global,
+                &data_dir,
+                "blocked-rename",
+                "Blocked",
+                "Blocked.",
+            );
+            assert!(err.is_err());
+            assert!(opencode_root.join("new-name/SKILL.md").is_file());
+            assert!(!opencode_root.join("blocked-rename").exists());
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

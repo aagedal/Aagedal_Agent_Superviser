@@ -1620,36 +1620,144 @@ impl SettingsWindow {
             })
     }
 
-    pub(super) fn save_weather_location(&mut self, cx: &mut Context<Self>) {
+    fn update_feeds_settings_async(
+        &mut self,
+        f: impl FnOnce(&mut superviser_backend::feeds::FeedsSettings) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || app.feeds.update_settings(f))
+                .await
+                .map_err(|e| anyhow::anyhow!("updating feed settings failed: {e}"))
+                .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = res {
+                    this.set_notice(err, true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_knowledge_settings_async(
+        &mut self,
+        f: impl FnOnce(&mut superviser_core::knowledge::KnowledgeSettings) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let mut next = app.knowledge.settings();
+                f(&mut next);
+                app.knowledge.update_settings(next)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("updating knowledge settings failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Err(err) = res {
+                    this.set_notice(err, true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_weather_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let loc = self.weather_location_input.read(cx).value().trim().to_string();
-        match self.backend.app.feeds.update_settings(|s| {
-            s.default_location = loc.clone();
-        }) {
-            Ok(_) => {
-                let msg = if loc.is_empty() {
-                    "Cleared default weather city.".to_string()
-                } else {
-                    format!("Default weather city set to {loc}.")
-                };
-                self.set_notice(msg, false, cx);
-            }
-            Err(err) => self.set_notice(format!("Could not save weather city: {err:#}"), true, cx),
-        }
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.feeds.update_settings(|s| {
+                    s.default_location = loc;
+                })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("saving weather city failed: {e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(updated) => {
+                        let normalized = updated.default_location;
+                        this.weather_location_input.update(cx, |s, cx| {
+                            s.set_value(normalized.clone(), window, cx);
+                        });
+                        let msg = if normalized.is_empty() {
+                            "Cleared default weather city.".to_string()
+                        } else {
+                            format!("Default weather city set to {normalized}.")
+                        };
+                        this.set_notice(msg, false, cx);
+                    }
+                    Err(err) => {
+                        this.set_notice(format!("Could not save weather city: {err}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn add_custom_rss_feed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.custom_feed_name_input.read(cx).value().trim().to_string();
         let url = self.custom_feed_url_input.read(cx).value().trim().to_string();
-        match self.backend.app.feeds.add_custom_feed(&name, &url) {
-            Ok(entry) => {
-                self.custom_feed_name_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.custom_feed_url_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.set_notice(format!("Added RSS feed \"{}\".", entry.name), false, cx);
-            }
-            Err(err) => self.set_notice(format!("{err:#}"), true, cx),
-        }
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || app.feeds.add_custom_feed(&name, &url))
+                .await
+                .map_err(|e| anyhow::anyhow!("adding custom feed failed: {e}"))
+                .and_then(|r| r);
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(entry) => {
+                        this.custom_feed_name_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.custom_feed_url_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        this.set_notice(
+                            format!("Added RSS feed \"{}\".", entry.name),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => this.set_notice(err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_live_feeds_and_weather_card(
@@ -1714,11 +1822,13 @@ impl SettingsWindow {
                             .label("RSS News Reader (news_headlines)")
                             .checked(settings.news_enabled)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Err(err) = this.backend.app.feeds.update_settings(|s| {
-                                    s.news_enabled = *checked;
-                                }) {
-                                    this.set_notice(format!("{err:#}"), true, cx);
-                                }
+                                let enabled = *checked;
+                                this.update_feeds_settings_async(
+                                    move |s| {
+                                        s.news_enabled = enabled;
+                                    },
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -1726,11 +1836,13 @@ impl SettingsWindow {
                             .label("Weather Forecast (get_weather)")
                             .checked(settings.weather_enabled)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                if let Err(err) = this.backend.app.feeds.update_settings(|s| {
-                                    s.weather_enabled = *checked;
-                                }) {
-                                    this.set_notice(format!("{err:#}"), true, cx);
-                                }
+                                let enabled = *checked;
+                                this.update_feeds_settings_async(
+                                    move |s| {
+                                        s.weather_enabled = enabled;
+                                    },
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -1751,8 +1863,8 @@ impl SettingsWindow {
                             .small()
                             .disabled(!loc_dirty)
                             .label("Save city")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_weather_location(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_weather_location(window, cx);
                             })),
                     )
                     .child(
@@ -1764,11 +1876,12 @@ impl SettingsWindow {
                                     b = b.primary();
                                 }
                                 b.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(err) = this.backend.app.feeds.update_settings(|s| {
-                                        s.temperature_unit = "celsius".into();
-                                    }) {
-                                        this.set_notice(format!("{err:#}"), true, cx);
-                                    }
+                                    this.update_feeds_settings_async(
+                                        |s| {
+                                            s.temperature_unit = "celsius".into();
+                                        },
+                                        cx,
+                                    );
                                 }))
                             })
                             .child({
@@ -1777,11 +1890,12 @@ impl SettingsWindow {
                                     b = b.primary();
                                 }
                                 b.on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(err) = this.backend.app.feeds.update_settings(|s| {
-                                        s.temperature_unit = "fahrenheit".into();
-                                    }) {
-                                        this.set_notice(format!("{err:#}"), true, cx);
-                                    }
+                                    this.update_feeds_settings_async(
+                                        |s| {
+                                            s.temperature_unit = "fahrenheit".into();
+                                        },
+                                        cx,
+                                    );
                                 }))
                             }),
                     ),
@@ -1823,14 +1937,30 @@ impl SettingsWindow {
                                             .label(feed.name.clone())
                                             .checked(feed.enabled)
                                             .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                                if let Err(err) = this
-                                                    .backend
-                                                    .app
-                                                    .feeds
-                                                    .set_feed_enabled(&feed_id_toggle, *checked)
-                                                {
-                                                    this.set_notice(format!("{err:#}"), true, cx);
-                                                }
+                                                let enabled = *checked;
+                                                let feed_id = feed_id_toggle.clone();
+                                                let app = this.backend.app.clone();
+                                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                                this.backend.tokio.spawn(async move {
+                                                    let res = tokio::task::spawn_blocking(move || {
+                                                        app.feeds.set_feed_enabled(&feed_id, enabled)
+                                                    })
+                                                    .await
+                                                    .map_err(|e| anyhow::anyhow!("updating feed failed: {e}"))
+                                                    .and_then(|r| r);
+                                                    let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+                                                });
+                                                cx.spawn(async move |this, cx| {
+                                                    if let Ok(Err(err)) = rx.await {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            this.set_notice(err, true, cx);
+                                                            cx.notify();
+                                                        });
+                                                    } else {
+                                                        let _ = this.update(cx, |_, cx| cx.notify());
+                                                    }
+                                                })
+                                                .detach();
                                             })),
                                     )
                                     .child(Tag::secondary().small().child(feed.category.clone()))
@@ -1849,22 +1979,39 @@ impl SettingsWindow {
                                         .xsmall()
                                         .label("Remove")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            match this
-                                                .backend
-                                                .app
-                                                .feeds
-                                                .remove_custom_feed(&feed_id_remove)
-                                            {
-                                                Ok(true) => this.set_notice(
-                                                    format!("Removed feed \"{feed_name_remove}\"."),
-                                                    false,
-                                                    cx,
-                                                ),
-                                                Ok(false) => {}
-                                                Err(err) => {
-                                                    this.set_notice(format!("{err:#}"), true, cx);
-                                                }
-                                            }
+                                            let feed_id = feed_id_remove.clone();
+                                            let feed_name = feed_name_remove.clone();
+                                            let app = this.backend.app.clone();
+                                            let (tx, rx) = tokio::sync::oneshot::channel();
+                                            this.backend.tokio.spawn(async move {
+                                                let res = tokio::task::spawn_blocking(move || {
+                                                    app.feeds.remove_custom_feed(&feed_id)
+                                                })
+                                                .await
+                                                .map_err(|e| anyhow::anyhow!("removing feed failed: {e}"))
+                                                .and_then(|r| r);
+                                                let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let Ok(res) = rx.await else {
+                                                    return;
+                                                };
+                                                let _ = this.update(cx, |this, cx| {
+                                                    match res {
+                                                        Ok(true) => this.set_notice(
+                                                            format!("Removed feed \"{feed_name}\"."),
+                                                            false,
+                                                            cx,
+                                                        ),
+                                                        Ok(false) => {}
+                                                        Err(err) => {
+                                                            this.set_notice(err, true, cx);
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
                                         })),
                                 )
                             })
@@ -1938,12 +2085,12 @@ impl SettingsWindow {
                                 btn = btn.primary();
                             }
                             btn.on_click(cx.listener(move |this, _, _, cx| {
-                                let mut next = this.backend.app.knowledge.settings();
-                                next.stale_after_days = preset;
-                                if let Err(e) = this.backend.app.knowledge.update_settings(next) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                }
-                                cx.notify();
+                                this.update_knowledge_settings_async(
+                                    move |next| {
+                                        next.stale_after_days = preset;
+                                    },
+                                    cx,
+                                );
                             }))
                         }),
                     )),
@@ -1953,12 +2100,13 @@ impl SettingsWindow {
                     .checked(settings.keep_old_versions)
                     .label("Keep older versions on disk when updating")
                     .on_click(cx.listener(|this, checked, _, cx| {
-                        let mut next = this.backend.app.knowledge.settings();
-                        next.keep_old_versions = *checked;
-                        if let Err(e) = this.backend.app.knowledge.update_settings(next) {
-                            this.set_notice(format!("{e:#}"), true, cx);
-                        }
-                        cx.notify();
+                        let keep = *checked;
+                        this.update_knowledge_settings_async(
+                            move |next| {
+                                next.keep_old_versions = keep;
+                            },
+                            cx,
+                        );
                     })),
             )
             .child(div().text_xs().text_color(p.muted).child(
@@ -1971,12 +2119,13 @@ impl SettingsWindow {
                         "Automatically check for newer library & guide pack releases when online",
                     )
                     .on_click(cx.listener(|this, checked, _, cx| {
-                        let mut next = this.backend.app.knowledge.settings();
-                        next.auto_check_updates = *checked;
-                        if let Err(e) = this.backend.app.knowledge.update_settings(next) {
-                            this.set_notice(format!("{e:#}"), true, cx);
-                        }
-                        cx.notify();
+                        let auto_check = *checked;
+                        this.update_knowledge_settings_async(
+                            move |next| {
+                                next.auto_check_updates = auto_check;
+                            },
+                            cx,
+                        );
                     })),
             )
     }

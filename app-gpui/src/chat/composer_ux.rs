@@ -273,6 +273,7 @@ impl ChatWindow {
         self.pending_referenced_threads = last.referenced_threads;
         self.pending_pasted_texts = last.pasted_texts;
         self.pending_quotes = last.quotes;
+        self.active_skill = last.active_skill;
         self.show_toast("Loaded queued follow-up into composer.".into(), None, cx);
         cx.notify();
         true
@@ -402,8 +403,8 @@ impl ChatWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let entries = self.prompt_stash.clone();
-        let selected = self.stash_selected.min(entries.len().saturating_sub(1));
+        let stash_len = self.prompt_stash.len();
+        let selected = self.stash_selected.min(stash_len.saturating_sub(1));
 
         v_flex()
             .w_full()
@@ -429,7 +430,7 @@ impl ChatWindow {
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
-                                    .child(format!("Stashed prompts ({})", entries.len())),
+                                    .child(format!("Stashed prompts ({stash_len})")),
                             )
                             .child(
                                 div()
@@ -456,12 +457,13 @@ impl ChatWindow {
                     .overflow_y_scrollbar()
                     .p_1()
                     .gap_0p5()
-                    .children(entries.into_iter().enumerate().map(|(i, entry)| {
+                    .children(self.prompt_stash.iter().enumerate().map(|(i, entry)| {
                         let is_sel = i == selected;
+                        let entry_id = entry.id;
                         let snippet = entry.snippet();
                         let age = format_working_compact(entry.created_at.elapsed().as_secs());
                         h_flex()
-                            .id(("stash-row", entry.id))
+                            .id(("stash-row", entry_id))
                             .w_full()
                             .px_2()
                             .py_1()
@@ -496,7 +498,7 @@ impl ChatWindow {
                                             .child(format!("{age} ago")),
                                     )
                                     .child(
-                                        Button::new(("stash-rm", entry.id))
+                                        Button::new(("stash-rm", entry_id))
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Trash)

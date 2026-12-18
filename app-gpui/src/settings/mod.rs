@@ -227,7 +227,7 @@ pub(super) struct ProjectEditor {
 }
 
 impl ProjectEditor {
-    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+    pub(super) fn is_project_fields_dirty(&self, cx: &App) -> bool {
         self.project.folders != self.original.folders
             || self.project.isolation != self.original.isolation
             || self.project.network != self.original.network
@@ -252,8 +252,15 @@ impl ProjectEditor {
                 != self.original.done_check_command.trim()
             || self.custom_prompt_input.read(cx).value().trim()
                 != self.original.custom_system_prompt.trim()
-            || (self.memory_raw_mode
-                && self.memory_raw_input.read(cx).value().trim() != self.memory_raw.trim())
+    }
+
+    pub(super) fn is_memory_raw_dirty(&self, cx: &App) -> bool {
+        self.memory_raw_mode
+            && self.memory_raw_input.read(cx).value().trim() != self.memory_raw.trim()
+    }
+
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.is_project_fields_dirty(cx) || self.is_memory_raw_dirty(cx)
     }
 }
 
@@ -606,9 +613,9 @@ impl SettingsWindow {
         let weather_loc_sub = cx.subscribe_in(
             &weather_location_input,
             window,
-            |this, _, event: &InputEvent, _window, cx| match event {
+            |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.save_weather_location(cx),
+                InputEvent::PressEnter { .. } => this.save_weather_location(window, cx),
                 _ => {}
             },
         );
@@ -2463,22 +2470,7 @@ impl SettingsWindow {
             && self.editing_project.is_some()
         {
             cx.stop_propagation();
-            let save_raw_mem = self.editing_project.as_ref().is_some_and(|ed| {
-                ed.tab == ProjectEditorTab::Memory
-                    && ed.memory_raw_mode
-                    && ed.memory_raw_input.read(cx).value().trim() != ed.memory_raw.trim()
-            });
-            if save_raw_mem {
-                self.save_project_editor_memory_raw(window, cx);
-            }
-            if !save_raw_mem
-                || self
-                    .editing_project
-                    .as_ref()
-                    .is_some_and(|ed| ed.is_dirty(cx))
-            {
-                self.save_editing_project(window, cx);
-            }
+            self.save_editing_project_with_memory(window, cx);
         }
     }
 
@@ -3047,24 +3039,19 @@ impl SettingsWindow {
             s.set_value(custom_prompt_val, window, cx);
             s
         });
-        let proj_mem_path = superviser_backend::memory::project_memory_path(project.main());
-        let proj_mem_raw =
-            superviser_backend::memory::load_memory_file(&proj_mem_path).unwrap_or_default();
-        let proj_mem_notes = superviser_backend::memory::parse_memory_notes(&proj_mem_raw);
+        let proj_mem_raw = String::new();
+        let proj_mem_notes = Vec::new();
         let memory_add_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Add a durable fact about this project (Enter to save)…")
         });
         let memory_edit_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Edit project memory note…"));
-        let proj_mem_raw_init = proj_mem_raw.clone();
         let memory_raw_input = cx.new(|cx| {
-            let mut s = TextareaState::new(window, cx)
+            TextareaState::new(window, cx)
                 .placeholder("# Project Memory\n\n- Build command: …")
                 .rows(8)
-                .auto_grow(8, 20);
-            s.set_value(proj_mem_raw_init, window, cx);
-            s
+                .auto_grow(8, 20)
         });
 
         let name_sub = cx.subscribe_in(
@@ -3235,7 +3222,8 @@ impl SettingsWindow {
         self.pending_related_core_folder_warning = None;
         cx.notify();
 
-        // Probe sandbox choices, OpenCode MCP servers, and auto-detected check command off the UI thread.
+        // Probe sandbox choices, OpenCode MCP servers, auto-detected check command, and project
+        // MEMORY.md off the UI thread.
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -3252,28 +3240,59 @@ impl SettingsWindow {
                     }
                 }
                 let detected_check = superviser_backend::agent::detected_post_edit_check(&main_dir);
-                (choices, mcp_servers, detected_check)
+                let mem_path = superviser_backend::memory::project_memory_path(&main_dir);
+                let mem_raw =
+                    superviser_backend::memory::load_memory_file(&mem_path).unwrap_or_default();
+                let mem_notes = superviser_backend::memory::parse_memory_notes(&mem_raw);
+                (choices, mcp_servers, detected_check, mem_raw, mem_notes)
             })
             .await;
             if let Ok(res) = res {
                 let _ = tx.send(res);
             }
         });
-        cx.spawn(async move |this, cx| {
-            if let Ok((choices, mcp_servers, detected_check)) = rx.await {
-                let _ = this.update(cx, |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((choices, mcp_servers, detected_check, mem_raw, mem_notes)) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(ed) = &mut this.editing_project
                         && ed.project.id == project_id
                     {
                         ed.isolation_choices = choices;
                         ed.mcp_servers = mcp_servers;
                         ed.detected_check_cmd = detected_check;
+                        let was_clean = !ed.memory_raw_mode
+                            || ed.memory_raw_input.read(cx).value().trim() == ed.memory_raw.trim();
+                        ed.memory_raw = mem_raw.clone();
+                        ed.memory_notes = mem_notes;
+                        if was_clean {
+                            ed.memory_raw_input.update(cx, |s, cx| {
+                                s.set_value(mem_raw, window, cx);
+                            });
+                        }
                         cx.notify();
                     }
                 });
             }
         })
         .detach();
+    }
+
+    pub(super) fn save_editing_project_with_memory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.editing_project.as_ref() else {
+            return;
+        };
+        let save_raw_mem = ed.is_memory_raw_dirty(cx);
+        let save_project_fields = ed.is_project_fields_dirty(cx);
+        if save_raw_mem {
+            self.save_project_editor_memory_raw(window, cx);
+        }
+        if save_project_fields || !save_raw_mem {
+            self.save_editing_project(window, cx);
+        }
     }
 
     fn save_editing_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3291,24 +3310,67 @@ impl SettingsWindow {
         project.done_check_command = editor.done_check_input.read(cx).value().trim().to_string();
         project.custom_system_prompt = editor.custom_prompt_input.read(cx).value().trim().to_string();
 
-        match self.backend.app.save_project(project) {
-            Ok(saved) => {
-                if let Some(ed) = self.editing_project.as_mut() {
-                    ed.project = saved.clone();
-                    ed.original = saved.clone();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let app_save = app.clone();
+            let res = tokio::task::spawn_blocking(move || app_save.save_project(project))
+                .await
+                .map_err(|e| anyhow::anyhow!("saving project failed: {e}"))
+                .and_then(|r| r);
+            if res.is_ok() {
+                app.sync_judge().await;
+            }
+            let _ = tx.send(res.map_err(|e| format!("{e:#}")));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(saved) => {
+                        if let Some(ed) = this.editing_project.as_mut()
+                            && ed.project.id == saved.id
+                        {
+                            ed.project = saved.clone();
+                            ed.original = saved.clone();
+                            let name_val = saved.name.clone();
+                            let hosts_val = saved.allowed_hosts.join(", ");
+                            let allowed_cmds_val = saved.allowed_commands.join(", ");
+                            let programs_val = saved.blocked_programs.join(", ");
+                            let hidden_paths_val = saved.hidden_paths.join(", ");
+                            let protected_paths_val = saved.write_protected_paths.join(", ");
+                            let done_check_val = saved.done_check_command.clone();
+                            let custom_prompt_val = saved.custom_system_prompt.clone();
+                            ed.name_input
+                                .update(cx, |s, cx| s.set_value(name_val, window, cx));
+                            ed.hosts_input
+                                .update(cx, |s, cx| s.set_value(hosts_val, window, cx));
+                            ed.allowed_commands_input
+                                .update(cx, |s, cx| s.set_value(allowed_cmds_val, window, cx));
+                            ed.programs_input
+                                .update(cx, |s, cx| s.set_value(programs_val, window, cx));
+                            ed.hidden_paths_input
+                                .update(cx, |s, cx| s.set_value(hidden_paths_val, window, cx));
+                            ed.write_protected_paths_input
+                                .update(cx, |s, cx| s.set_value(protected_paths_val, window, cx));
+                            ed.done_check_input
+                                .update(cx, |s, cx| s.set_value(done_check_val, window, cx));
+                            ed.custom_prompt_input
+                                .update(cx, |s, cx| s.set_value(custom_prompt_val, window, cx));
+                        }
+                        this.pending_related_core_folder_warning = None;
+                        this.set_notice(format!("Saved {}.", saved.name), false, cx);
+                    }
+                    Err(msg) => {
+                        this.set_notice(msg, true, cx);
+                    }
                 }
-                self.pending_related_core_folder_warning = None;
-                let app = self.backend.app.clone();
-                self.backend.tokio.spawn(async move {
-                    app.sync_judge().await;
-                });
-                let _ = window;
-                self.set_notice(format!("Saved {}.", saved.name), false, cx);
-            }
-            Err(e) => {
-                self.set_notice(format!("{e:#}"), true, cx);
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn show_notice(&mut self, msg: String, is_error: bool, cx: &mut Context<Self>) {
@@ -3890,7 +3952,7 @@ impl SettingsWindow {
                                             tile.child(
                                                 div()
                                                     .text_size(px(9.5))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(if is_selected {
                                                         p.accent_text.opacity(0.95)
                                                     } else {
@@ -4071,7 +4133,7 @@ impl SettingsWindow {
                                                         div()
                                                             .flex_shrink_0()
                                                             .text_size(px(10.5))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(ctx_color)
                                                             .child(ctx_label),
                                                     ),
@@ -4359,7 +4421,7 @@ impl SettingsWindow {
                                             .border_1()
                                             .border_color(p.line)
                                             .text_size(px(11.0))
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .child(format!("Log: {}", soft_break_long_tokens(&path))),
                                     )
