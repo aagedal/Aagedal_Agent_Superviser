@@ -275,16 +275,32 @@ impl SpeechModelSpec {
     }
 
     /// Resolves this model on disk—checking Agent Superviser's managed directory first, then
-    /// external apps like Handy in place (never copying or modifying external files).
+    /// external apps like Handy and Hugging Face Hub cache directories in place (never copying or
+    /// modifying external files).
     pub fn resolve_location(&self, speech_models_dir: &Path) -> Option<ResolvedSpeechModel> {
-        self.resolve_location_with_external_dirs(speech_models_dir, &external_speech_model_dirs())
+        self.resolve_location_with_dirs(
+            speech_models_dir,
+            &external_speech_model_dirs(),
+            &hf_hub_cache_dirs(),
+        )
     }
 
-    /// Deterministic version of [`Self::resolve_location`] for testing with explicit search dirs.
+    /// Deterministic version of [`Self::resolve_location`] for testing with explicit external dirs.
     pub fn resolve_location_with_external_dirs(
         &self,
         speech_models_dir: &Path,
         external_dirs: &[(&str, PathBuf)],
+    ) -> Option<ResolvedSpeechModel> {
+        self.resolve_location_with_dirs(speech_models_dir, external_dirs, &[])
+    }
+
+    /// Deterministic version of [`Self::resolve_location`] accepting explicit external app and
+    /// Hugging Face Hub cache directories.
+    pub fn resolve_location_with_dirs(
+        &self,
+        speech_models_dir: &Path,
+        external_dirs: &[(&str, PathBuf)],
+        hf_hub_dirs: &[PathBuf],
     ) -> Option<ResolvedSpeechModel> {
         if self.is_managed_installed(speech_models_dir) {
             let load_path = self.managed_load_path(speech_models_dir);
@@ -301,6 +317,27 @@ impl SpeechModelSpec {
             }
             if let Some(found) = self.find_in_external_dir(root, app_name) {
                 return Some(found);
+            }
+        }
+
+        if !hf_hub_dirs.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let mut hf_found = Vec::new();
+            for hub_dir in hf_hub_dirs {
+                if !hub_dir.is_dir() {
+                    continue;
+                }
+                discover_hf_hub_speech_models_in(hub_dir, &mut seen, &mut hf_found);
+            }
+            if let Some(found) = hf_found
+                .into_iter()
+                .find(|m| m.curated_id.as_deref() == Some(self.id))
+            {
+                return Some(ResolvedSpeechModel {
+                    load_path: found.load_path,
+                    source: SpeechModelSource::External { app: found.app },
+                    size_bytes: found.size_bytes,
+                });
             }
         }
         None
@@ -1872,6 +1909,34 @@ mod tests {
         assert_eq!(miskal.backend, SpeechBackend::Miskal);
         assert!(miskal.supports_language("en"));
         assert!(!miskal.supports_language("ar"));
+
+        // `resolve_location_with_dirs` resolves curated models directly from HF Hub cache too.
+        let resolved_cohere = find_model(COHERE_TRANSCRIBE_2_ID)
+            .unwrap()
+            .resolve_location_with_dirs(&managed, &[], std::slice::from_ref(&hf_hub))
+            .expect("should resolve curated Cohere Transcribe 2.0 from HF Hub cache");
+        assert_eq!(
+            resolved_cohere.load_path,
+            cohere_snap.join("cohere-transcribe-2.0-Q5_K_M.gguf")
+        );
+        assert_eq!(
+            resolved_cohere.source,
+            SpeechModelSource::External {
+                app: "Handy".into()
+            }
+        );
+
+        let resolved_miskal = find_model(MISKAL_EN_LM_ID)
+            .unwrap()
+            .resolve_location_with_dirs(&managed, &[], std::slice::from_ref(&hf_hub))
+            .expect("should resolve curated Miskal English from HF Hub cache");
+        assert_eq!(resolved_miskal.load_path, miskal_snap);
+        assert_eq!(
+            resolved_miskal.source,
+            SpeechModelSource::External {
+                app: "HF Cache".into()
+            }
+        );
 
         std::fs::remove_dir_all(&base).ok();
     }

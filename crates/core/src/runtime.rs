@@ -1290,8 +1290,9 @@ impl LlamaServer {
         let mut last_stage = String::new();
         loop {
             if let Some(status) = self.child.try_wait()? {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 if let Some(snippet) = format_log_tail_snippet(&self.log_file) {
                     bail!("llama-server exited while loading ({status}):\n{snippet}");
                 }
@@ -1337,8 +1338,9 @@ impl LlamaServer {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 false
             }
             Err(_) => false,
@@ -1944,6 +1946,86 @@ mod tests {
         assert_eq!(lines.len(), 12);
         assert_eq!(lines[0], "line-9");
         assert_eq!(lines[11], "line-20");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unexpected_leader_exit_tears_down_descendant_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-pgid-teardown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let key_file = dir.join("key");
+        std::fs::write(&key_file, "test-secret\n").unwrap();
+        let pid_file = dir.join("child.pid");
+        let script = dir.join("fake-server.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/bin/sleep 30 &\necho $! > '{}'\nexit 1\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = ServerConfig {
+            binary: script,
+            model_path: dir.join("m.gguf"),
+            mmproj_path: None,
+            ple_path: None,
+            alias: "m".into(),
+            context: 4096,
+            port: free_port().unwrap(),
+            api_key_file: key_file,
+            log_file: dir.join("llama.log"),
+            prompt_cache: 0,
+            decision: false,
+            sampling: None,
+            speculative: Speculative::None,
+            lazy_engram: LazyEngram::None,
+            reasoning_budget: None,
+            kv: KvType::F16,
+            kv_in_ram: false,
+            ubatch_size: None,
+            slot_dir: None,
+        };
+
+        let mut server = LlamaServer::start(cfg).await.unwrap();
+        let pgid = server.pgid.expect("spawned process group id");
+
+        // Wait until the background descendant has started and the leader has exited.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let child_recorded = std::fs::read_to_string(&pid_file)
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+            if child_recorded && !server.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!server.is_running());
+        assert!(server.stopped);
+        assert_eq!(server.pgid, None);
+
+        // Descendant process group must be torn down shortly after `is_running()` observed leader exit.
+        let kill_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < kill_deadline && unix_kill_pgid(pgid, 0) == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            unix_kill_pgid(pgid, 0),
+            0,
+            "surviving descendant in process group {pgid} must be terminated on leader exit"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

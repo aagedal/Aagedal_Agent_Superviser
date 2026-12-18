@@ -194,6 +194,7 @@ struct TranscribeCppAdapter {
     supports_context_prompt: bool,
     supports_initial_prompt: bool,
     supports_vocabulary: bool,
+    supported_languages: Vec<String>,
     context_hint: Arc<Mutex<Option<String>>>,
 }
 
@@ -208,6 +209,10 @@ impl TranscribeCppAdapter {
         let supports_context_prompt = model.supports(TranscribeCppFeature::ContextPrompt);
         let supports_initial_prompt = model.supports(TranscribeCppFeature::InitialPrompt);
         let supports_vocabulary = model.supports(TranscribeCppFeature::Vocabulary);
+        let supported_languages = model
+            .capabilities()
+            .map(|c| c.languages)
+            .unwrap_or_default();
         let session = model
             .session()
             .map_err(|e| anyhow::anyhow!("failed to open session for {name}: {e}"))?;
@@ -217,8 +222,57 @@ impl TranscribeCppAdapter {
             supports_context_prompt,
             supports_initial_prompt,
             supports_vocabulary,
+            supported_languages,
             context_hint,
         })
+    }
+}
+
+fn resolve_transcribe_cpp_language(
+    requested: Option<&str>,
+    supported_languages: &[String],
+) -> Option<String> {
+    let lang = requested?.trim();
+    if lang.is_empty() || lang.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if supported_languages.is_empty()
+        || supported_languages
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(lang))
+    {
+        Some(lang.to_string())
+    } else {
+        tracing::warn!(
+            "requested language '{lang}' is not supported by transcribe.cpp model (supported: {:?}); falling back to auto-detect",
+            supported_languages
+        );
+        None
+    }
+}
+
+fn recover_transcribe_cpp_run(
+    result: Result<transcribe_cpp::Transcript, transcribe_cpp::Error>,
+) -> Result<transcribe_cpp::Transcript, TranscribeError> {
+    match result {
+        Ok(t) => Ok(t),
+        Err(transcribe_cpp::Error::OutputTruncated {
+            partial: Some(t),
+            message,
+        }) => {
+            tracing::warn!("transcribe.cpp output truncated ({message}); using partial transcript");
+            Ok(*t)
+        }
+        Err(transcribe_cpp::Error::OutputRepetition {
+            partial: Some(t),
+            message,
+        }) => {
+            tracing::warn!(
+                "transcribe.cpp output repetition ({message}); using partial transcript"
+            );
+            Ok(*t)
+        }
+        Err(e) => Err(TranscribeError::Inference(e.to_string())),
     }
 }
 
@@ -240,10 +294,13 @@ impl SpeechModel for TranscribeCppAdapter {
         samples: &[f32],
         options: &TranscribeOptions,
     ) -> Result<TranscriptionResult, TranscribeError> {
-        let mut opts = TranscribeCppRunOptions::default();
-        if let Some(lang) = &options.language {
-            opts.language = Some(lang.clone());
-        }
+        let mut opts = TranscribeCppRunOptions {
+            language: resolve_transcribe_cpp_language(
+                options.language.as_deref(),
+                &self.supported_languages,
+            ),
+            ..Default::default()
+        };
         let hint = self
             .context_hint
             .lock()
@@ -267,10 +324,7 @@ impl SpeechModel for TranscribeCppAdapter {
                 }
             }
         }
-        let res = self
-            .session
-            .run(samples, &opts)
-            .map_err(|e| TranscribeError::Inference(e.to_string()))?;
+        let res = recover_transcribe_cpp_run(self.session.run(samples, &opts))?;
         let segments = if !res.segments.is_empty() {
             Some(
                 res.segments
@@ -383,6 +437,19 @@ impl MiskalAdapter {
     }
 }
 
+fn build_miskal_result(text: String, sample_count: usize) -> TranscriptionResult {
+    let segments = if !text.trim().is_empty() {
+        Some(vec![TranscriptionSegment {
+            start: 0.0,
+            end: sample_count as f32 / 16_000.0,
+            text: text.clone(),
+        }])
+    } else {
+        None
+    };
+    TranscriptionResult { text, segments }
+}
+
 impl SpeechModel for MiskalAdapter {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities {
@@ -410,10 +477,7 @@ impl SpeechModel for MiskalAdapter {
         }
         let ids = lct_engine::decode_ids(&self.model, samples, &self.opts, None);
         let text = self.spm.decode(&ids);
-        Ok(TranscriptionResult {
-            text,
-            segments: None,
-        })
+        Ok(build_miskal_result(text, samples.len()))
     }
 }
 
@@ -775,7 +839,11 @@ impl LoadedSpeechModel {
                 }
                 let text = clean_transcript_text(&res.text);
                 if !text.is_empty() {
-                    let start_secs = stream.last_emitted_end_secs.min(chunk_start_secs);
+                    let start_secs = live_fallback_start_secs(
+                        stream.last_emitted_end_secs,
+                        chunk_start_secs,
+                        chunk_end_secs,
+                    );
                     out.push(TranscriptSegment {
                         start_secs,
                         end_secs: chunk_end_secs,
@@ -822,6 +890,16 @@ pub struct LiveChannelStream {
     emitted_text_chunks: Vec<String>,
     processed_samples: u64,
     last_emitted_end_secs: f32,
+}
+
+fn live_fallback_start_secs(
+    last_emitted_end_secs: f32,
+    chunk_start_secs: f32,
+    chunk_end_secs: f32,
+) -> f32 {
+    chunk_start_secs
+        .max(last_emitted_end_secs)
+        .min(chunk_end_secs)
 }
 
 fn extract_unemitted_live_tail(
@@ -1100,5 +1178,75 @@ mod tests {
         let tail3 = extract_unemitted_live_tail(&spaced, SpeakerChannel::Other, 0, &emitted, 12.5);
         assert_eq!(tail3.len(), 1);
         assert_eq!(tail3[0].text, "trailing words");
+    }
+
+    #[test]
+    fn live_fallback_start_secs_does_not_absorb_silence_gaps() {
+        // Silence gap between 2.0s and 12.0s must keep utterance start at 12.0s.
+        assert!((live_fallback_start_secs(2.0, 12.0, 15.0) - 12.0).abs() < 1e-6);
+        // If previous segment end slightly overshot chunk_start, stay monotonic without exceeding end.
+        assert!((live_fallback_start_secs(13.0, 12.0, 15.0) - 13.0).abs() < 1e-6);
+        assert!((live_fallback_start_secs(16.0, 12.0, 15.0) - 15.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transcribe_cpp_language_filter_and_partial_recovery() {
+        let limited = vec!["en".to_string(), "fr".to_string(), "ar".to_string()];
+        assert_eq!(
+            resolve_transcribe_cpp_language(Some("EN"), &limited),
+            Some("EN".to_string())
+        );
+        assert_eq!(resolve_transcribe_cpp_language(Some("no"), &limited), None);
+        assert_eq!(resolve_transcribe_cpp_language(Some("auto"), &limited), None);
+        assert_eq!(resolve_transcribe_cpp_language(None, &limited), None);
+        // Models reporting an empty supported-language list accept any explicit language code.
+        assert_eq!(
+            resolve_transcribe_cpp_language(Some("no"), &[]),
+            Some("no".to_string())
+        );
+
+        let partial = transcribe_cpp::Transcript {
+            text: "partial utterance".to_string(),
+            ..Default::default()
+        };
+        let recovered_trunc = recover_transcribe_cpp_run(Err(
+            transcribe_cpp::Error::OutputTruncated {
+                message: "budget hit".into(),
+                partial: Some(Box::new(partial.clone())),
+            },
+        ))
+        .expect("OutputTruncated with partial must recover");
+        assert_eq!(recovered_trunc.text, "partial utterance");
+
+        let recovered_rep = recover_transcribe_cpp_run(Err(
+            transcribe_cpp::Error::OutputRepetition {
+                message: "loop detected".into(),
+                partial: Some(Box::new(partial)),
+            },
+        ))
+        .expect("OutputRepetition with partial must recover");
+        assert_eq!(recovered_rep.text, "partial utterance");
+
+        assert!(
+            recover_transcribe_cpp_run(Err(transcribe_cpp::Error::OutputTruncated {
+                message: "empty".into(),
+                partial: None,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn miskal_result_emits_timed_segment_for_non_empty_text() {
+        let non_empty = build_miskal_result("hello world".to_string(), 24_000);
+        assert_eq!(non_empty.text, "hello world");
+        let segs = non_empty.segments.expect("non-empty Miskal result must emit segment");
+        assert_eq!(segs.len(), 1);
+        assert!((segs[0].start - 0.0).abs() < 1e-6);
+        assert!((segs[0].end - 1.5).abs() < 1e-6);
+        assert_eq!(segs[0].text, "hello world");
+
+        let blank = build_miskal_result("   ".to_string(), 24_000);
+        assert!(blank.segments.is_none());
     }
 }

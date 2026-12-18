@@ -322,6 +322,45 @@ fn prune_old_llama_versions(managed_root: &Path, active_tag: &str) {
     }
 }
 
+/// Atomically replaces `managed_root/<tag>` with `staging_dir` and updates `managed_root/current`
+/// BEFORE removing any backup of the previous directory, restoring the backup if writing `current`
+/// fails.
+pub(crate) fn swap_versioned_dir_and_activate(
+    managed_root: &Path,
+    staging_dir: &Path,
+    tag: &str,
+    nonce: &str,
+    context: &str,
+) -> anyhow::Result<PathBuf> {
+    let dest_dir = managed_root.join(tag);
+    let backup_dir = managed_root.join(format!(".backup-{nonce}"));
+    let had_existing = dest_dir.exists();
+    if had_existing {
+        std::fs::rename(&dest_dir, &backup_dir)
+            .with_context(|| format!("backing up {}", dest_dir.display()))?;
+    }
+    if let Err(err) = std::fs::rename(staging_dir, &dest_dir) {
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &dest_dir);
+        }
+        return Err(err).with_context(|| format!("moving staged build into {}", dest_dir.display()));
+    }
+    if let Err(err) = paths::write_private(
+        &managed_root.join("current"),
+        format!("{tag}\n").as_bytes(),
+    ) {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+        if had_existing {
+            let _ = std::fs::rename(&backup_dir, &dest_dir);
+        }
+        return Err(err).context(context.to_string());
+    }
+    if had_existing {
+        let _ = std::fs::remove_dir_all(&backup_dir);
+    }
+    Ok(dest_dir)
+}
+
 /// Checks GitHub for a newer `ggml-org/llama.cpp` macOS build and installs it into
 /// `<data>/llama.cpp/<tag>/` (atomically flipping `<data>/llama.cpp/current`) when newer than
 /// the currently active `llama-server`.
@@ -559,23 +598,13 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         let tag_for_swap = latest.tag.clone();
         let staging_dir_for_swap = staging_dir.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            let dest_dir = managed_root.join(&tag_for_swap);
-            let backup_dir = managed_root.join(format!(".backup-{nonce_hex}"));
-            let had_existing = dest_dir.exists();
-            if had_existing {
-                std::fs::rename(&dest_dir, &backup_dir)?;
-            }
-            if let Err(err) = std::fs::rename(&staging_dir_for_swap, &dest_dir) {
-                if had_existing {
-                    let _ = std::fs::rename(&backup_dir, &dest_dir);
-                }
-                return Err(err.into());
-            }
-            if had_existing {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-            }
-            paths::write_private(&managed_root.join("current"), format!("{tag_for_swap}\n").as_bytes())
-                .context("activating updated llama.cpp release")?;
+            swap_versioned_dir_and_activate(
+                &managed_root,
+                &staging_dir_for_swap,
+                &tag_for_swap,
+                &nonce_hex,
+                "activating updated llama.cpp release",
+            )?;
             prune_old_llama_versions(&managed_root, &tag_for_swap);
             Ok(())
         })
@@ -963,6 +992,47 @@ mod tests {
         assert!(root.join("b12868").is_dir());
         assert!(!root.join("b12631").exists());
         assert!(!root.join("b12500").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_versioned_dir_restores_backup_when_current_write_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "superviser-swap-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dest = root.join("v1");
+        let staging = root.join(".staging-1");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(dest.join("marker"), "old").unwrap();
+        std::fs::write(staging.join("marker"), "new").unwrap();
+        // Force `write_private(root/current)` to fail by placing a non-empty directory there.
+        std::fs::create_dir_all(root.join("current/blocker")).unwrap();
+
+        let err = swap_versioned_dir_and_activate(&root, &staging, "v1", "abc", "activating test")
+            .expect_err("writing current over a directory must fail");
+        assert!(err.to_string().contains("activating test"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("marker")).unwrap(),
+            "old",
+            "existing install_dir must be restored from backup on failure"
+        );
+        assert!(!root.join(".backup-abc").exists());
+
+        // Once `current` is writable, activation succeeds and removes the backup.
+        std::fs::remove_dir_all(root.join("current")).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("marker"), "new").unwrap();
+        let activated =
+            swap_versioned_dir_and_activate(&root, &staging, "v1", "def", "activating test")
+                .unwrap();
+        assert_eq!(activated, dest);
+        assert_eq!(std::fs::read_to_string(dest.join("marker")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(root.join("current")).unwrap(), "v1\n");
+        assert!(!root.join(".backup-def").exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

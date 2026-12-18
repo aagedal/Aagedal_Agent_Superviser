@@ -31,6 +31,8 @@ const BUNDLED_FOLDER: &str = "moeshift";
 
 const RELEASES_API: &str = "https://api.github.com/repos/aagedal/moeshift/releases?per_page=10";
 const ARCHIVE_PREFIX: &str = "https://github.com/aagedal/moeshift/archive/refs/tags/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/aagedal/moeshift/releases/download/";
+const SIDECARS_JSON: &str = include_str!("../../../app-gpui/sidecars.json");
 
 /// Default resident memory footprint estimate (bytes) for Qwen4-35B-A3B UD-Q4_K_M on MoEShift
 /// with selective weight mapping (`no-mmap: false`), 256-slot shared prefill bank, and
@@ -287,23 +289,116 @@ struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MoeshiftRelease {
     tag: String,
     tarball_url: String,
+    sha256: String,
+}
+
+fn parse_sha256_hex(raw: &str) -> Option<String> {
+    let hex = raw.trim().to_ascii_lowercase();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+fn parse_asset_sha256(digest: Option<&str>) -> Option<String> {
+    digest
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .and_then(parse_sha256_hex)
+}
+
+fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.contains('\0')
+}
+
+/// Returns the pinned `(tag, url, sha256)` entry for Apple Silicon MoEShift from `sidecars.json`.
+fn pinned_moeshift_source() -> Option<(String, String, String)> {
+    let json: serde_json::Value = serde_json::from_str(SIDECARS_JSON).ok()?;
+    let entry = json.get("moeshift")?;
+    let target = entry.get("aarch64-apple-darwin")?;
+    let tag = target
+        .get("version")
+        .or_else(|| entry.get("version"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if !is_safe_moeshift_tag(&tag) {
+        return None;
+    }
+    let url = target.get("url")?.as_str()?.trim().to_string();
+    let expected_archive = format!("{ARCHIVE_PREFIX}{tag}.tar.gz");
+    if url != expected_archive && !url.starts_with(DOWNLOAD_PREFIX) {
+        return None;
+    }
+    let sha256 = parse_sha256_hex(target.get("sha256")?.as_str()?)?;
+    Some((tag, url, sha256))
+}
+
+fn verify_moeshift_archive_sha256(
+    tag: &str,
+    expected_sha: &str,
+    actual_sha: &str,
+) -> anyhow::Result<()> {
+    let expected = parse_sha256_hex(expected_sha)
+        .context("refusing to build MoEShift archive without a valid SHA-256 digest")?;
+    let actual = parse_sha256_hex(actual_sha)
+        .context("computed MoEShift archive SHA-256 digest was invalid")?;
+    if actual != expected {
+        bail!("SHA-256 mismatch for MoEShift {tag}: expected {expected}, got {actual}");
+    }
+    Ok(())
 }
 
 fn select_latest_moeshift_release(releases: &[GitHubRelease]) -> Option<MoeshiftRelease> {
+    let pinned = pinned_moeshift_source();
     let mut best: Option<MoeshiftRelease> = None;
     for r in releases {
         if r.draft || !is_safe_moeshift_tag(&r.tag_name) {
             continue;
         }
+        let verified = r
+            .assets
+            .iter()
+            .find_map(|a| {
+                if !is_safe_asset_name(&a.name) || !a.name.ends_with(".tar.gz") {
+                    return None;
+                }
+                let expected_url = format!("{DOWNLOAD_PREFIX}{}/{}", r.tag_name, a.name);
+                if a.browser_download_url != expected_url {
+                    return None;
+                }
+                let sha256 = parse_asset_sha256(a.digest.as_deref())?;
+                Some((a.browser_download_url.clone(), sha256))
+            })
+            .or_else(|| {
+                pinned
+                    .as_ref()
+                    .filter(|(pinned_tag, _, _)| pinned_tag == &r.tag_name)
+                    .map(|(_, url, sha256)| (url.clone(), sha256.clone()))
+            });
+        let Some((tarball_url, sha256)) = verified else {
+            continue;
+        };
         let candidate = MoeshiftRelease {
-            tarball_url: format!("{ARCHIVE_PREFIX}{}.tar.gz", r.tag_name),
             tag: r.tag_name.clone(),
+            tarball_url,
+            sha256,
         };
         if best
             .as_ref()
@@ -397,7 +492,7 @@ async fn download_and_build_moeshift(
         .context("parsing GitHub MoEShift releases response")?;
 
     let latest = select_latest_moeshift_release(&releases)
-        .context("no MoEShift release found on GitHub")?;
+        .context("no SHA-256 verified MoEShift release found on GitHub")?;
 
     if only_if_newer
         && let Some((_, local_ver)) = managed_moeshift(paths)
@@ -469,7 +564,9 @@ async fn download_and_build_moeshift(
     }
     tokio::io::AsyncWriteExt::flush(&mut file).await?;
     drop(file);
-    let _sha = hex::encode(hasher.finalize());
+    let actual_sha = hex::encode(hasher.finalize());
+    on_progress(0.20, "Verifying MoEShift checksum…");
+    verify_moeshift_archive_sha256(&latest.tag, &latest.sha256, &actual_sha)?;
 
     on_progress(0.22, "Extracting MoEShift source…");
     let extract_dir = tmp_root.join("src");
@@ -495,6 +592,7 @@ async fn download_and_build_moeshift(
     let build_dir = tmp_root.join("build");
 
     on_progress(0.32, "Configuring MoEShift Metal build…");
+    let build_path = crate::sandbox::seatbelt::login_path();
     let cfg_out = tokio::process::Command::new(&cmake)
         .args([
             "-S",
@@ -512,6 +610,7 @@ async fn download_and_build_moeshift(
             "-DLLAMA_BUILD_EXAMPLES=OFF",
             "-DLLAMA_BUILD_TESTS=OFF",
         ])
+        .env("PATH", &build_path)
         .kill_on_drop(true)
         .output()
         .await
@@ -536,6 +635,7 @@ async fn download_and_build_moeshift(
             "--parallel",
             &jobs.to_string(),
         ])
+        .env("PATH", &build_path)
         .kill_on_drop(true)
         .output()
         .await
@@ -560,6 +660,7 @@ async fn download_and_build_moeshift(
         Duration::from_secs(15),
         tokio::process::Command::new(&built_bin)
             .arg("--version")
+            .env_clear()
             .kill_on_drop(true)
             .output(),
     )
@@ -604,27 +705,14 @@ async fn download_and_build_moeshift(
         }
         std::fs::write(staging_dir.join("VERSION"), format!("{tag_for_swap}\n"))?;
 
-        let dest_dir = managed_root_for_swap.join(&tag_for_swap);
-        let backup_dir = managed_root_for_swap.join(format!(".backup-{nonce_hex}"));
-        let had_existing = dest_dir.exists();
-        if had_existing {
-            std::fs::rename(&dest_dir, &backup_dir)?;
-        }
-        if let Err(err) = std::fs::rename(&staging_dir, &dest_dir) {
-            if had_existing {
-                let _ = std::fs::rename(&backup_dir, &dest_dir);
-            }
-            return Err(err.into());
-        }
+        let dest_dir = crate::updates::swap_versioned_dir_and_activate(
+            &managed_root_for_swap,
+            &staging_dir,
+            &tag_for_swap,
+            &nonce_hex,
+            "activating MoEShift release",
+        )?;
         staging_guard.0 = None;
-        if had_existing {
-            let _ = std::fs::remove_dir_all(&backup_dir);
-        }
-        paths::write_private(
-            &managed_root_for_swap.join("current"),
-            format!("{tag_for_swap}\n").as_bytes(),
-        )
-        .context("activating MoEShift release")?;
         prune_old_moeshift_versions(&managed_root_for_swap, &tag_for_swap);
         Ok(Some(dest_dir.join("moeshift")))
     })
@@ -1671,8 +1759,9 @@ impl MoeshiftServer {
         match self.child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) => {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 false
             }
             Err(_) => false,
@@ -1697,8 +1786,9 @@ impl MoeshiftServer {
         let mut last_stage = String::new();
         loop {
             if let Some(status) = self.child.try_wait()? {
-                self.stopped = true;
+                kill_process_group_sync(self.pgid);
                 self.pgid = None;
+                self.stopped = true;
                 if let Some(snippet) = crate::runtime::format_log_tail_snippet(&self.log_file) {
                     bail!("MoEShift exited while loading ({status}):\n{snippet}");
                 }
@@ -1762,19 +1852,104 @@ mod tests {
     }
 
     #[test]
-    fn selects_latest_non_draft_release() {
+    fn selects_latest_non_draft_release_with_verified_sha256() {
+        let sha_8 = "a".repeat(64);
+        let sha_11 = "b".repeat(64);
+        let sha_draft = "c".repeat(64);
         let releases = vec![
-            GitHubRelease { tag_name: "v0.2.0".into(), draft: true },
-            GitHubRelease { tag_name: "v0.1.0-alpha.8".into(), draft: false },
-            GitHubRelease { tag_name: "v0.1.0-alpha.11".into(), draft: false },
-            GitHubRelease { tag_name: "v0.1.0-alpha.10".into(), draft: false },
+            GitHubRelease {
+                tag_name: "v0.2.0".into(),
+                draft: true,
+                assets: vec![GitHubAsset {
+                    name: "moeshift-v0.2.0.tar.gz".into(),
+                    browser_download_url: format!("{DOWNLOAD_PREFIX}v0.2.0/moeshift-v0.2.0.tar.gz"),
+                    digest: Some(format!("sha256:{sha_draft}")),
+                }],
+            },
+            // Unverified release (no asset digest and not pinned in sidecars.json) must be skipped.
+            GitHubRelease {
+                tag_name: "v0.9.0".into(),
+                draft: false,
+                assets: vec![GitHubAsset {
+                    name: "moeshift-v0.9.0.tar.gz".into(),
+                    browser_download_url: format!("{DOWNLOAD_PREFIX}v0.9.0/moeshift-v0.9.0.tar.gz"),
+                    digest: None,
+                }],
+            },
+            // Untrusted host URL must be rejected even with a digest.
+            GitHubRelease {
+                tag_name: "v0.8.0".into(),
+                draft: false,
+                assets: vec![GitHubAsset {
+                    name: "moeshift-v0.8.0.tar.gz".into(),
+                    browser_download_url: "https://evil.invalid/moeshift-v0.8.0.tar.gz".into(),
+                    digest: Some(format!("sha256:{sha_11}")),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v0.1.0-alpha.8".into(),
+                draft: false,
+                assets: vec![GitHubAsset {
+                    name: "moeshift-v0.1.0-alpha.8.tar.gz".into(),
+                    browser_download_url: format!(
+                        "{DOWNLOAD_PREFIX}v0.1.0-alpha.8/moeshift-v0.1.0-alpha.8.tar.gz"
+                    ),
+                    digest: Some(format!("sha256:{sha_8}")),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v0.1.0-alpha.11".into(),
+                draft: false,
+                assets: vec![GitHubAsset {
+                    name: "moeshift-v0.1.0-alpha.11.tar.gz".into(),
+                    browser_download_url: format!(
+                        "{DOWNLOAD_PREFIX}v0.1.0-alpha.11/moeshift-v0.1.0-alpha.11.tar.gz"
+                    ),
+                    digest: Some(format!("sha256:{sha_11}")),
+                }],
+            },
         ];
         let picked = select_latest_moeshift_release(&releases).unwrap();
         assert_eq!(picked.tag, "v0.1.0-alpha.11");
         assert_eq!(
             picked.tarball_url,
-            "https://github.com/aagedal/moeshift/archive/refs/tags/v0.1.0-alpha.11.tar.gz"
+            "https://github.com/aagedal/moeshift/releases/download/v0.1.0-alpha.11/moeshift-v0.1.0-alpha.11.tar.gz"
         );
+        assert_eq!(picked.sha256, sha_11);
+
+        // Falls back to pinned SHA-256 from sidecars.json when matching tag has no uploaded assets.
+        let (pinned_tag, pinned_url, pinned_sha) =
+            pinned_moeshift_source().expect("sidecars.json must pin moeshift");
+        let pinned_only = vec![GitHubRelease {
+            tag_name: pinned_tag.clone(),
+            draft: false,
+            assets: vec![],
+        }];
+        let picked_pinned = select_latest_moeshift_release(&pinned_only).unwrap();
+        assert_eq!(picked_pinned.tag, pinned_tag);
+        assert_eq!(picked_pinned.tarball_url, pinned_url);
+        assert_eq!(picked_pinned.sha256, pinned_sha);
+
+        // Rejects releases when no digest is available at all.
+        let unverified_only = vec![GitHubRelease {
+            tag_name: "v9.9.9".into(),
+            draft: false,
+            assets: vec![],
+        }];
+        assert_eq!(select_latest_moeshift_release(&unverified_only), None);
+    }
+
+    #[test]
+    fn verify_moeshift_archive_sha256_rejects_missing_and_mismatched_digests() {
+        let valid = "0123456789abcdef".repeat(4);
+        let other = "fedcba9876543210".repeat(4);
+        assert!(verify_moeshift_archive_sha256("v0.1.0", &valid, &valid).is_ok());
+        assert!(verify_moeshift_archive_sha256("v0.1.0", &valid.to_uppercase(), &valid).is_ok());
+        assert!(verify_moeshift_archive_sha256("v0.1.0", "", &valid).is_err());
+        assert!(verify_moeshift_archive_sha256("v0.1.0", "not-hex", &valid).is_err());
+        let err = verify_moeshift_archive_sha256("v0.1.0", &valid, &other)
+            .expect_err("mismatched SHA-256 must fail");
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err:#}");
     }
 
     #[test]

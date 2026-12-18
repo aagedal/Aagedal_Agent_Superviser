@@ -305,7 +305,7 @@ impl GgufInfo {
         let value_len = self.int("attention.value_length").unwrap_or(head_dim);
         let key_len_swa = self.int("attention.key_length_swa").unwrap_or(key_len);
         let value_len_swa = self.int("attention.value_length_swa").unwrap_or(value_len);
-        let window_cells = match self.int("attention.sliding_window") {
+        let window_cells = match self.int("attention.sliding_window").filter(|&w| w > 0) {
             Some(w) => Some(w.checked_add(SWA_BATCH)?),
             None => None,
         };
@@ -695,5 +695,38 @@ pub(crate) mod tests {
         other.extend(other_name.as_bytes());
         assert_eq!(is_ple_only_shard(&other), Ok(false));
         assert_eq!(is_ple_only_shard(&data), Ok(false));
+    }
+
+    #[test]
+    fn sliding_window_zero_uses_full_attention_kv_sizing() {
+        let data = header(
+            "gemma4",
+            &[
+                ("block_count", 4),
+                ("embedding_length", 1024),
+                ("attention.head_count", 8),
+                ("attention.head_count_kv", 4),
+                ("attention.sliding_window", 0),
+            ],
+            &[("attention.sliding_window_pattern", vec![1, 1, 1, 1])],
+        );
+        let kv = parse(&data).unwrap().kv_cache().unwrap();
+        assert_eq!(kv.fixed, 0, "sliding_window == 0 must disable sliding-window fixed sizing");
+        assert_eq!(kv.per_token, 4 * 4 * 256 * 2);
+
+        let gpt_oss = header(
+            "gpt-oss",
+            &[
+                ("block_count", 4),
+                ("embedding_length", 1024),
+                ("attention.head_count", 8),
+                ("attention.head_count_kv", 4),
+                ("attention.sliding_window", 0),
+            ],
+            &[],
+        );
+        let kv_oss = parse(&gpt_oss).unwrap().kv_cache().unwrap();
+        assert_eq!(kv_oss.fixed, 0);
+        assert_eq!(kv_oss.per_token, 4 * 4 * 256 * 2);
     }
 }

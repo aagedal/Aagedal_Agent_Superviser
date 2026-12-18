@@ -34,8 +34,8 @@ const CONTAINERFILE: &str = include_str!("Containerfile");
 const SANDBOX_CONTAINERFILE: &str = include_str!("SandboxContainerfile");
 const GIT_GUARD_C: &str = include_str!("git_guard.c");
 /// Bumped whenever `Containerfile` or `git_guard.c` changes, so images are rebuilt.
-const RECIPE: u32 = 6;
-const SANDBOX_RECIPE: u32 = 3;
+const RECIPE: u32 = 7;
+const SANDBOX_RECIPE: u32 = 4;
 const IMAGE: &str = "agent-superviser/opencode";
 const SANDBOX_IMAGE: &str = "agent-superviser/sandbox";
 /// The OpenCode version used when the host's can't be read.
@@ -356,6 +356,7 @@ impl Vm {
         // Also restrict `enabled_providers` to `superviser` so sandboxed OpenCode cannot bypass the guard.
         let opencode_cfg = vm_opencode_config(request.opencode);
         options.extend(["--env".into(), format!("OPENCODE_CONFIG_CONTENT={opencode_cfg}")]);
+        append_path_rule_envs(&mut options, request.hidden_paths, request.write_protected_paths);
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", request.project.display())]);
         append_git_readonly_overlays(&mut options, request.project, WORKSPACE)?;
         for (folder, target) in vm_folders(request.related) {
@@ -425,6 +426,19 @@ impl ShellVm {
         related: &[Folder],
         network: Network,
     ) -> anyhow::Result<Self> {
+        Self::new_with_rules(paths, project, related, network, &[], &[])
+    }
+
+    /// Prepares the Linux VM image recipe and mount flags for `project` and `related`, wiring
+    /// `hidden_paths` and `write_protected_paths` into `superviser-git-guard`.
+    pub fn new_with_rules(
+        paths: &crate::paths::Paths,
+        project: &Path,
+        related: &[Folder],
+        network: Network,
+        hidden_paths: &[String],
+        write_protected_paths: &[String],
+    ) -> anyhow::Result<Self> {
         for folder in std::iter::once(project).chain(related.iter().map(|f| f.path.as_path())) {
             let path = folder.display().to_string();
             anyhow::ensure!(
@@ -455,6 +469,7 @@ impl ShellVm {
         ]
         .map(String::from)
         .into();
+        append_path_rule_envs(&mut options, hidden_paths, write_protected_paths);
         options.extend(["--volume".into(), format!("{}:{WORKSPACE}", project.display())]);
         append_git_readonly_overlays(&mut options, project, WORKSPACE)?;
         for (folder, target) in vm_folders(related) {
@@ -607,6 +622,52 @@ fn vm_opencode_config(raw: &serde_json::Value) -> serde_json::Value {
     }
     cfg["enabled_providers"] = serde_json::json!([opencode::PROVIDER_ID]);
     cfg
+}
+
+const GUARD_HIDDEN_PATHS_ENV: &str = "SUPERVISER_HIDDEN_PATHS";
+const GUARD_WRITE_PROTECTED_PATHS_ENV: &str = "SUPERVISER_WRITE_PROTECTED_PATHS";
+
+/// Encodes normalized workspace-relative rules as a single-line comma-separated string for
+/// `superviser-git-guard`, percent-encoding `,` and `%` so rules with commas remain lossless.
+fn encode_guard_rules(rules: &[String]) -> Option<String> {
+    let mut encoded = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in rules {
+        let Some(norm) = crate::project::normalize_path_rule(raw) else {
+            continue;
+        };
+        if !seen.insert(norm.clone()) {
+            continue;
+        }
+        let mut item = String::with_capacity(norm.len());
+        for ch in norm.chars() {
+            match ch {
+                '%' => item.push_str("%25"),
+                ',' => item.push_str("%2C"),
+                other => item.push(other),
+            }
+        }
+        encoded.push(item);
+    }
+    (!encoded.is_empty()).then(|| encoded.join(","))
+}
+
+/// Appends `--env SUPERVISER_HIDDEN_PATHS=...` and `--env SUPERVISER_WRITE_PROTECTED_PATHS=...`
+/// flags to `container run` options so `superviser-git-guard` enforces them inside the VM.
+fn append_path_rule_envs(
+    options: &mut Vec<String>,
+    hidden_paths: &[String],
+    write_protected_paths: &[String],
+) {
+    if let Some(val) = encode_guard_rules(hidden_paths) {
+        options.extend(["--env".into(), format!("{GUARD_HIDDEN_PATHS_ENV}={val}")]);
+    }
+    if let Some(val) = encode_guard_rules(write_protected_paths) {
+        options.extend([
+            "--env".into(),
+            format!("{GUARD_WRITE_PROTECTED_PATHS_ENV}={val}"),
+        ]);
+    }
 }
 
 /// All 8 ASCII case variants of `.git` mounted read-only on case-insensitive APFS VirtioFS
@@ -1209,7 +1270,72 @@ mod tests {
         let blocked_unshare = run_guarded("unshare -Ur true 2>/dev/null");
         assert!(!blocked_unshare.status.success(), "unshare must be blocked by seccomp");
 
+        // 13. Protected repo/harness configs are read-only while hidden_paths deny both reads and writes
+        // and write_protected_paths allow reads but deny writes.
+        std::fs::create_dir_all(ws.join(".claude")).unwrap();
+        std::fs::write(ws.join(".claude/settings.json"), "{}\n").unwrap();
+        std::fs::write(ws.join(".gitmodules"), "[submodule]\n").unwrap();
+        std::fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(ws.join("tests/unit.rs"), "fn ok() {}\n").unwrap();
+
+        let run_with_rules = |script: &str| {
+            Command::new(&bin)
+                .env(GUARD_HIDDEN_PATHS_ENV, ".env,.env.*,secrets/")
+                .env(GUARD_WRITE_PROTECTED_PATHS_ENV, "tests/,.github/workflows/")
+                .arg("--protect-root")
+                .arg(&ws)
+                .arg("--")
+                .args(["/bin/sh", "-c", script])
+                .output()
+                .unwrap()
+        };
+
+        assert!(!run_with_rules(&format!("echo x >> {}/.gitmodules", ws.display())).status.success());
+        assert!(run_with_rules(&format!("cat {}/.gitmodules >/dev/null", ws.display())).status.success());
+        assert!(!run_with_rules(&format!("echo x >> {}/.claude/settings.json", ws.display())).status.success());
+        assert!(run_with_rules(&format!("cat {}/.claude/settings.json >/dev/null", ws.display())).status.success());
+        assert!(!run_with_rules(&format!("echo x > {}/opencode.json", ws.display())).status.success());
+        assert!(!run_with_rules(&format!("cat {}/.env >/dev/null", ws.display())).status.success());
+        assert!(!run_with_rules(&format!("echo x >> {}/.env", ws.display())).status.success());
+        assert!(run_with_rules(&format!("cat {}/tests/unit.rs >/dev/null", ws.display())).status.success());
+        assert!(!run_with_rules(&format!("echo x >> {}/tests/unit.rs", ws.display())).status.success());
+
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn path_rule_env_wiring_normalizes_escapes_and_omits_empty_rules() {
+        let mut empty_opts = Vec::new();
+        append_path_rule_envs(&mut empty_opts, &[], &["../escape".into(), "   ".into()]);
+        assert!(empty_opts.is_empty());
+
+        let mut opts = Vec::new();
+        append_path_rule_envs(
+            &mut opts,
+            &[
+                " ./.env ".into(),
+                ".env.*".into(),
+                "secrets\\".into(),
+                ".env".into(),
+                "a,b%c.key".into(),
+                "../bad".into(),
+            ],
+            &[
+                "tests/".into(),
+                "/.github/workflows/".into(),
+                "CODEOWNERS".into(),
+            ],
+        );
+        assert_eq!(
+            opts,
+            vec![
+                "--env",
+                "SUPERVISER_HIDDEN_PATHS=.env,.env.*,secrets/,a%2Cb%25c.key",
+                "--env",
+                "SUPERVISER_WRITE_PROTECTED_PATHS=tests/,.github/workflows/,CODEOWNERS",
+            ]
+        );
     }
 
     #[test]

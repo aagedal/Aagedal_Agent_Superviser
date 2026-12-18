@@ -442,50 +442,139 @@ pub fn normalize_path_rule(raw: &str) -> Option<String> {
     Some(out)
 }
 
+const MAX_GLOB_PATTERN_CHARS: usize = 512;
+const MAX_GLOB_TEXT_CHARS: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    Star,
+    DoubleStar,
+    DoubleStarSlash,
+}
+
+fn tokenize_glob(pattern: &[char]) -> Vec<GlobToken> {
+    let mut tokens = Vec::with_capacity(pattern.len());
+    let mut i = 0;
+    while i < pattern.len() {
+        match pattern[i] {
+            '*' => {
+                if i + 1 < pattern.len() && pattern[i + 1] == '*' {
+                    i += 2;
+                    while i < pattern.len() && pattern[i] == '*' {
+                        i += 1;
+                    }
+                    if i < pattern.len() && pattern[i] == '/' {
+                        tokens.push(GlobToken::DoubleStarSlash);
+                        i += 1;
+                    } else {
+                        tokens.push(GlobToken::DoubleStar);
+                    }
+                } else {
+                    tokens.push(GlobToken::Star);
+                    i += 1;
+                }
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                i += 1;
+            }
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
 /// Case-insensitive glob matcher where `*` matches any non-`/` characters, `**` matches across
 /// directory separators, and `?` matches a single non-`/` character.
 fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
-    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
-    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
-        if pi == p.len() {
-            return ti == t.len();
-        }
-        if p[pi] == '*' {
-            // `**` matches zero or more of any character (including `/`).
-            if pi + 1 < p.len() && p[pi + 1] == '*' {
-                let mut next_pi = pi + 2;
-                while next_pi < p.len() && p[next_pi] == '*' {
-                    next_pi += 1;
-                }
-                // `**/` can match zero directories as well.
-                if next_pi < p.len() && p[next_pi] == '/' && rec(p, t, next_pi + 1, ti) {
-                    return true;
-                }
-                for k in ti..=t.len() {
-                    if rec(p, t, next_pi, k) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            // Single `*` matches zero or more non-`/` characters.
-            for k in ti..=t.len() {
-                if k > ti && t[k - 1] == '/' {
-                    break;
-                }
-                if rec(p, t, pi + 1, k) {
-                    return true;
-                }
-            }
+    let mut p = Vec::new();
+    for ch in pattern.chars() {
+        if p.len() == MAX_GLOB_PATTERN_CHARS {
             return false;
         }
-        if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
-            return rec(p, t, pi + 1, ti + 1);
-        }
-        false
+        p.push(ch.to_ascii_lowercase());
     }
-    rec(&p, &t, 0, 0)
+    let mut t = Vec::new();
+    for ch in text.chars() {
+        if t.len() == MAX_GLOB_TEXT_CHARS {
+            return false;
+        }
+        t.push(ch.to_ascii_lowercase());
+    }
+
+    let tokens = tokenize_glob(&p);
+    let tlen = t.len();
+    let mut dp = vec![false; tlen + 1];
+    let mut next = vec![false; tlen + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            GlobToken::Literal(c) => {
+                for j in 0..tlen {
+                    if dp[j] && t[j] == c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::AnyChar => {
+                for j in 0..tlen {
+                    if dp[j] && t[j] != '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Star => {
+                let mut active = false;
+                for j in 0..=tlen {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                    if j < tlen && t[j] == '/' {
+                        active = false;
+                    }
+                }
+            }
+            GlobToken::DoubleStar => {
+                let mut active = false;
+                for j in 0..=tlen {
+                    if dp[j] {
+                        active = true;
+                    }
+                    if active {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobToken::DoubleStarSlash => {
+                let mut active = false;
+                for j in 0..=tlen {
+                    if dp[j] {
+                        active = true;
+                        next[j] = true;
+                    }
+                    if active && j < tlen && t[j] == '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+        if !dp.iter().any(|&v| v) {
+            return false;
+        }
+    }
+
+    dp[tlen]
 }
 
 /// Returns `true` when workspace-relative `rel_path` matches a normalized `hidden_paths` or
@@ -1209,5 +1298,29 @@ mod tests {
         assert!(compiled_tests.is_match("/Users/alice/app/tests/a.rs"));
         assert!(compiled_tests.is_match("/Users/alice/app/crates/foo/tests/a.rs"));
         assert!(!compiled_tests.is_match("/Users/alice/app/src/main.rs"));
+    }
+
+    #[test]
+    fn glob_match_ci_handles_pathological_wildcards_in_polynomial_time() {
+        let star_pat = format!("{}b", "*a".repeat(24));
+        let long_non_match = "a".repeat(250);
+        assert!(!glob_match_ci(&star_pat, &long_non_match));
+        assert!(glob_match_ci(&star_pat, &format!("{long_non_match}b")));
+
+        let double_star_pat = format!("{}needle", "**/".repeat(24));
+        let deep_non_match = format!("{}miss", "seg/".repeat(80));
+        assert!(!glob_match_ci(&double_star_pat, &deep_non_match));
+        assert!(glob_match_ci(&double_star_pat, &format!("{}NEEDLE", "seg/".repeat(80))));
+
+        // Exact wildcard semantics preserved.
+        assert!(glob_match_ci("a/**/b", "a/b"));
+        assert!(glob_match_ci("a/**/b", "a/x/y/b"));
+        assert!(!glob_match_ci("a/*/b", "a/x/y/b"));
+        assert!(glob_match_ci("?.env", "a.ENV"));
+        assert!(!glob_match_ci("?.env", "/.env"));
+
+        // Overly long inputs/patterns are rejected cleanly without excessive work.
+        assert!(!glob_match_ci(&"a".repeat(MAX_GLOB_PATTERN_CHARS + 1), "a"));
+        assert!(!glob_match_ci("*", &"a".repeat(MAX_GLOB_TEXT_CHARS + 1)));
     }
 }
