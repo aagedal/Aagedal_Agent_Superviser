@@ -2101,15 +2101,44 @@ impl App {
         })
     }
 
+    /// Effective per-project decision judge override (`Some(true)` = on, `Some(false)` = off,
+    /// `None` = follow global setting).
+    ///
+    /// Projects using Auto mode (`Approvals::Never`) with `ProjectJudge::Default` automatically
+    /// enable the local `d3-mini` classifier whenever it is already installed and fits in memory,
+    /// pairing zero-friction auto-execution with model-based safety review.
+    pub fn effective_project_judge(&self, project: &Project) -> Option<bool> {
+        match project.judge {
+            ProjectJudge::On => Some(true),
+            ProjectJudge::Off => Some(false),
+            ProjectJudge::Default => {
+                if project.approvals == superviser_core::project::Approvals::Never
+                    && self.judge_installed().is_some()
+                    && self.judge_fits()
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     /// Runs the judge while it is on (globally or for any project), downloaded and a model is
     /// running; stops it otherwise. Options changes reach the guard without a restart.
     pub async fn sync_judge(&self) {
         let desired_state = || {
+            let judge_ready = self.judge_installed().is_some() && self.judge_fits();
             let (global_on, any_project_on, fail_closed) = {
                 let settings = self.settings.lock().unwrap();
                 (
                     settings.judge,
-                    settings.projects.iter().any(|p| p.judge == ProjectJudge::On),
+                    settings.projects.iter().any(|p| {
+                        p.judge == ProjectJudge::On
+                            || (p.judge == ProjectJudge::Default
+                                && p.approvals == superviser_core::project::Approvals::Never
+                                && judge_ready)
+                    }),
                     settings.judge_fail_closed,
                 )
             };
@@ -2358,18 +2387,21 @@ impl App {
             "tools": [{ "type": "function", "function": { "name": tool_name } }],
         });
         let config = Arc::new(self.build_guard_config());
+        let effective_judge = self.effective_project_judge(project);
         let rules = Arc::new(ProjectRules {
             name: project.name.clone(),
             allowed_hosts: project.allowed_hosts.clone(),
             blocked_tools: project.blocked_tools(),
             blocked_programs: project.blocked_programs.clone(),
-            judge: project.judge.as_override(),
+            hidden_paths: project.hidden_paths.clone(),
+            write_protected_paths: project.write_protected_paths.clone(),
+            judge: effective_judge,
         });
         let (global_judge_on, fail_closed) = {
             let s = self.settings.lock().unwrap();
             (s.judge, s.judge_fail_closed)
         };
-        let judge_enabled = project.judge.as_override().unwrap_or(global_judge_on);
+        let judge_enabled = effective_judge.unwrap_or(global_judge_on);
         let judge = if judge_enabled {
             self.active_judge
                 .lock()
@@ -2631,11 +2663,23 @@ impl App {
 
     /// Gives the guard every project's rules and per-project scoped API keys.
     pub fn sync_projects(&self) {
+        let judge_ready = self.judge_installed().is_some() && self.judge_fits();
         let (rules, project_ids): (HashMap<String, ProjectRules>, Vec<String>) = {
             let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
             let mut rules = HashMap::with_capacity(settings.projects.len());
             let mut ids = Vec::with_capacity(settings.projects.len());
             for p in &settings.projects {
+                let judge = match p.judge {
+                    ProjectJudge::On => Some(true),
+                    ProjectJudge::Off => Some(false),
+                    ProjectJudge::Default
+                        if p.approvals == superviser_core::project::Approvals::Never
+                            && judge_ready =>
+                    {
+                        Some(true)
+                    }
+                    ProjectJudge::Default => None,
+                };
                 rules.insert(
                     p.id.clone(),
                     ProjectRules {
@@ -2643,7 +2687,9 @@ impl App {
                         allowed_hosts: p.allowed_hosts.clone(),
                         blocked_tools: p.blocked_tools(),
                         blocked_programs: p.blocked_programs.clone(),
-                        judge: p.judge.as_override(),
+                        hidden_paths: p.hidden_paths.clone(),
+                        write_protected_paths: p.write_protected_paths.clone(),
+                        judge,
                     },
                 );
                 ids.push(p.id.clone());

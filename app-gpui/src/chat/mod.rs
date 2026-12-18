@@ -2115,12 +2115,16 @@ impl ChatWindow {
         let origin_project = self.selected_project.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let app_save = app.clone();
             let res = tokio::task::spawn_blocking(move || {
-                app.update_project(&pid_save, |proj| proj.approvals = approvals)
+                app_save.update_project(&pid_save, |proj| proj.approvals = approvals)
             })
-                .await
-                .map_err(|e| format!("{e}"))
-                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            if res.is_ok() {
+                app.sync_judge().await;
+            }
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {

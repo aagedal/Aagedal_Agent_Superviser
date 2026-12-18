@@ -71,6 +71,26 @@ pub const SUGGESTED_ALLOWED_COMMANDS: &[&str] = &[
     "make",
 ];
 
+/// Sensitive workspace-relative paths/globs worth suggesting for a project's hidden (no read/write) list.
+pub const SUGGESTED_HIDDEN_PATHS: &[&str] = &[
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.key",
+    "secrets/",
+];
+
+/// Workspace-relative paths/globs worth suggesting for a project's write-protected (read-only) list
+/// so autonomous agents cannot weaken tests, CI workflows, or lockfiles.
+pub const SUGGESTED_PROTECTED_PATHS: &[&str] = &[
+    "tests/",
+    "test/",
+    ".github/workflows/",
+    "CODEOWNERS",
+    "Cargo.lock",
+    "package-lock.json",
+];
+
 /// Per-project override for the local decision judge (`d3-mini`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -162,6 +182,18 @@ pub struct Project {
     /// Command prefixes auto-approved for the built-in agent (simple, non-chained commands).
     #[serde(default)]
     pub allowed_commands: Vec<String>,
+    /// Workspace-relative paths or globs hidden from both reads and writes inside the project
+    /// (e.g. `.env`, `.env.*`, `*.pem`, `secrets/`). Enforced in Seatbelt, the guard, and Entropy.
+    #[serde(default)]
+    pub hidden_paths: Vec<String>,
+    /// Workspace-relative paths or globs kept read-only inside the project (e.g. `tests/`,
+    /// `.github/workflows/`, `CODEOWNERS`) so autonomous agents cannot modify tests or CI.
+    #[serde(default)]
+    pub write_protected_paths: Vec<String>,
+    /// Optional deterministic verification command run as a blocking `Stop` hook before a built-in
+    /// agent turn may finish (e.g. `cargo test` or `npm test`).
+    #[serde(default)]
+    pub done_check_command: String,
     /// Allow writing to common package-manager caches and non-secret tool config directories
     /// (`~/.npm`, `~/.cargo`, `~/.cache`, `~/.config`, etc.) inside the macOS sandbox.
     #[serde(default = "default_true")]
@@ -257,6 +289,9 @@ impl Project {
             tools_off: Vec::new(),
             blocked_programs: Vec::new(),
             allowed_commands: Vec::new(),
+            hidden_paths: Vec::new(),
+            write_protected_paths: Vec::new(),
+            done_check_command: String::new(),
             allow_common_dirs: defaults.allow_common_dirs,
             judge: defaults.judge,
             mcp_off: Vec::new(),
@@ -306,6 +341,19 @@ impl Project {
         self.allowed_hosts = tidy(self.allowed_hosts.iter().map(|h| host(h)));
         self.blocked_programs = tidy(self.blocked_programs.iter().map(|p| p.trim().rsplit('/').next().unwrap_or("").to_string()));
         self.allowed_commands = tidy(self.allowed_commands.iter().map(|c| c.split_whitespace().collect::<Vec<_>>().join(" ")));
+        self.hidden_paths = tidy(self.hidden_paths.iter().filter_map(|p| normalize_path_rule(p)));
+        self.write_protected_paths = tidy(
+            self.write_protected_paths
+                .iter()
+                .filter_map(|p| normalize_path_rule(p)),
+        );
+        self.done_check_command = self
+            .done_check_command
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         self.tools_off.retain(|k| TOOL_GROUPS.iter().any(|g| g.key == k));
         self.mcp_off = tidy(self.mcp_off.iter().cloned());
         self.custom_system_prompt = self.custom_system_prompt.trim().to_string();
@@ -365,6 +413,252 @@ fn host(text: &str) -> String {
     let text = text.rsplit('@').next().unwrap_or("");
     let text = text.split(':').next().unwrap_or("");
     text.trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Normalizes a workspace-relative path or glob rule (e.g. `.env.*`, `tests/`, `.github/workflows/`).
+/// Rejects empty rules, control characters, and parent-directory (`..`) traversal segments.
+pub fn normalize_path_rule(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let had_trailing_slash = normalized.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = parts.join("/");
+    if had_trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Case-insensitive glob matcher where `*` matches any non-`/` characters, `**` matches across
+/// directory separators, and `?` matches a single non-`/` character.
+fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let t: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize) -> bool {
+        if pi == p.len() {
+            return ti == t.len();
+        }
+        if p[pi] == '*' {
+            // `**` matches zero or more of any character (including `/`).
+            if pi + 1 < p.len() && p[pi + 1] == '*' {
+                let mut next_pi = pi + 2;
+                while next_pi < p.len() && p[next_pi] == '*' {
+                    next_pi += 1;
+                }
+                // `**/` can match zero directories as well.
+                if next_pi < p.len() && p[next_pi] == '/' && rec(p, t, next_pi + 1, ti) {
+                    return true;
+                }
+                for k in ti..=t.len() {
+                    if rec(p, t, next_pi, k) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Single `*` matches zero or more non-`/` characters.
+            for k in ti..=t.len() {
+                if k > ti && t[k - 1] == '/' {
+                    break;
+                }
+                if rec(p, t, pi + 1, k) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if ti < t.len() && ((p[pi] == '?' && t[ti] != '/') || p[pi] == t[ti]) {
+            return rec(p, t, pi + 1, ti + 1);
+        }
+        false
+    }
+    rec(&p, &t, 0, 0)
+}
+
+/// Returns `true` when workspace-relative `rel_path` matches a normalized `hidden_paths` or
+/// `write_protected_paths` rule.
+///
+/// Semantics (matching `.gitignore`-style expectations):
+/// - Single-segment rules without internal `/` (e.g. `.env`, `.env.*`, `*.pem`, `CODEOWNERS`)
+///   match at the workspace root or in any nested subdirectory.
+/// - Single-segment directory rules ending in `/` (e.g. `tests/`, `secrets/`) match that
+///   directory and all descendants at the workspace root or in any nested subdirectory.
+/// - Multi-segment rules (e.g. `.github/workflows/`, `src/generated/*.rs`) are anchored to the
+///   workspace root (unless prefixed with `**/`).
+pub fn path_matches_rule(rel_path: &str, rule: &str) -> bool {
+    let Some(rule) = normalize_path_rule(rule) else {
+        return false;
+    };
+    let Some(rel) = normalize_path_rule(rel_path) else {
+        return false;
+    };
+    let rel = rel.trim_end_matches('/');
+    if rel.is_empty() {
+        return false;
+    }
+    let dir_only = rule.ends_with('/');
+    let core = rule.trim_end_matches('/');
+    let has_internal_slash = core.contains('/');
+
+    let matches_exact_or_child = |pat: &str, candidate: &str| -> bool {
+        if glob_match_ci(pat, candidate) {
+            return true;
+        }
+        if dir_only {
+            // Match any file/folder beneath the matched directory.
+            return glob_match_ci(&format!("{pat}/**"), candidate);
+        }
+        // Also match descendants if the rule names a concrete directory without trailing slash.
+        !pat.contains('*') && !pat.contains('?') && glob_match_ci(&format!("{pat}/**"), candidate)
+    };
+
+    if has_internal_slash {
+        matches_exact_or_child(core, rel)
+    } else {
+        // Match at root or at any nested directory boundary.
+        if matches_exact_or_child(core, rel) {
+            return true;
+        }
+        if dir_only || (!core.contains('*') && !core.contains('?')) {
+            glob_match_ci(&format!("**/{core}"), rel)
+                || glob_match_ci(&format!("**/{core}/**"), rel)
+        } else {
+            glob_match_ci(&format!("**/{core}"), rel)
+        }
+    }
+}
+
+/// Returns the first rule in `rules` matching `rel_path`, if any.
+pub fn matching_path_rule<'a>(rel_path: &str, rules: &'a [String]) -> Option<&'a str> {
+    rules
+        .iter()
+        .find(|rule| path_matches_rule(rel_path, rule))
+        .map(String::as_str)
+}
+
+/// Checks whether an absolute or relative filesystem `path` matches any rule under any of `roots`.
+pub fn matching_path_rule_for_roots<'a>(
+    path: &Path,
+    roots: &[PathBuf],
+    rules: &'a [String],
+) -> Option<&'a str> {
+    if rules.is_empty() {
+        return None;
+    }
+    let norm_path = normalize_lexical(path);
+    for root in roots {
+        let norm_root = normalize_lexical(root);
+        if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+            let rel_str = rel.to_string_lossy();
+            if let Some(matched) = matching_path_rule(&rel_str, rules) {
+                return Some(matched);
+            }
+        }
+        // Also try canonicalized comparison when symlinks (e.g. /var -> /private/var) are present.
+        if let (Ok(canon_root), Ok(canon_path)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(path))
+            && let Ok(rel) = canon_path.strip_prefix(&canon_root)
+        {
+            let rel_str = rel.to_string_lossy();
+            if let Some(matched) = matching_path_rule(&rel_str, rules) {
+                return Some(matched);
+            }
+        }
+    }
+    if !path.is_absolute() {
+        let rel_str = path.to_string_lossy();
+        if let Some(matched) = matching_path_rule(&rel_str, rules) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Converts a normalized workspace path/glob rule into a case-insensitive POSIX ERE regex
+/// anchored at `root` for macOS Seatbelt `(regex #"...")` rules.
+pub fn path_rule_to_seatbelt_regex(root: &Path, rule: &str) -> Option<String> {
+    let rule = normalize_path_rule(rule)?;
+    let dir_only = rule.ends_with('/');
+    let core = rule.trim_end_matches('/');
+    let has_internal_slash = core.contains('/');
+
+    let base = root.display().to_string();
+    let base = base.trim_end_matches('/');
+    let mut out = String::with_capacity(base.len() + core.len() * 4 + 32);
+    out.push('^');
+    for ch in base.chars() {
+        if matches!(ch, '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    if has_internal_slash {
+        out.push('/');
+    } else {
+        out.push_str("/(.*/)?");
+    }
+
+    let chars: Vec<char> = core.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    while i < chars.len() && chars[i] == '*' {
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == '/' {
+                        out.push_str("(.*/)?");
+                        i += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            ch if ch.is_ascii_alphabetic() => {
+                out.push('[');
+                out.push(ch.to_ascii_uppercase());
+                out.push(ch.to_ascii_lowercase());
+                out.push(']');
+                i += 1;
+            }
+            ch if matches!(ch, '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '+') => {
+                out.push('\\');
+                out.push(ch);
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    if dir_only || (!core.contains('*') && !core.contains('?')) {
+        out.push_str("(/.*)?$");
+    } else {
+        out.push('$');
+    }
+    Some(out)
 }
 
 /// Default parent directory for newly created `Develop` project folders (`~/Developer`).
@@ -869,5 +1163,51 @@ mod tests {
         assert!(!victim.join("info/exclude").exists());
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn normalizes_and_matches_hidden_and_protected_path_rules() {
+        let mut project = Project::new("/a/site".into());
+        project.hidden_paths = vec![
+            " ./.env ".into(),
+            ".env.*".into(),
+            "../escape".into(),
+            "secrets\\".into(),
+            ".env".into(),
+        ];
+        project.write_protected_paths = vec![
+            "tests/".into(),
+            "/.github/workflows/".into(),
+            "CODEOWNERS".into(),
+        ];
+        project.done_check_command = "  cargo test\n --workspace  ".into();
+        let project = project.normalized().unwrap();
+        assert_eq!(project.hidden_paths, [".env", ".env.*", "secrets/"]);
+        assert_eq!(project.write_protected_paths, ["tests/", ".github/workflows/", "CODEOWNERS"]);
+        assert_eq!(project.done_check_command, "cargo test --workspace");
+
+        assert!(path_matches_rule(".env", ".env"));
+        assert!(path_matches_rule("packages/api/.env", ".env"));
+        assert!(path_matches_rule(".env.local", ".env.*"));
+        assert!(path_matches_rule("sub/.ENV.production", ".env.*"));
+        assert!(!path_matches_rule(".envrc", ".env"));
+        assert!(path_matches_rule("tests/unit/auth.rs", "tests/"));
+        assert!(path_matches_rule("crates/core/tests/foo.rs", "tests/"));
+        assert!(path_matches_rule(".github/workflows/ci.yml", ".github/workflows/"));
+        assert!(!path_matches_rule("sub/.github/workflows/ci.yml", ".github/workflows/"));
+        assert!(path_matches_rule("certs/prod.pem", "*.pem"));
+        assert!(!path_matches_rule("certs/prod.pem.bak", "*.pem"));
+
+        let re_env = path_rule_to_seatbelt_regex(Path::new("/Users/alice/app"), ".env.*").unwrap();
+        let compiled = regex::Regex::new(&re_env).unwrap();
+        assert!(compiled.is_match("/Users/alice/app/.env.local"));
+        assert!(compiled.is_match("/Users/alice/app/api/.ENV.prod"));
+        assert!(!compiled.is_match("/Users/alice/app/.env"));
+
+        let re_tests = path_rule_to_seatbelt_regex(Path::new("/Users/alice/app"), "tests/").unwrap();
+        let compiled_tests = regex::Regex::new(&re_tests).unwrap();
+        assert!(compiled_tests.is_match("/Users/alice/app/tests/a.rs"));
+        assert!(compiled_tests.is_match("/Users/alice/app/crates/foo/tests/a.rs"));
+        assert!(!compiled_tests.is_match("/Users/alice/app/src/main.rs"));
     }
 }

@@ -18,7 +18,8 @@ use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner, CustomAgent,
     CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EditMode, EntropyConfig, EventSink,
-    HandoffResult, HarnessEvent, HookRunner, ImportSource, LearnMemoryResult, LoadedConfig,
+    HandoffResult, HarnessEvent, HookConfig, HookEvent, HookRunner, HostFileSystem, ImportSource,
+    LearnMemoryResult, LoadedConfig,
     LspManager, LspServerConfig, MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome,
     McpManager, McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper,
     PendingMcpProvider, PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport,
@@ -2832,12 +2833,16 @@ async fn run_project_turn(
                 } else {
                     format!("chat-{}", project.id)
                 };
-                let profile = seatbelt::write_project_profile_with_key_access(
+                let profile = seatbelt::write_project_profile_with_path_rules(
                     &app.paths,
                     &main,
                     &related,
                     project.network,
                     &project.blocked_programs,
+                    seatbelt::ProjectPathRules {
+                        hidden: &project.hidden_paths,
+                        write_protected: &project.write_protected_paths,
+                    },
                     project.allow_common_dirs,
                     &[],
                     seatbelt::GuardKeyAccess::None,
@@ -3013,6 +3018,15 @@ async fn run_project_turn(
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
     }
+    if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
+        let roots: Vec<PathBuf> = ws_folders.iter().map(|f| f.path.clone()).collect();
+        workspace = workspace.with_host_fs(Arc::new(ProjectPathPolicyFs {
+            project_name: project.name.clone(),
+            roots,
+            hidden_paths: project.hidden_paths.clone(),
+            write_protected_paths: project.write_protected_paths.clone(),
+        }));
+    }
 
     let configured_check = options
         .post_edit_check
@@ -3104,8 +3118,18 @@ async fn run_project_turn(
                 extra_runner.clone(),
             )));
         }
-        if !entropy_cfg.hooks.is_empty() {
-            hooks = Some(HookRunner::new(entropy_cfg.hooks.clone(), extra_runner));
+        let mut combined_hooks = entropy_cfg.hooks.clone();
+        if !options.desk_mode && !project.done_check_command.trim().is_empty() {
+            combined_hooks.push(HookConfig {
+                event: HookEvent::Stop,
+                command: project.done_check_command.trim().to_string(),
+                tools: Vec::new(),
+                timeout_secs: Some(120),
+                enabled: true,
+            });
+        }
+        if !combined_hooks.is_empty() {
+            hooks = Some(HookRunner::new(combined_hooks, extra_runner));
         }
     }
 
@@ -4423,6 +4447,443 @@ fn append_custom_system_prompts(
     }
 }
 
+/// Enforces per-project `hidden_paths` (no reads or writes) and `write_protected_paths`
+/// (read-only) inside Entropy's in-process `Workspace` file tools (`read`, `edit`, `write`).
+struct ProjectPathPolicyFs {
+    project_name: String,
+    roots: Vec<PathBuf>,
+    hidden_paths: Vec<String>,
+    write_protected_paths: Vec<String>,
+}
+
+impl HostFileSystem for ProjectPathPolicyFs {
+    fn read_text_file(
+        &self,
+        path: &Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let blocked = superviser_core::project::matching_path_rule_for_roots(
+            path,
+            &self.roots,
+            &self.hidden_paths,
+        )
+        .map(|rule| {
+            format!(
+                "Blocked by project {}: `{}` matches hidden path rule `{rule}` (no read/write).",
+                self.project_name,
+                path.display()
+            )
+        });
+        Box::pin(async move {
+            if let Some(err) = blocked {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn write_text_file(
+        &self,
+        path: &Path,
+        _content: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        let blocked = superviser_core::project::matching_path_rule_for_roots(
+            path,
+            &self.roots,
+            &self.hidden_paths,
+        )
+        .map(|rule| {
+            format!(
+                "Blocked by project {}: `{}` matches hidden path rule `{rule}` (no read/write).",
+                self.project_name,
+                path.display()
+            )
+        })
+        .or_else(|| {
+            superviser_core::project::matching_path_rule_for_roots(
+                path,
+                &self.roots,
+                &self.write_protected_paths,
+            )
+            .map(|rule| {
+                format!(
+                    "Blocked by project {}: `{}` matches write-protected path rule `{rule}` (read-only).",
+                    self.project_name,
+                    path.display()
+                )
+            })
+        });
+        Box::pin(async move {
+            if let Some(err) = blocked {
+                Err(err)
+            } else {
+                Ok(false)
+            }
+        })
+    }
+}
+
+/// Result of an independent, fresh-context `/review` diff audit.
+#[derive(Debug, Clone)]
+pub struct FreshReviewResult {
+    pub report: String,
+    pub target_label: String,
+    pub diff_stat: String,
+    pub subagent_id: Option<String>,
+}
+
+const MAX_REVIEW_DIFF_CHARS: usize = 24_000;
+const MAX_REVIEW_USER_INTENT_CHARS: usize = 2_400;
+
+fn extract_user_only_intent(chat: &Chat) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(goal) = chat.goal.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("Active goal: {goal}"));
+    }
+    let user_turns: Vec<String> = chat
+        .messages
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|m| match m.get("content") {
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            }
+            Some(Value::Array(items)) => {
+                let joined: Vec<&str> = items
+                    .iter()
+                    .filter_map(|p| {
+                        (p.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| p.get("text").and_then(Value::as_str))
+                            .flatten()
+                    })
+                    .collect();
+                let t = joined.join("\n").trim().to_string();
+                (!t.is_empty()).then_some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    if !user_turns.is_empty() {
+        let start = user_turns.len().saturating_sub(3);
+        for turn in &user_turns[start..] {
+            parts.push(turn.clone());
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let combined = parts.join("\n\n---\n\n");
+    if combined.chars().count() <= MAX_REVIEW_USER_INTENT_CHARS {
+        Some(combined)
+    } else {
+        let clipped: String = combined.chars().take(MAX_REVIEW_USER_INTENT_CHARS).collect();
+        Some(format!("{clipped}\n[…]"))
+    }
+}
+
+fn build_fresh_review_prompt(
+    target_label: &str,
+    status_short: &str,
+    diff_stat: &str,
+    diff_body: &str,
+    user_intent: Option<&str>,
+    focus_note: Option<&str>,
+) -> String {
+    let mut prompt = String::from(
+        "You are an independent, fresh-context code reviewer. You have NOT seen the author's \
+         reasoning or conversation history — judge strictly by the diff, the codebase, and the \
+         user's stated request.\n\n\
+         Inspect any surrounding code you need using read-only tools, then report:\n\
+         1. **Verdict**: `APPROVE`, `APPROVE WITH NITS`, or `CHANGES REQUESTED`\n\
+         2. **Blocking issues / bugs / security or safety regressions** (cite exact `path:line`)\n\
+         3. **Missing tests or edge cases**\n\
+         4. **Short concrete fix suggestions** (skip style nits unless they hide a bug)\n",
+    );
+    if let Some(focus) = focus_note.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n## Review Focus\n{focus}\n"));
+    }
+    if let Some(intent) = user_intent.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!(
+            "\n## User Request (author prose stripped)\n{intent}\n"
+        ));
+    }
+    prompt.push_str(&format!("\n## Target\n{target_label}\n"));
+    if !status_short.trim().is_empty() {
+        prompt.push_str(&format!("\n## Git Status\n```\n{}\n```\n", status_short.trim()));
+    }
+    if !diff_stat.trim().is_empty() {
+        prompt.push_str(&format!("\n## Diff Summary\n```\n{}\n```\n", diff_stat.trim()));
+    }
+    let trimmed_diff = diff_body.trim();
+    if !trimmed_diff.is_empty() {
+        let clipped = if trimmed_diff.chars().count() > MAX_REVIEW_DIFF_CHARS {
+            let head: String = trimmed_diff.chars().take(MAX_REVIEW_DIFF_CHARS).collect();
+            format!(
+                "{head}\n\n[Diff truncated at {MAX_REVIEW_DIFF_CHARS} chars — use `read`/`grep` to inspect additional files.]"
+            )
+        } else {
+            trimmed_diff.to_string()
+        };
+        prompt.push_str(&format!("\n## Diff\n```diff\n{clipped}\n```\n"));
+    }
+    prompt
+}
+
+fn collect_git_review_snapshot(
+    root: &Path,
+    arg: &str,
+) -> anyhow::Result<(String, String, String, String, Option<String>)> {
+    let run_git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .with_context(|| format!("running git {}", args.join(" ")))
+    };
+
+    let inside = run_git(&["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.status.success() {
+        bail!("{} is not inside a Git repository.", root.display());
+    }
+
+    let trimmed = arg.trim();
+    let mut git_ref: Option<String> = None;
+    let mut focus_note: Option<String> = None;
+    if !trimmed.is_empty() {
+        let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+        let rest = trimmed[first_tok.len()..].trim();
+        let ref_ok = !first_tok.starts_with('-')
+            && run_git(&["rev-parse", "--verify", "--quiet", first_tok])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+        if ref_ok {
+            git_ref = Some(first_tok.to_string());
+            if !rest.is_empty() {
+                focus_note = Some(rest.to_string());
+            }
+        } else {
+            focus_note = Some(trimmed.to_string());
+        }
+    }
+
+    let status_out = run_git(&["status", "--short"])?;
+    let status_short = String::from_utf8_lossy(&status_out.stdout).into_owned();
+
+    let (target_label, diff_stat, diff_body) = if let Some(ref base) = git_ref {
+        let stat_out = run_git(&["diff", "--stat", base])?;
+        let diff_out = run_git(&["diff", "--unified=3", base])?;
+        (
+            format!("Diff against `{base}`"),
+            String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+            String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+        )
+    } else {
+        let has_head = run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_head {
+            let stat_out = run_git(&["diff", "--stat", "HEAD"])?;
+            let diff_out = run_git(&["diff", "--unified=3", "HEAD"])?;
+            (
+                "Working tree + staged changes vs `HEAD`".to_string(),
+                String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+                String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+            )
+        } else {
+            let stat_out = run_git(&["diff", "--stat"])?;
+            let diff_out = run_git(&["diff", "--unified=3"])?;
+            (
+                "Uncommitted working tree changes".to_string(),
+                String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+                String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+            )
+        }
+    };
+
+    Ok((target_label, status_short, diff_stat, diff_body, focus_note))
+}
+
+/// Runs an independent, fresh-context read-only code review sub-agent against the project's
+/// current Git diff (or `arg` when a Git ref or focus note is supplied).
+///
+/// The reviewer receives only the diff, read-only workspace access, and the user's stated request
+/// (with all author assistant turns and reasoning stripped to prevent confirmation bias).
+pub async fn run_fresh_review(
+    app: &Arc<App>,
+    project_id: &str,
+    chat_id: Option<&str>,
+    model_id: &str,
+    arg: &str,
+) -> anyhow::Result<FreshReviewResult> {
+    let project = app
+        .project(project_id)
+        .with_context(|| format!("unknown project {project_id}"))?;
+    let effective_main = app
+        .effective_chat_root(project_id, chat_id)
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let main = std::fs::canonicalize(&effective_main)
+        .with_context(|| format!("{} is gone", effective_main.display()))?;
+
+    let main_git = main.clone();
+    let arg_owned = arg.to_string();
+    let (target_label, status_short, diff_stat, diff_body, focus_note) =
+        tokio::task::spawn_blocking(move || collect_git_review_snapshot(&main_git, &arg_owned))
+            .await
+            .context("git diff task failed")??;
+
+    if diff_body.trim().is_empty() && status_short.trim().is_empty() {
+        return Ok(FreshReviewResult {
+            report: format!("No changes to review ({target_label})."),
+            target_label,
+            diff_stat,
+            subagent_id: None,
+        });
+    }
+
+    let (installed, context_window) = app
+        .loaded(model_id)
+        .with_context(|| format!("model {model_id} is not loaded"))?;
+
+    let user_intent = chat_id.and_then(|sid| {
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        store.load(project_id, sid).ok().and_then(|chat| extract_user_only_intent(&chat))
+    });
+    let prompt = build_fresh_review_prompt(
+        &target_label,
+        &status_short,
+        &diff_stat,
+        &diff_body,
+        user_intent.as_deref(),
+        focus_note.as_deref(),
+    );
+
+    let loaded_cfg = load_project_entropy_config(&main);
+    let entropy_cfg = loaded_cfg.config;
+    let related: Vec<Folder> = project
+        .related()
+        .iter()
+        .filter_map(|f| {
+            Some(Folder {
+                path: std::fs::canonicalize(&f.path).ok()?,
+                writable: false,
+            })
+        })
+        .collect();
+    let folders: Vec<WorkspaceFolder> = std::iter::once(WorkspaceFolder {
+        path: main.clone(),
+        writable: false,
+    })
+    .chain(related.iter().map(|f| WorkspaceFolder {
+        path: f.path.clone(),
+        writable: false,
+    }))
+    .collect();
+
+    let guard = app.guard_url().context("the guard is not running")?;
+    let api_key = secrets::local_api_key(&app.paths)?;
+    let mut endpoint = apply_entropy_endpoint_config(
+        ModelEndpoint::new(
+            format!(
+                "{}{}/v1/chat/completions",
+                guard.trim_end_matches("/v1"),
+                project.guard_path()
+            ),
+            api_key,
+            installed.alias.clone(),
+            context_window,
+        ),
+        &entropy_cfg,
+    );
+    endpoint.reasoning_effort = to_entropy_reasoning(app.model_reasoning(model_id));
+
+    let parent_session = chat_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("review-{}", project.id));
+    let sub_id = format!("review-{}", now_ms());
+    let req = SubagentRequest {
+        id: sub_id.clone(),
+        role: "Reviewer".into(),
+        title: format!("Fresh review ({target_label})"),
+        prompt,
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: Some(12),
+    };
+
+    let (_stop_tx, parent_stopped) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    app.subagents
+        .register_cancel(&project.id, &parent_session, &sub_id, cancel_tx);
+    struct ReviewCancelGuard<'a> {
+        subagents: &'a crate::subagents::SubagentTracker,
+        project_id: String,
+        parent_session: String,
+        sub_id: String,
+    }
+    impl Drop for ReviewCancelGuard<'_> {
+        fn drop(&mut self) {
+            self.subagents
+                .unregister_cancel(&self.project_id, &self.parent_session, &self.sub_id);
+        }
+    }
+    let _cancel_guard = ReviewCancelGuard {
+        subagents: &app.subagents,
+        project_id: project.id.clone(),
+        parent_session: parent_session.clone(),
+        sub_id: sub_id.clone(),
+    };
+
+    let observer = BackendSubagentObserver {
+        app,
+        project_id: project.id.clone(),
+        parent_session: parent_session.clone(),
+        mode: SubagentMode::ReadOnly,
+    };
+    let persistence = SubagentPersistence {
+        store: ChatStore::in_data_dir(&app.paths.data),
+        project_id: project.id.clone(),
+    };
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
+    let profile = RuntimeProfile::detect(&endpoint);
+    let mut budget = SubagentBudget::for_profile(&profile, SubagentMode::ReadOnly);
+    budget.max_steps = budget.max_steps.min(12).max(4);
+
+    let caps = SubagentCapabilities {
+        runner: None,
+        sandbox: SandboxMode::Off,
+        sandbox_writable_paths: Vec::new(),
+        allow_worktree: false,
+        rules: entropy_cfg.permissions.clone(),
+        secret_env_vars: collect_config_secret_env_vars(&entropy_cfg),
+        direct_secrets: collect_config_direct_secrets(&entropy_cfg),
+    };
+
+    let report = run_subagent_loop_with_capabilities(
+        &project.name,
+        &parent_session,
+        &folders,
+        &endpoint,
+        &installed.model.name,
+        &req,
+        parent_stopped,
+        cancel_rx,
+        Some(&observer),
+        Some(&persistence),
+        budget,
+        None,
+        caps,
+    )
+    .await;
+
+    Ok(FreshReviewResult {
+        report,
+        target_label,
+        diff_stat,
+        subagent_id: Some(sub_id),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5659,5 +6120,52 @@ background = false
         assert!(prompt.contains("read_only"));
         assert!(prompt.contains("Check auth and path traversal."));
         assert!(prompt.contains("Review crates/guard"));
+    }
+
+    #[tokio::test]
+    async fn project_path_policy_fs_blocks_hidden_reads_and_protected_writes() {
+        let root = PathBuf::from("/tmp/proj");
+        let fs = ProjectPathPolicyFs {
+            project_name: "demo".into(),
+            roots: vec![root.clone()],
+            hidden_paths: vec![".env".into(), ".env.*".into()],
+            write_protected_paths: vec!["tests/".into(), "CODEOWNERS".into()],
+        };
+        assert!(fs.read_text_file(&root.join(".env")).await.is_err());
+        assert!(fs.read_text_file(&root.join("sub/.env.local")).await.is_err());
+        assert!(fs.write_text_file(&root.join(".env"), "x=1").await.is_err());
+        assert_eq!(fs.read_text_file(&root.join("tests/unit.rs")).await, Ok(None));
+        assert!(fs.write_text_file(&root.join("tests/unit.rs"), "fn t() {}").await.is_err());
+        assert!(fs.write_text_file(&root.join("CODEOWNERS"), "* @me").await.is_err());
+        assert_eq!(fs.read_text_file(&root.join("src/main.rs")).await, Ok(None));
+        assert_eq!(fs.write_text_file(&root.join("src/main.rs"), "fn main() {}").await, Ok(false));
+    }
+
+    #[test]
+    fn fresh_review_prompt_strips_assistant_prose_and_keeps_user_intent() {
+        let mut chat = Chat::new("c1");
+        chat.goal = Some("Harden path rules".into());
+        chat.messages = vec![
+            json!({ "role": "user", "content": "Add hidden_paths to Seatbelt" }),
+            json!({ "role": "assistant", "content": "I am totally confident my code has zero bugs!" }),
+            json!({ "role": "user", "content": "Make sure .env.* is covered too" }),
+        ];
+        let intent = extract_user_only_intent(&chat).unwrap();
+        assert!(intent.contains("Harden path rules"));
+        assert!(intent.contains("Add hidden_paths to Seatbelt"));
+        assert!(intent.contains("Make sure .env.* is covered too"));
+        assert!(!intent.contains("totally confident"));
+
+        let prompt = build_fresh_review_prompt(
+            "Working tree vs `HEAD`",
+            " M crates/core/src/project.rs",
+            "1 file changed",
+            "+pub hidden_paths: Vec<String>,",
+            Some(&intent),
+            Some("Check regex escaping"),
+        );
+        assert!(prompt.contains("Check regex escaping"));
+        assert!(prompt.contains("User Request (author prose stripped)"));
+        assert!(prompt.contains("+pub hidden_paths: Vec<String>,"));
     }
 }

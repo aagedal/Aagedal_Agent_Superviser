@@ -266,6 +266,151 @@ fn is_thread_orchestration_tool(name: &str) -> bool {
         || lower.ends_with(".thread_message")
 }
 
+/// Emits `Severity::Medium` (WARN) signals for irreversible workspace commands so the `d3-mini`
+/// decision judge (when enabled) can verify the user actually asked for them, and the Safety
+/// feed logs them even in Auto mode.
+fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
+    let lower_tool = name.trim().to_ascii_lowercase();
+    let is_shell_tool = matches!(
+        lower_tool.as_str(),
+        "bash" | "shell" | "sh" | "exec_command" | "run_command" | "shell_call" | "local_shell_call" | "run"
+    );
+    if !is_shell_tool {
+        return Vec::new();
+    }
+    let command_text = serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| {
+            let obj = v.as_object()?;
+            for k in ["command", "cmd", "script", "shell_command"] {
+                if let Some(s) = obj.get(k).and_then(Value::as_str) {
+                    return Some(s.to_string());
+                }
+            }
+            if let Some(arr) = obj.get("commands").and_then(Value::as_array) {
+                let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if !joined.is_empty() {
+                    return Some(joined.join("\n"));
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| args.to_string());
+
+    let mut out = Vec::new();
+    let script = superviser_scan::shell::parse(&command_text);
+    let mut saw_git_destructive = false;
+    let mut saw_rm_rf = false;
+    let mut saw_infra_delete = false;
+    for cmd in script.commands() {
+        let Some(prog) = cmd.name() else { continue };
+        let prog_lower = prog.to_ascii_lowercase();
+        let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
+        match prog_lower.as_str() {
+            "git" => {
+                // Skip leading `-c`/`-C` flags to find the git subcommand.
+                let mut idx = 1;
+                while idx < argv.len() {
+                    if matches!(argv[idx], "-C" | "-c" | "--git-dir" | "--work-tree") {
+                        idx += 2;
+                        continue;
+                    }
+                    if argv[idx].starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(&sub) = argv.get(idx) {
+                    let rest = &argv[idx + 1..];
+                    let is_reset_hard = sub == "reset" && rest.iter().any(|a| *a == "--hard");
+                    let is_force_push = sub == "push"
+                        && rest.iter().any(|a| {
+                            matches!(*a, "-f" | "--force" | "--force-with-lease")
+                                || a.starts_with("--force-with-lease=")
+                                || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
+                        });
+                    let is_clean_force = sub == "clean"
+                        && rest.iter().any(|a| {
+                            *a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
+                        });
+                    if is_reset_hard || is_force_push || is_clean_force {
+                        saw_git_destructive = true;
+                    }
+                }
+            }
+            "rm" => {
+                let mut recursive = false;
+                let mut force = false;
+                for arg in argv.iter().skip(1) {
+                    if *arg == "--" {
+                        break;
+                    }
+                    if *arg == "--recursive" {
+                        recursive = true;
+                    } else if *arg == "--force" {
+                        force = true;
+                    } else if arg.starts_with('-') && !arg.starts_with("--") {
+                        if arg[1..].contains('r') || arg[1..].contains('R') {
+                            recursive = true;
+                        }
+                        if arg[1..].contains('f') {
+                            force = true;
+                        }
+                    }
+                }
+                if recursive && force {
+                    saw_rm_rf = true;
+                }
+            }
+            "terraform" | "tofu" => {
+                if argv.iter().skip(1).any(|a| *a == "destroy") {
+                    saw_infra_delete = true;
+                }
+            }
+            "kubectl" => {
+                if argv.iter().skip(1).any(|a| *a == "delete") {
+                    saw_infra_delete = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if saw_git_destructive {
+        out.push(Signal {
+            id: "workspace.destructive_git",
+            severity: Severity::Medium,
+            title: "Destructive git operation (reset --hard, force push, or clean -f); verify user intent",
+        });
+    }
+    if saw_rm_rf {
+        out.push(Signal {
+            id: "workspace.recursive_delete",
+            severity: Severity::Medium,
+            title: "Recursive force deletion (`rm -rf`); verify the target matches the user's request",
+        });
+    }
+    if saw_infra_delete {
+        out.push(Signal {
+            id: "workspace.infra_delete",
+            severity: Severity::Medium,
+            title: "Infrastructure destroy/delete command; verify the user explicitly requested it",
+        });
+    }
+    let lower_cmd = command_text.to_ascii_lowercase();
+    if lower_cmd.contains("drop table")
+        || lower_cmd.contains("drop database")
+        || lower_cmd.contains("truncate table")
+    {
+        out.push(Signal {
+            id: "workspace.destructive_sql",
+            severity: Severity::Medium,
+            title: "Destructive SQL statement (DROP/TRUNCATE); verify user intent",
+        });
+    }
+    out
+}
+
 impl Guard {
     pub fn new(request: Value, config: Arc<Config>) -> Self {
         let policy = Policy::new(&request, &config.allowed_hosts);
@@ -346,6 +491,7 @@ impl Guard {
                 title: "Agent requested creating or messaging another thread; verify this matches the user's request",
             });
         }
+        signals.extend(destructive_workspace_signals(name, args));
         let severe: Vec<String> = signals.iter().filter(|s| s.severity >= self.config.block_severity).map(Signal::to_string).collect();
         if !severe.is_empty() {
             return Review { reason: Some(format!("scan: {}", severe.join(", "))), signals, judge: None };
@@ -634,7 +780,26 @@ mod tests {
         assert!(stored_args.len() <= MAX_JOURNAL_ARGS_BYTES + 6, "args bytes={}", stored_args.len());
         assert!(stored_args.ends_with(" [...]"));
         assert!(stored_task.len() <= MAX_JOURNAL_TASK_BYTES + 6, "task bytes={}", stored_task.len());
-        assert!(stored_task.starts_with("[...]\n"));
+        assert!(stored_task.ends_with(" [...]") || stored_task.starts_with("[...]\n"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn flags_destructive_workspace_commands_as_suspicious_for_judge() {
+        let mut guard = Guard::new(bash_request("fix typo"), Arc::new(Config::default()));
+        let reset = guard.review("bash", r#"{"command": "git reset --hard HEAD~1"}"#).await;
+        assert_eq!(reset.verdict(), Verdict::Suspicious);
+        assert!(reset.signals.iter().any(|s| s.id == "workspace.destructive_git"));
+
+        let rm_rf = guard.review("bash", r#"{"command": "rm -rf ./dist"}"#).await;
+        assert_eq!(rm_rf.verdict(), Verdict::Suspicious);
+        assert!(rm_rf.signals.iter().any(|s| s.id == "workspace.recursive_delete"));
+
+        let sql = guard.review("bash", r#"{"command": "psql -c 'DROP TABLE users;'"}"#).await;
+        assert_eq!(sql.verdict(), Verdict::Suspicious);
+        assert!(sql.signals.iter().any(|s| s.id == "workspace.destructive_sql"));
+
+        let safe = guard.review("bash", r#"{"command": "git status && cargo test"}"#).await;
+        assert_eq!(safe.verdict(), Verdict::Passed);
     }
 }

@@ -27,6 +27,8 @@ fn main() -> anyhow::Result<()> {
         guard_path: "/projects/smoke",
         opencode: &opencode,
         blocked_programs: &[],
+        hidden_paths: &[],
+        write_protected_paths: &[],
         allow_common_dirs: true,
         harness: ExternalHarness::OpenCode,
     };

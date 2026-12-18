@@ -2411,7 +2411,7 @@ impl SettingsWindow {
                                 [
                                     (Approvals::Commands, "Before commands"),
                                     (Approvals::Everything, "Commands & file edits"),
-                                    (Approvals::Never, "Never ask"),
+                                    (Approvals::Never, "Auto (guarded)"),
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -2427,7 +2427,18 @@ impl SettingsWindow {
                                             }
                                         }))
                                 }),
-                            )),
+                            ))
+                            .when(proj.approvals == Approvals::Never, |col| {
+                                let judge_ready = self.backend.app.judge_installed().is_some()
+                                    && self.backend.app.judge_fits();
+                                col.child(div().text_xs().text_color(p.muted).child(
+                                    if judge_ready && proj.judge != ProjectJudge::Off {
+                                        "Auto (guarded) runs commands inside the sandbox without click fatigue and automatically pairs with the local d3-mini decision judge on suspicious or destructive calls."
+                                    } else {
+                                        "Auto (guarded) runs commands inside the sandbox with guard & scanner checks. Download d3-mini in Safety to automatically back Auto mode with a local classifier."
+                                    },
+                                ))
+                            }),
                     )
                     // Allowed commands (auto-approve prefixes)
                     .child(
@@ -2630,6 +2641,64 @@ impl SettingsWindow {
                     )
                     .child(Textarea::new(&editor.custom_prompt_input)),
             )
+            // Done check (blocking Stop gate) card
+            .child({
+                let detected_cmd = editor.detected_check_cmd.clone();
+                let mut suggestions: Vec<String> = Vec::new();
+                if let Some(ref d) = detected_cmd {
+                    suggestions.push(d.clone());
+                }
+                for s in ["cargo test", "npm test", "pytest", "go test"] {
+                    if !suggestions.iter().any(|x| x == s) {
+                        suggestions.push(s.to_string());
+                    }
+                }
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Done check (blocking Stop gate, optional)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Runs deterministically inside the sandbox before a built-in agent turn finishes. If it exits non-zero, the failure output is fed back to the agent so it fixes the break before stopping."),
+                    )
+                    .child(Input::new(&editor.done_check_input))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(suggestions.into_iter().enumerate().map(|(i, cmd)| {
+                                let is_detected = detected_cmd.as_deref() == Some(cmd.as_str());
+                                let label = if is_detected {
+                                    format!("Auto: {cmd}")
+                                } else {
+                                    cmd.clone()
+                                };
+                                Button::new(("sug-done-check", i))
+                                    .ghost()
+                                    .small()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(ed) = &mut this.editing_project {
+                                            let val = cmd.clone();
+                                            ed.done_check_input.update(cx, |s, cx| {
+                                                s.set_value(val, window, cx);
+                                            });
+                                        }
+                                    }))
+                            })),
+                    )
+            })
     }
 
     fn render_project_safety_section(
@@ -2648,6 +2717,11 @@ impl SettingsWindow {
         let judge_status = self.backend.app.judge_status.lock_or_recover().clone();
         let judge_mem = judge_model.as_ref().map_or(0, |j| j.judge_required());
 
+        let auto_judge_paired = proj.judge == ProjectJudge::Default
+            && proj.approvals == Approvals::Never
+            && judge_fits
+            && judge_installed;
+
         let (status_label, status_color) = if !judge_fits {
             ("Not enough memory".to_string(), p.muted)
         } else if !judge_installed {
@@ -2658,12 +2732,15 @@ impl SettingsWindow {
                     match proj.judge {
                         ProjectJudge::On => "Ready (starts when a chat model loads)".into(),
                         ProjectJudge::Off => "Disabled for this project".into(),
+                        ProjectJudge::Default if auto_judge_paired => {
+                            "Auto-enabled for Auto (guarded) mode".into()
+                        }
                         ProjectJudge::Default if global_judge_on => {
                             "Idle (starts when a chat model loads)".into()
                         }
                         ProjectJudge::Default => "Off (global default)".into(),
                     },
-                    p.muted,
+                    if auto_judge_paired { p.good } else { p.muted },
                 ),
                 JudgeStatus::Loading => ("Loading d3-mini…".into(), p.accent),
                 JudgeStatus::Running => ("Running".into(), p.good),
@@ -2671,7 +2748,9 @@ impl SettingsWindow {
             }
         };
 
-        let default_label = if global_judge_on {
+        let default_label = if auto_judge_paired {
+            "Use default (Auto-on)"
+        } else if global_judge_on {
             "Use global default (On)"
         } else {
             "Use global default (Off)"
@@ -2789,6 +2868,140 @@ impl SettingsWindow {
                     .child(div().text_xs().text_color(p.muted).child(
                         "Fail-closed timeout rules and the live guard tool-call log are configured in Settings → Safety.",
                     )),
+            )
+            // Workspace path boundaries card (hidden & write-protected paths)
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_3()
+                    .rounded(px(10.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Workspace path boundaries"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Hard path rules enforced in the macOS Seatbelt sandbox, the guard proxy, and Entropy's file tools — instead of relying on prompt warnings."),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child("Hidden paths (no read or write, comma-separated)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Keeps in-repo secret files unreadable and unwritable."),
+                            )
+                            .child(Input::new(&editor.hidden_paths_input))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(SUGGESTED_HIDDEN_PATHS.iter().enumerate().map(
+                                        |(i, rule)| {
+                                            let rule_str = *rule;
+                                            Button::new(("sug-hidden-path", i))
+                                                .ghost()
+                                                .small()
+                                                .label(format!("+{rule_str}"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(ed) = &mut this.editing_project {
+                                                            let cur = ed
+                                                                .hidden_paths_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let mut list = split_comma_list(&cur);
+                                                            if !list.iter().any(|x| x == rule_str) {
+                                                                list.push(rule_str.to_string());
+                                                                let joined = list.join(", ");
+                                                                ed.hidden_paths_input.update(
+                                                                    cx,
+                                                                    |s, cx| {
+                                                                        s.set_value(
+                                                                            joined, window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child("Write-protected paths (read-only, comma-separated)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Readable for context, but agents cannot modify tests, CI workflows, or lockfiles."),
+                            )
+                            .child(Input::new(&editor.write_protected_paths_input))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(SUGGESTED_PROTECTED_PATHS.iter().enumerate().map(
+                                        |(i, rule)| {
+                                            let rule_str = *rule;
+                                            Button::new(("sug-protected-path", i))
+                                                .ghost()
+                                                .small()
+                                                .label(format!("+{rule_str}"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        if let Some(ed) = &mut this.editing_project {
+                                                            let cur = ed
+                                                                .write_protected_paths_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let mut list = split_comma_list(&cur);
+                                                            if !list.iter().any(|x| x == rule_str) {
+                                                                list.push(rule_str.to_string());
+                                                                let joined = list.join(", ");
+                                                                ed.write_protected_paths_input
+                                                                    .update(cx, |s, cx| {
+                                                                        s.set_value(
+                                                                            joined, window, cx,
+                                                                        );
+                                                                    });
+                                                            }
+                                                        }
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            ),
+                    ),
             )
             // Always-blocked protections info card
             .child(

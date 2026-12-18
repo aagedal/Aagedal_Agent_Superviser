@@ -1324,8 +1324,10 @@ impl ChatWindow {
                     .when(can_compact, |col| {
                         let view_c = view_for_compact.clone();
                         let view_h = view_for_compact.clone();
+                        let view_d = view_for_compact.clone();
                         let pop_c = pop_state.clone();
                         let pop_h = pop_state.clone();
+                        let pop_d = pop_state.clone();
                         col.child(
                             h_flex()
                                 .justify_between()
@@ -1336,11 +1338,29 @@ impl ChatWindow {
                                     div()
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child("Free context space:"),
+                                        .child("Context actions:"),
                                 )
                                 .child(
                                     h_flex()
                                         .gap_1()
+                                        .child(
+                                            Button::new("ctx-pop-doctor")
+                                                .small()
+                                                .ghost()
+                                                .label("Audit")
+                                                .tooltip("Audit CLAUDE.md/AGENTS.md, MEMORY.md & safety rules (/doctor)")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(pop) = pop_d.upgrade() {
+                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                    if let Some(v) = view_d.upgrade() {
+                                                        v.update(cx, |this, cx| {
+                                                            this.show_context_popover = false;
+                                                            this.handle_doctor_command(window, cx);
+                                                        });
+                                                    }
+                                                }),
+                                        )
                                         .child(
                                             Button::new("ctx-pop-handoff")
                                                 .small()

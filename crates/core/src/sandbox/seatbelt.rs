@@ -396,6 +396,30 @@ impl Policy {
         }
     }
 
+    /// Hides workspace-relative `rules` (neither readable nor writable) beneath `root`.
+    pub fn hide_project_paths(&mut self, root: &Path, rules: &[String]) {
+        let real_root = real(root);
+        for rule in rules {
+            if let Some(re) = crate::project::path_rule_to_seatbelt_regex(&real_root, rule)
+                && !self.hidden_regexes.contains(&re)
+            {
+                self.hidden_regexes.push(re);
+            }
+        }
+    }
+
+    /// Denies writes to workspace-relative `rules` (readable, not writable) beneath `root`.
+    pub fn protect_project_paths(&mut self, root: &Path, rules: &[String]) {
+        let real_root = real(root);
+        for rule in rules {
+            if let Some(re) = crate::project::path_rule_to_seatbelt_regex(&real_root, rule)
+                && !self.write_denied_regexes.contains(&re)
+            {
+                self.write_denied_regexes.push(re);
+            }
+        }
+    }
+
     /// The Seatbelt profile.
     pub fn profile(&self) -> String {
         let sbpl_escape = |s: &str| {
@@ -575,6 +599,15 @@ pub enum GuardKeyAccess<'a> {
     Global,
 }
 
+/// Per-project workspace-relative path deny rules applied to the main folder and writable related folders.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectPathRules<'a> {
+    /// Hidden from both reads and writes (e.g. `.env`, `.env.*`, `*.pem`, `secrets/`).
+    pub hidden: &'a [String],
+    /// Readable but not writable (e.g. `tests/`, `.github/workflows/`, `CODEOWNERS`).
+    pub write_protected: &'a [String],
+}
+
 /// Writes a Seatbelt profile with full project folder/cache options and optional harness carve-outs.
 #[allow(clippy::too_many_arguments)]
 pub fn write_project_profile_with_options(
@@ -593,6 +626,7 @@ pub fn write_project_profile_with_options(
         related,
         network,
         blocked_programs,
+        ProjectPathRules::default(),
         allow_common_dirs,
         harness_dirs,
         &[],
@@ -621,6 +655,37 @@ pub fn write_project_profile_with_key_access(
         related,
         network,
         blocked_programs,
+        ProjectPathRules::default(),
+        allow_common_dirs,
+        harness_dirs,
+        &[],
+        key_access,
+        stem,
+    )
+}
+
+/// Like [`write_project_profile_with_key_access`], also enforcing per-project `hidden_paths`
+/// (no read/write) and `write_protected_paths` (read-only) inside the workspace.
+#[allow(clippy::too_many_arguments)]
+pub fn write_project_profile_with_path_rules(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    path_rules: ProjectPathRules<'_>,
+    allow_common_dirs: bool,
+    harness_dirs: &[PathBuf],
+    key_access: GuardKeyAccess<'_>,
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
+    write_project_profile_inner(
+        paths,
+        main,
+        related,
+        network,
+        blocked_programs,
+        path_rules,
         allow_common_dirs,
         harness_dirs,
         &[],
@@ -661,6 +726,7 @@ fn write_project_profile_inner(
     related: &[Folder],
     network: Network,
     blocked_programs: &[String],
+    path_rules: ProjectPathRules<'_>,
     allow_common_dirs: bool,
     harness_dirs: &[PathBuf],
     harness_ro_configs: &[(&Path, &[&str])],
@@ -690,6 +756,14 @@ fn write_project_profile_inner(
         GuardKeyAccess::Global => {}
     }
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
+    policy.hide_project_paths(main, path_rules.hidden);
+    policy.protect_project_paths(main, path_rules.write_protected);
+    for folder in related {
+        policy.hide_project_paths(&folder.path, path_rules.hidden);
+        if folder.writable {
+            policy.protect_project_paths(&folder.path, path_rules.write_protected);
+        }
+    }
     policy.block_programs(blocked_programs);
     for dir in harness_dirs {
         policy.writable_after_hidden.push(real(dir));
@@ -1007,6 +1081,10 @@ impl Backend for Seatbelt {
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    ProjectPathRules {
+                        hidden: request.hidden_paths,
+                        write_protected: request.write_protected_paths,
+                    },
                     request.allow_common_dirs,
                     std::slice::from_ref(&opencode_dir),
                     &[(opencode_dir.as_path(), &["config"])],
@@ -1036,6 +1114,10 @@ impl Backend for Seatbelt {
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    ProjectPathRules {
+                        hidden: request.hidden_paths,
+                        write_protected: request.write_protected_paths,
+                    },
                     request.allow_common_dirs,
                     &[],
                     &[],
@@ -1100,6 +1182,10 @@ impl Backend for Seatbelt {
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    ProjectPathRules {
+                        hidden: request.hidden_paths,
+                        write_protected: request.write_protected_paths,
+                    },
                     request.allow_common_dirs,
                     std::slice::from_ref(&pi_dir),
                     &[(pi_dir.as_path(), &["models.json", "settings.json", "extensions"])],
@@ -1145,6 +1231,10 @@ impl Backend for Seatbelt {
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    ProjectPathRules {
+                        hidden: request.hidden_paths,
+                        write_protected: request.write_protected_paths,
+                    },
                     request.allow_common_dirs,
                     std::slice::from_ref(&codex_dir),
                     &[(codex_dir.as_path(), &["config.toml"])],
@@ -1180,6 +1270,10 @@ impl Backend for Seatbelt {
                     request.related,
                     request.network,
                     request.blocked_programs,
+                    ProjectPathRules {
+                        hidden: request.hidden_paths,
+                        write_protected: request.write_protected_paths,
+                    },
                     request.allow_common_dirs,
                     std::slice::from_ref(&claude_dir),
                     &[(claude_dir.as_path(), &["settings.json", "settings.local.json", ".claude.json"])],
@@ -1364,6 +1458,8 @@ mod tests {
             guard_path: "/projects/ab12",
             opencode: &opencode,
             blocked_programs: &["ssh".into()],
+            hidden_paths: &[],
+            write_protected_paths: &[],
             allow_common_dirs: true,
             harness: ExternalHarness::Shell,
         };
@@ -1556,6 +1652,49 @@ mod tests {
         assert!(
             profile.contains(r#"^/Users/a/code/app/.*/\\.[Gg][Ii][Tt]/[Ii][Nn][Ff][Oo]$"#),
             "expected nested .git/info deny regex:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn project_hidden_and_write_protected_paths_emit_seatbelt_rules() {
+        let mut policy = Policy::for_home(
+            Path::new("/Users/a/code/app"),
+            Path::new("/Users/a"),
+            Path::new("/private/var/folders/xx/T"),
+            Network::LocalOnly,
+        );
+        policy.hide_project_paths(
+            Path::new("/Users/a/code/app"),
+            &[".env".into(), ".env.*".into()],
+        );
+        policy.protect_project_paths(
+            Path::new("/Users/a/code/app"),
+            &["tests/".into(), ".github/workflows/".into()],
+        );
+        let profile = policy.profile();
+        let hidden_block_pos = profile
+            .find("(deny file-read* file-write*")
+            .expect("expected hidden block");
+        let write_deny_pos = profile
+            .find(";; Harness config directories remain read-only.\n(deny file-write*")
+            .expect("expected write-deny block");
+        assert!(
+            profile[hidden_block_pos..].contains(r#"^/Users/a/code/app/(.*/)?\\.[Ee][Nn][Vv](/.*)?$"#),
+            "expected .env hidden regex:\n{profile}"
+        );
+        assert!(
+            profile[hidden_block_pos..].contains(r#"^/Users/a/code/app/(.*/)?\\.[Ee][Nn][Vv]\\.[^/]*$"#),
+            "expected .env.* hidden regex:\n{profile}"
+        );
+        assert!(
+            profile[write_deny_pos..hidden_block_pos]
+                .contains(r#"^/Users/a/code/app/(.*/)?[Tt][Ee][Ss][Tt][Ss](/.*)?$"#),
+            "expected tests/ write-deny regex:\n{profile}"
+        );
+        assert!(
+            profile[write_deny_pos..hidden_block_pos]
+                .contains(r#"^/Users/a/code/app/\\.[Gg][Ii][Tt][Hh][Uu][Bb]/[Ww][Oo][Rr][Kk][Ff][Ll][Oo][Ww][Ss](/.*)?$"#),
+            "expected .github/workflows/ write-deny regex:\n{profile}"
         );
     }
 }

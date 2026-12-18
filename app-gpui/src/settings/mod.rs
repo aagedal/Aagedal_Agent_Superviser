@@ -59,7 +59,8 @@ use superviser_core::installed::{self, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::project::{
     Approvals, Folder, Project, ProjectDefaults, ProjectJudge, ProjectKind,
-    SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_PROGRAMS, TOOL_GROUPS,
+    SUGGESTED_ALLOWED_COMMANDS, SUGGESTED_HIDDEN_PATHS, SUGGESTED_PROGRAMS,
+    SUGGESTED_PROTECTED_PATHS, TOOL_GROUPS,
 };
 use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
@@ -205,6 +206,10 @@ pub(super) struct ProjectEditor {
     pub(super) hosts_input: Entity<InputState>,
     pub(super) allowed_commands_input: Entity<InputState>,
     pub(super) programs_input: Entity<InputState>,
+    pub(super) hidden_paths_input: Entity<InputState>,
+    pub(super) write_protected_paths_input: Entity<InputState>,
+    pub(super) done_check_input: Entity<InputState>,
+    pub(super) detected_check_cmd: Option<String>,
     pub(super) custom_prompt_input: Entity<TextareaState>,
     pub(super) memory_notes: Vec<String>,
     pub(super) memory_raw: String,
@@ -239,6 +244,12 @@ impl ProjectEditor {
                 != split_comma_list(&self.original.allowed_commands.join(", "))
             || split_tokens(&self.programs_input.read(cx).value())
                 != split_tokens(&self.original.blocked_programs.join(", "))
+            || split_comma_list(&self.hidden_paths_input.read(cx).value())
+                != split_comma_list(&self.original.hidden_paths.join(", "))
+            || split_comma_list(&self.write_protected_paths_input.read(cx).value())
+                != split_comma_list(&self.original.write_protected_paths.join(", "))
+            || self.done_check_input.read(cx).value().trim()
+                != self.original.done_check_command.trim()
             || self.custom_prompt_input.read(cx).value().trim()
                 != self.original.custom_system_prompt.trim()
             || (self.memory_raw_mode
@@ -2985,6 +2996,9 @@ impl SettingsWindow {
         let hosts_val = project.allowed_hosts.join(", ");
         let allowed_cmds_val = project.allowed_commands.join(", ");
         let programs_val = project.blocked_programs.join(", ");
+        let hidden_paths_val = project.hidden_paths.join(", ");
+        let protected_paths_val = project.write_protected_paths.join(", ");
+        let done_check_val = project.done_check_command.clone();
         let custom_prompt_val = project.custom_system_prompt.clone();
 
         let name_input = cx.new(|cx| {
@@ -3006,6 +3020,23 @@ impl SettingsWindow {
         let programs_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("e.g. ssh, docker, sudo");
             s.set_value(programs_val, window, cx);
+            s
+        });
+        let hidden_paths_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("e.g. .env, .env.*, *.pem, secrets/");
+            s.set_value(hidden_paths_val, window, cx);
+            s
+        });
+        let write_protected_paths_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("e.g. tests/, .github/workflows/, CODEOWNERS");
+            s.set_value(protected_paths_val, window, cx);
+            s
+        });
+        let done_check_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Optional command run before finishing (e.g. cargo test, npm test)");
+            s.set_value(done_check_val, window, cx);
             s
         });
         let custom_prompt_input = cx.new(|cx| {
@@ -3067,6 +3098,33 @@ impl SettingsWindow {
         );
         let programs_sub = cx.subscribe_in(
             &programs_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
+        let hidden_paths_sub = cx.subscribe_in(
+            &hidden_paths_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
+        let protected_paths_sub = cx.subscribe_in(
+            &write_protected_paths_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
+        let done_check_sub = cx.subscribe_in(
+            &done_check_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -3144,6 +3202,10 @@ impl SettingsWindow {
             hosts_input,
             allowed_commands_input,
             programs_input,
+            hidden_paths_input,
+            write_protected_paths_input,
+            done_check_input,
+            detected_check_cmd: None,
             custom_prompt_input,
             memory_notes: proj_mem_notes,
             memory_raw: proj_mem_raw,
@@ -3160,6 +3222,9 @@ impl SettingsWindow {
                 hosts_sub,
                 allowed_cmds_sub,
                 programs_sub,
+                hidden_paths_sub,
+                protected_paths_sub,
+                done_check_sub,
                 custom_prompt_sub,
                 memory_add_sub,
                 memory_edit_sub,
@@ -3170,7 +3235,7 @@ impl SettingsWindow {
         self.pending_related_core_folder_warning = None;
         cx.notify();
 
-        // Probe sandbox choices and OpenCode MCP servers off the UI thread once per edit session.
+        // Probe sandbox choices, OpenCode MCP servers, and auto-detected check command off the UI thread.
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -3186,7 +3251,8 @@ impl SettingsWindow {
                         mcp_servers.push(name.clone());
                     }
                 }
-                (choices, mcp_servers)
+                let detected_check = superviser_backend::agent::detected_post_edit_check(&main_dir);
+                (choices, mcp_servers, detected_check)
             })
             .await;
             if let Ok(res) = res {
@@ -3194,13 +3260,14 @@ impl SettingsWindow {
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok((choices, mcp_servers)) = rx.await {
+            if let Ok((choices, mcp_servers, detected_check)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(ed) = &mut this.editing_project
                         && ed.project.id == project_id
                     {
                         ed.isolation_choices = choices;
                         ed.mcp_servers = mcp_servers;
+                        ed.detected_check_cmd = detected_check;
                         cx.notify();
                     }
                 });
@@ -3218,6 +3285,10 @@ impl SettingsWindow {
         project.allowed_hosts = split_tokens(&editor.hosts_input.read(cx).value());
         project.allowed_commands = split_comma_list(&editor.allowed_commands_input.read(cx).value());
         project.blocked_programs = split_tokens(&editor.programs_input.read(cx).value());
+        project.hidden_paths = split_comma_list(&editor.hidden_paths_input.read(cx).value());
+        project.write_protected_paths =
+            split_comma_list(&editor.write_protected_paths_input.read(cx).value());
+        project.done_check_command = editor.done_check_input.read(cx).value().trim().to_string();
         project.custom_system_prompt = editor.custom_prompt_input.read(cx).value().trim().to_string();
 
         match self.backend.app.save_project(project) {

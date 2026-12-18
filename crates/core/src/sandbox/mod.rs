@@ -126,6 +126,10 @@ pub struct Request<'a> {
     pub opencode: &'a Value,
     /// Programs the project's commands may not run.
     pub blocked_programs: &'a [String],
+    /// Workspace-relative paths/globs hidden from both reads and writes inside the sandbox.
+    pub hidden_paths: &'a [String],
+    /// Workspace-relative paths/globs kept read-only inside the sandbox.
+    pub write_protected_paths: &'a [String],
     /// Whether common developer cache & non-secret config directories (`~/.npm`, `~/.cargo`,
     /// `~/.cache`, `~/.config`, etc.) are writable inside the macOS sandbox.
     pub allow_common_dirs: bool,
@@ -333,6 +337,8 @@ pub fn launch(paths: &Paths, launch: &Launch) -> anyhow::Result<Launched> {
         guard_path: &guard_path,
         opencode: &launch.opencode,
         blocked_programs: &project.blocked_programs,
+        hidden_paths: &project.hidden_paths,
+        write_protected_paths: &project.write_protected_paths,
         allow_common_dirs: project.allow_common_dirs,
         harness: launch.harness,
     };
@@ -399,6 +405,8 @@ mod tests {
             guard_path: "/projects/ab12",
             opencode: &opencode,
             blocked_programs: &["ssh".into()],
+            hidden_paths: &[],
+            write_protected_paths: &[],
             allow_common_dirs: true,
             harness: ExternalHarness::OpenCode,
         };

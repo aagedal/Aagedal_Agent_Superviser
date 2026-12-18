@@ -2431,20 +2431,15 @@ mod tests {
                 "proj-a".into(),
                 ProjectRules {
                     name: "Project A".into(),
-                    allowed_hosts: vec![],
-                    blocked_tools: vec![],
                     blocked_programs: vec!["curl".into()],
-                    judge: None,
+                    ..ProjectRules::default()
                 },
             ),
             (
                 "proj-b".into(),
                 ProjectRules {
                     name: "Project B".into(),
-                    allowed_hosts: vec![],
-                    blocked_tools: vec![],
-                    blocked_programs: vec![],
-                    judge: None,
+                    ..ProjectRules::default()
                 },
             ),
         ]));

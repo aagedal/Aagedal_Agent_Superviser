@@ -585,6 +585,19 @@ impl ChatWindow {
                 items.push(SlashMenuItem::Check);
             }
             if self.selected_project.is_some()
+                && (q.is_empty() || "review".contains(&q) || "diff".contains(&q))
+            {
+                items.push(SlashMenuItem::Review);
+            }
+            if self.selected_project.is_some()
+                && (q.is_empty()
+                    || "doctor".contains(&q)
+                    || "audit".contains(&q)
+                    || "prompts".contains(&q))
+            {
+                items.push(SlashMenuItem::Doctor);
+            }
+            if self.selected_project.is_some()
                 && (q.is_empty()
                     || "shell".contains(&q)
                     || "persistent".contains(&q)
@@ -737,6 +750,14 @@ impl ChatWindow {
             }
             SlashMenuItem::Check => {
                 self.toggle_post_edit_check(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Review => {
+                self.handle_review_command("", window, cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Doctor => {
+                self.handle_doctor_command(window, cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Shell => {

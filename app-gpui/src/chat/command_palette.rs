@@ -36,6 +36,8 @@ pub(super) enum PaletteAction {
     RedoCheckpoint,
     CompactContext,
     HandoffThread,
+    FreshReview,
+    RunDoctor,
     ToggleEditMode,
     OpenTranscriptFind,
     PreviousTurn,
@@ -371,6 +373,24 @@ impl ChatWindow {
                 "memory notes context",
                 PaletteAction::ToggleMemory,
                 835,
+            );
+            push_action(
+                "Fresh diff review (/review)",
+                Some("Run an independent read-only sub-agent review with author bias stripped"),
+                None,
+                IconName::Eye,
+                "review diff audit fresh subagent pr",
+                PaletteAction::FreshReview,
+                833,
+            );
+            push_action(
+                "Audit setup & prompts (/doctor)",
+                Some("Check CLAUDE.md/AGENTS.md bloat, MEMORY.md, hidden paths, Stop gate & Auto+Judge"),
+                None,
+                IconName::ShieldCheck,
+                "doctor audit prompt memory safety setup",
+                PaletteAction::RunDoctor,
+                832,
             );
             if !self.checkpoints.is_empty() && !self.busy {
                 push_action(
@@ -796,6 +816,14 @@ impl ChatWindow {
             }
             PaletteAction::HandoffThread => {
                 self.handoff_current_chat("", window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::FreshReview => {
+                self.handle_review_command("", window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::RunDoctor => {
+                self.handle_doctor_command(window, cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleEditMode => {

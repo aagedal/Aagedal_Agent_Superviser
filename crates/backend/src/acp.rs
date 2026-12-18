@@ -1421,12 +1421,16 @@ impl Launch {
                         acp_seatbelt_profile_stem(&project.id, self.worktree_root.as_deref());
                     let _ = secrets::project_api_key(&app.paths, &project.id)?;
                     let scoped_key = app.paths.project_api_key(&project.id);
-                    let profile = seatbelt::write_project_profile_with_key_access(
+                    let profile = seatbelt::write_project_profile_with_path_rules(
                         &app.paths,
                         &self.main,
                         &self.related,
                         project.network,
                         &project.blocked_programs,
+                        seatbelt::ProjectPathRules {
+                            hidden: &project.hidden_paths,
+                            write_protected: &project.write_protected_paths,
+                        },
                         project.allow_common_dirs,
                         &[],
                         seatbelt::GuardKeyAccess::Scoped(&scoped_key),
@@ -1466,6 +1470,8 @@ impl Launch {
                             guard_path: &guard_path,
                             opencode: &config,
                             blocked_programs: &project.blocked_programs,
+                            hidden_paths: &project.hidden_paths,
+                            write_protected_paths: &project.write_protected_paths,
                             allow_common_dirs: project.allow_common_dirs,
                             harness: sandbox::ExternalHarness::OpenCode,
                         };
