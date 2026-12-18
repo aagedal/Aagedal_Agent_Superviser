@@ -52,7 +52,6 @@ pub(super) struct TurnFoldSpan {
     pub(super) end: usize,
     pub(super) tool_count: usize,
     pub(super) note_count: usize,
-    pub(super) failed_count: usize,
     pub(super) cut_off_by_steer: bool,
 }
 
@@ -119,7 +118,7 @@ pub(super) fn work_block_visible(block: &ChatBlock, visibility: ToolCallVisibili
                             | "blocked by guard"
                     )
             }
-            ChatBlock::Thinking { .. } => false,
+            ChatBlock::Thinking { .. } => true,
             _ => true,
         },
         ToolCallVisibility::HideAll | ToolCallVisibility::Zen => match block {
@@ -127,8 +126,7 @@ pub(super) fn work_block_visible(block: &ChatBlock, visibility: ToolCallVisibili
                 tc.approval.is_some()
                     || matches!(
                         tc.status.as_str(),
-                        "running…"
-                            | "waiting for you"
+                        "waiting for you"
                             | "failed"
                             | "declined"
                             | "blocked"
@@ -197,14 +195,19 @@ pub(super) fn derive_turn_folds(
         }
         let span = &blocks[body_start..fold_end];
 
-        // Never fold away pending approvals, failed/blocked/running tool calls, dividers,
+        // Never fold away pending approvals, failed/declined/blocked/running tool calls, dividers,
         // compaction cards, or error status notes.
         let has_pinned_block = span.iter().any(|b| match b {
             ChatBlock::ToolCall(tc) => {
                 tc.approval.is_some()
                     || matches!(
                         tc.status.as_str(),
-                        "running…" | "waiting for you" | "failed" | "blocked" | "blocked by guard"
+                        "running…"
+                            | "waiting for you"
+                            | "failed"
+                            | "declined"
+                            | "blocked"
+                            | "blocked by guard"
                     )
             }
             ChatBlock::Compaction { .. } | ChatBlock::SessionDivider { .. } => true,
@@ -218,7 +221,6 @@ pub(super) fn derive_turn_folds(
 
         let mut tool_count = 0usize;
         let mut note_count = 0usize;
-        let mut failed_count = 0usize;
         let mut work_groups = 0usize;
         let mut prev_was_work = false;
         for b in span {
@@ -228,11 +230,8 @@ pub(super) fn derive_turn_folds(
             }
             prev_was_work = is_work;
             match b {
-                ChatBlock::ToolCall(tc) => {
+                ChatBlock::ToolCall(_) => {
                     tool_count += 1;
-                    if matches!(tc.status.as_str(), "failed" | "blocked" | "blocked by guard") {
-                        failed_count += 1;
-                    }
                 }
                 ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => {
                     note_count += 1;
@@ -253,7 +252,6 @@ pub(super) fn derive_turn_folds(
                 end: fold_end,
                 tool_count,
                 note_count,
-                failed_count,
                 cut_off_by_steer,
             });
         }
@@ -282,7 +280,6 @@ impl ChatWindow {
     ) -> Stateful<Div> {
         let turn_key = fold.turn_key;
         let label = fold.label();
-        let failed = fold.failed_count;
         let steered = fold.cut_off_by_steer;
 
         h_flex()
@@ -334,15 +331,6 @@ impl ChatWindow {
                     .truncate()
                     .child(label),
             )
-            .when(failed > 0, |row| {
-                row.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(p.bad)
-                        .child(format!("{failed} failed")),
-                )
-            })
     }
 }
 
@@ -441,5 +429,51 @@ mod tests {
         assert_eq!(user_prompt_fold_lines("Short prompt"), None);
         let tall = (0..18).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
         assert_eq!(user_prompt_fold_lines(&tall), Some(18));
+    }
+
+    #[test]
+    fn visibility_modes_differentiate_hide_successful_from_hide_all_and_zen() {
+        let done_tool = tool(1, "done");
+        let running_tool = tool(2, "running…");
+        let failed_tool = tool(3, "failed");
+        let declined_tool = tool(4, "declined");
+        let waiting_tool = tool(5, "waiting for you");
+        let thinking = ChatBlock::Thinking {
+            id: 6,
+            key: "t6".into(),
+            text: "Considering options".into(),
+            open: false,
+        };
+
+        // HideSuccessful hides only completed successful tools; keeps running, errors, approvals, and thinking.
+        assert!(!work_block_visible(&done_tool, ToolCallVisibility::HideSuccessful));
+        assert!(work_block_visible(&running_tool, ToolCallVisibility::HideSuccessful));
+        assert!(work_block_visible(&failed_tool, ToolCallVisibility::HideSuccessful));
+        assert!(work_block_visible(&declined_tool, ToolCallVisibility::HideSuccessful));
+        assert!(work_block_visible(&waiting_tool, ToolCallVisibility::HideSuccessful));
+        assert!(work_block_visible(&thinking, ToolCallVisibility::HideSuccessful));
+
+        // HideAll and Zen hide completed tools, running non-approval tools, and thinking; keep errors & approvals.
+        for mode in [ToolCallVisibility::HideAll, ToolCallVisibility::Zen] {
+            assert!(!work_block_visible(&done_tool, mode));
+            assert!(!work_block_visible(&running_tool, mode));
+            assert!(!work_block_visible(&thinking, mode));
+            assert!(work_block_visible(&failed_tool, mode));
+            assert!(work_block_visible(&declined_tool, mode));
+            assert!(work_block_visible(&waiting_tool, mode));
+        }
+    }
+
+    #[test]
+    fn declined_tool_pins_turn_against_folding() {
+        let blocks = vec![
+            user("Try running command", false),
+            tool(1, "declined"),
+            assistant(2, "Command was declined."),
+            tool(3, "done"),
+            assistant(4, "Done."),
+        ];
+        let folds = derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll);
+        assert!(folds.is_empty());
     }
 }

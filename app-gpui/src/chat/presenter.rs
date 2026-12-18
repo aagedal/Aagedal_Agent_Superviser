@@ -5174,7 +5174,7 @@ impl ChatWindow {
                                 .border_1()
                                 .border_color(sp.line)
                                 .text_xs()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(sp.text)
                                 .truncate()
                                 .child(path_str),

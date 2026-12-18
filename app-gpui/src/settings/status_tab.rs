@@ -184,7 +184,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("Menlo")
+                            .font_family(crate::design::font::MONO)
                             .text_color(p.text)
                             .child(text),
                     )
@@ -770,7 +770,7 @@ impl SettingsWindow {
                                                 div()
                                                     .text_lg()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(guard_color)
                                                     .child(format!("{} calls", guard_totals.total)),
                                             )
@@ -812,7 +812,7 @@ impl SettingsWindow {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .child(format!(
                                                 "{} / {} model budget ({} RAM)",
@@ -996,7 +996,7 @@ impl SettingsWindow {
                                                             .rounded(px(4.0))
                                                             .bg(p.chip)
                                                             .text_size(px(10.0))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
                                                             .child(m.alias.clone()),
                                                     )
@@ -1033,7 +1033,7 @@ impl SettingsWindow {
                                                             .max_w(px(360.0))
                                                             .truncate()
                                                             .text_size(px(11.0))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(if is_failed {
                                                                 p.bad
                                                             } else if active_calls > 0 {
@@ -1102,7 +1102,7 @@ impl SettingsWindow {
                                                         .w_full()
                                                         .min_w_0()
                                                         .text_size(px(11.0))
-                                                        .font_family("Menlo")
+                                                        .font_family(crate::design::font::MONO)
                                                         .text_color(p.bad)
                                                         .child(soft_break_long_tokens(&clean)),
                                                 )
@@ -1112,7 +1112,7 @@ impl SettingsWindow {
                                                             .w_full()
                                                             .min_w_0()
                                                             .text_size(px(10.5))
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
                                                             .child(format!(
                                                                 "Log: {}",
@@ -1169,7 +1169,7 @@ impl SettingsWindow {
                                                     .rounded(px(4.0))
                                                     .bg(p.chip)
                                                     .text_size(px(10.0))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.muted)
                                                     .child(format!(
                                                         "VM socket: {}",
@@ -1303,7 +1303,7 @@ impl SettingsWindow {
                                                             .font_weight(
                                                                 gpui_kit::FontWeight::SEMIBOLD,
                                                             )
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.accent)
                                                             .child("LIVE"),
                                                     )
@@ -1312,7 +1312,7 @@ impl SettingsWindow {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .text_xs()
-                                                            .font_family("Menlo")
+                                                            .font_family(crate::design::font::MONO)
                                                             .text_color(p.text)
                                                             .truncate()
                                                             .child(format!(
@@ -1332,7 +1332,7 @@ impl SettingsWindow {
                                                 div()
                                                     .flex_shrink_0()
                                                     .text_size(px(11.0))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.accent)
                                                     .child(format_duration_ms(req.elapsed_ms)),
                                             )
@@ -1407,7 +1407,7 @@ impl SettingsWindow {
                                                                         .font_weight(
                                                                             gpui_kit::FontWeight::SEMIBOLD,
                                                                         )
-                                                                        .font_family("Menlo")
+                                                                        .font_family(crate::design::font::MONO)
                                                                         .text_color(status_color)
                                                                         .child(status_label),
                                                                 )
@@ -1416,7 +1416,7 @@ impl SettingsWindow {
                                                                         .flex_1()
                                                                         .min_w_0()
                                                                         .text_xs()
-                                                                        .font_family("Menlo")
+                                                                        .font_family(crate::design::font::MONO)
                                                                         .text_color(p.text)
                                                                         .truncate()
                                                                         .child(format!(
@@ -1449,7 +1449,7 @@ impl SettingsWindow {
                                                                             .bg(p.accent
                                                                                 .opacity(0.14))
                                                                             .text_size(px(9.5))
-                                                                            .font_family("Menlo")
+                                                                            .font_family(crate::design::font::MONO)
                                                                             .text_color(p.accent)
                                                                             .child("SSE"),
                                                                     )
@@ -1463,14 +1463,14 @@ impl SettingsWindow {
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(10.5))
-                                                                        .font_family("Menlo")
+                                                                        .font_family(crate::design::font::MONO)
                                                                         .text_color(p.muted)
                                                                         .child(metrics_text),
                                                                 )
                                                                 .child(
                                                                     div()
                                                                         .text_size(px(10.0))
-                                                                        .font_family("Menlo")
+                                                                        .font_family(crate::design::font::MONO)
                                                                         .text_color(
                                                                             p.muted.opacity(0.8),
                                                                         )
@@ -1828,7 +1828,7 @@ impl SettingsWindow {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(10.5))
-                                                .font_family("Menlo")
+                                                .font_family(crate::design::font::MONO)
                                                 .text_color(p.muted)
                                                 .child(meta),
                                         )
@@ -2059,7 +2059,7 @@ fn render_speedometer_card(
                             div()
                                 .text_lg()
                                 .font_weight(gpui_kit::FontWeight::BOLD)
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(if is_live { p.good } else { p.text })
                                 .child(current_label),
                         )
@@ -2072,7 +2072,7 @@ fn render_speedometer_card(
                                 .child(
                                     div()
                                         .text_size(px(9.5))
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.muted)
                                         .child("0"),
                                 )
@@ -2085,7 +2085,7 @@ fn render_speedometer_card(
                                 .child(
                                     div()
                                         .text_size(px(9.5))
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.muted)
                                         .child(scale_max_label),
                                 ),
@@ -2116,7 +2116,7 @@ fn render_speedometer_card(
                             div()
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(p.text)
                                 .child(avg_label),
                         ),
@@ -2138,7 +2138,7 @@ fn render_speedometer_card(
                             div()
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(if max_tps.is_some() { p.warn } else { p.text })
                                 .child(max_label),
                         ),
@@ -2173,7 +2173,7 @@ fn metric_tile(
             div()
                 .text_lg()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .font_family("Menlo")
+                .font_family(crate::design::font::MONO)
                 .text_color(value_color)
                 .child(value),
         )
@@ -2208,7 +2208,7 @@ fn mini_mono_chip(label: &str, p: crate::theme::Palette) -> impl IntoElement {
         .rounded(px(4.0))
         .bg(p.chip)
         .text_size(px(10.0))
-        .font_family("Menlo")
+        .font_family(crate::design::font::MONO)
         .text_color(p.text)
         .child(label.to_string())
 }
@@ -2283,7 +2283,7 @@ fn render_clients_breakdown(
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(if c.errors > 0 { p.warn } else { p.muted })
                                         .truncate()
                                         .child(sub),
@@ -2357,7 +2357,7 @@ fn render_models_breakdown(
                                     div()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.text)
                                         .truncate()
                                         .child(m.model.clone()),
@@ -2365,7 +2365,7 @@ fn render_models_breakdown(
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.muted)
                                         .truncate()
                                         .child(sub),
@@ -2375,7 +2375,7 @@ fn render_models_breakdown(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(11.0))
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(if m.avg_tok_per_sec.is_some() {
                                     p.good
                                 } else {

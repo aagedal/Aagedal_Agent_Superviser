@@ -325,13 +325,14 @@ impl ChatWindow {
             };
             mid
         };
-        let (display_text, prompt_text) = if let Some(skill) = self.active_skill.take() {
+        let active_skill = self.active_skill.take();
+        let (display_text, prompt_text) = if let Some(skill) = active_skill.as_ref() {
             let display = if raw.is_empty() {
                 format!("/{}", skill.name)
             } else {
                 format!("/{} {raw}", skill.name)
             };
-            let prompt = skills::format_skill_prompt(&skill, &raw);
+            let prompt = skills::format_skill_prompt(skill, &raw);
             (display, prompt)
         } else {
             (raw.clone(), raw.clone())
@@ -356,6 +357,7 @@ impl ChatWindow {
             referenced_threads,
             pasted_texts,
             quotes,
+            active_skill,
             model_id,
         });
         cx.notify();
@@ -409,10 +411,14 @@ impl ChatWindow {
                                                 let next = this.queued_followups.remove(0);
                                                 let backup = next.clone();
                                                 if !this.send_or_prompt_room(
+                                                    next.raw_text,
                                                     next.display_text,
                                                     next.prompt_text,
                                                     next.images,
                                                     next.referenced_threads,
+                                                    next.pasted_texts,
+                                                    next.quotes,
+                                                    next.active_skill,
                                                     next.model_id,
                                                     false,
                                                     window,
@@ -469,11 +475,25 @@ impl ChatWindow {
                                     if this.queued_followups.is_empty() {
                                         this.queue_paused = false;
                                     }
+                                    let restored_text = if popped.pasted_texts.is_empty()
+                                        && popped.quotes.is_empty()
+                                    {
+                                        if !popped.raw_text.is_empty() {
+                                            popped.raw_text
+                                        } else {
+                                            popped.display_text
+                                        }
+                                    } else {
+                                        popped.raw_text
+                                    };
                                     this.composer.update(cx, |s, cx| {
-                                        s.set_value(popped.display_text, window, cx)
+                                        s.set_value(restored_text, window, cx)
                                     });
                                     this.pending_images = popped.images;
                                     this.pending_referenced_threads = popped.referenced_threads;
+                                    this.pending_pasted_texts = popped.pasted_texts;
+                                    this.pending_quotes = popped.quotes;
+                                    this.active_skill = popped.active_skill;
                                     this.focus_composer(window, cx);
                                     cx.notify();
                                 }
@@ -2140,6 +2160,8 @@ impl ChatWindow {
 
     pub(super) fn toggle_all_tools(&mut self, cx: &mut Context<Self>) {
         let ranges = self.work_group_ranges();
+        let turn_folds =
+            turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
         let mut tool_groups = Vec::new();
         let mut cli_groups = Vec::new();
         for (gid, start, end) in &ranges {
@@ -2151,9 +2173,21 @@ impl ChatWindow {
                 }
             }
         }
-        let any_closed = tool_groups
+        let tool_folds: Vec<usize> = turn_folds
             .iter()
-            .any(|gid| !self.expanded_work_groups.contains(gid))
+            .filter(|f| {
+                self.blocks[f.start..f.end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::ToolCall(_)))
+            })
+            .map(|f| f.turn_key)
+            .collect();
+        let any_closed = tool_folds
+            .iter()
+            .any(|k| !self.expanded_turn_folds.contains(k))
+            || tool_groups
+                .iter()
+                .any(|gid| !self.expanded_work_groups.contains(gid))
             || cli_groups
                 .iter()
                 .any(|cid| !self.expanded_cli_groups.contains(cid))
@@ -2163,6 +2197,9 @@ impl ChatWindow {
                 .any(|b| matches!(b, ChatBlock::ToolCall(tc) if !tc.open));
 
         if any_closed {
+            for k in tool_folds {
+                self.expanded_turn_folds.insert(k);
+            }
             for gid in tool_groups {
                 self.expanded_work_groups.insert(gid);
             }
@@ -2191,12 +2228,23 @@ impl ChatWindow {
                     self.expanded_work_groups.remove(&gid);
                 }
             }
+            for fold in &turn_folds {
+                let has_open_thought = self.blocks[fold.start..fold.end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::Thinking { open: true, .. }));
+                if !has_open_thought {
+                    self.expanded_turn_folds.remove(&fold.turn_key);
+                }
+            }
         }
+        self.block_content_tops.borrow_mut().clear();
         cx.notify();
     }
 
     pub(super) fn toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
         let ranges = self.work_group_ranges();
+        let turn_folds =
+            turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
         let mut thought_groups = Vec::new();
         for (gid, start, end) in &ranges {
             if self.blocks[*start..*end]
@@ -2206,15 +2254,30 @@ impl ChatWindow {
                 thought_groups.push(*gid);
             }
         }
-        let any_closed = thought_groups
+        let thought_folds: Vec<usize> = turn_folds
             .iter()
-            .any(|gid| !self.expanded_work_groups.contains(gid))
+            .filter(|f| {
+                self.blocks[f.start..f.end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::Thinking { .. }))
+            })
+            .map(|f| f.turn_key)
+            .collect();
+        let any_closed = thought_folds
+            .iter()
+            .any(|k| !self.expanded_turn_folds.contains(k))
+            || thought_groups
+                .iter()
+                .any(|gid| !self.expanded_work_groups.contains(gid))
             || self
                 .blocks
                 .iter()
                 .any(|b| matches!(b, ChatBlock::Thinking { open, .. } if !*open));
 
         if any_closed {
+            for k in thought_folds {
+                self.expanded_turn_folds.insert(k);
+            }
             for gid in thought_groups {
                 self.expanded_work_groups.insert(gid);
             }
@@ -2237,7 +2300,16 @@ impl ChatWindow {
                     self.expanded_work_groups.remove(&gid);
                 }
             }
+            for fold in &turn_folds {
+                let has_open_tool = self.blocks[fold.start..fold.end]
+                    .iter()
+                    .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.open));
+                if !has_open_tool {
+                    self.expanded_turn_folds.remove(&fold.turn_key);
+                }
+            }
         }
+        self.block_content_tops.borrow_mut().clear();
         cx.notify();
     }
 
@@ -2292,7 +2364,11 @@ impl ChatWindow {
             .collect()
     }
 
-    pub(super) fn jump_to_transcript_find_match(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn jump_to_transcript_find_match(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.transcript_find_input.read(cx).value().to_string();
         let matches = self.transcript_find_matches(&query);
         if matches.is_empty() {
@@ -2302,38 +2378,79 @@ impl ChatWindow {
         let idx = self.transcript_find_idx % matches.len();
         self.transcript_find_idx = idx;
         let block_idx = matches[idx];
+        let mut expanded = false;
         // Expand standalone Compaction blocks directly (they are outside `work_group_ranges`).
-        if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx) {
+        if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx)
+            && !*open
+        {
             *open = true;
+            expanded = true;
         }
         // Auto-expand folded user prompts and whole-turn folds containing the match.
-        self.expanded_user_prompts.insert(block_idx);
+        if self.expanded_user_prompts.insert(block_idx) {
+            expanded = true;
+        }
         for fold in turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility) {
-            if block_idx >= fold.start && block_idx < fold.end {
-                self.expanded_turn_folds.insert(fold.turn_key);
+            if block_idx >= fold.start
+                && block_idx < fold.end
+                && self.expanded_turn_folds.insert(fold.turn_key)
+            {
+                expanded = true;
             }
         }
         for (gid, start, end) in self.work_group_ranges() {
             if block_idx >= start && block_idx < end {
-                self.expanded_work_groups.insert(gid);
+                if self.expanded_work_groups.insert(gid) {
+                    expanded = true;
+                }
                 let rel = block_idx - start;
                 for (cid, cstart, cend) in cli_sub_group_ranges(&self.blocks[start..end]) {
-                    if rel >= cstart && rel < cend {
-                        self.expanded_cli_groups.insert(cid);
+                    if rel >= cstart
+                        && rel < cend
+                        && self.expanded_cli_groups.insert(cid)
+                    {
+                        expanded = true;
                     }
                 }
                 match &mut self.blocks[block_idx] {
-                    ChatBlock::Thinking { open, .. } => *open = true,
-                    ChatBlock::ToolCall(tc) => tc.open = true,
+                    ChatBlock::Thinking { open, .. } if !*open => {
+                        *open = true;
+                        expanded = true;
+                    }
+                    ChatBlock::ToolCall(tc) if !tc.open => {
+                        tc.open = true;
+                        expanded = true;
+                    }
                     _ => {}
                 }
                 break;
             }
         }
-        self.jump_to_block(block_idx, cx);
+        if expanded {
+            self.block_content_tops.borrow_mut().clear();
+            cx.notify();
+            let target_gen = self.chat_gen;
+            let ent = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                if let Some(view) = ent.upgrade() {
+                    view.update(cx, |this, cx| {
+                        if this.chat_gen == target_gen {
+                            this.jump_to_block(block_idx, cx);
+                        }
+                    });
+                }
+            });
+        } else {
+            self.jump_to_block(block_idx, cx);
+        }
     }
 
-    pub(super) fn step_transcript_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+    pub(super) fn step_transcript_find(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let query = self.transcript_find_input.read(cx).value().to_string();
         let matches = self.transcript_find_matches(&query);
         if matches.is_empty() {
@@ -2348,16 +2465,16 @@ impl ChatWindow {
         } else {
             cur - 1
         };
-        self.jump_to_transcript_find_match(cx);
+        self.jump_to_transcript_find_match(window, cx);
     }
 
     pub(super) fn render_transcript_find_bar(
         &self,
+        matches: &[usize],
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let query = self.transcript_find_input.read(cx).value().to_string();
-        let matches = self.transcript_find_matches(&query);
         let status = if query.trim().is_empty() {
             String::new()
         } else if matches.is_empty() {
@@ -2390,8 +2507,8 @@ impl ChatWindow {
                     .ghost()
                     .disabled(matches.is_empty())
                     .label("↑")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.step_transcript_find(false, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_transcript_find(false, window, cx);
                     })),
             )
             .child(
@@ -2400,8 +2517,8 @@ impl ChatWindow {
                     .ghost()
                     .disabled(matches.is_empty())
                     .label("↓")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.step_transcript_find(true, cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_transcript_find(true, window, cx);
                     })),
             )
             .child(

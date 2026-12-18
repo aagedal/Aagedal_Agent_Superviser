@@ -673,7 +673,7 @@ impl Render for LearnView {
                                                         .child(
                                                             div()
                                                                 .text_size(px(10.5))
-                                                                .font_family("Menlo")
+                                                                .font_family(crate::design::font::MONO)
                                                                 .text_color(p.muted)
                                                                 .truncate()
                                                                 .child(*cmd),
@@ -994,7 +994,7 @@ impl Render for LearnView {
                                                                                 crate::design::radius::XS,
                                                                             )
                                                                             .bg(bg)
-                                                                            .font_family("Menlo")
+                                                                            .font_family(crate::design::font::MONO)
                                                                             .text_xs()
                                                                             .font_weight(
                                                                                 if tok.kind

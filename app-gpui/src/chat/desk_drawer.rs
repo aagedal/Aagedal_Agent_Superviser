@@ -3361,7 +3361,7 @@ impl ChatWindow {
                                 row.child(
                                     div()
                                         .text_xs()
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(if is_paused { p.warn } else { p.bad })
                                         .child(format_timestamp(m.elapsed_secs as f32)),
@@ -3643,7 +3643,7 @@ impl ChatWindow {
                                     .child(
                                         div()
                                             .text_size(px(10.0))
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .child(seg.timestamp_label()),
                                     ),
@@ -3828,7 +3828,7 @@ impl ChatWindow {
                                         div()
                                             .flex_shrink_0()
                                             .text_size(px(10.0))
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(if has_audio { p.accent } else { p.muted })
                                             .child(ts),
                                     )
@@ -5761,7 +5761,7 @@ impl ChatWindow {
                                         .border_color(p.line)
                                         .hover(move |d| d.bg(p.hover))
                                         .text_size(px(10.5))
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(if (current_rate - 1.0).abs() > 0.05 {
                                             p.accent
@@ -5793,7 +5793,7 @@ impl ChatWindow {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_color(if is_playing_this { p.accent } else { p.muted })
                                 .child(time_label),
                         ),
@@ -6239,7 +6239,7 @@ impl ChatWindow {
                             p.line
                         })
                         .text_size(px(10.5))
-                        .font_family("Menlo")
+                        .font_family(crate::design::font::MONO)
                         .text_color(if can_seek { p.accent } else { p.muted })
                         .when_some(audio_for_seek.clone().zip(start_secs), |d, (ap, secs)| {
                             d.cursor_pointer()

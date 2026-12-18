@@ -73,6 +73,45 @@ pub(super) struct PaletteEntry {
     pub(super) score: i32,
 }
 
+pub(super) fn palette_section_label(entry: &PaletteEntry) -> &'static str {
+    if entry.badge.is_some_and(|(_, warn)| warn) {
+        "NEEDS ATTENTION"
+    } else {
+        match entry.category {
+            "Thread" => "THREADS",
+            "Action" => "COMMANDS",
+            "Project" => "PROJECTS",
+            "Model" => "MODELS",
+            _ => "OTHER",
+        }
+    }
+}
+
+/// Maps a logical `PaletteEntry` index to its visual child index inside `command-palette-list`,
+/// accounting for the section header rows rendered whenever `palette_section_label` changes.
+pub(super) fn command_palette_visual_row_index(
+    entries: &[PaletteEntry],
+    entry_idx: usize,
+) -> usize {
+    if entries.is_empty() || entry_idx == 0 {
+        return 0;
+    }
+    let mut visual_idx = 0usize;
+    let mut last_section: Option<&'static str> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let section = palette_section_label(entry);
+        if last_section != Some(section) {
+            last_section = Some(section);
+            visual_idx += 1;
+        }
+        if idx == entry_idx {
+            return visual_idx;
+        }
+        visual_idx += 1;
+    }
+    visual_idx.saturating_sub(1)
+}
+
 fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
@@ -541,7 +580,7 @@ impl ChatWindow {
         push_action(
             "Open Automations",
             Some("Scheduled tasks & recurring agent runs"),
-            None,
+            Some("⌘⇧T"),
             IconName::Clock,
             "automations schedule cron tasks recurring timer",
             PaletteAction::OpenAutomations,
@@ -567,72 +606,78 @@ impl ChatWindow {
         );
 
         // Threads across all projects (active first; archived included when searching).
-        let mut thread_count = 0usize;
+        // When showing the default cap (empty query, no scope), always include every thread that
+        // needs approval or is actively running even if it sits beyond the first `max_threads` rows.
         let max_threads = if query.is_empty() && scope_filter.is_none() { 10 } else { 24 };
         if include_cat("Thread") {
-        for s in &self.sessions {
-            let archived = self.is_archived(&s.project_id, &s.id);
-            if archived && query.is_empty() {
-                continue;
-            }
-            let display_title = self.display_session_title(s);
-            let search_haystack = format!(
-                "{} {} {}",
-                display_title,
-                s.project_name,
-                s.worktree_branch.as_deref().unwrap_or("")
-            );
-            let Some(score) = fuzzy_score(&search_haystack, &query) else {
-                continue;
-            };
-            let needs_approval = self
-                .pending_approvals_by_session
-                .get(&s.id)
-                .is_some_and(|v| !v.is_empty());
-            let is_busy = self.working_since_by_session.contains_key(&s.id);
-            let badge = if needs_approval {
-                Some(("Approval", true))
-            } else if is_busy {
-                Some(("Running", false))
-            } else if archived {
-                Some(("Archived", false))
-            } else {
-                None
-            };
-            let mut sub = s.project_name.clone();
-            if let Some(br) = s.worktree_branch.as_deref() {
-                sub.push_str(" · ");
-                sub.push_str(br);
-            }
-            entries.push(PaletteEntry {
-                category: "Thread",
-                title: display_title,
-                subtitle: Some(sub),
-                shortcut: None,
-                icon: IconName::MessageSquare,
-                badge,
-                action: PaletteAction::OpenThread {
-                    project_id: s.project_id.clone(),
-                    session_id: s.id.clone(),
-                    engine: s.engine,
-                },
-                score: if query.is_empty() {
-                    if needs_approval {
-                        990
-                    } else if is_busy {
-                        960
-                    } else {
-                        760 - (thread_count as i32)
-                    }
+            let cap_unfiltered = query.is_empty() && scope_filter.is_none();
+            let mut normal_count = 0usize;
+            for s in &self.sessions {
+                let archived = self.is_archived(&s.project_id, &s.id);
+                if archived && query.is_empty() {
+                    continue;
+                }
+                let needs_approval = self
+                    .pending_approvals_by_session
+                    .get(&s.id)
+                    .is_some_and(|v| !v.is_empty());
+                let is_busy = self.working_since_by_session.contains_key(&s.id);
+                let is_priority = needs_approval || is_busy;
+                if cap_unfiltered && !is_priority && normal_count >= max_threads {
+                    continue;
+                }
+                let display_title = self.display_session_title(s);
+                let search_haystack = format!(
+                    "{} {} {}",
+                    display_title,
+                    s.project_name,
+                    s.worktree_branch.as_deref().unwrap_or("")
+                );
+                let Some(score) = fuzzy_score(&search_haystack, &query) else {
+                    continue;
+                };
+                let badge = if needs_approval {
+                    Some(("Approval", true))
+                } else if is_busy {
+                    Some(("Running", false))
+                } else if archived {
+                    Some(("Archived", false))
                 } else {
-                    score + if needs_approval { 180 } else { 90 }
-                },
-            });
-            thread_count += 1;
-            if query.is_empty() && scope_filter.is_none() && thread_count >= max_threads {
-                break;
+                    None
+                };
+                let mut sub = s.project_name.clone();
+                if let Some(br) = s.worktree_branch.as_deref() {
+                    sub.push_str(" · ");
+                    sub.push_str(br);
+                }
+                entries.push(PaletteEntry {
+                    category: "Thread",
+                    title: display_title,
+                    subtitle: Some(sub),
+                    shortcut: None,
+                    icon: IconName::MessageSquare,
+                    badge,
+                    action: PaletteAction::OpenThread {
+                        project_id: s.project_id.clone(),
+                        session_id: s.id.clone(),
+                        engine: s.engine,
+                    },
+                    score: if query.is_empty() {
+                        if needs_approval {
+                            990
+                        } else if is_busy {
+                            960
+                        } else {
+                            760 - (normal_count as i32)
+                        }
+                    } else {
+                        score + if needs_approval { 180 } else { 90 }
+                    },
+                });
+                if !is_priority {
+                    normal_count += 1;
+                }
             }
-        }
         }
 
         // Projects (always searchable, shown when querying or scoped with `@`).
@@ -987,18 +1032,7 @@ impl ChatWindow {
                             let mut rendered_rows: Vec<gpui_kit::AnyElement> = Vec::new();
                             let mut last_section: Option<&'static str> = None;
                             for (idx, entry) in entries.into_iter().enumerate() {
-                                let section_lbl: &'static str =
-                                    if entry.badge.is_some_and(|(_, warn)| warn) {
-                                        "NEEDS ATTENTION"
-                                    } else {
-                                        match entry.category {
-                                            "Thread" => "THREADS",
-                                            "Action" => "COMMANDS",
-                                            "Project" => "PROJECTS",
-                                            "Model" => "MODELS",
-                                            _ => "OTHER",
-                                        }
-                                    };
+                                let section_lbl = palette_section_label(&entry);
                                 if last_section != Some(section_lbl) {
                                     last_section = Some(section_lbl);
                                     rendered_rows.push(
@@ -1140,5 +1174,45 @@ impl ChatWindow {
                         .child("> commands · # threads · @ projects · ! models"),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_entry(category: &'static str, warn: bool) -> PaletteEntry {
+        PaletteEntry {
+            category,
+            title: "Item".into(),
+            subtitle: None,
+            shortcut: None,
+            icon: IconName::MessageSquare,
+            badge: warn.then_some(("Approval", true)),
+            action: PaletteAction::ToggleSidebar,
+            score: 100,
+        }
+    }
+
+    #[test]
+    fn visual_row_index_accounts_for_section_headers() {
+        // Rendered children:
+        // 0: header "NEEDS ATTENTION"
+        // 1: entry 0 (warn)
+        // 2: header "THREADS"
+        // 3: entry 1 (Thread)
+        // 4: entry 2 (Thread)
+        // 5: header "COMMANDS"
+        // 6: entry 3 (Action)
+        let entries = vec![
+            mk_entry("Thread", true),
+            mk_entry("Thread", false),
+            mk_entry("Thread", false),
+            mk_entry("Action", false),
+        ];
+        assert_eq!(command_palette_visual_row_index(&entries, 0), 0);
+        assert_eq!(command_palette_visual_row_index(&entries, 1), 3);
+        assert_eq!(command_palette_visual_row_index(&entries, 2), 4);
+        assert_eq!(command_palette_visual_row_index(&entries, 3), 6);
     }
 }

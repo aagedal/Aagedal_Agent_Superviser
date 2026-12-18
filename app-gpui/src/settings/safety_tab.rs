@@ -192,7 +192,7 @@ impl SettingsWindow {
                                             .border_1()
                                             .border_color(p.line)
                                             .text_size(px(11.0))
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_color(p.muted)
                                             .child(format!(
                                                 "Log: {}",
@@ -759,7 +759,7 @@ impl SettingsWindow {
                                             .child(
                                                 div()
                                                     .text_size(px(10.0))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.muted)
                                                     .child(ts),
                                             ),

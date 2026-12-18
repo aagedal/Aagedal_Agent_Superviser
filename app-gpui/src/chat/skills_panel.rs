@@ -11,6 +11,7 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_skills(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let root = self.current_project_root();
         let project_trusted = matches!(
             self.workspace_trust,
@@ -135,7 +136,8 @@ impl ChatWindow {
         let prev = editor.editing_original.clone();
         let root = self.current_project_root();
 
-        match skills::save_skill(
+        match skills::save_edited_skill(
+            prev.as_ref(),
             scope,
             root.as_deref(),
             &self.backend.app.paths.data,
@@ -144,12 +146,6 @@ impl ChatWindow {
             &body,
         ) {
             Ok(saved) => {
-                if let Some(old) = prev
-                    && (old.path != saved.path)
-                    && let Err(e) = skills::delete_skill(&old)
-                {
-                    tracing::warn!("failed to remove renamed skill {}: {e:#}", old.path.display());
-                }
                 self.skill_editor = None;
                 self.skill_notice = None;
                 self.refresh_skills();
@@ -2355,6 +2351,7 @@ impl ChatWindow {
     // --- Workspace Trust for Project `.entropy/config.toml` ---
 
     pub(super) fn refresh_workspace_trust(&mut self) {
+        self.project_config_gen = self.project_config_gen.wrapping_add(1);
         self.workspace_trust = self
             .current_project_root()
             .map(|root| superviser_backend::agent::workspace_trust_status(&root))

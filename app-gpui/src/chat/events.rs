@@ -1140,10 +1140,14 @@ impl ChatWindow {
             let next = self.queued_followups.remove(0);
             let backup = next.clone();
             if !self.send_or_prompt_room(
+                next.raw_text,
                 next.display_text,
                 next.prompt_text,
                 next.images,
                 next.referenced_threads,
+                next.pasted_texts,
+                next.quotes,
+                next.active_skill,
                 next.model_id,
                 false,
                 window,

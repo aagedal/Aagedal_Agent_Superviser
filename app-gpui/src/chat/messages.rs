@@ -518,6 +518,7 @@ impl ChatWindow {
     pub(super) fn render_work_group(
         &self,
         group_id: usize,
+        block_indices: &[usize],
         blocks: &[ChatBlock],
         is_live: bool,
         window: &mut Window,
@@ -696,14 +697,47 @@ impl ChatWindow {
                 .text_color(p.muted.opacity(0.75)),
             );
 
+        let make_tops_canvas = |indices: Vec<usize>| {
+            let tops_ref = self.block_content_tops.clone();
+            let scroll_handle = self.scroll_handle.clone();
+            canvas(
+                move |bounds: Bounds<Pixels>, _, _| {
+                    let vp = scroll_handle.bounds();
+                    let off_y = scroll_handle.offset().y;
+                    let content_y = (bounds.origin.y - vp.origin.y - off_y).as_f32();
+                    if content_y.is_finite() {
+                        let mut map = tops_ref.borrow_mut();
+                        for &bidx in &indices {
+                            map.insert(bidx, content_y);
+                        }
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(0.0))
+        };
+
         let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
         if group_open {
             if pure_cli.is_some() {
-                for block in blocks {
-                    items.push(
-                        self.render_work_item(block, p, window, cx)
-                            .into_any_element(),
-                    );
+                for (i, block) in blocks.iter().enumerate() {
+                    let bidx = block_indices.get(i).copied();
+                    let el = self.render_work_item(block, p, window, cx);
+                    if let Some(orig_idx) = bidx {
+                        items.push(
+                            div()
+                                .relative()
+                                .w_full()
+                                .child(el)
+                                .child(make_tops_canvas(vec![orig_idx]))
+                                .into_any_element(),
+                        );
+                    } else {
+                        items.push(el.into_any_element());
+                    }
                 }
             } else {
                 let sub_ranges = cli_sub_group_ranges(blocks);
@@ -718,33 +752,59 @@ impl ChatWindow {
                             }
                             _ => "shell".into(),
                         };
+                        let sub_indices: Vec<usize> = block_indices
+                            .get(cstart..cend)
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default();
+                        let sub_el = self.render_cli_sub_group(
+                            cid,
+                            &cli_name,
+                            &blocks[cstart..cend],
+                            is_live && cend == blocks.len(),
+                            window,
+                            cx,
+                        );
                         items.push(
-                            self.render_cli_sub_group(
-                                cid,
-                                &cli_name,
-                                &blocks[cstart..cend],
-                                is_live && cend == blocks.len(),
-                                window,
-                                cx,
-                            )
-                            .into_any_element(),
+                            div()
+                                .relative()
+                                .w_full()
+                                .child(sub_el)
+                                .when(!sub_indices.is_empty(), |d| {
+                                    d.child(make_tops_canvas(sub_indices))
+                                })
+                                .into_any_element(),
                         );
                         idx = cend;
                     } else {
-                        items.push(
-                            self.render_work_item(&blocks[idx], p, window, cx)
-                                .into_any_element(),
-                        );
+                        let bidx = block_indices.get(idx).copied();
+                        let el = self.render_work_item(&blocks[idx], p, window, cx);
+                        if let Some(orig_idx) = bidx {
+                            items.push(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(el)
+                                    .child(make_tops_canvas(vec![orig_idx]))
+                                    .into_any_element(),
+                            );
+                        } else {
+                            items.push(el.into_any_element());
+                        }
                         idx += 1;
                     }
                 }
             }
         }
 
+        let group_indices = block_indices.to_vec();
         v_flex()
+            .relative()
             .w_full()
             .flex_shrink_0()
             .gap(px(2.0))
+            .when(!group_open && !group_indices.is_empty(), |col| {
+                col.child(make_tops_canvas(group_indices))
+            })
             .child(header)
             .when(group_open, |col| {
                 col.child(
@@ -1401,7 +1461,7 @@ impl ChatWindow {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("Menlo")
+                                .font_family(crate::design::font::MONO)
                                 .text_xs()
                                 .text_color(if is_open { p.text } else { p.muted })
                                 .truncate()
@@ -1435,7 +1495,7 @@ impl ChatWindow {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .text_xs()
                                     .text_color(p.accent.opacity(if is_open { 1.0 } else { 0.85 }))
                                     .truncate()
@@ -1547,7 +1607,7 @@ impl ChatWindow {
                                     .bg(p.panel)
                                     .border_1()
                                     .border_color(p.line)
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .child(self.render_explained_command(block_id, subject, p, cx)),
                             )
                         })
@@ -1568,7 +1628,7 @@ impl ChatWindow {
                                     .border_1()
                                     .border_color(p.line)
                                     .bg(p.bg)
-                                    .font_family("Menlo")
+                                    .font_family(crate::design::font::MONO)
                                     .child(
                                         v_flex()
                                             .w_full()
@@ -1716,7 +1776,7 @@ impl ChatWindow {
                                             .overflow_y_scrollbar()
                                             .px_2()
                                             .py_1p5()
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_xs()
                                             .text_color(p.muted)
                                             .child(out),
@@ -1885,6 +1945,7 @@ impl ChatWindow {
         &self,
         block_idx: usize,
         block: &ChatBlock,
+        active_find_matches: &[usize],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1892,12 +1953,14 @@ impl ChatWindow {
         let p = palette(is_dark);
 
         let find_match_state: Option<(bool, usize, usize)> = if self.show_transcript_find {
-            let q = self.transcript_find_input.read(cx).value().to_string();
-            let matches = self.transcript_find_matches(&q);
-            matches.iter().position(|&idx| idx == block_idx).map(|pos| {
-                let active_pos = self.transcript_find_idx % matches.len().max(1);
-                (pos == active_pos, pos + 1, matches.len())
-            })
+            active_find_matches
+                .iter()
+                .position(|&idx| idx == block_idx)
+                .map(|pos| {
+                    let active_pos =
+                        self.transcript_find_idx % active_find_matches.len().max(1);
+                    (pos == active_pos, pos + 1, active_find_matches.len())
+                })
         } else {
             None
         };
@@ -2484,7 +2547,7 @@ impl ChatWindow {
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::design::font::MONO)
                                                     .text_color(p.accent)
                                                     .child(label),
                                             )
@@ -2806,7 +2869,7 @@ impl ChatWindow {
                                                 pill.child(
                                                     h_flex()
                                                         .gap_1()
-                                                        .font_family("Menlo")
+                                                        .font_family(crate::design::font::MONO)
                                                         .text_size(px(10.5))
                                                         .child(
                                                             div()
@@ -4834,7 +4897,7 @@ fn make_code_block_actions(
                                             .py(px(1.5))
                                             .rounded(px(4.0))
                                             .bg(bg)
-                                            .font_family("Menlo")
+                                            .font_family(crate::design::font::MONO)
                                             .text_size(px(11.0))
                                             .font_weight(if tok.kind == TokenKind::Arg {
                                                 gpui_kit::FontWeight::NORMAL

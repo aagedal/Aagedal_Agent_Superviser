@@ -387,7 +387,7 @@ impl SettingsWindow {
                                 col.child(
                                     div()
                                         .text_xs()
-                                        .font_family("Menlo")
+                                        .font_family(crate::design::font::MONO)
                                         .text_color(p.muted)
                                         .truncate()
                                         .child(file_hint),

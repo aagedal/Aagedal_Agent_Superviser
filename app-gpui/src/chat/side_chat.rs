@@ -6,17 +6,27 @@ use super::*;
 pub(super) struct AssistantQuote {
     pub(super) id: usize,
     pub(super) source_block_idx: usize,
+    pub(super) source_project_id: Option<String>,
+    pub(super) source_session_id: Option<String>,
     pub(super) label: String,
     pub(super) excerpt: String,
 }
 
 impl AssistantQuote {
-    pub(super) fn from_reply(id: usize, source_block_idx: usize, raw_text: &str) -> Self {
+    pub(super) fn from_reply(
+        id: usize,
+        source_block_idx: usize,
+        source_project_id: Option<String>,
+        source_session_id: Option<String>,
+        raw_text: &str,
+    ) -> Self {
         let clean = minimap::strip_markdown_preview(raw_text, 480);
         let label = minimap::strip_markdown_preview(raw_text, 44);
         Self {
             id,
             source_block_idx,
+            source_project_id,
+            source_session_id,
             label: if label.is_empty() {
                 "Quoted reply".into()
             } else {
@@ -109,17 +119,22 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .pending_quotes
-            .iter()
-            .any(|q| q.source_block_idx == block_idx)
-        {
+        if self.pending_quotes.iter().any(|q| {
+            q.source_block_idx == block_idx
+                && q.source_project_id == self.selected_project
+                && q.source_session_id == self.active_session
+        }) {
             self.focus_composer(window, cx);
             return;
         }
         let id = self.alloc_image_id();
-        self.pending_quotes
-            .push(AssistantQuote::from_reply(id, block_idx, reply_text));
+        self.pending_quotes.push(AssistantQuote::from_reply(
+            id,
+            block_idx,
+            self.selected_project.clone(),
+            self.active_session.clone(),
+            reply_text,
+        ));
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -145,6 +160,7 @@ impl ChatWindow {
                 });
             } else {
                 self.send_side_chat_question(q, cx);
+                self.side_chat_input.update(cx, |s, cx| s.focus(window, cx));
             }
         } else {
             self.side_chat_input.update(cx, |s, cx| s.focus(window, cx));
@@ -275,6 +291,11 @@ impl ChatWindow {
             self.show_toast("Wait for the current turn to finish before /clear.".into(), None, cx);
             return;
         }
+        if self.blocks.is_empty()
+            || matches!(self.blocks.last(), Some(ChatBlock::SessionDivider { .. }))
+        {
+            return;
+        }
         // Detach prior session state cleanly (mirroring harness-switch detachment) so checkpoints,
         // citations, and msg_index values for the new session start cleanly at 0 without colliding
         // with pre-divider blocks.
@@ -311,16 +332,37 @@ impl ChatWindow {
         self.usage = None;
         self.checkpoints.clear();
         self.can_redo = false;
+        self.rewind_menu_msg = None;
         self.citations_by_msg.clear();
+        self.expanded_citation = None;
+        self.expanded_citation_full = None;
+        self.loading_citation_full = None;
+        self.expanded_consulted_msgs.clear();
         self.tasks.clear();
         self.tasks_expanded = false;
         self.subagents.clear();
         self.inspected_subagent = None;
+        self.subagent_full_view = false;
+        self.subagent_followup_error = None;
+        self.patch_previews.clear();
+        self.patch_busy.clear();
+        self.patch_three_way_ready.clear();
+        self.patch_notice.clear();
+        self.expanded_patch_preview.clear();
+        self.confirm_discard_subagent_patch = None;
         self.active_goal = None;
+        self.pending_send = None;
+        self.queued_followups.clear();
+        self.queue_paused = false;
+        self.pending_harness_switch = None;
+        self.mid_thread_model_warning = None;
         self.pending_handoff = None;
         self.prompt_context_breakdown = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
+        self.minimap_hover_idx = None;
+        self.minimap_rail_hovered = false;
+        self.side_chat_focus = None;
         self.block_content_tops.borrow_mut().clear();
         self.show_toast(
             "Started a fresh context — earlier messages stay visible above the divider.".into(),
@@ -600,8 +642,16 @@ mod tests {
 
     #[test]
     fn assistant_quote_formats_clean_blockquote_prefix() {
-        let q = AssistantQuote::from_reply(1, 3, "## Note\nUse **atomic** writes here.");
+        let q = AssistantQuote::from_reply(
+            1,
+            3,
+            Some("proj-1".into()),
+            Some("sess-1".into()),
+            "## Note\nUse **atomic** writes here.",
+        );
         assert_eq!(q.label, "Note Use atomic writes here.");
+        assert_eq!(q.source_project_id.as_deref(), Some("proj-1"));
+        assert_eq!(q.source_session_id.as_deref(), Some("sess-1"));
         let (disp, prompt) = prepend_assistant_quotes("Why atomic?", "Why atomic?", &[q]);
         assert!(disp.starts_with("> Note Use atomic writes here."));
         assert!(prompt.ends_with("Why atomic?"));
