@@ -600,6 +600,8 @@ pub struct MlxRuntime {
     pub source: String,
     /// Detected `mlx-lm` version when known (e.g. `"0.30.4"`).
     pub version: Option<String>,
+    /// Detected core `mlx` version when known (e.g. `"0.33.0"`).
+    pub mlx_version: Option<String>,
 }
 
 /// Status of the MLX runtime reported to Settings.
@@ -712,7 +714,7 @@ pub fn is_newer_version(candidate: &str, current: &str) -> bool {
     version_stage(candidate) > version_stage(current)
 }
 
-fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
+fn read_dist_info_version_in_site_packages(py_root: &Path, prefix: &str) -> Option<String> {
     let lib = py_root.join("lib");
     let entries = std::fs::read_dir(&lib).ok()?;
     let mut best: Option<String> = None;
@@ -722,7 +724,7 @@ fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
         for pkg in pkgs.flatten() {
             let name = pkg.file_name();
             let Some(name_str) = name.to_str() else { continue };
-            if let Some(rest) = name_str.strip_prefix("mlx_lm-").and_then(|s| s.strip_suffix(".dist-info"))
+            if let Some(rest) = name_str.strip_prefix(prefix).and_then(|s| s.strip_suffix(".dist-info"))
                 && !rest.is_empty()
                 && best.as_deref().is_none_or(|cur| is_newer_version(rest, cur))
             {
@@ -731,6 +733,14 @@ fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
         }
     }
     best
+}
+
+fn read_mlx_version_in_site_packages(py_root: &Path) -> Option<String> {
+    read_dist_info_version_in_site_packages(py_root, "mlx_lm-")
+}
+
+fn read_mlx_core_version_in_site_packages(py_root: &Path) -> Option<String> {
+    read_dist_info_version_in_site_packages(py_root, "mlx-")
 }
 
 /// Reads the installed `mlx-lm` version from a `VERSION` marker file or `site-packages/*.dist-info`.
@@ -745,7 +755,22 @@ pub fn read_mlx_lm_version(root: &Path) -> Option<String> {
         .or_else(|| read_mlx_version_in_site_packages(&root.join("python")))
 }
 
+/// Reads the installed core `mlx` version from an `MLX_VERSION` marker file or `site-packages/mlx-*.dist-info`.
+pub fn read_mlx_core_version(root: &Path) -> Option<String> {
+    if let Ok(raw) = std::fs::read_to_string(root.join("MLX_VERSION")) {
+        let v = raw.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    read_mlx_core_version_in_site_packages(root)
+        .or_else(|| read_mlx_core_version_in_site_packages(&root.join("python")))
+}
+
 fn write_version_marker(root: &Path) -> Option<String> {
+    if let Some(mlx_ver) = read_mlx_core_version_in_site_packages(root) {
+        let _ = std::fs::write(root.join("MLX_VERSION"), format!("{mlx_ver}\n"));
+    }
     let version = read_mlx_version_in_site_packages(root)?;
     let _ = std::fs::write(root.join("VERSION"), format!("{version}\n"));
     Some(version)
@@ -763,6 +788,7 @@ pub fn bundled_mlx_runtime() -> Option<MlxRuntime> {
                 prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
                 source: "bundled".into(),
                 version: read_mlx_lm_version(&mlx_dir),
+                mlx_version: read_mlx_core_version(&mlx_dir),
             });
         }
     }
@@ -770,12 +796,14 @@ pub fn bundled_mlx_runtime() -> Option<MlxRuntime> {
         .or_else(|| crate::paths::bundled("mlx-server"))
     {
         let version = bundled.parent().and_then(read_mlx_lm_version);
+        let mlx_version = bundled.parent().and_then(read_mlx_core_version);
         return Some(MlxRuntime {
             kind: MlxBackendKind::Custom,
             program: bundled,
             prefix_args: Vec::new(),
             source: "bundled".into(),
             version,
+            mlx_version,
         });
     }
     None
@@ -785,7 +813,19 @@ fn pick_newer_mlx(managed: Option<MlxRuntime>, bundled: Option<MlxRuntime>) -> O
     match (managed, bundled) {
         (Some(mut m), Some(b)) => {
             let prefer_managed = match (m.version.as_deref(), b.version.as_deref()) {
-                (Some(mv), Some(bv)) => is_newer_version(mv, bv),
+                (Some(mv), Some(bv)) => {
+                    if is_newer_version(mv, bv) {
+                        true
+                    } else if is_newer_version(bv, mv) {
+                        false
+                    } else {
+                        match (m.mlx_version.as_deref(), b.mlx_version.as_deref()) {
+                            (Some(mm), Some(bm)) => is_newer_version(mm, bm),
+                            (Some(_), None) => true,
+                            _ => false,
+                        }
+                    }
+                }
                 (Some(_), None) => true,
                 _ => false,
             };
@@ -821,6 +861,7 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
             prefix_args,
             source: BINARY_ENV.into(),
             version: None,
+            mlx_version: None,
         });
     }
 
@@ -840,6 +881,7 @@ pub fn find_mlx_runtime(paths: &Paths) -> Option<MlxRuntime> {
                 prefix_args: prefix,
                 source: "system PATH".into(),
                 version: None,
+                mlx_version: None,
             });
         }
     }
@@ -851,6 +893,7 @@ pub fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
     let venv = paths.mlx_venv();
     let venv_bin = venv.join("bin");
     let version = read_mlx_lm_version(&venv);
+    let mlx_version = read_mlx_core_version(&venv);
     for (bin_name, kind, prefix) in [
         ("vllm-mlx", MlxBackendKind::VllmMlx, Vec::new()),
         ("mlx_lm.server", MlxBackendKind::MlxLm, Vec::new()),
@@ -864,6 +907,7 @@ pub fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
                 prefix_args: prefix,
                 source: "managed venv".into(),
                 version,
+                mlx_version,
             });
         }
     }
@@ -875,6 +919,7 @@ pub fn find_managed_venv_runtime(paths: &Paths) -> Option<MlxRuntime> {
             prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
             source: "managed venv".into(),
             version,
+            mlx_version,
         });
     }
     None
@@ -1127,7 +1172,7 @@ where
     let mut child = tokio::process::Command::new(uv)
         .args(["pip", "install", "--python"])
         .arg(py)
-        .args(["--upgrade", spec])
+        .args(["--upgrade", spec, "mlx"])
         .env("PATH", crate::sandbox::seatbelt::login_path())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1328,7 +1373,7 @@ where
                 let py = staging.join("bin").join("python");
                 on_progress(0.24, "Installing Apple MLX runtime (mlx-lm)…");
                 let install = tokio::process::Command::new(&py)
-                    .args(["-m", "pip", "install", "--upgrade", spec])
+                    .args(["-m", "pip", "install", "--upgrade", spec, "mlx"])
                     .env("PATH", crate::sandbox::seatbelt::login_path())
                     .kill_on_drop(true)
                     .output()
@@ -1341,7 +1386,7 @@ where
                             String::from_utf8_lossy(&install.stderr).trim()
                         );
                         let fallback = tokio::process::Command::new(&py)
-                            .args(["-m", "pip", "install", "--upgrade", "mlx-lm"])
+                            .args(["-m", "pip", "install", "--upgrade", "mlx-lm", "mlx"])
                             .env("PATH", crate::sandbox::seatbelt::login_path())
                             .kill_on_drop(true)
                             .output()
@@ -2277,6 +2322,7 @@ mod tests {
                 prefix_args: Vec::new(),
                 source: "managed venv".into(),
                 version: Some("0.30.4".into()),
+                mlx_version: None,
             },
             model_dir: "/models/qwen3-4bit".into(),
             alias: "qwen3-4bit-mlx".into(),
@@ -2316,6 +2362,7 @@ mod tests {
                 prefix_args: Vec::new(),
                 source: "system PATH".into(),
                 version: None,
+                mlx_version: None,
             },
             ..cfg
         });
@@ -2330,6 +2377,7 @@ mod tests {
                 prefix_args: Vec::new(),
                 source: "SUPERVISER_MLX_SERVER".into(),
                 version: None,
+                mlx_version: None,
             },
             ..MlxServerConfig {
                 runtime: MlxRuntime {
@@ -2338,6 +2386,7 @@ mod tests {
                     prefix_args: Vec::new(),
                     source: "SUPERVISER_MLX_SERVER".into(),
                     version: None,
+                    mlx_version: None,
                 },
                 model_dir: "/models/qwen3-4bit".into(),
                 alias: "qwen3-4bit-mlx".into(),
@@ -2428,6 +2477,7 @@ mod tests {
             prefix_args: vec!["-m".into(), "mlx_lm.server".into()],
             source: "bundled".into(),
             version: Some("0.30.4".into()),
+            mlx_version: Some("0.32.5".into()),
         };
         let newer_managed = MlxRuntime {
             kind: MlxBackendKind::MlxLm,
@@ -2435,10 +2485,24 @@ mod tests {
             prefix_args: Vec::new(),
             source: "managed venv".into(),
             version: Some("0.31.0".into()),
+            mlx_version: Some("0.32.5".into()),
         };
         let chosen = pick_newer_mlx(Some(newer_managed), Some(bundled.clone())).unwrap();
         assert_eq!(chosen.source, "auto-updated");
         assert_eq!(chosen.version.as_deref(), Some("0.31.0"));
+
+        // Same mlx-lm version, newer core mlx (e.g. 0.33.0 > 0.32.5) prefers auto-updated venv.
+        let newer_core_managed = MlxRuntime {
+            kind: MlxBackendKind::MlxLm,
+            program: "/data/mlx-venv/bin/mlx_lm.server".into(),
+            prefix_args: Vec::new(),
+            source: "managed venv".into(),
+            version: Some("0.30.4".into()),
+            mlx_version: Some("0.33.0".into()),
+        };
+        let chosen = pick_newer_mlx(Some(newer_core_managed), Some(bundled.clone())).unwrap();
+        assert_eq!(chosen.source, "auto-updated");
+        assert_eq!(chosen.mlx_version.as_deref(), Some("0.33.0"));
 
         let older_managed = MlxRuntime {
             kind: MlxBackendKind::MlxLm,
@@ -2446,17 +2510,21 @@ mod tests {
             prefix_args: Vec::new(),
             source: "managed venv".into(),
             version: Some("0.29.0".into()),
+            mlx_version: Some("0.33.0".into()),
         };
         let chosen = pick_newer_mlx(Some(older_managed), Some(bundled)).unwrap();
         assert_eq!(chosen.source, "bundled");
         assert_eq!(chosen.version.as_deref(), Some("0.30.4"));
 
-        // Reads mlx_lm version from dist-info when VERSION marker is absent.
+        // Reads mlx_lm and core mlx versions from dist-info without confusing mlx_metal or mlx_lm.
         let root = std::env::temp_dir().join(format!("superviser-mlx-ver-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let dist_info = root.join("lib/python3.12/site-packages/mlx_lm-0.30.4.dist-info");
-        std::fs::create_dir_all(&dist_info).unwrap();
+        let site = root.join("lib/python3.12/site-packages");
+        std::fs::create_dir_all(site.join("mlx_lm-0.30.4.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("mlx-0.33.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("mlx_metal-0.33.1.dist-info")).unwrap();
         assert_eq!(read_mlx_lm_version(&root).as_deref(), Some("0.30.4"));
+        assert_eq!(read_mlx_core_version(&root).as_deref(), Some("0.33.0"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2537,6 +2605,7 @@ mod tests {
             prefix_args: Vec::new(),
             source: "test".into(),
             version: None,
+            mlx_version: None,
         };
         assert_eq!(mlx_lm_python(&rt), None);
 

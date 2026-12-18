@@ -344,6 +344,260 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// Normalizes a model display name for fuzzy matching across hyphen/space/underscore differences
+/// (e.g. `"Qwen4 35B-A3B"` and `"Qwen4 35B A3B"` both normalize to `"qwen4 35b a3b"`).
+pub fn normalized_model_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_space = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// How an already-installed local model can be reused when setting up a catalog entry.
+#[derive(Debug, Clone)]
+pub enum LocalGgufReuse<'a> {
+    /// Every primary shard of `target` already exists locally with matching byte length and can be
+    /// linked directly instead of downloading the primary weights again.
+    ExactShards { source: &'a InstalledModel },
+    /// A compatible local GGUF of the same MoE model/architecture (for example a different quant
+    /// such as `UD-Q4_K_XL` or `Q4_K_M`, or a different revision/publisher) that MoEShift can
+    /// reuse directly without downloading anything from Hugging Face.
+    CompatibleMoeshift { source: &'a InstalledModel },
+}
+
+impl<'a> LocalGgufReuse<'a> {
+    pub fn source(&self) -> &'a InstalledModel {
+        match self {
+            Self::ExactShards { source } | Self::CompatibleMoeshift { source } => source,
+        }
+    }
+
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::ExactShards { .. })
+    }
+}
+
+fn is_gguf_backed(format: ModelFormat) -> bool {
+    matches!(format, ModelFormat::Gguf | ModelFormat::Splash | ModelFormat::Moeshift)
+}
+
+fn resolve_installed_file_path(model: &InstalledModel, rel_path: &str) -> Option<PathBuf> {
+    let direct = model.dir.join(rel_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mapped = model.dir.join(quant::local_path(rel_path));
+    if mapped.is_file() {
+        return Some(mapped);
+    }
+    None
+}
+
+fn file_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn find_matching_file_in_model(
+    candidate: &InstalledModel,
+    target_model: &CatalogModel,
+    target_file: &hub::RemoteFile,
+) -> Option<PathBuf> {
+    if !is_gguf_backed(candidate.model.format) {
+        return None;
+    }
+    let target_local = quant::local_path(&target_file.path);
+    let target_name = file_basename(&target_local).to_ascii_lowercase();
+    let target_shard = quant::shard(&target_local);
+    let same_repo = !candidate.model.repo.is_empty()
+        && candidate.model.repo.eq_ignore_ascii_case(&target_model.repo);
+    let same_arch = !target_model.arch.is_empty()
+        && candidate.model.arch.eq_ignore_ascii_case(&target_model.arch);
+    let same_quant = candidate
+        .model
+        .quant
+        .label
+        .eq_ignore_ascii_case(&target_model.quant.label);
+    let same_model_hint = same_quant
+        && (same_repo
+            || (same_arch
+                && normalized_model_name(&candidate.model.name)
+                    == normalized_model_name(&target_model.name)));
+
+    for cand_file in &candidate.model.quant.files {
+        let Some(cand_path) = resolve_installed_file_path(candidate, &cand_file.path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::metadata(&cand_path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() != target_file.size {
+            continue;
+        }
+        let cand_local = quant::local_path(&cand_file.path);
+        let cand_name = file_basename(&cand_local).to_ascii_lowercase();
+        let name_matches = cand_name == target_name
+            || (cand_name.ends_with(&target_name) && cand_name.len() > target_name.len()
+                && cand_name.as_bytes()[cand_name.len() - target_name.len() - 1] == b'_');
+        let shard_matches = same_model_hint
+            && ((target_shard.is_some() && quant::shard(&cand_local) == target_shard)
+                || (target_model.quant.files.len() == 1
+                    && candidate.model.quant.files.len() == 1));
+        if name_matches || shard_matches {
+            return Some(cand_path);
+        }
+    }
+    None
+}
+
+fn is_compatible_moeshift_source(target: &CatalogModel, candidate: &InstalledModel) -> bool {
+    if !target.format.is_moeshift() || !matches!(candidate.model.format, ModelFormat::Gguf | ModelFormat::Splash) {
+        return false;
+    }
+    if target.arch.is_empty() || !candidate.model.arch.eq_ignore_ascii_case(&target.arch) {
+        return false;
+    }
+    if candidate.entry_path().is_none_or(|p| !p.is_file()) {
+        return false;
+    }
+    let same_repo = !candidate.model.repo.is_empty()
+        && candidate.model.repo.eq_ignore_ascii_case(&target.repo);
+    let same_name = normalized_model_name(&candidate.model.name) == normalized_model_name(&target.name);
+    let same_alias = !candidate.alias.is_empty()
+        && normalized_model_name(&candidate.alias) == normalized_model_name(&alias(&target.repo));
+    same_repo || same_name || same_alias
+}
+
+/// Finds an already-installed local GGUF (app-managed GGUF/Splash/MoEShift, or discovered from
+/// Hugging Face cache, LM Studio, llama.cpp, or Ollama) that can be reused for `target` without
+/// re-downloading the primary weights.
+pub fn find_reusable_local_gguf<'a>(
+    target: &CatalogModel,
+    installed: &'a [InstalledModel],
+) -> Option<LocalGgufReuse<'a>> {
+    if !is_gguf_backed(target.format) || target.quant.files.is_empty() {
+        return None;
+    }
+    let target_id = model_id(target);
+    let candidates: Vec<&InstalledModel> = installed
+        .iter()
+        .filter(|m| {
+            is_gguf_backed(m.model.format)
+                && m.id != target_id
+                && m.entry_path().is_some_and(|p| p.is_file())
+        })
+        .collect();
+
+    // Pass 1: exact shard match (same file sizes and shard identities across all formats/sources).
+    let exact = candidates
+        .iter()
+        .copied()
+        .filter(|m| {
+            target
+                .quant
+                .files
+                .iter()
+                .all(|f| find_matching_file_in_model(m, target, f).is_some())
+        })
+        .min_by_key(|m| {
+            (
+                u8::from(m.source != Source::App),
+                match m.model.format {
+                    ModelFormat::Gguf => 0u8,
+                    ModelFormat::Splash => 1,
+                    ModelFormat::Moeshift => 2,
+                    ModelFormat::Mlx => 3,
+                },
+            )
+        });
+    if let Some(source) = exact {
+        return Some(LocalGgufReuse::ExactShards { source });
+    }
+
+    // Pass 2: for MoEShift, allow reusing any compatible local GGUF of the same model/arch
+    // (for example a different quant like UD-Q4_K_XL / Q4_K_M or an earlier Hugging Face commit).
+    if target.format.is_moeshift() {
+        let compatible = candidates
+            .into_iter()
+            .filter(|m| is_compatible_moeshift_source(target, m))
+            .min_by_key(|m| {
+                (
+                    u8::from(!m.model.quant.label.eq_ignore_ascii_case(&target.quant.label)),
+                    u8::from(m.source != Source::App),
+                    u8::from(quant::bits(&m.model.quant.label) != Some(4)),
+                    match m.model.format {
+                        ModelFormat::Gguf => 0u8,
+                        ModelFormat::Splash => 1,
+                        _ => 2,
+                    },
+                )
+            });
+        if let Some(source) = compatible {
+            return Some(LocalGgufReuse::CompatibleMoeshift { source });
+        }
+    }
+
+    None
+}
+
+fn sibling_gguf_dirs(dir: &Path, model: &CatalogModel) -> Vec<PathBuf> {
+    if !is_gguf_backed(model.format) {
+        return Vec::new();
+    }
+    let Some(parent) = dir.parent() else {
+        return Vec::new();
+    };
+    let base = sanitize(&model.quant.label);
+    [
+        parent.join(&base),
+        parent.join(format!("{base}-splash")),
+        parent.join(format!("{base}-moeshift")),
+    ]
+    .into_iter()
+    .filter(|candidate| candidate != dir && candidate.is_dir())
+    .collect()
+}
+
+fn find_local_file_match(
+    dir: &Path,
+    model: &CatalogModel,
+    file: &hub::RemoteFile,
+    existing: &[InstalledModel],
+) -> Option<PathBuf> {
+    for sib in sibling_gguf_dirs(dir, model) {
+        let sib_src = local_file_dest(&sib, model, &file.path);
+        if std::fs::metadata(&sib_src).is_ok_and(|m| m.is_file() && m.len() == file.size) {
+            return Some(sib_src);
+        }
+    }
+    if is_gguf_backed(model.format) {
+        for inst in existing {
+            if inst.dir == dir {
+                continue;
+            }
+            if let Some(found) = find_matching_file_in_model(inst, model, file) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn hard_link_resolving_symlink(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let real_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    std::fs::hard_link(&real_src, dest)
+}
+
 /// Downloads every file of `model`, verifying each, then writes the manifest.
 pub async fn install(
     hub: &Hub,
@@ -352,8 +606,222 @@ pub async fn install(
     cancel: Arc<AtomicBool>,
     progress: impl FnMut(Progress),
 ) -> anyhow::Result<InstalledModel> {
+    install_with_existing(hub, paths, model, &[], cancel, progress).await
+}
+
+/// Like [`install`], also checking `existing` installed models (including external LM Studio,
+/// Hugging Face cache, llama.cpp, and sibling Splash/MoEShift/GGUF installs) for verified shards
+/// that can be hard-linked without re-downloading.
+pub async fn install_with_existing(
+    hub: &Hub,
+    paths: &Paths,
+    model: &CatalogModel,
+    existing: &[InstalledModel],
+    cancel: Arc<AtomicBool>,
+    progress: impl FnMut(Progress),
+) -> anyhow::Result<InstalledModel> {
     let dir = model_dir(paths, model)?;
-    install_to(hub, &dir, model, cancel, progress).await
+    install_to_with_existing(hub, &dir, model, existing, cancel, progress).await
+}
+
+/// Creates a local [`ModelFormat::Moeshift`] installation by reusing the already-downloaded GGUF
+/// shards of `source` (from Agent Superviser GGUF/Splash, LM Studio, Hugging Face cache,
+/// llama.cpp, or Ollama) without downloading anything from Hugging Face.
+///
+/// Validates GGUF headers and routed MoE expert tensors before linking. Uses zero-copy hard links
+/// on the same filesystem (resolving HF cache symlinks to their underlying blobs) and falls back
+/// to a symlink on Unix when `source` resides on another volume.
+pub fn install_moeshift_from_local(
+    paths: &Paths,
+    target: &CatalogModel,
+    source: &InstalledModel,
+) -> anyhow::Result<InstalledModel> {
+    install_moeshift_from_local_with_free_space(paths, target, source, None)
+}
+
+fn install_moeshift_from_local_with_free_space(
+    paths: &Paths,
+    target: &CatalogModel,
+    source: &InstalledModel,
+    free_override: Option<Option<u64>>,
+) -> anyhow::Result<InstalledModel> {
+    anyhow::ensure!(target.format.is_moeshift(), "target model must use MoEShift format");
+    let source_entry = source
+        .entry_path()
+        .filter(|p| p.is_file())
+        .with_context(|| format!("{} has no local GGUF file on disk", source.model.name))?;
+    let inspected = crate::moeshift::inspect_gguf_experts(&source_entry)
+        .with_context(|| format!("{} is not a MoEShift-compatible MoE GGUF", source.model.name))?;
+
+    let exact_catalog_shards = target.quant.files.len() == inspected.shard_paths.len()
+        && target
+            .quant
+            .files
+            .iter()
+            .all(|f| find_matching_file_in_model(source, target, f).is_some());
+
+    let mut total_size = 0u64;
+    let mut linked_specs: Vec<(PathBuf, hub::RemoteFile)> =
+        Vec::with_capacity(inspected.shard_paths.len());
+    if exact_catalog_shards {
+        for f in &target.quant.files {
+            let src = find_matching_file_in_model(source, target, f)
+                .with_context(|| format!("missing matching shard for {}", f.path))?;
+            total_size = total_size.saturating_add(f.size);
+            linked_specs.push((src, f.clone()));
+        }
+    } else {
+        for shard in &inspected.shard_paths {
+            let size = std::fs::metadata(shard)
+                .with_context(|| format!("reading metadata for {}", shard.display()))?
+                .len();
+            let raw_name = shard
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
+                .context("local GGUF shard has invalid filename")?;
+            let rel_name = if inspected.shard_paths.len() == 1
+                && !raw_name.to_ascii_lowercase().ends_with(".gguf")
+            {
+                format!("{raw_name}.gguf")
+            } else {
+                raw_name.to_string()
+            };
+            total_size = total_size.saturating_add(size);
+            linked_specs.push((
+                shard.clone(),
+                hub::RemoteFile {
+                    path: rel_name,
+                    size,
+                    sha256: None,
+                },
+            ));
+        }
+    }
+
+    let quant_label = if exact_catalog_shards {
+        target.quant.label.clone()
+    } else {
+        source.model.quant.label.clone()
+    };
+    let repo = if !source.model.repo.is_empty() {
+        source.model.repo.clone()
+    } else {
+        target.repo.clone()
+    };
+    let moeshift_resident_bytes = if exact_catalog_shards && target.moeshift_resident_bytes > 0 {
+        target.moeshift_resident_bytes
+    } else {
+        let non_expert = total_size
+            .saturating_sub(inspected.total_expert_bytes)
+            .saturating_sub(source.model.lazy_bytes);
+        // ~1.15 GB for MoEShift Metal prefill/decode expert cache slots & runtime buffers.
+        let estimated = non_expert.saturating_add(1_150_000_000);
+        let floor = target.moeshift_resident_bytes.min(total_size);
+        estimated.max(floor)
+    };
+
+    let moeshift_model = CatalogModel {
+        repo,
+        revision: if !source.model.revision.is_empty() {
+            source.model.revision.clone()
+        } else {
+            target.revision.clone()
+        },
+        name: target.name.clone(),
+        description: target.description.clone(),
+        format: ModelFormat::Moeshift,
+        capability: target.capability,
+        active_params: target.active_params,
+        arch: inspected.arch,
+        context_length: source.model.context_length.or(target.context_length),
+        kv_bytes_per_token: source.model.kv_bytes_per_token.or(target.kv_bytes_per_token),
+        kv_fixed_bytes: if source.model.kv_fixed_bytes > 0 {
+            source.model.kv_fixed_bytes
+        } else {
+            target.kv_fixed_bytes
+        },
+        sampling: source.model.sampling.or(target.sampling),
+        reasoning_budget: source.model.reasoning_budget.or(target.reasoning_budget),
+        spec_draft_n_max: None,
+        lazy_bytes: if source.model.lazy_bytes > 0 {
+            source.model.lazy_bytes
+        } else if exact_catalog_shards {
+            target.lazy_bytes
+        } else {
+            0
+        },
+        splash_draft: None,
+        moeshift_resident_bytes,
+        moeshift_experts_bytes: inspected.total_expert_bytes,
+        quant: crate::hub::QuantGroup {
+            label: quant_label,
+            files: linked_specs.iter().map(|(_, rf)| rf.clone()).collect(),
+            size: total_size,
+        },
+    };
+
+    let dir = model_dir(paths, &moeshift_model)?;
+    let experts_missing = if dir.join("experts").join("manifest.json").is_file() {
+        0
+    } else {
+        inspected.total_expert_bytes
+    };
+    let free = free_override.unwrap_or_else(|| available_space(&dir));
+    if let Some(free) = free {
+        check_space(&moeshift_model.name, experts_missing, free)?;
+    }
+
+    std::fs::create_dir_all(&dir)?;
+    for (src, rf) in &linked_specs {
+        let dest = local_file_dest(&dir, &moeshift_model, &rf.path);
+        anyhow::ensure!(dest.starts_with(&dir) && !rf.path.contains(".."), "unsafe file path {}", rf.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let real_src = std::fs::canonicalize(src)
+            .with_context(|| format!("resolving local GGUF {}", src.display()))?;
+        if dest.exists() || dest.symlink_metadata().is_ok() {
+            let same_target = std::fs::canonicalize(&dest).ok().is_some_and(|d| d == real_src);
+            if same_target {
+                continue;
+            }
+            let _ = std::fs::remove_file(&dest);
+        }
+        if let Err(link_err) = std::fs::hard_link(&real_src, &dest) {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_src, &dest).with_context(|| {
+                    format!(
+                        "linking local GGUF {} -> {} (hard link failed: {link_err})",
+                        real_src.display(),
+                        dest.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(link_err).with_context(|| {
+                    format!("hard-linking {} -> {}", real_src.display(), dest.display())
+                });
+            }
+        }
+    }
+
+    let installed = InstalledModel {
+        id: model_id(&moeshift_model),
+        alias: alias_for(&moeshift_model.repo, ModelFormat::Moeshift),
+        model: moeshift_model,
+        installed_at: time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)?,
+        source: Source::App,
+        dir: dir.clone(),
+    };
+    crate::paths::write_private(
+        &dir.join(MANIFEST),
+        serde_json::to_string_pretty(&installed)?.as_bytes(),
+    )?;
+    Ok(installed)
 }
 
 /// The judge's model: kept in its own folder, so it isn't listed with the chat models.
@@ -372,20 +840,27 @@ pub async fn install_to(
     dir: &Path,
     model: &CatalogModel,
     cancel: Arc<AtomicBool>,
+    progress: impl FnMut(Progress),
+) -> anyhow::Result<InstalledModel> {
+    install_to_with_existing(hub, dir, model, &[], cancel, progress).await
+}
+
+/// [`install_with_existing`] into `dir`.
+pub async fn install_to_with_existing(
+    hub: &Hub,
+    dir: &Path,
+    model: &CatalogModel,
+    existing: &[InstalledModel],
+    cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(Progress),
 ) -> anyhow::Result<InstalledModel> {
     validate_model(model)?;
     let dir = dir.to_path_buf();
     if let Some(free) = available_space(&dir) {
-        check_space(&model.name, missing_bytes(&dir, model), free)?;
+        check_space(&model.name, missing_bytes_with_existing(&dir, model, existing), free)?;
     }
     let total = model.total_download_size();
     let mut finished = 0u64;
-    // When installing a Splash or MoEShift variant whose base weights already exist in the sibling
-    // GGUF quant folder (`models/<owner>/<repo>/<quant>/`), hard-link verified files to avoid duplicate disk space.
-    let sibling_base_dir = (model.format.is_splash() || model.format.is_moeshift())
-        .then(|| dir.parent().map(|p| p.join(sanitize(&model.quant.label))))
-        .flatten();
     for file in &model.quant.files {
         let dest = local_file_dest(&dir, model, &file.path);
         anyhow::ensure!(dest.starts_with(&dir) && !file.path.contains(".."), "unsafe file path {}", file.path);
@@ -406,22 +881,21 @@ pub async fn install_to(
                 continue;
             }
         }
-        if let Some(sibling_dir) = &sibling_base_dir {
-            let sibling_src = local_file_dest(sibling_dir, model, &file.path);
-            if std::fs::metadata(&sibling_src).is_ok_and(|m| m.len() == file.size) {
-                let verified = match &file.sha256 {
-                    Some(expected) => verify_sha256(&sibling_src, expected, &cancel).await?,
-                    None => true,
-                };
-                if verified {
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    if std::fs::hard_link(&sibling_src, &dest).is_ok() {
-                        finished += file.size;
-                        progress(Progress { done: finished, total });
-                        continue;
-                    }
+        // Reuse verified local GGUF shards from sibling GGUF/Splash/MoEShift folders or discovered
+        // external caches (LM Studio, Hugging Face cache, llama.cpp) via hard link.
+        if let Some(local_src) = find_local_file_match(&dir, model, file, existing) {
+            let verified = match &file.sha256 {
+                Some(expected) => verify_sha256(&local_src, expected, &cancel).await?,
+                None => true,
+            };
+            if verified {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if hard_link_resolving_symlink(&local_src, &dest).is_ok() {
+                    finished += file.size;
+                    progress(Progress { done: finished, total });
+                    continue;
                 }
             }
         }
@@ -623,11 +1097,13 @@ async fn verify_sha256(path: &Path, expected: &str, cancel: &Arc<AtomicBool>) ->
 const SPARE_DISK: u64 = 1 << 30;
 
 /// Bytes of `model` still to download into `dir`: files not there yet (or hard-linkable from a
-/// sibling Splash base quant folder), less what earlier attempts left in `.part` files.
+/// sibling GGUF/Splash/MoEShift folder or existing local model), less `.part` files.
+#[cfg(test)]
 fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
-    let sibling_base_dir = (model.format.is_splash() || model.format.is_moeshift())
-        .then(|| dir.parent().map(|p| p.join(sanitize(&model.quant.label))))
-        .flatten();
+    missing_bytes_with_existing(dir, model, &[])
+}
+
+fn missing_bytes_with_existing(dir: &Path, model: &CatalogModel, existing: &[InstalledModel]) -> u64 {
     let primary = model
         .quant
         .files
@@ -636,13 +1112,7 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
             let dest = local_file_dest(dir, model, &file.path);
             let have = match std::fs::metadata(&dest) {
                 Ok(m) if m.len() == file.size => file.size,
-                _ if sibling_base_dir.as_ref().is_some_and(|sib| {
-                    std::fs::metadata(local_file_dest(sib, model, &file.path))
-                        .is_ok_and(|m| m.len() == file.size)
-                }) =>
-                {
-                    file.size
-                }
+                _ if find_local_file_match(dir, model, file, existing).is_some() => file.size,
                 _ => std::fs::metadata(hub::part_path(&dest)).map_or(0, |m| m.len()),
             };
             acc.saturating_add(file.size.saturating_sub(have))
@@ -871,6 +1341,201 @@ mod tests {
 
         cleanup_stale_partials(&paths, std::time::Duration::ZERO);
         assert!(!stale_entropy.exists(), "stale entropy-update-* dir should be pruned");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    fn write_minimal_qwen4_moe_gguf(path: &Path) -> u64 {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        let tensor_names = [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ];
+        buf.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&3u64.to_le_bytes());
+        push_str(&mut buf, "general.architecture");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut buf, "qwen4exp");
+        push_str(&mut buf, "qwen4exp.expert_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        push_str(&mut buf, "qwen4exp.expert_used_count");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let mut rel = 0u64;
+        for name in tensor_names {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&8u64.to_le_bytes());
+            buf.extend_from_slice(&4u64.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32 (256 bytes each)
+            buf.extend_from_slice(&rel.to_le_bytes());
+            rel += 256;
+        }
+        let rem = buf.len() % 32;
+        if rem != 0 {
+            buf.resize(buf.len() + (32 - rem), 0);
+        }
+        buf.resize(buf.len() + 3 * 256, 0x42);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, &buf).unwrap();
+        buf.len() as u64
+    }
+
+    #[test]
+    fn reuses_qwen4_gguf_from_splash_external_and_other_quants_for_moeshift() {
+        let tmp = std::env::temp_dir().join(format!("superviser-moeshift-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let paths = Paths::at(&tmp);
+
+        let catalog = crate::catalog::Catalog::bundled();
+        let mut moeshift_target = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Moeshift)
+            .unwrap()
+            .clone();
+
+        // Build a synthetic single-file target matching a local GGUF in LM Studio (flat dir)
+        // and also test a Hugging Face cache symlink + a different quant (UD-Q4_K_XL).
+        let lm_dir = tmp.join("lmstudio/unsloth/Qwen4-35B-A3B-GGUF");
+        let lm_file = lm_dir.join("Qwen4-35B-A3B-UD-Q4_K_M.gguf");
+        let size = write_minimal_qwen4_moe_gguf(&lm_file);
+
+        moeshift_target.quant.files = vec![hub::RemoteFile {
+            path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(),
+            size,
+            sha256: None,
+        }];
+        moeshift_target.quant.size = size;
+
+        let lm_installed = InstalledModel {
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M".into(),
+            alias: "qwen4-35b-a3b".into(),
+            model: CatalogModel {
+                format: ModelFormat::Gguf,
+                name: "Qwen4 35B A3B".into(), // discovered name without hyphen
+                quant: crate::hub::QuantGroup {
+                    label: "UD-Q4_K_M".into(),
+                    files: vec![hub::RemoteFile {
+                        path: "Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(), // flat LM Studio layout
+                        size,
+                        sha256: None,
+                    }],
+                    size,
+                },
+                ..moeshift_target.clone()
+            },
+            installed_at: "2026-12-01T00:00:00Z".into(),
+            source: Source::LmStudio,
+            dir: lm_dir.clone(),
+        };
+
+        // 1. Exact shard reuse from external LM Studio flat layout.
+        let reuse = find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&lm_installed))
+            .expect("should reuse LM Studio GGUF");
+        assert!(reuse.is_exact());
+        assert_eq!(reuse.source().id, lm_installed.id);
+
+        let target_dir = model_dir(&paths, &moeshift_target).unwrap();
+        assert_eq!(
+            missing_bytes_with_existing(&target_dir, &moeshift_target, std::slice::from_ref(&lm_installed)),
+            moeshift_target.moeshift_experts_bytes
+        );
+
+        // 2. Different quant (UD-Q4_K_XL) from Hugging Face cache via symlink.
+        let hf_blob = tmp.join("hf_cache/blobs/blob_q4xl");
+        let xl_size = write_minimal_qwen4_moe_gguf(&hf_blob);
+        let hf_snap = tmp.join("hf_cache/snapshots/rev1");
+        std::fs::create_dir_all(hf_snap.join("UD-Q4_K_XL")).unwrap();
+        let hf_link = hf_snap.join("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../../blobs/blob_q4xl", &hf_link).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&hf_blob, &hf_link).unwrap();
+
+        let xl_installed = InstalledModel {
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL".into(),
+            alias: "qwen4-35b-a3b".into(),
+            model: CatalogModel {
+                format: ModelFormat::Gguf,
+                name: "Qwen4 35B A3B".into(),
+                quant: crate::hub::QuantGroup {
+                    label: "UD-Q4_K_XL".into(),
+                    files: vec![hub::RemoteFile {
+                        path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
+                        size: xl_size,
+                        sha256: None,
+                    }],
+                    size: xl_size,
+                },
+                ..moeshift_target.clone()
+            },
+            installed_at: "2026-12-02T00:00:00Z".into(),
+            source: Source::HuggingFace,
+            dir: hf_snap.clone(),
+        };
+
+        let compat = find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&xl_installed))
+            .expect("should reuse compatible UD-Q4_K_XL GGUF for MoEShift");
+        assert!(!compat.is_exact());
+        assert_eq!(compat.source().model.quant.label, "UD-Q4_K_XL");
+
+        // 3. `install_moeshift_from_local` hard-links the resolved HF blob and writes manifest.
+        let installed_ms = install_moeshift_from_local_with_free_space(
+            &paths,
+            &moeshift_target,
+            &xl_installed,
+            Some(Some(100 << 30)),
+        )
+        .expect("should set up MoEShift from local UD-Q4_K_XL GGUF");
+        assert_eq!(installed_ms.model.format, ModelFormat::Moeshift);
+        assert_eq!(installed_ms.model.quant.label, "UD-Q4_K_XL");
+        assert_eq!(installed_ms.model.moeshift_experts_bytes, 3 * 256);
+        let linked_entry = installed_ms.entry_path().expect("entry path");
+        assert!(linked_entry.is_file());
+        // Must not be a broken relative symlink when source came from HF cache.
+        assert!(!linked_entry.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&linked_entry).unwrap().len(), xl_size);
+
+        // 4. Sibling Splash folder is also reused for MoEShift exact matching.
+        let splash_dir = tmp.join("models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M-splash");
+        let splash_entry = splash_dir.join("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf");
+        let splash_size = write_minimal_qwen4_moe_gguf(&splash_entry);
+        let splash_installed = InstalledModel {
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M:splash".into(),
+            alias: "qwen4-35b-a3b-splash".into(),
+            model: CatalogModel {
+                format: ModelFormat::Splash,
+                quant: crate::hub::QuantGroup {
+                    label: "UD-Q4_K_M".into(),
+                    files: vec![hub::RemoteFile {
+                        path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(),
+                        size: splash_size,
+                        sha256: None,
+                    }],
+                    size: splash_size,
+                },
+                ..moeshift_target.clone()
+            },
+            installed_at: "2026-12-03T00:00:00Z".into(),
+            source: Source::App,
+            dir: splash_dir.clone(),
+        };
+        let splash_reuse =
+            find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&splash_installed))
+                .expect("should reuse Splash GGUF shards");
+        assert!(splash_reuse.is_exact());
+
         let _ = std::fs::remove_dir_all(tmp);
     }
 }

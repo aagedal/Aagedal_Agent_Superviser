@@ -3135,11 +3135,54 @@ impl App {
         Ok(removed)
     }
 
+    /// Sets up a MoEShift model by reusing the already-downloaded GGUF shards of `source_id`
+    /// (from Agent Superviser GGUF/Splash, LM Studio, Hugging Face cache, llama.cpp, or Ollama)
+    /// without downloading weights from Hugging Face.
+    pub fn enable_moeshift_from_local(
+        self: &Arc<Self>,
+        target: CatalogModel,
+        source_id: &str,
+    ) -> anyhow::Result<InstalledModel> {
+        anyhow::ensure!(target.format.is_moeshift(), "target model must use MoEShift format");
+        if !moeshift::is_supported_platform() {
+            bail!("{}", moeshift::unsupported_reason());
+        }
+        let source = self
+            .find_installed(source_id)
+            .with_context(|| format!("{source_id} is not installed"))?;
+        let installed_model = installed::install_moeshift_from_local(&self.paths, &target, &source)?;
+        if moeshift::resolve_moeshift(Some(&self.paths)).is_none() {
+            let warmup_app = self.clone();
+            tokio::spawn(async move {
+                match moeshift::install_managed_runtime_with_progress(&warmup_app.paths, |_, _| {}).await {
+                    Ok(_) => {
+                        warmup_app.bus.emit(AppEvent::Discovery);
+                    }
+                    Err(e) => {
+                        tracing::debug!("background MoEShift runtime setup deferred until load: {e:#}");
+                    }
+                }
+            });
+        }
+        self.invalidate_installed_cache();
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Discovery);
+        Ok(installed_model)
+    }
+
     /// Starts downloading `model` on the current Tokio runtime and emits `AppEvent::Download` updates.
     pub fn start_download_model(self: &Arc<Self>, model: CatalogModel) -> anyhow::Result<String> {
         installed::validate_model(&model)?;
         if self.fit(&model).is_none() {
             bail!("This model is too large for this machine's memory.");
+        }
+        let existing = self.installed();
+        if model.format.is_moeshift()
+            && let Some(reuse) = installed::find_reusable_local_gguf(&model, &existing)
+        {
+            let source_id = reuse.source().id.clone();
+            let inst = self.enable_moeshift_from_local(model, &source_id)?;
+            return Ok(inst.id);
         }
         let id = installed::model_id(&model);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3222,22 +3265,29 @@ impl App {
             let _awake = Awake::hold();
             let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
             let mut last = Instant::now();
-            let result = installed::install(&Self::hub(), &app.paths, &model, cancel, |p| {
-                if last.elapsed().as_millis() >= 250 || p.done == p.total {
-                    last = Instant::now();
-                    let ev = DownloadEvent {
-                        id: task_id.clone(),
-                        name: name.clone(),
-                        needs,
-                        done: p.done,
-                        total: p.total,
-                        finished: false,
-                        error: None,
-                    };
-                    app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), ev.clone());
-                    app.bus.emit(AppEvent::Download(ev));
-                }
-            })
+            let result = installed::install_with_existing(
+                &Self::hub(),
+                &app.paths,
+                &model,
+                &existing,
+                cancel,
+                |p| {
+                    if last.elapsed().as_millis() >= 250 || p.done == p.total {
+                        last = Instant::now();
+                        let ev = DownloadEvent {
+                            id: task_id.clone(),
+                            name: name.clone(),
+                            needs,
+                            done: p.done,
+                            total: p.total,
+                            finished: false,
+                            error: None,
+                        };
+                        app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), ev.clone());
+                        app.bus.emit(AppEvent::Download(ev));
+                    }
+                },
+            )
             .await;
             dl_guard.finish();
             let (finished, error) = match result {

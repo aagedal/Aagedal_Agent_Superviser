@@ -206,12 +206,99 @@ pub fn cleanup_stale_ephemeral_keys(paths: &Paths) {
     }
 }
 
+/// Where an active Hugging Face access token was loaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HfTokenSource {
+    /// Saved directly in the OS Keychain via Agent Superviser Settings.
+    Keychain,
+    /// Provided by the `HF_TOKEN` environment variable.
+    Env,
+    /// Saved by the Hugging Face CLI (`hf auth login` / `huggingface-cli login`) at `$HF_HOME/token`.
+    Cli,
+}
+
+impl HfTokenSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Keychain => "Saved in Keychain",
+            Self::Env => "Using HF_TOKEN",
+            Self::Cli => "Signed in via HF CLI",
+        }
+    }
+}
+
 fn hf_entry() -> keyring::Result<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, HF_TOKEN_USER)
 }
 
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves the Hugging Face CLI token file path (`$HF_TOKEN_PATH`, `$HF_HOME/token`, or
+/// `~/.cache/huggingface/token`), matching `huggingface_hub`'s default storage layout.
+pub fn hf_cli_token_path() -> Option<PathBuf> {
+    if let Some(path) = non_empty_env_path("HF_TOKEN_PATH") {
+        return Some(path);
+    }
+    if let Some(hf_home) = non_empty_env_path("HF_HOME") {
+        return Some(hf_home.join("token"));
+    }
+    let base = directories::BaseDirs::new()?;
+    let xdg_cache = non_empty_env_path("XDG_CACHE_HOME")
+        .unwrap_or_else(|| base.home_dir().join(".cache"));
+    Some(xdg_cache.join("huggingface").join("token"))
+}
+
+fn read_hf_token_file(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Returns whether a Hugging Face token is explicitly saved in Agent Superviser's Keychain entry.
+pub fn hf_keychain_token_set() -> bool {
+    hf_entry()
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .is_some_and(|t| !t.trim().is_empty())
+}
+
+/// Returns the active Hugging Face access token and where it came from, checking:
+/// 1. Agent Superviser's OS Keychain entry
+/// 2. The `HF_TOKEN` environment variable
+/// 3. The Hugging Face CLI token file (`hf auth login` / `huggingface-cli login`)
+pub fn hf_token_with_source() -> Option<(String, HfTokenSource)> {
+    if let Some(tok) = hf_entry()
+        .ok()
+        .and_then(|e| e.get_password().ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+    {
+        return Some((tok, HfTokenSource::Keychain));
+    }
+    if let Ok(tok) = std::env::var("HF_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_string(), HfTokenSource::Env));
+        }
+    }
+    if let Some(path) = hf_cli_token_path()
+        && let Some(tok) = read_hf_token_file(&path)
+    {
+        return Some((tok, HfTokenSource::Cli));
+    }
+    None
+}
+
 pub fn hf_token() -> Option<String> {
-    hf_entry().ok()?.get_password().ok().filter(|t| !t.is_empty())
+    hf_token_with_source().map(|(tok, _)| tok)
+}
+
+pub fn hf_token_source() -> Option<HfTokenSource> {
+    hf_token_with_source().map(|(_, src)| src)
 }
 
 pub fn set_hf_token(token: Option<&str>) -> anyhow::Result<()> {
@@ -224,4 +311,22 @@ pub fn set_hf_token(token: Option<&str>) -> anyhow::Result<()> {
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_trims_hf_cli_token_file() {
+        let tmp = std::env::temp_dir().join(format!("superviser-hf-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let token_path = tmp.join("token");
+        std::fs::write(&token_path, "  hf_test_token_123 \n").unwrap();
+        assert_eq!(read_hf_token_file(&token_path).as_deref(), Some("hf_test_token_123"));
+        std::fs::write(&token_path, "   \n").unwrap();
+        assert_eq!(read_hf_token_file(&token_path), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

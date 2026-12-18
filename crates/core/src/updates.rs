@@ -29,6 +29,7 @@ pub const WEEKLY_INTERVAL_SECS: u64 = 7 * 24 * 60 * 60;
 const LLAMA_RELEASES_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=25";
 const PYPI_MLX_LM_API: &str = "https://pypi.org/pypi/mlx-lm/json";
+const PYPI_MLX_API: &str = "https://pypi.org/pypi/mlx/json";
 
 /// Persisted metadata for weekly runtime update checks (`<data>/runtime-updates.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,21 +669,22 @@ pub async fn update_mlx_runtime_with(
         .timeout(Duration::from_secs(30))
         .user_agent("AgentSuperviser")
         .build()
-        .context("building HTTP client for PyPI mlx-lm check")?;
+        .context("building HTTP client for PyPI MLX check")?;
 
-    let pkg: PyPiPackage = client
-        .get(PYPI_MLX_LM_API)
-        .send()
-        .await
-        .context("fetching mlx-lm metadata from PyPI")?
-        .error_for_status()
-        .context("PyPI mlx-lm metadata returned an error")?
-        .json()
-        .await
-        .context("parsing PyPI mlx-lm metadata")?;
-
-    let latest_version = pkg.info.version.trim().to_string();
-    if latest_version.is_empty() {
+    let (lm_res, core_res) = tokio::join!(
+        fetch_pypi_version(&client, PYPI_MLX_LM_API, "mlx-lm"),
+        fetch_pypi_version(&client, PYPI_MLX_API, "mlx"),
+    );
+    let latest_version = lm_res?;
+    let latest_mlx_core = match core_res {
+        Ok(ver) if !ver.is_empty() => Some(ver),
+        Ok(_) => None,
+        Err(err) => {
+            tracing::debug!("PyPI core mlx metadata check skipped: {err:#}");
+            None
+        }
+    };
+    if latest_version.is_empty() && latest_mlx_core.is_none() {
         return Ok(MlxUpdateStatus::UpToDate);
     }
 
@@ -690,7 +692,8 @@ pub async fn update_mlx_runtime_with(
     // treat our pinned upstream commit (`QWEN4_DEV_VERSION_FLOOR`) as the target when `git` is
     // available so existing users on `0.32.2` upgrade cleanly, and once PyPI publishes `0.32.3+`,
     // `latest_version` supersedes the dev build automatically.
-    let target_version = if mlx::is_newer_version(mlx::QWEN4_MIN_PYPI_VERSION, &latest_version)
+    let target_lm_version = if !latest_version.is_empty()
+        && mlx::is_newer_version(mlx::QWEN4_MIN_PYPI_VERSION, &latest_version)
         && crate::paths::find_program("git").is_some()
     {
         mlx::QWEN4_DEV_VERSION_FLOOR.to_string()
@@ -698,36 +701,106 @@ pub async fn update_mlx_runtime_with(
         latest_version
     };
 
-    if let Some(local_version) = active.version.as_deref()
-        && !mlx::is_newer_version(&target_version, local_version)
-    {
+    let (lm_needs_update, core_needs_update) = mlx_update_needed(
+        active.version.as_deref(),
+        (!target_lm_version.is_empty()).then_some(target_lm_version.as_str()),
+        active.mlx_version.as_deref(),
+        latest_mlx_core.as_deref(),
+    );
+
+    if !lm_needs_update && !core_needs_update {
         tracing::debug!(
-            "mlx-lm is up to date (local {local_version}, target {target_version})"
+            "MLX runtime is up to date (mlx-lm local {:?} / target {:?}, mlx local {:?} / latest {:?})",
+            active.version,
+            target_lm_version,
+            active.mlx_version,
+            latest_mlx_core,
         );
         return Ok(MlxUpdateStatus::UpToDate);
     }
 
+    let target_label = format_mlx_update_label(
+        (!target_lm_version.is_empty()).then_some(target_lm_version.as_str()),
+        latest_mlx_core.as_deref(),
+        core_needs_update,
+    );
+
     if is_mlx_in_use() {
         tracing::info!(
-            "newer mlx-lm {target_version} available; deferring upgrade while an MLX model is loaded"
+            "newer MLX runtime ({target_label}) available; deferring upgrade while an MLX model is loaded"
         );
-        return Ok(MlxUpdateStatus::DeferredInUse(target_version));
+        return Ok(MlxUpdateStatus::DeferredInUse(target_label));
     }
 
     tracing::info!(
-        "upgrading Apple Silicon MLX runtime (mlx-lm {} -> {})",
+        "upgrading Apple Silicon MLX runtime (mlx-lm {} -> {}, mlx {} -> {})",
         active.version.as_deref().unwrap_or("unknown"),
-        target_version
+        if target_lm_version.is_empty() { "unchanged" } else { target_lm_version.as_str() },
+        active.mlx_version.as_deref().unwrap_or("unknown"),
+        latest_mlx_core.as_deref().unwrap_or("unknown"),
     );
     let Some(upgraded) = mlx::upgrade_managed_runtime_if_unused(paths, &is_mlx_in_use).await? else {
         tracing::info!(
-            "deferring mlx-lm {target_version} activation because an MLX model became active during upgrade"
+            "deferring MLX runtime ({target_label}) activation because an MLX model became active during upgrade"
         );
-        return Ok(MlxUpdateStatus::DeferredInUse(target_version));
+        return Ok(MlxUpdateStatus::DeferredInUse(target_label));
     };
-    let installed = upgraded.version.unwrap_or(target_version);
-    tracing::info!("activated auto-updated mlx-lm {installed}");
+    let installed = format_mlx_update_label(
+        upgraded.version.as_deref().or((!target_lm_version.is_empty()).then_some(target_lm_version.as_str())),
+        upgraded.mlx_version.as_deref().or(latest_mlx_core.as_deref()),
+        core_needs_update,
+    );
+    tracing::info!("activated auto-updated MLX runtime ({installed})");
     Ok(MlxUpdateStatus::Updated(installed))
+}
+
+async fn fetch_pypi_version(
+    client: &reqwest::Client,
+    url: &str,
+    pkg_name: &str,
+) -> anyhow::Result<String> {
+    let pkg: PyPiPackage = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("fetching {pkg_name} metadata from PyPI"))?
+        .error_for_status()
+        .with_context(|| format!("PyPI {pkg_name} metadata returned an error"))?
+        .json()
+        .await
+        .with_context(|| format!("parsing PyPI {pkg_name} metadata"))?;
+    Ok(pkg.info.version.trim().to_string())
+}
+
+fn mlx_update_needed(
+    local_lm: Option<&str>,
+    target_lm: Option<&str>,
+    local_mlx: Option<&str>,
+    latest_mlx: Option<&str>,
+) -> (bool, bool) {
+    let lm_needs = match (target_lm, local_lm) {
+        (Some(target), Some(local)) if !target.is_empty() => mlx::is_newer_version(target, local),
+        (Some(target), None) if !target.is_empty() => true,
+        _ => false,
+    };
+    let core_needs = match (latest_mlx, local_mlx) {
+        (Some(latest), Some(local)) if !latest.is_empty() => mlx::is_newer_version(latest, local),
+        _ => false,
+    };
+    (lm_needs, core_needs)
+}
+
+fn format_mlx_update_label(
+    lm_version: Option<&str>,
+    mlx_version: Option<&str>,
+    include_core_mlx: bool,
+) -> String {
+    match (lm_version, mlx_version, include_core_mlx) {
+        (Some(lm), Some(core), true) => format!("{lm} / mlx {core}"),
+        (Some(lm), _, _) => lm.to_string(),
+        (None, Some(core), _) => format!("mlx {core}"),
+        (None, None, _) => "latest".into(),
+    }
 }
 
 fn update_lock() -> &'static tokio::sync::Mutex<()> {
@@ -1034,5 +1107,37 @@ mod tests {
         assert!(!root.join(".backup-def").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mlx_update_check_detects_both_mlx_lm_and_core_mlx_releases() {
+        // Both up to date.
+        assert_eq!(
+            mlx_update_needed(Some("0.32.3.dev0"), Some("0.32.3.dev0"), Some("0.33.0"), Some("0.33.0")),
+            (false, false)
+        );
+        // Core mlx bumped (0.32.5 -> 0.33.0) while mlx-lm stays on same version.
+        assert_eq!(
+            mlx_update_needed(Some("0.32.3.dev0"), Some("0.32.3.dev0"), Some("0.32.5"), Some("0.33.0")),
+            (false, true)
+        );
+        assert_eq!(
+            format_mlx_update_label(Some("0.32.3.dev0"), Some("0.33.0"), true),
+            "0.32.3.dev0 / mlx 0.33.0"
+        );
+        // Only mlx-lm bumped.
+        assert_eq!(
+            mlx_update_needed(Some("0.32.2"), Some("0.32.3"), Some("0.33.0"), Some("0.33.0")),
+            (true, false)
+        );
+        assert_eq!(
+            format_mlx_update_label(Some("0.32.3"), Some("0.33.0"), false),
+            "0.32.3"
+        );
+        // Unknown local core mlx does not spuriously loop upgrades when mlx-lm is current.
+        assert_eq!(
+            mlx_update_needed(Some("0.32.3"), Some("0.32.3"), None, Some("0.33.0")),
+            (false, false)
+        );
     }
 }
