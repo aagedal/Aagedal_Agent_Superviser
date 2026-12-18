@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::catalog::{KvType, Sampling};
 use crate::gguf::{self, DraftKind};
 use crate::mlx::MlxServer;
+use crate::moeshift::MoeshiftServer;
 use crate::quant;
 use crate::splash::SplashServer;
 
@@ -1352,11 +1353,13 @@ impl LlamaServer {
 }
 
 /// A running local inference server behind the guard: `llama-server` (GGUF), an Apple Silicon
-/// MLX server (`mlx_lm.server`, `vllm-mlx`, or a custom MLX sidecar), or Splash (`incoai/splash`).
+/// MLX server (`mlx_lm.server`, `vllm-mlx`, or a custom MLX sidecar), Splash (`incoai/splash`),
+/// or MoEShift (`davide-troiani/moeshift`).
 pub enum ModelServer {
     Llama(LlamaServer),
     Mlx(MlxServer),
     Splash(SplashServer),
+    Moeshift(MoeshiftServer),
 }
 
 impl ModelServer {
@@ -1365,6 +1368,7 @@ impl ModelServer {
             Self::Llama(s) => s.base_url(),
             Self::Mlx(s) => s.base_url(),
             Self::Splash(s) => s.base_url(),
+            Self::Moeshift(s) => s.base_url(),
         }
     }
 
@@ -1373,6 +1377,7 @@ impl ModelServer {
             Self::Llama(s) => &s.alias,
             Self::Mlx(s) => &s.alias,
             Self::Splash(s) => &s.alias,
+            Self::Moeshift(s) => &s.alias,
         }
     }
 
@@ -1381,6 +1386,7 @@ impl ModelServer {
             Self::Llama(s) => s.pid(),
             Self::Mlx(s) => s.pid(),
             Self::Splash(s) => s.pid(),
+            Self::Moeshift(s) => s.pid(),
         }
     }
 
@@ -1389,6 +1395,7 @@ impl ModelServer {
             Self::Llama(s) => s.is_running(),
             Self::Mlx(s) => s.is_running(),
             Self::Splash(s) => s.is_running(),
+            Self::Moeshift(s) => s.is_running(),
         }
     }
 
@@ -1397,6 +1404,7 @@ impl ModelServer {
             Self::Llama(s) => s.stop().await,
             Self::Mlx(s) => s.stop().await,
             Self::Splash(s) => s.stop().await,
+            Self::Moeshift(s) => s.stop().await,
         }
     }
 
@@ -1405,7 +1413,7 @@ impl ModelServer {
         match self {
             Self::Llama(_) => None,
             Self::Mlx(s) => s.upstream_model_override(),
-            Self::Splash(_) => None,
+            Self::Splash(_) | Self::Moeshift(_) => None,
         }
     }
 
@@ -1415,13 +1423,14 @@ impl ModelServer {
             Self::Llama(s) => s.api_key(),
             Self::Mlx(s) => s.api_key(),
             Self::Splash(s) => s.api_key(),
+            Self::Moeshift(s) => s.api_key(),
         }
     }
 
     pub fn as_llama(&self) -> Option<&LlamaServer> {
         match self {
             Self::Llama(s) => Some(s),
-            Self::Mlx(_) | Self::Splash(_) => None,
+            Self::Mlx(_) | Self::Splash(_) | Self::Moeshift(_) => None,
         }
     }
 }
@@ -1476,7 +1485,10 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                     let is_splash = (command.contains("splash") || command.contains("launcher.py"))
                         && command.contains("127.0.0.1")
                         && expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
-                    is_llama || is_mlx || is_kiwix || is_splash
+                    let is_moeshift = command.contains("moeshift")
+                        && command.contains("127.0.0.1")
+                        && expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
+                    is_llama || is_mlx || is_kiwix || is_splash || is_moeshift
                 })
         };
         if let Some(pid) = pid

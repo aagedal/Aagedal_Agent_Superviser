@@ -19,6 +19,7 @@ use superviser_core::hardware::Hardware;
 use superviser_core::hub::{self, Hub};
 use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
+use superviser_core::moeshift::{self, MoeshiftRuntimeStatus, MoeshiftServer, MoeshiftServerConfig};
 use superviser_core::paths::{PROTECTED_NAMES, Paths};
 use superviser_core::project::{Project, ProjectJudge};
 use superviser_core::providers::SubscriptionProvider;
@@ -548,10 +549,10 @@ impl Running {
         }
         match &self.server {
             ModelServer::Mlx(_) => Some(format!(
-                "{} is running on text-only mlx-lm, which does not support image attachments yet. Remove the image or switch to a GGUF or Splash model with a vision projector (mmproj).",
+                "{} is running on text-only mlx-lm, which does not support image attachments yet. Remove the image or switch to a GGUF, Splash, or MoEShift model with a vision projector (mmproj).",
                 self.model.name
             )),
-            ModelServer::Llama(_) | ModelServer::Splash(_) => Some(format!(
+            ModelServer::Llama(_) | ModelServer::Splash(_) | ModelServer::Moeshift(_) => Some(format!(
                 "{} is loaded without a vision projector (mmproj). Open Settings → Models → On this Mac → Add-ons to download its vision projector, then reload the model.",
                 self.model.name
             )),
@@ -1403,6 +1404,11 @@ impl App {
         splash::runtime_status(&self.paths)
     }
 
+    /// Status of the Apple Silicon MoEShift SSD-streaming runtime (`davide-troiani/moeshift`).
+    pub fn moeshift_runtime_status(&self) -> MoeshiftRuntimeStatus {
+        moeshift::runtime_status(&self.paths)
+    }
+
     /// Status of the Entropy coding harness (embedded baseline vs newer out-of-band sidecar).
     pub fn entropy_runtime_status(&self) -> EntropyRuntimeStatus {
         entropy_runtime::runtime_status(&self.paths)
@@ -1440,6 +1446,28 @@ impl App {
             "Unload any running Splash model before removing the Splash runtime."
         );
         let removed = splash::remove_managed_runtime(&self.paths)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
+    }
+
+    /// Whether any MoEShift model server is currently loaded or starting.
+    pub fn has_running_moeshift_server(&self) -> bool {
+        self.models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.format.is_moeshift() && !matches!(m.state, LoadState::Failed { .. }))
+    }
+
+    /// Removes the app-managed MoEShift runtime when no MoEShift model is currently loaded.
+    pub fn remove_moeshift_runtime(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.has_running_moeshift_server(),
+            "Unload any running MoEShift model before removing the MoEShift runtime."
+        );
+        let removed = moeshift::remove_managed_runtime(&self.paths)?;
         if removed {
             self.bus.emit(AppEvent::Discovery);
         }
@@ -2899,7 +2927,7 @@ impl App {
             .with_context(|| format!("{id} is not installed"))?;
         anyhow::ensure!(
             !model.model.format.is_mlx(),
-            "Add-on companion files apply to GGUF and Splash models only."
+            "Add-on companion files apply to GGUF, Splash, and MoEShift models only."
         );
         anyhow::ensure!(!model.model.repo.is_empty(), "{} has no Hugging Face repository", model.model.name);
         let hub = Self::hub();
@@ -3121,6 +3149,23 @@ impl App {
                     }
                     Err(e) => {
                         tracing::debug!("background Splash runtime download deferred until load: {e:#}");
+                    }
+                }
+            });
+        }
+        // Proactively build/install MoEShift in the background when the user picks a MoEShift model.
+        if model.format.is_moeshift()
+            && moeshift::is_supported_platform()
+            && moeshift::resolve_moeshift(Some(&app.paths)).is_none()
+        {
+            let warmup_app = self.clone();
+            tokio::spawn(async move {
+                match moeshift::install_managed_runtime_with_progress(&warmup_app.paths, |_, _| {}).await {
+                    Ok(_) => {
+                        warmup_app.bus.emit(AppEvent::Discovery);
+                    }
+                    Err(e) => {
+                        tracing::debug!("background MoEShift runtime setup deferred until load: {e:#}");
                     }
                 }
             });
@@ -3976,6 +4021,7 @@ impl App {
                         ModelFormat::Gguf => "llama-server",
                         ModelFormat::Mlx => "mlx-server",
                         ModelFormat::Splash => "splash-server",
+                        ModelFormat::Moeshift => "moeshift-server",
                     };
                     let log_file = self.paths.logs().join(format!(
                         "{prefix}-{}.log",
@@ -4341,6 +4387,7 @@ impl App {
         let model = self.find_installed(id).with_context(|| format!("{id} is not installed"))?;
         let is_mlx = model.model.format.is_mlx();
         let is_splash = model.model.format.is_splash();
+        let is_moeshift = model.model.format.is_moeshift();
         let is_gguf = model.model.format.is_gguf();
         let entry = model.entry_path().context("model has no entry path")?;
         let llama_binary = if is_gguf {
@@ -4367,8 +4414,17 @@ impl App {
         } else {
             None
         };
+        let existing_moeshift_runtime = if is_moeshift {
+            if !moeshift::is_supported_platform() {
+                bail!("{}", moeshift::unsupported_reason());
+            }
+            moeshift::resolve_moeshift(Some(&self.paths))
+        } else {
+            None
+        };
         let needs_mlx_setup = is_mlx && existing_mlx_runtime.is_none();
         let needs_splash_setup = is_splash && existing_splash_runtime.is_none();
+        let needs_moeshift_setup = is_moeshift && existing_moeshift_runtime.is_none();
         secrets::upstream_api_key(&self.paths)?;
         let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed);
         let file_key = Self::model_file_key(id);
@@ -4479,16 +4535,20 @@ impl App {
             };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
-                progress: Some(if needs_mlx_setup || needs_splash_setup { 0.04 } else { 0.03 }),
+                progress: Some(if needs_mlx_setup || needs_splash_setup || needs_moeshift_setup { 0.04 } else { 0.03 }),
                 stage: Some(
                     if needs_mlx_setup {
                         "Setting up MLX runtime (first time only)…"
                     } else if needs_splash_setup {
                         "Downloading Splash runtime (first time only)…"
+                    } else if needs_moeshift_setup {
+                        "Setting up MoEShift runtime (first time only)…"
                     } else if is_mlx {
                         "Starting MLX server…"
                     } else if is_splash {
                         "Starting Splash server…"
+                    } else if is_moeshift {
+                        "Checking SSD experts…"
                     } else {
                         "Starting llama-server…"
                     }
@@ -4658,6 +4718,8 @@ impl App {
                 "mlx-server"
             } else if is_splash {
                 "splash-server"
+            } else if is_moeshift {
+                "moeshift-server"
             } else {
                 "llama-server"
             }
@@ -4934,6 +4996,184 @@ impl App {
                                 .extension()
                                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
                         anyhow::Ok((ModelServer::Splash(server), vision_enabled))
+                    }
+                    Err(_) if !still_active() => {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name))
+                    }
+                    Err(e) => {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        Err(e.context(format!("see {}", log_file.display())))
+                    }
+                }
+            } else if is_moeshift {
+                let (moeshift_rt, auto_installed) = match existing_moeshift_runtime {
+                    Some(rt) => (rt, false),
+                    None => {
+                        let rt = moeshift::install_managed_runtime_with_progress(&self.paths, |frac, stage| {
+                            let mapped = (frac * 0.35).clamp(0.02, 0.35);
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(mapped),
+                                    stage: Some(stage.to_string()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: mapped,
+                                stage: stage.to_string(),
+                            });
+                        })
+                        .await?;
+                        self.bus.emit(AppEvent::Discovery);
+                        (rt, true)
+                    }
+                };
+                if !still_active() {
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                let experts_dir = model
+                    .moeshift_experts_dir()
+                    .context("MoEShift model has no experts directory")?;
+                let extract_cancel = Arc::new(AtomicBool::new(false));
+                let extract_start = if auto_installed { 0.36f32 } else { 0.05f32 };
+                let extract_end = 0.72f32;
+                let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
+                let mut extract_handle = tokio::spawn({
+                    let entry = entry.clone();
+                    let experts_dir = experts_dir.clone();
+                    let cancel = extract_cancel.clone();
+                    async move {
+                        moeshift::ensure_experts_prepared(entry, experts_dir, cancel, move |done, total| {
+                            let _ = prog_tx.send((done, total));
+                        })
+                        .await
+                    }
+                });
+                let prepared = loop {
+                    tokio::select! {
+                        res = &mut extract_handle => {
+                            break res.context("MoEShift expert preparation task panicked")??;
+                        }
+                        Some((done, total)) = prog_rx.recv() => {
+                            if !still_active() {
+                                extract_cancel.store(true, Ordering::Relaxed);
+                            } else {
+                                let pct = if total > 0 { done as f32 / total as f32 } else { 1.0 };
+                                let frac = (extract_start + pct * (extract_end - extract_start))
+                                    .clamp(extract_start, extract_end);
+                                let stage = format!(
+                                    "Preparing SSD experts ({done}/{total} layers, first time only)…"
+                                );
+                                if let Some(m) = self
+                                    .models
+                                    .lock()
+                                    .unwrap()
+                                    .iter_mut()
+                                    .find(|m| m.id == id && m.load_id == load_id)
+                                {
+                                    m.state = LoadState::Loading {
+                                        progress: Some(frac),
+                                        stage: Some(stage.clone()),
+                                    };
+                                }
+                                self.bus.emit(AppEvent::LoadProgress {
+                                    model: id.to_string(),
+                                    name: model.model.name.clone(),
+                                    progress: frac,
+                                    stage,
+                                });
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if !still_active() {
+                                extract_cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                };
+                if !still_active() {
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                let (selective_mmap, prefill_bank) =
+                    superviser_core::moeshift::manifest_runtime_tuning(&experts_dir);
+                let config = MoeshiftServerConfig {
+                    binary: moeshift_rt.path,
+                    model_path: entry.clone(),
+                    experts_dir,
+                    mmproj_path: mmproj_path.clone(),
+                    alias: model.alias.clone(),
+                    context: fit.context,
+                    port: runtime::free_port()?,
+                    api_key_file: ephemeral_key.path().to_path_buf(),
+                    log_file: log_file.clone(),
+                    prompt_cache,
+                    sampling: curated.and_then(|m| m.sampling),
+                    kv: fit.kv,
+                    selective_mmap,
+                    prefill_bank,
+                    protected_slots: 6,
+                    threads: 8,
+                };
+                let mut server = MoeshiftServer::start(config.clone())
+                    .await?
+                    .with_ephemeral_key_file(ephemeral_key);
+                if let Some(pid) = server.pid() {
+                    self.loading_pids.lock().unwrap().insert(load_id, pid);
+                    self.remember_pid_port(&file_key, pid, Some(config.port));
+                }
+                if !still_active() {
+                    self.loading_pids.lock().unwrap().remove(&load_id);
+                    clear_pid_if_owned();
+                    server.stop().await;
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                let load_floor = if prepared {
+                    0.73f32
+                } else if auto_installed {
+                    0.36f32
+                } else {
+                    0.0f32
+                };
+                match server
+                    .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                        let fraction = (load_floor + p.fraction * (0.99 - load_floor)).min(0.99);
+                        if let Some(m) = self
+                            .models
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|m| m.id == id && m.load_id == load_id)
+                        {
+                            m.state = LoadState::Loading {
+                                progress: Some(fraction),
+                                stage: Some(p.stage.clone()),
+                            };
+                        }
+                        self.bus.emit(AppEvent::LoadProgress {
+                            model: id.to_string(),
+                            name: model.model.name.clone(),
+                            progress: fraction,
+                            stage: p.stage,
+                        });
+                    })
+                    .await
+                {
+                    Ok(()) => {
+                        let vision_enabled = config.mmproj_path.is_some();
+                        anyhow::Ok((ModelServer::Moeshift(server), vision_enabled))
                     }
                     Err(_) if !still_active() => {
                         self.loading_pids.lock().unwrap().remove(&load_id);

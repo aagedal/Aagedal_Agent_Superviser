@@ -253,8 +253,24 @@ pub const SPLASH_CONCEPT: ConceptGuide = ConceptGuide {
         "On-demand download: Splash is not bundled with Agent Superviser. Choosing a Splash variant downloads the verified macOS binary automatically on first use, while `llama.cpp` remains the default.",
         "Trade-offs vs. GGUF: requires an Apple M3 or newer Mac running macOS 26.4+, only supports selected model families, needs extra disk/RAM for its DFlash 2 draft, and has fewer precision/add-on knobs than `llama.cpp`.",
     ],
-    tip: Some("Tip: Expand a model card in Settings → Models → Add models to compare GGUF, MLX, and Splash variants side by side."),
-    related: &["runtime", "gguf", "mlx", "dflash", "speculative"],
+    tip: Some("Tip: Expand a model card in Settings → Models → Add models to compare GGUF, MLX, Splash, and MoEShift variants side by side."),
+    related: &["runtime", "gguf", "mlx", "moeshift", "dflash", "speculative"],
+};
+
+pub const MOESHIFT_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "moeshift",
+    short_name: "MoEShift",
+    category: ConceptCategory::Models,
+    title: "What is MoEShift?",
+    badge: "Low RAM",
+    summary: "MoEShift is an open-source SSD-streaming Mixture-of-Experts inference engine for Apple Silicon that loads only the active experts on demand, running large 4-bit MoE models like Qwen4 35B-A3B (~5.5 GB RAM) and NemoChonk Nano 95B-A7B (~8.5 GB RAM) on 16 GB+ Macs.",
+    details: &[
+        "Run larger models on smaller Macs: instead of keeping every routed expert in unified memory (36 GB+ for Qwen4 35B-A3B, 64 GB+ for NemoChonk Nano 95B-A7B), MoEShift repacks routed experts once on disk and streams them read-only with Lookahead Expert Scheduling + a small protected Metal cache.",
+        "Works on any Apple Silicon Mac (M1–M5): keeps RAM free for Xcode, Docker, and browsers and avoids macOS swap pressure during long sessions.",
+        "Trade-offs vs. RAM-resident GGUF: requires extra SSD space for the one-time expert extraction (~56 GB total for Qwen4 35B-A3B, ~101 GB total for NemoChonk Nano 95B-A7B) and runs at SSD-streamed decode speeds rather than full unified-memory bandwidth.",
+    ],
+    tip: Some("Tip: First launch automatically prepares the SSD expert files once in pure Rust (no Python required), and reuses your existing GGUF shards if already downloaded."),
+    related: &["runtime", "moe", "gguf", "engram", "kv-cache"],
 };
 
 pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
@@ -263,14 +279,14 @@ pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
     category: ConceptCategory::Models,
     title: "What is an inference engine (runtime)?",
     badge: "Runtime",
-    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX, `splash` for Splash) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
+    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX, `splash` for Splash, `moeshift` for MoEShift) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
     details: &[
-        "Automatic selection: `llama-server` (from llama.cpp) is the default for GGUF models, `mlx_lm.server` runs MLX models, and `splash` (downloaded on demand) runs Splash models. Picking a model variant chooses the right runtime automatically.",
+        "Automatic selection: `llama-server` (from llama.cpp) is the default for GGUF models, `mlx_lm.server` runs MLX models, `splash` runs M3+ Splash models, and `moeshift` streams MoE experts from SSD on Apple Silicon. Picking a model variant chooses the right runtime automatically.",
         "Private behind the guard: engines bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
-        "Weekly auto-updates: `llama.cpp`, `mlx-lm`, and any installed Splash runtime update in the background once a week into app storage without interrupting loaded models.",
+        "Weekly auto-updates: `llama.cpp`, `mlx-lm`, and any installed Splash or MoEShift runtime update in the background once a week into app storage without interrupting loaded models.",
     ],
     tip: Some("Tip: Check Settings → Models → On this Mac to see active runtime versions or trigger an immediate update check."),
-    related: &["inference", "gguf", "mlx", "splash", "harness", "kv-cache", "speculative"],
+    related: &["inference", "gguf", "mlx", "splash", "moeshift", "harness", "kv-cache", "speculative"],
 };
 
 pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -707,6 +723,7 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &GGUF_CONCEPT,
     &MLX_CONCEPT,
     &SPLASH_CONCEPT,
+    &MOESHIFT_CONCEPT,
     &RUNTIME_CONCEPT,
     &KV_CACHE_CONCEPT,
     &HYBRID_ATTENTION_CONCEPT,
@@ -1453,6 +1470,14 @@ pub fn format_badge(
             p.warn,
             "Splash · M3+ Apple Silicon",
             "Model-specific Metal kernels + DFlash 2 speculative decoding for maximum speed on M3+ Macs (macOS 26.4+). Downloaded on demand on first use.",
+        ),
+        ModelFormat::Moeshift => (
+            "MoEShift",
+            p.good.opacity(0.16),
+            p.good.opacity(0.45),
+            p.good,
+            "MoEShift · SSD expert streaming",
+            "Streams routed MoE experts from SSD on demand on any Apple Silicon Mac so 4-bit Qwen4 35B-A3B runs in ~5.5 GB RAM (needs ~56 GB SSD).",
         ),
     };
     div()

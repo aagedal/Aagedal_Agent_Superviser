@@ -93,6 +93,7 @@ pub enum ModelFormat {
     Gguf,
     Mlx,
     Splash,
+    Moeshift,
 }
 
 impl ModelFormat {
@@ -101,6 +102,7 @@ impl ModelFormat {
             Self::Gguf => "GGUF",
             Self::Mlx => "MLX",
             Self::Splash => "Splash",
+            Self::Moeshift => "MoEShift",
         }
     }
 
@@ -116,12 +118,17 @@ impl ModelFormat {
         matches!(self, Self::Splash)
     }
 
-    /// Canonical display ordering inside a grouped model card (`GGUF` default first, then `MLX`, then `Splash`).
+    pub fn is_moeshift(self) -> bool {
+        matches!(self, Self::Moeshift)
+    }
+
+    /// Canonical display ordering inside a grouped model card (`GGUF` default first, then `MLX`, then `Splash`, then `MoEShift`).
     pub fn sort_order(self) -> u8 {
         match self {
             Self::Gguf => 0,
             Self::Mlx => 1,
             Self::Splash => 2,
+            Self::Moeshift => 3,
         }
     }
 }
@@ -176,6 +183,13 @@ pub struct CatalogModel {
     /// Pinned DFlash 2 draft weights paired with a [`ModelFormat::Splash`] entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub splash_draft: Option<SplashDraft>,
+    /// Resident working-set bytes in RAM for [`ModelFormat::Moeshift`] SSD-streaming models
+    /// (excluding KV cache and compute overhead). `0` for non-MoEShift models.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moeshift_resident_bytes: u64,
+    /// Extra SSD bytes occupied by repacked `experts/layer_NNN.bin` files for [`ModelFormat::Moeshift`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub moeshift_experts_bytes: u64,
     pub quant: QuantGroup,
 }
 
@@ -529,7 +543,7 @@ impl Catalog {
     pub fn curated(&self, repo: &str) -> Option<&CatalogModel> {
         self.models
             .iter()
-            .find(|m| m.repo.eq_ignore_ascii_case(repo) && !m.format.is_splash())
+            .find(|m| m.repo.eq_ignore_ascii_case(repo) && !m.format.is_splash() && !m.format.is_moeshift())
             .or_else(|| self.models.iter().find(|m| m.repo.eq_ignore_ascii_case(repo)))
     }
 
@@ -563,6 +577,7 @@ impl Catalog {
                 ModelFormat::Gguf => true,
                 ModelFormat::Mlx => apple_silicon,
                 ModelFormat::Splash => apple_silicon && hardware.splash_supported,
+                ModelFormat::Moeshift => apple_silicon,
             })
             .filter_map(|model| {
                 let fit = model.fit_for_hardware(hardware, options)?;
@@ -679,6 +694,30 @@ impl CatalogModel {
         self.quant.size.saturating_add(self.splash_draft_bytes())
     }
 
+    /// Total SSD footprint after preparation (download size + repacked MoEShift experts if any).
+    pub fn total_disk_size(&self) -> u64 {
+        self.total_download_size()
+            .saturating_add(self.moeshift_experts_bytes)
+    }
+
+    /// Resident weight bytes kept in unified memory / VRAM during inference (excluding KV cache
+    /// and compute buffers). MoEShift streams routed experts from SSD so only a compact resident
+    /// working set lives in RAM.
+    pub fn resident_bytes(&self) -> u64 {
+        if self.format.is_moeshift() {
+            if self.moeshift_resident_bytes > 0 {
+                self.moeshift_resident_bytes
+            } else {
+                crate::moeshift::DEFAULT_RESIDENT_BYTES
+            }
+        } else {
+            self.quant
+                .size
+                .saturating_sub(self.lazy_bytes)
+                .saturating_add(self.splash_draft_bytes())
+        }
+    }
+
     /// How it fits `budget` on GPU with the default (8-bit / auto 8/4-bit) KV cache at up to 64k.
     pub fn fit(&self, budget: u64) -> Option<Fit> {
         self.fit_with_policy(budget, KvCachePolicy::Auto)
@@ -720,11 +759,7 @@ impl CatalogModel {
 
     /// Fits this model on GPU with a specific `kv` type across `tiers`.
     pub fn fit_with_tiers(&self, budget: u64, kv: KvType, tiers: &[u64]) -> Option<Fit> {
-        let resident = self
-            .quant
-            .size
-            .saturating_sub(self.lazy_bytes)
-            .saturating_add(self.splash_draft_bytes());
+        let resident = self.resident_bytes();
         fit_tiers(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv, tiers)
     }
 
@@ -885,11 +920,7 @@ impl CatalogModel {
         let raw_kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
         let kv_per_tok = raw_kv_per_tok.max(1);
         let kv_fixed = kv.bytes(self.kv_fixed_bytes);
-        let resident = self
-            .quant
-            .size
-            .saturating_sub(self.lazy_bytes)
-            .saturating_add(self.splash_draft_bytes());
+        let resident = self.resident_bytes();
 
         let use_ram_kv = match capacity_fit {
             Some(f) => f.kv_in_ram,
@@ -1001,9 +1032,29 @@ impl CatalogModel {
     /// Resolves a repo into a catalog entry: its default 4-bit GGUF quant, or its MLX safetensors
     /// bundle when the repo is an MLX model, pinned to the current commit with KV-cache sizing.
     pub async fn resolve(hub: &Hub, repo: &str, name: Option<&str>, description: &str) -> anyhow::Result<Self> {
+        Self::resolve_with_quant(hub, repo, name, description, None).await
+    }
+
+    /// Like [`Self::resolve`], optionally preferring a specific GGUF quant label (e.g. `"MXFP4_MOE"`)
+    /// when present in the repository.
+    pub async fn resolve_with_quant(
+        hub: &Hub,
+        repo: &str,
+        name: Option<&str>,
+        description: &str,
+        preferred_quant: Option<&str>,
+    ) -> anyhow::Result<Self> {
         let info = hub.model_info(repo).await?;
         let groups = hub.quant_groups(repo, &info.sha).await?;
-        if let Some(label) = quant::preferred(groups.iter().map(|g| g.label.as_str())).map(str::to_string) {
+        let chosen_label = preferred_quant
+            .and_then(|want| {
+                groups
+                    .iter()
+                    .find(|g| g.label.eq_ignore_ascii_case(want))
+                    .map(|g| g.label.clone())
+            })
+            .or_else(|| quant::preferred(groups.iter().map(|g| g.label.as_str())).map(str::to_string));
+        if let Some(label) = chosen_label {
             let group = groups.into_iter().find(|g| g.label == label).unwrap();
             let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
             let header = hub.gguf_header(repo, &info.sha, &entry.path).await;
@@ -1043,6 +1094,8 @@ impl CatalogModel {
                 spec_draft_n_max: None,
                 lazy_bytes,
                 splash_draft: None,
+                moeshift_resident_bytes: 0,
+                moeshift_experts_bytes: 0,
                 quant: group,
             });
         }
@@ -1081,6 +1134,8 @@ impl CatalogModel {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            moeshift_resident_bytes: 0,
+            moeshift_experts_bytes: 0,
             quant: QuantGroup { label: mlx_cfg.quant_label, files: mlx_files, size },
         })
     }
@@ -1320,6 +1375,12 @@ mod tests {
                         draft.repo
                     );
                 }
+                ModelFormat::Moeshift => {
+                    assert!(quant::allowed(&model.quant.label), "{} uses {}", model.repo, model.quant.label);
+                    assert!(model.quant.entry_file().is_some(), "{} has no entry file", model.repo);
+                    assert!(model.moeshift_resident_bytes > 0, "{} has no moeshift_resident_bytes", model.repo);
+                    assert!(model.moeshift_experts_bytes > 0, "{} has no moeshift_experts_bytes", model.repo);
+                }
             }
             assert_eq!(model.revision.len(), 40, "{} is not pinned to a commit", model.repo);
         }
@@ -1440,6 +1501,8 @@ mod tests {
             quant: QuantGroup { label: "UD-Q4_K_M".into(), size: 33 * GIB, files: Vec::new() },
             lazy_bytes: 0,
             splash_draft: None,
+            moeshift_resident_bytes: 0,
+            moeshift_experts_bytes: 0,
             capability: Some(10),
             active_params: Some(3.0),
             sampling: None,
@@ -1559,10 +1622,13 @@ mod tests {
             .find(|g| g.name == "Qwen4 35B-A3B")
             .expect("Qwen4 35B-A3B group");
         let formats: Vec<ModelFormat> = qwen4.variants.iter().map(|v| v.model.format).collect();
-        assert_eq!(formats, vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Splash]);
+        assert_eq!(
+            formats,
+            vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Splash, ModelFormat::Moeshift]
+        );
         assert_eq!(qwen4.default_variant().model.format, ModelFormat::Gguf);
 
-        // Pre-M3 / pre-macOS 26.4 Macs never see Splash variants.
+        // Pre-M3 / pre-macOS 26.4 Macs never see Splash variants, but still see MoEShift.
         let mac64_m2 = Hardware { splash_supported: false, ..mac64_m3 };
         let offers_m2 = catalog.offers(&mac64_m2);
         let groups_m2 = Catalog::group_offers(&offers_m2);
@@ -1571,6 +1637,54 @@ mod tests {
             .find(|g| g.name == "Qwen4 35B-A3B")
             .expect("Qwen4 35B-A3B group on M2");
         let formats_m2: Vec<ModelFormat> = qwen4_m2.variants.iter().map(|v| v.model.format).collect();
-        assert_eq!(formats_m2, vec![ModelFormat::Gguf, ModelFormat::Mlx]);
+        assert_eq!(formats_m2, vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Moeshift]);
+
+        // 16 GB and 24 GB Apple Silicon Macs can now run Qwen4 35B-A3B via MoEShift SSD streaming.
+        for total in [16 * GIB, 24 * GIB] {
+            let mac = Hardware {
+                total_memory: total,
+                vram_total: None,
+                model_budget: hardware::model_budget(total, true, None),
+                ram_budget: hardware::ram_budget(total, true),
+                unified_memory: true,
+                splash_supported: false,
+                os: "macos",
+                arch: "aarch64",
+            };
+            let offers = catalog.offers(&mac);
+            let qwen4_moeshift = offers
+                .iter()
+                .find(|o| o.model.name == "Qwen4 35B-A3B" && o.model.format == ModelFormat::Moeshift)
+                .unwrap_or_else(|| panic!("expected Qwen4 35B-A3B MoEShift offer on {} GiB Mac", total / GIB));
+            assert!(qwen4_moeshift.fit.context >= 65_536);
+            assert!(qwen4_moeshift.fit.required <= mac.model_budget);
+
+            let nemochonk_moeshift = offers
+                .iter()
+                .find(|o| o.model.name == "NemoChonk Nano 95B-A7B" && o.model.format == ModelFormat::Moeshift)
+                .unwrap_or_else(|| panic!("expected NemoChonk Nano 95B-A7B MoEShift offer on {} GiB Mac", total / GIB));
+            assert!(nemochonk_moeshift.fit.context >= 65_536);
+            assert!(nemochonk_moeshift.fit.required <= mac.model_budget);
+        }
+
+        // 96 GB Apple Silicon Macs see both full-RAM GGUF and MoEShift grouped under NemoChonk.
+        let mac96 = Hardware {
+            total_memory: 96 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(96 * GIB, true, None),
+            ram_budget: hardware::ram_budget(96 * GIB, true),
+            unified_memory: true,
+            splash_supported: true,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let offers96 = catalog.offers(&mac96);
+        let groups96 = Catalog::group_offers(&offers96);
+        let nemochonk96 = groups96
+            .iter()
+            .find(|g| g.name == "NemoChonk Nano 95B-A7B")
+            .expect("NemoChonk Nano 95B-A7B group on 96 GiB Mac");
+        let formats96: Vec<ModelFormat> = nemochonk96.variants.iter().map(|v| v.model.format).collect();
+        assert_eq!(formats96, vec![ModelFormat::Gguf, ModelFormat::Moeshift]);
     }
 }

@@ -206,6 +206,7 @@ APP="$ROOT/target/$TARGET/release/Agent Superviser.app"
 LLAMA_DIR="$APP/Contents/Resources/llama.cpp"
 KIWIX_DIR="$APP/Contents/Resources/kiwix"
 MLX_DIR="$APP/Contents/Resources/mlx"
+MOESHIFT_DIR="$APP/Contents/Resources/moeshift"
 
 shopt -s nullglob
 echo "Signing llama.cpp libraries and binary..."
@@ -220,6 +221,11 @@ if [ -d "$KIWIX_DIR" ]; then
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
   done
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$KIWIX_DIR/kiwix-serve"
+fi
+
+if [ -d "$MOESHIFT_DIR" ] && [ -f "$MOESHIFT_DIR/moeshift" ]; then
+  echo "Signing moeshift binary..."
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$MOESHIFT_DIR/moeshift"
 fi
 
 if [ -d "$MLX_DIR" ]; then

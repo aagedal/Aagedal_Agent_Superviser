@@ -69,6 +69,7 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
             "gguf",
             "mlx",
             "splash",
+            "moeshift",
         ],
     ),
     (

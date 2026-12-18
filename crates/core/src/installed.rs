@@ -62,7 +62,9 @@ impl InstalledModel {
     /// target representation a Splash model wraps.
     pub fn entry_path(&self) -> Option<PathBuf> {
         match self.model.format {
-            ModelFormat::Gguf => self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path))),
+            ModelFormat::Gguf | ModelFormat::Moeshift => {
+                self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path)))
+            }
             ModelFormat::Mlx => Some(self.dir.clone()),
             ModelFormat::Splash => self
                 .model
@@ -77,11 +79,19 @@ impl InstalledModel {
     pub fn splash_draft_dir(&self) -> Option<PathBuf> {
         self.model.format.is_splash().then(|| self.dir.join("draft"))
     }
+
+    /// Local directory holding the extracted SSD-streamed routed experts (`layer_NNN.bin` +
+    /// `manifest.json`) for a [`ModelFormat::Moeshift`] model.
+    pub fn moeshift_experts_dir(&self) -> Option<PathBuf> {
+        self.model.format.is_moeshift().then(|| self.dir.join("experts"))
+    }
 }
 
 pub fn model_id(model: &CatalogModel) -> String {
     if model.format.is_splash() {
         format!("{}:{}:splash", model.repo, model.quant.label)
+    } else if model.format.is_moeshift() {
+        format!("{}:{}:moeshift", model.repo, model.quant.label)
     } else {
         format!("{}:{}", model.repo, model.quant.label)
     }
@@ -111,13 +121,14 @@ pub fn alias_for(repo: &str, format: ModelFormat) -> String {
     match format {
         ModelFormat::Mlx if !base.contains("mlx") => format!("{base}-mlx"),
         ModelFormat::Splash if !base.contains("splash") => format!("{base}-splash"),
+        ModelFormat::Moeshift if !base.contains("moeshift") => format!("{base}-moeshift"),
         _ => base,
     }
 }
 
 fn local_file_dest(dir: &Path, model: &CatalogModel, rel_path: &str) -> PathBuf {
     match model.format {
-        ModelFormat::Gguf => dir.join(quant::local_path(rel_path)),
+        ModelFormat::Gguf | ModelFormat::Moeshift => dir.join(quant::local_path(rel_path)),
         ModelFormat::Mlx => dir.join(rel_path),
         ModelFormat::Splash => {
             if rel_path.to_ascii_lowercase().ends_with(".gguf") {
@@ -138,6 +149,8 @@ fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
     }
     let quant_folder = if model.format.is_splash() {
         format!("{}-splash", sanitize(&model.quant.label))
+    } else if model.format.is_moeshift() {
+        format!("{}-moeshift", sanitize(&model.quant.label))
     } else {
         sanitize(&model.quant.label)
     };
@@ -268,6 +281,7 @@ pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u6
             let Some(name_str) = name.to_str() else { continue };
             if !(name_str.starts_with("llama-update-")
                 || name_str.starts_with("splash-update-")
+                || name_str.starts_with("moeshift-update-")
                 || name_str.starts_with("entropy-update-")
                 || name_str.starts_with("uv-bootstrap-"))
             {
@@ -367,12 +381,11 @@ pub async fn install_to(
     }
     let total = model.total_download_size();
     let mut finished = 0u64;
-    // When installing a Splash variant whose base weights already exist in the sibling non-splash
-    // folder (`models/<owner>/<repo>/<quant>/`), hard-link verified files to avoid duplicate disk space.
-    let sibling_base_dir = model.format.is_splash().then(|| {
-        dir.parent()
-            .map(|p| p.join(sanitize(&model.quant.label)))
-    }).flatten();
+    // When installing a Splash or MoEShift variant whose base weights already exist in the sibling
+    // GGUF quant folder (`models/<owner>/<repo>/<quant>/`), hard-link verified files to avoid duplicate disk space.
+    let sibling_base_dir = (model.format.is_splash() || model.format.is_moeshift())
+        .then(|| dir.parent().map(|p| p.join(sanitize(&model.quant.label))))
+        .flatten();
     for file in &model.quant.files {
         let dest = local_file_dest(&dir, model, &file.path);
         anyhow::ensure!(dest.starts_with(&dir) && !file.path.contains(".."), "unsafe file path {}", file.path);
@@ -573,6 +586,15 @@ pub fn remove_companion_file(paths: &Paths, model: &InstalledModel, target: &Pat
             }
         }
     }
+    if model.model.format.is_moeshift() {
+        let experts_dir = canon_dir.join("experts");
+        if let Ok(canon_experts) = std::fs::canonicalize(&experts_dir) {
+            anyhow::ensure!(
+                !canon_target.starts_with(&canon_experts),
+                "refusing to delete MoEShift prepared expert file"
+            );
+        }
+    }
     std::fs::remove_file(&canon_target)?;
     prune_empty_ancestors(canon_target.parent(), &canon_dir);
     Ok(true)
@@ -603,9 +625,7 @@ const SPARE_DISK: u64 = 1 << 30;
 /// Bytes of `model` still to download into `dir`: files not there yet (or hard-linkable from a
 /// sibling Splash base quant folder), less what earlier attempts left in `.part` files.
 fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
-    let sibling_base_dir = model
-        .format
-        .is_splash()
+    let sibling_base_dir = (model.format.is_splash() || model.format.is_moeshift())
         .then(|| dir.parent().map(|p| p.join(sanitize(&model.quant.label))))
         .flatten();
     let primary = model
@@ -638,7 +658,12 @@ fn missing_bytes(dir: &Path, model: &CatalogModel) -> u64 {
             acc.saturating_add(file.size.saturating_sub(have))
         })
     });
-    primary.saturating_add(draft)
+    let experts = if model.format.is_moeshift() && !dir.join("experts").join("manifest.json").is_file() {
+        model.moeshift_experts_bytes
+    } else {
+        0
+    };
+    primary.saturating_add(draft).saturating_add(experts)
 }
 
 /// Refuses a download that wouldn't fit, before it starts rather than when the disk is full.
@@ -708,7 +733,21 @@ mod tests {
         assert_eq!(alias("unsloth/gpt-oss-20b-GGUF"), "gpt-oss-20b");
         assert_eq!(alias_for("unsloth/Qwen4-35B-A3B-GGUF", ModelFormat::Gguf), "qwen4-35b-a3b");
         assert_eq!(alias_for("unsloth/Qwen4-35B-A3B-GGUF", ModelFormat::Splash), "qwen4-35b-a3b-splash");
+        assert_eq!(alias_for("unsloth/Qwen4-35B-A3B-GGUF", ModelFormat::Moeshift), "qwen4-35b-a3b-moeshift");
         assert_eq!(alias_for("mlx-community/Qwen3.8-27B-4bit", ModelFormat::Mlx), "qwen3.8-27b-4bit-mlx");
+
+        let catalog = crate::catalog::Catalog::bundled();
+        let moeshift_qwen4 = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Moeshift)
+            .expect("Qwen4 MoEShift catalog entry");
+        assert_eq!(model_id(moeshift_qwen4), "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M:moeshift");
+        let tmp = std::env::temp_dir().join(format!("superviser-moeshift-space-{}", std::process::id()));
+        assert_eq!(
+            missing_bytes(&tmp, moeshift_qwen4),
+            moeshift_qwen4.quant.size + moeshift_qwen4.moeshift_experts_bytes
+        );
 
         let catalog = crate::catalog::Catalog::bundled();
         let gguf = catalog
