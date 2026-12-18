@@ -128,6 +128,7 @@ with tempfile.TemporaryDirectory(prefix="superviser-moeshift-") as tmp:
             "cmake", "-S", src_root, "-B", build_dir,
             "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_OSX_ARCHITECTURES=arm64",
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0",
             "-DBUILD_SHARED_LIBS=OFF",
             "-DGGML_METAL=ON",
             "-DGGML_METAL_EMBED_LIBRARY=ON",

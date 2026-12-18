@@ -2,6 +2,22 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [0.8.0] - 2026-12-18
+
+### Apple Silicon MoEShift SSD-Streaming Runtime
+- **MoEShift SSD-streamed 4-bit MoE models**: Integrates [MoEShift](https://github.com/aagedal/moeshift) (`moeshift --worker` behind the guard) with a pure-Rust GGUF routed-expert extractor (`layer_NNN.bin` + `manifest.json`), read-only SSD streaming, shard hard-linking, and bundled Apple Silicon packaging (`scripts/fetch-moeshift.sh`, pinned in `app-gpui/sidecars.json`), bringing **Qwen4 35B-A3B** (`UD-Q4_K_M`, ~5.5 GB RAM) and **NemoChonk Nano 95B-A7B** (`MXFP4_MOE`, ~8.5 GB RAM) to 16 GB+ Apple Silicon Macs (#93).
+
+### Workspace Path Boundaries, Stop Gate, `/review` & `/doctor`
+- **Per-project path protection & verification gates**: Adds per-project `hidden_paths` and `write_protected_paths` rules enforced across Seatbelt, Linux VM (`git_guard`), the guard proxy, Entropy workspace file tools, and host-side Docs/Speech tools; adds a configurable **Done check** Stop gate (`done_check_command`) with auto-detection, **Auto + Judge** pairing, and built-in `/review` and `/doctor` slash workflows (#94).
+
+### Built-in Entropy (`v0.14.1`) Harness Upgrade
+- **Upgraded Entropy harness (`v0.14.0` → `v0.14.1`)**: Updates the embedded `entropy` crate and `EMBEDDED_VERSION` to `0.14.1`, bringing approval bypass hardening (`xargs -S`, verify-wrapper normalization, Windows `cmd.exe` + POSIX shell segment unioning, unset `${...}` splicing checks), local `max_tokens`/`max_output_tokens` override ordering, `preview_edit_or_write` parity & Windows path-containment fixes, bounded 64 KiB sub-agent `LiveThinking`/`LiveText` streaming & synthesis telemetry, and updater/theme-editor reliability fixes.
+
+### Pre-Release Security, Speech, Chat & Packaging Hardening
+- **Security & sandbox hardening**: Enforced `trusted_host_client` approval gates for untrusted ACP MCP PR push/merge/auto-merge calls under `Approvals::Never`; enforced `hidden_paths`, `write_protected_paths`, and symlink rejection across `DocsToolProvider`, `SpeechToolProvider`, and Linux VM sandboxes (including protected repo/harness configs); replaced recursive `glob_match_ci` with an iterative $O(|p|\cdot|t|)$ matcher in `guard` and `core`; required verified SHA-256 checksums, `login_path()` for CMake, and `.env_clear()` for MoEShift builds; added PDF/spreadsheet file-size caps, ZIP central-directory decompression limits, and `.xlsx` cumulative media budgets in `superviser-docs`; and hardened RSS feed SSRF checks for IPv6 literals and non-global prefixes.
+- **Speech, backend & runtime reliability**: Fixed Miskal ASR timestamp emission so VAD chunking, seeking, and diarization work cleanly; fixed live-mode silence-gap timestamp inversion; added Cohere Transcribe 2.0 partial recovery on `OutputTruncated`/`OutputRepetition` and automatic fallback on unsupported language hints; included HF Hub cache in `SpeechModelSpec::resolve_location`; fixed built-in cross-project `thread_read` and mutation explicit user approvals; added safe in-place skill editing and companion-script-preserving renames (`save_edited_skill`); fixed process-group teardown on unexpected server exit across all 4 runtimes; ordered updater rollback backup deletion after `current` activation; fixed `gguf.rs` `attention.sliding_window == 0` sizing; and ensured atomic persist-before-commit in project and feed settings.
+- **Chat, Settings, Performance & Packaging**: Fixed Prompt Stash drawer keyboard nav & `Esc` dismissal, `⌘↵` memory-room confirmation and single-thread/draft dispatch, `HideSuccessful` vs `HideAll` tool visibility differentiation, `⌘⇧E`/`⌘⌥T` turn-fold toggling, lossless `>= 32 KiB` paste/quote/skill rollback, `/clear` full state detachment, `⌘1`–`⌘9`/`Ctrl+Tab` modal guards, Command Palette visual scroll offset & attention-thread capping, toast/Side Chat/minimap layout & focus polish, and Project Editor raw-memory footer save + normalized input re-sync; eliminated O(N²) Transcript Find rescans, cached `MinimapItem`s, reduced scroll/render cloning, and offloaded synchronous UI-thread disk/subprocess I/O; added `-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0` to `scripts/fetch-moeshift.sh`, enforced `CFBundleVersion` parity in CI/release checks, and replaced remaining hardcoded `"Menlo"` fonts with `design::font::MONO`.
+
 ## [0.7.0] - 2026-12-18
 
 ### T3 Code-Inspired Thread, Sidebar & Chat UX Upgrades
