@@ -323,7 +323,7 @@ fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
                 }
                 if let Some(&sub) = argv.get(idx) {
                     let rest = &argv[idx + 1..];
-                    let is_reset_hard = sub == "reset" && rest.iter().any(|a| *a == "--hard");
+                    let is_reset_hard = sub == "reset" && rest.contains(&"--hard");
                     let is_force_push = sub == "push"
                         && rest.iter().any(|a| {
                             matches!(*a, "-f" | "--force" | "--force-with-lease")
@@ -363,15 +363,11 @@ fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
                     saw_rm_rf = true;
                 }
             }
-            "terraform" | "tofu" => {
-                if argv.iter().skip(1).any(|a| *a == "destroy") {
-                    saw_infra_delete = true;
-                }
+            "terraform" | "tofu" if argv[1..].contains(&"destroy") => {
+                saw_infra_delete = true;
             }
-            "kubectl" => {
-                if argv.iter().skip(1).any(|a| *a == "delete") {
-                    saw_infra_delete = true;
-                }
+            "kubectl" if argv[1..].contains(&"delete") => {
+                saw_infra_delete = true;
             }
             _ => {}
         }

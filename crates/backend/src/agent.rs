@@ -4847,7 +4847,7 @@ pub async fn run_fresh_review(
     entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
     let profile = RuntimeProfile::detect(&endpoint);
     let mut budget = SubagentBudget::for_profile(&profile, SubagentMode::ReadOnly);
-    budget.max_steps = budget.max_steps.min(12).max(4);
+    budget.max_steps = budget.max_steps.clamp(4, 12);
 
     let caps = SubagentCapabilities {
         runner: None,
