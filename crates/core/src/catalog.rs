@@ -825,7 +825,7 @@ impl CatalogModel {
     /// Fits this model to `hardware` (considering both GPU/VRAM and host RAM budgets) under `options`.
     pub fn fit_for_hardware(&self, hardware: &Hardware, options: FitOptions) -> Option<Fit> {
         let gpu_fit = self.fit_on_gpu_with_target(hardware.model_budget, options.kv_policy, options.context_target);
-        if !self.format.is_gguf() {
+        if !self.format.is_gguf() || !hardware.has_discrete_gpu() {
             return gpu_fit;
         }
         match options.kv_offload {
@@ -834,12 +834,6 @@ impl CatalogModel {
                 .fit_kv_in_ram(hardware, options.kv_policy, options.context_target)
                 .or(gpu_fit),
             KvOffloadPolicy::Auto => {
-                // Only auto-offload KV cache to host RAM on discrete-GPU machines where host DDR
-                // RAM is separate from GPU VRAM. On Apple Silicon unified memory, CPU KV breaks
-                // Metal Flash Attention without adding physical memory.
-                if !hardware.has_discrete_gpu() {
-                    return gpu_fit;
-                }
                 let tiers = options.context_target.tiers();
                 let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
                 if let Some(g) = gpu_fit
@@ -862,7 +856,7 @@ impl CatalogModel {
     pub fn fit_for_hardware_with_kv(&self, hardware: &Hardware, kv: KvType, options: FitOptions) -> Option<Fit> {
         let tiers = options.context_target.tiers();
         let gpu_fit = self.fit_with_tiers(hardware.model_budget, kv, tiers);
-        if !self.format.is_gguf() {
+        if !self.format.is_gguf() || !hardware.has_discrete_gpu() {
             return gpu_fit;
         }
         match options.kv_offload {
@@ -871,9 +865,6 @@ impl CatalogModel {
                 .fit_kv_in_ram_with(hardware, kv, options.context_target)
                 .or(gpu_fit),
             KvOffloadPolicy::Auto => {
-                if !hardware.has_discrete_gpu() {
-                    return gpu_fit;
-                }
                 let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
                 if let Some(g) = gpu_fit
                     && g.context >= target_full
@@ -926,9 +917,10 @@ impl CatalogModel {
             Some(f) => f.kv_in_ram,
             None => {
                 self.format.is_gguf()
+                    && hardware.has_discrete_gpu()
                     && match options.kv_offload {
                         KvOffloadPolicy::PreferRam => true,
-                        KvOffloadPolicy::Auto => hardware.has_discrete_gpu(),
+                        KvOffloadPolicy::Auto => true,
                         KvOffloadPolicy::GpuOnly => false,
                     }
             }
@@ -1591,6 +1583,17 @@ mod tests {
             .unwrap();
         assert!(!mac_1m.kv_in_ram);
         assert_eq!(mac_1m.context, 1_048_576);
+
+        // Even if a persisted setting had `PreferRam`, Apple Silicon unified memory never offloads KV.
+        let mac_prefer_ram = qwen4
+            .fit_for_hardware(&mac64, FitOptions {
+                kv_offload: KvOffloadPolicy::PreferRam,
+                context_target: ContextTarget::MaxNative,
+                ..FitOptions::default()
+            })
+            .unwrap();
+        assert!(!mac_prefer_ram.kv_in_ram);
+        assert_eq!(mac_prefer_ram.context, 1_048_576);
 
         assert_eq!(format_context(1_048_576), "1M");
         assert_eq!(format_context(524_288), "512k");

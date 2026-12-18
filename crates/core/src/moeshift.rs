@@ -1176,6 +1176,29 @@ struct CollectedExperts {
     total_bytes: u64,
 }
 
+/// Header-only summary of a local GGUF model's routed MoE expert tensors.
+#[derive(Debug, Clone)]
+pub struct InspectedGgufExperts {
+    pub shard_paths: Vec<PathBuf>,
+    pub arch: String,
+    pub expert_count: u32,
+    pub expert_used_count: u32,
+    pub total_expert_bytes: u64,
+}
+
+/// Inspects `entry_path` (and all split shards) from GGUF headers only, validating that it is a
+/// supported MoE GGUF and returning its shard paths and total routed-expert byte length.
+pub fn inspect_gguf_experts(entry_path: &Path) -> anyhow::Result<InspectedGgufExperts> {
+    let collected = collect_routed_experts(entry_path)?;
+    Ok(InspectedGgufExperts {
+        shard_paths: collected.shard_paths,
+        arch: collected.model.arch,
+        expert_count: collected.model.expert_count,
+        expert_used_count: collected.model.expert_used_count,
+        total_expert_bytes: collected.total_bytes,
+    })
+}
+
 fn collect_routed_experts(entry_path: &Path) -> anyhow::Result<CollectedExperts> {
     let shard_paths = resolve_gguf_shards(entry_path)?;
     let mut parsed = Vec::with_capacity(shard_paths.len());
