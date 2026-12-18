@@ -63,6 +63,7 @@ use superviser_core::project::{
 };
 use superviser_core::providers::{self, AuthState as ProviderAuthState, ProviderProbe, SubscriptionProvider};
 use superviser_core::sandbox::{self, Isolation, Network, seatbelt};
+use superviser_core::moeshift::{self, MoeshiftRuntimeStatus};
 use superviser_core::splash::SplashRuntimeStatus;
 use superviser_core::{opencode, runtime, secrets, updates};
 use superviser_guard::Verdict;
@@ -360,6 +361,7 @@ pub struct SettingsWindow {
     installing_mlx: bool,
     mlx_status: MlxRuntimeStatus,
     splash_status: SplashRuntimeStatus,
+    moeshift_status: MoeshiftRuntimeStatus,
     entropy_status: EntropyRuntimeStatus,
     selected_group_variants: HashMap<String, ModelFormat>,
     llama_info: Option<runtime::LlamaRuntimeInfo>,
@@ -948,6 +950,7 @@ impl SettingsWindow {
                 MlxRuntimeStatus::UnsupportedPlatform
             },
             splash_status: SplashRuntimeStatus::NotInstalled,
+            moeshift_status: MoeshiftRuntimeStatus::NotInstalled,
             entropy_status: EntropyRuntimeStatus::Embedded {
                 version: entropy_runtime::EMBEDDED_VERSION.to_string(),
             },
@@ -1213,6 +1216,7 @@ impl SettingsWindow {
                 (
                     app.mlx_runtime_status(),
                     app.splash_runtime_status(),
+                    app.moeshift_runtime_status(),
                     app.entropy_runtime_status(),
                     app.llama_runtime_info(),
                     app.runtime_update_state(),
@@ -1232,6 +1236,7 @@ impl SettingsWindow {
             if let Ok((
                 mlx_status,
                 splash_status,
+                moeshift_status,
                 entropy_status,
                 llama_info,
                 update_state,
@@ -1249,6 +1254,7 @@ impl SettingsWindow {
                     }
                     this.mlx_status = mlx_status;
                     this.splash_status = splash_status;
+                    this.moeshift_status = moeshift_status;
                     this.entropy_status = entropy_status;
                     this.llama_info = llama_info;
                     this.update_state = update_state;
@@ -2753,6 +2759,9 @@ impl SettingsWindow {
                         if let Some(ver) = out.splash_updated {
                             updated.push(format!("Splash {ver}"));
                         }
+                        if let Some(ver) = out.moeshift_updated {
+                            updated.push(format!("MoEShift {ver}"));
+                        }
                         if let Some(ver) = out.entropy_updated {
                             updated.push(format!("Entropy v{ver}"));
                         }
@@ -3364,6 +3373,7 @@ impl SettingsWindow {
                         ModelFormat::Gguf => true,
                         ModelFormat::Mlx => mlx::is_supported_platform(),
                         ModelFormat::Splash => hw.splash_supported,
+                        ModelFormat::Moeshift => moeshift::is_supported_platform(),
                     })
                     .map(|m| m.name.to_ascii_lowercase())
                     .collect();
@@ -3399,6 +3409,7 @@ impl SettingsWindow {
                                                 ModelFormat::Gguf => true,
                                                 ModelFormat::Mlx => mlx::is_supported_platform(),
                                                 ModelFormat::Splash => hw.splash_supported,
+                                                ModelFormat::Moeshift => moeshift::is_supported_platform(),
                                             }
                                     })
                                     .cloned()

@@ -184,6 +184,11 @@ impl Paths {
         self.data.join("splash")
     }
 
+    /// App-managed MoEShift builds (`<data>/moeshift/<tag>/moeshift` + `current`).
+    pub fn managed_moeshift_dir(&self) -> PathBuf {
+        self.data.join("moeshift")
+    }
+
     /// Writable Splash prepared-model data folder (`SPLASH_DATA_DIR`).
     pub fn splash_data_dir(&self) -> PathBuf {
         self.data.join("splash-data")

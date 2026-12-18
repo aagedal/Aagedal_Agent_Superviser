@@ -17,6 +17,7 @@ pub mod installed;
 pub mod knowledge;
 pub mod mlx;
 pub mod model_families;
+pub mod moeshift;
 pub mod opencode;
 pub mod paths;
 pub mod project;

@@ -25,6 +25,14 @@ struct Source {
     reasoning_budget: Option<u32>,
     spec_draft_n_max: Option<u32>,
     splash_draft_repo: Option<String>,
+    #[serde(default)]
+    quant: Option<String>,
+    #[serde(default)]
+    moeshift: bool,
+    #[serde(default)]
+    moeshift_resident_bytes: u64,
+    #[serde(default)]
+    moeshift_experts_bytes: u64,
 }
 
 #[tokio::main]
@@ -48,15 +56,17 @@ async fn main() -> anyhow::Result<()> {
     let mut models: Vec<CatalogModel> = Vec::new();
     for source in sources.models {
         let is_splash = source.splash_draft_repo.is_some();
+        let is_moeshift = source.moeshift;
         let mut model = match pinned.models.iter().find(|m| {
             new_only
                 && m.repo == source.repo
                 && (m.format == ModelFormat::Splash) == is_splash
+                && (m.format == ModelFormat::Moeshift) == is_moeshift
         }) {
             Some(model) => model.clone(),
             None => match source.splash_draft_repo.as_deref() {
                 Some(draft_repo) => {
-                    if let Some(base) = models.iter().find(|m| m.repo == source.repo && !m.format.is_splash()) {
+                    if let Some(base) = models.iter().find(|m| m.repo == source.repo && m.format == ModelFormat::Gguf) {
                         let mut m = base.clone();
                         let draft = CatalogModel::resolve_splash_draft(&hub, draft_repo).await?;
                         m.format = ModelFormat::Splash;
@@ -73,17 +83,41 @@ async fn main() -> anyhow::Result<()> {
                         .await?
                     }
                 }
+                None if is_moeshift => {
+                    let mut m = if let Some(base) = models.iter().find(|m| m.repo == source.repo && m.format == ModelFormat::Gguf) {
+                        base.clone()
+                    } else {
+                        CatalogModel::resolve_with_quant(
+                            &hub,
+                            &source.repo,
+                            source.name.as_deref(),
+                            &source.description,
+                            source.quant.as_deref(),
+                        )
+                        .await?
+                    };
+                    m.format = ModelFormat::Moeshift;
+                    m.splash_draft = None;
+                    m.moeshift_resident_bytes = source.moeshift_resident_bytes;
+                    m.moeshift_experts_bytes = source.moeshift_experts_bytes;
+                    m
+                }
                 None => {
-                    CatalogModel::resolve(
+                    CatalogModel::resolve_with_quant(
                         &hub,
                         &source.repo,
                         source.name.as_deref(),
                         &source.description,
+                        source.quant.as_deref(),
                     )
                     .await?
                 }
             },
         };
+        if is_moeshift {
+            model.moeshift_resident_bytes = source.moeshift_resident_bytes;
+            model.moeshift_experts_bytes = source.moeshift_experts_bytes;
+        }
         if let Some(name) = &source.name {
             model.name = name.clone();
         }

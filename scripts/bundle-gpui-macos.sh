@@ -21,6 +21,7 @@ DO_BUILD=1
 BUNDLE_LLAMA=1
 BUNDLE_KIWIX=1
 BUNDLE_MLX=1
+BUNDLE_MOESHIFT=1
 DMG_PATH=""
 
 while [ "$#" -gt 0 ]; do
@@ -43,6 +44,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-mlx)
       BUNDLE_MLX=0
+      shift
+      ;;
+    --no-moeshift)
+      BUNDLE_MOESHIFT=0
       shift
       ;;
     --target)
@@ -151,6 +156,15 @@ if [ "$BUNDLE_MLX" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin" ]; t
   "$ROOT/scripts/fetch-mlx-runtime.sh" --target "$RESOLVED_TARGET"
   if [ -d "$ROOT/app-gpui/binaries/mlx" ]; then
     ditto "$ROOT/app-gpui/binaries/mlx" "$RESOURCES/mlx"
+  fi
+fi
+
+if [ "$BUNDLE_MOESHIFT" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin" ]; then
+  "$ROOT/scripts/fetch-moeshift.sh" --target "$RESOLVED_TARGET"
+  if [ -d "$ROOT/app-gpui/binaries/moeshift" ]; then
+    cp -R "$ROOT/app-gpui/binaries/moeshift" "$RESOURCES/moeshift"
+    chmod 755 "$RESOURCES/moeshift"
+    chmod +x "$RESOURCES/moeshift/moeshift"
   fi
 fi
 

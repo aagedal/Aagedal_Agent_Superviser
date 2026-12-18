@@ -1697,6 +1697,7 @@ impl SettingsWindow {
                 ModelFormat::Gguf => true,
                 ModelFormat::Mlx => mlx::is_supported_platform(),
                 ModelFormat::Splash => hw.splash_supported,
+                ModelFormat::Moeshift => moeshift::is_supported_platform(),
             })
             .map(|m| m.name.to_ascii_lowercase())
             .collect();
@@ -2500,16 +2501,29 @@ impl SettingsWindow {
                             })
                         });
                         let (tagline, pros_cons) = format_tradeoff_copy(fmt);
-                        let gguf_already_installed = fmt.is_splash()
+                        let gguf_already_installed = (fmt.is_splash() || fmt.is_moeshift())
                             && installed.iter().any(|m| {
                                 m.model.format.is_gguf()
                                     && m.model.repo.eq_ignore_ascii_case(&variant.model.repo)
                                     && m.model.quant.label == variant.model.quant.label
                             });
                         let size_chip = if gguf_already_installed && !is_downloaded {
+                            if fmt.is_splash() {
+                                format!(
+                                    "+{} draft (reuses GGUF)",
+                                    gib(variant.model.splash_draft_bytes())
+                                )
+                            } else {
+                                format!(
+                                    "+{} SSD experts (reuses GGUF)",
+                                    gib(variant.model.moeshift_experts_bytes)
+                                )
+                            }
+                        } else if fmt.is_moeshift() && variant.model.moeshift_experts_bytes > 0 {
                             format!(
-                                "+{} draft (reuses GGUF)",
-                                gib(variant.model.splash_draft_bytes())
+                                "{} (+{} SSD experts)",
+                                gib(variant.model.total_download_size()),
+                                gib(variant.model.moeshift_experts_bytes)
                             )
                         } else {
                             gib(variant.model.total_download_size())
@@ -5268,6 +5282,7 @@ fn format_tint(format: ModelFormat, p: crate::theme::Palette) -> (Hsla, Hsla) {
         ModelFormat::Gguf => (p.chip, p.muted),
         ModelFormat::Mlx => (p.accent.opacity(0.16), p.accent),
         ModelFormat::Splash => (p.warn.opacity(0.18), p.warn),
+        ModelFormat::Moeshift => (p.good.opacity(0.16), p.good),
     }
 }
 
@@ -5354,6 +5369,7 @@ fn runtime_name_for_format(format: ModelFormat) -> &'static str {
         ModelFormat::Gguf => "llama.cpp (bundled)",
         ModelFormat::Mlx => "mlx-lm (Apple Silicon)",
         ModelFormat::Splash => "Splash (on-demand · M3+)",
+        ModelFormat::Moeshift => "MoEShift (SSD streaming)",
     }
 }
 
@@ -5417,6 +5433,10 @@ fn format_tradeoff_copy(format: ModelFormat) -> (&'static str, &'static str) {
             "Fastest · M3+ Metal & DFlash 2 (on-demand)",
             "Fastest decode and multi-agent concurrency on M3+ Macs (macOS 26.4+) using model-specific Metal kernels and DFlash 2 speculative decoding. Trades some quant/add-on flexibility for peak speed; downloads Splash on demand on first use.",
         ),
+        ModelFormat::Moeshift => (
+            "Low RAM · SSD expert streaming (16 GB+ Macs)",
+            "Streams routed MoE experts read-only from SSD on demand via MoEShift (Metal), keeping active RAM compact (~5.5 GB for Qwen4 35B-A3B, ~8.5 GB for NemoChonk Nano 95B-A7B). Runs on any Apple Silicon Mac; uses extra SSD space for the one-time expert extraction.",
+        ),
     }
 }
 
@@ -5462,15 +5482,21 @@ mod tests {
             .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Splash)
             .unwrap()
             .clone();
+        let moeshift = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Moeshift)
+            .unwrap()
+            .clone();
 
         let downloads = HashMap::new();
         let empty_loaded: Vec<superviser_backend::LoadedModel> = Vec::new();
 
-        let mut variants = [&gguf, &mlx, &splash];
+        let mut variants = [&gguf, &mlx, &splash, &moeshift];
         variants.sort_by_key(|m| variant_display_rank(m, &[], &empty_loaded, &downloads));
         assert_eq!(
             variants.iter().map(|m| m.format).collect::<Vec<_>>(),
-            vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Splash]
+            vec![ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Splash, ModelFormat::Moeshift]
         );
 
         let installed_splash = vec![installed::InstalledModel {
@@ -5486,7 +5512,7 @@ mod tests {
         });
         assert_eq!(
             variants.iter().map(|m| m.format).collect::<Vec<_>>(),
-            vec![ModelFormat::Splash, ModelFormat::Gguf, ModelFormat::Mlx]
+            vec![ModelFormat::Splash, ModelFormat::Gguf, ModelFormat::Mlx, ModelFormat::Moeshift]
         );
 
         let running = LoadState::Running { context: 65_536 };

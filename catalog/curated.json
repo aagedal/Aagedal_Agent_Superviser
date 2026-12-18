@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-10",
+  "generated": "2026-12-18",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -1193,6 +1193,122 @@
           }
         ],
         "size": 16610544608
+      }
+    },
+    {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "name": "Qwen4 35B-A3B",
+      "description": "SSD-streamed 4-bit Qwen4 35B-A3B via MoEShift (~5.5 GB RAM, ~56 GB SSD) — brings Qwen4 to 16 GB+ Apple Silicon Macs.",
+      "format": "moeshift",
+      "capability": 10,
+      "active_params": 3.0,
+      "arch": "qwen4exp",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 25600,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "lazy_bytes": 11520258240,
+      "moeshift_resident_bytes": 4600000000,
+      "moeshift_experts_bytes": 20149427200,
+      "quant": {
+        "label": "UD-Q4_K_M",
+        "files": [
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+            "size": 23664328800,
+            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+          },
+          {
+            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "size": 11520258240,
+            "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+          }
+        ],
+        "size": 35184587040
+      }
+    },
+    {
+      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "00da9f5e09de51131679705f0e655ecf7e0412be",
+      "name": "NemoChonk Nano 95B-A7B",
+      "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in native MXFP4 for 64 GB+ machines.",
+      "format": "gguf",
+      "capability": 10,
+      "active_params": 6.7,
+      "arch": "nemochonk",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 12288,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 0,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "MXFP4_MOE",
+        "files": [
+          {
+            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+            "size": 31282506496,
+            "sha256": "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"
+          },
+          {
+            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf",
+            "size": 22100037408,
+            "sha256": "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+          }
+        ],
+        "size": 53382543904
+      }
+    },
+    {
+      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "00da9f5e09de51131679705f0e655ecf7e0412be",
+      "name": "NemoChonk Nano 95B-A7B",
+      "description": "SSD-streamed 4-bit NemoChonk Nano 95B-A7B via MoEShift (~8.5 GB RAM, ~101 GB SSD; read-only streaming after one-time extract) — brings 95B MoE to 16 GB+ Apple Silicon Macs.",
+      "format": "moeshift",
+      "capability": 10,
+      "active_params": 6.7,
+      "arch": "nemochonk",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 12288,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.7,
+        "top_p": 0.95,
+        "top_k": 0,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "moeshift_resident_bytes": 8281000000,
+      "moeshift_experts_bytes": 47915728896,
+      "quant": {
+        "label": "MXFP4_MOE",
+        "files": [
+          {
+            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+            "size": 31282506496,
+            "sha256": "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"
+          },
+          {
+            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf",
+            "size": 22100037408,
+            "sha256": "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+          }
+        ],
+        "size": 53382543904
       }
     }
   ],

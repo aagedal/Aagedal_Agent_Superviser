@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::entropy_runtime;
 use crate::mlx;
+use crate::moeshift;
 use crate::paths::{self, Paths};
 use crate::runtime;
 use crate::splash;
@@ -41,6 +42,8 @@ pub struct RuntimeUpdateState {
     pub mlx_last_checked_secs: u64,
     /// Last successful Splash check timestamp (Unix seconds).
     pub splash_last_checked_secs: u64,
+    /// Last successful MoEShift check timestamp (Unix seconds).
+    pub moeshift_last_checked_secs: u64,
     /// Last successful Entropy sidecar check timestamp (Unix seconds).
     pub entropy_last_checked_secs: u64,
     /// Most recent timestamp (Unix seconds) when a runtime was actually upgraded.
@@ -51,6 +54,8 @@ pub struct RuntimeUpdateState {
     pub last_mlx_version: Option<String>,
     /// Last Splash version installed by the auto-updater (e.g. `"1.8.0"`).
     pub last_splash_version: Option<String>,
+    /// Last MoEShift version installed by the auto-updater (e.g. `"v0.1.0-alpha.11"`).
+    pub last_moeshift_version: Option<String>,
     /// Last out-of-band Entropy sidecar version installed by the auto-updater (e.g. `"0.11.0"`).
     pub last_entropy_version: Option<String>,
     /// Last non-fatal check error, cleared on a clean check.
@@ -90,6 +95,13 @@ impl RuntimeUpdateState {
                 || now_secs.saturating_sub(self.splash_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
     }
 
+    pub fn moeshift_due(&self, paths: &Paths, now_secs: u64) -> bool {
+        moeshift::is_supported_platform()
+            && moeshift::managed_moeshift(paths).is_some()
+            && (self.moeshift_last_checked_secs == 0
+                || now_secs.saturating_sub(self.moeshift_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
+    }
+
     pub fn entropy_due(&self, now_secs: u64) -> bool {
         entropy_runtime::is_supported_platform()
             && (self.entropy_last_checked_secs == 0
@@ -104,6 +116,7 @@ impl RuntimeUpdateState {
         self.llama_due(now_secs)
             || self.mlx_due(now_secs)
             || self.splash_due(paths, now_secs)
+            || self.moeshift_due(paths, now_secs)
             || self.entropy_due(now_secs)
     }
 }
@@ -119,6 +132,8 @@ pub struct RuntimeUpdateOutcome {
     pub mlx_updated: Option<String>,
     /// Newly installed Splash version if upgraded (e.g. `"1.8.0"`). Only updated when already installed.
     pub splash_updated: Option<String>,
+    /// Newly installed MoEShift version if upgraded (e.g. `"v0.1.0-alpha.11"`). Only updated when already installed.
+    pub moeshift_updated: Option<String>,
     /// Newly installed out-of-band Entropy sidecar version if upgraded (e.g. `"0.11.0"`).
     pub entropy_updated: Option<String>,
     /// True if a newer `mlx-lm` was found on PyPI, but upgrade was deferred because an MLX model is loaded.
@@ -132,6 +147,7 @@ impl RuntimeUpdateOutcome {
         self.llama_updated.is_some()
             || self.mlx_updated.is_some()
             || self.splash_updated.is_some()
+            || self.moeshift_updated.is_some()
             || self.entropy_updated.is_some()
     }
 }
@@ -719,10 +735,13 @@ pub async fn check_and_update_runtimes_with(
     let check_splash = splash::is_supported_platform()
         && splash::managed_splash(paths).is_some()
         && (force || state.splash_due(paths, now));
+    let check_moeshift = moeshift::is_supported_platform()
+        && moeshift::managed_moeshift(paths).is_some()
+        && (force || state.moeshift_due(paths, now));
     let check_entropy = entropy_runtime::is_supported_platform() && (force || state.entropy_due(now));
 
     let mut outcome = RuntimeUpdateOutcome::default();
-    if !check_llama && !check_mlx && !check_splash && !check_entropy {
+    if !check_llama && !check_mlx && !check_splash && !check_moeshift && !check_entropy {
         return outcome;
     }
     outcome.checked = true;
@@ -788,6 +807,26 @@ pub async fn check_and_update_runtimes_with(
             }
             Err(err) => {
                 let msg = format!("Splash update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    if check_moeshift {
+        match moeshift::update_moeshift_if_installed(paths).await {
+            Ok(updated) => {
+                state.moeshift_last_checked_secs = now;
+                state.last_checked_secs = now;
+                if let Some(ver) = updated {
+                    state.last_moeshift_version = Some(ver.clone());
+                    state.last_updated_secs = Some(now);
+                    outcome.moeshift_updated = Some(ver);
+                }
+            }
+            Err(err) => {
+                let msg = format!("MoEShift update check failed: {err:#}");
                 tracing::warn!("{msg}");
                 any_error = Some(msg.clone());
                 outcome.errors.push(msg);

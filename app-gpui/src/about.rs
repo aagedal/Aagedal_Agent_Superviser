@@ -16,6 +16,7 @@ use gpui_kit::{
 use superviser_backend::files;
 use superviser_core::entropy_runtime::EntropyRuntimeStatus;
 use superviser_core::mlx::{self, MlxRuntimeStatus};
+use superviser_core::moeshift::MoeshiftRuntimeStatus;
 use superviser_core::splash::SplashRuntimeStatus;
 
 use crate::Dismiss;
@@ -30,6 +31,7 @@ struct RuntimeProbe {
     llama: String,
     mlx: Option<String>,
     splash: Option<String>,
+    moeshift: Option<String>,
     entropy: String,
     kiwix: String,
 }
@@ -40,6 +42,7 @@ impl Default for RuntimeProbe {
             llama: "Checking…".into(),
             mlx: mlx::is_supported_platform().then(|| "Checking…".into()),
             splash: None,
+            moeshift: None,
             entropy: format!(
                 "v{} (embedded)",
                 superviser_core::entropy_runtime::EMBEDDED_VERSION
@@ -109,6 +112,13 @@ impl AboutWindow {
                     }),
                     _ => None,
                 };
+                let moeshift = match app.moeshift_runtime_status() {
+                    MoeshiftRuntimeStatus::Ready { version, source } => Some(match version {
+                        Some(v) => format!("{v} ({source})"),
+                        None => source,
+                    }),
+                    _ => None,
+                };
                 let entropy = match app.entropy_runtime_status() {
                     EntropyRuntimeStatus::Embedded { version } => format!("v{version} (embedded)"),
                     EntropyRuntimeStatus::UpdatedSidecar {
@@ -125,7 +135,7 @@ impl AboutWindow {
                     },
                     None => "Not found".into(),
                 };
-                RuntimeProbe { llama, mlx, splash, entropy, kiwix }
+                RuntimeProbe { llama, mlx, splash, moeshift, entropy, kiwix }
             })
             .await;
             if let Ok(p) = probe {
@@ -183,6 +193,9 @@ impl AboutWindow {
         }
         if let Some(splash) = &self.runtimes.splash {
             lines.push(format!("Splash: {splash}"));
+        }
+        if let Some(moeshift) = &self.runtimes.moeshift {
+            lines.push(format!("MoEShift: {moeshift}"));
         }
         lines.push(format!("Entropy: {}", self.runtimes.entropy));
         lines.push(format!("kiwix-serve: {}", self.runtimes.kiwix));
@@ -318,6 +331,9 @@ impl Render for AboutWindow {
                     .when_some(self.runtimes.splash.clone(), |card, splash| {
                         card.child(info_row("Splash", splash))
                     })
+                    .when_some(self.runtimes.moeshift.clone(), |card, moeshift| {
+                        card.child(info_row("MoEShift", moeshift))
+                    })
                     .child(info_row("Entropy", self.runtimes.entropy.clone()))
                     .child(info_row("Offline docs", self.runtimes.kiwix.clone())),
             )
@@ -336,7 +352,7 @@ impl Render for AboutWindow {
                                     .text_size(px(11.0))
                                     .text_color(p.muted)
                                     .text_center()
-                                    .child("Built with Entropy, llama.cpp, MLX, kiwix-tools, and safeagents."),
+                                    .child("Built with Entropy, llama.cpp, MLX, MoEShift, kiwix-tools, and safeagents."),
                             )
                             .child(
                                 div()

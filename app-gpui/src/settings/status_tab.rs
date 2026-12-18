@@ -129,6 +129,13 @@ impl SettingsWindow {
                 };
                 parts.push(splash_part);
             }
+            if let MoeshiftRuntimeStatus::Ready { version, source } = &self.moeshift_status {
+                let moeshift_part = match version.as_deref() {
+                    Some(v) => format!("MoEShift {v} ({source})"),
+                    None => format!("MoEShift ({source})"),
+                };
+                parts.push(moeshift_part);
+            }
             let entropy_part = match &self.entropy_status {
                 EntropyRuntimeStatus::Embedded { version } => {
                     format!("Entropy v{version} (embedded)")
