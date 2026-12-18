@@ -426,7 +426,12 @@ impl ChatWindow {
         let start = self
             .blocks
             .iter()
-            .rposition(|b| matches!(b, ChatBlock::Compaction { .. }))
+            .rposition(|b| {
+                matches!(
+                    b,
+                    ChatBlock::Compaction { .. } | ChatBlock::SessionDivider { .. }
+                )
+            })
             .unwrap_or(0);
 
         // Build an allocation-free integer fingerprint so hover/scroll/resize frames hit cache

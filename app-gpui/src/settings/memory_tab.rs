@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use superviser_backend::memory::{
-    GLOBAL_MEMORY_HEADER, MAX_MEMORY_CHARS, PROJECT_MEMORY_HEADER, append_global_memory,
+    MAX_MEMORY_CHARS, PROJECT_MEMORY_HEADER, append_global_memory,
     append_memory_note, clear_global_memory, clear_memory_file, estimate_memory_tokens,
     global_memory_path, load_global_memory, load_memory_file, parse_memory_notes,
     project_memory_path, remove_global_memory_at, remove_project_memory_at,
@@ -31,10 +31,110 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok((raw, notes)) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if this.global_memory_notes != notes {
+                        this.global_memory_edit_index = None;
+                    }
                     this.global_memory_raw = raw;
                     this.global_memory_notes = notes;
                     this.global_memory_loaded = true;
                     cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reloads `<data_dir>/MEMORY.md` off the UI thread and also keeps `global_memory_raw_input`
+    /// in sync when it wasn't dirty against the previous snapshot (so switching back to the
+    /// Memory tab after external `/memory` or `/learn` updates never leaves stale raw text).
+    pub(super) fn refresh_global_memory_in(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_dir = self.backend.app.paths.data.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                let raw = load_global_memory(&data_dir).unwrap_or_default();
+                let notes = parse_memory_notes(&raw);
+                (raw, notes)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(loaded);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((raw, notes)) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let was_clean = !this.global_memory_raw_mode
+                        || this.global_memory_raw_input.read(cx).value().trim()
+                            == this.global_memory_raw.trim();
+                    if this.global_memory_notes != notes {
+                        this.global_memory_edit_index = None;
+                    }
+                    this.global_memory_raw = raw.clone();
+                    this.global_memory_notes = notes;
+                    this.global_memory_loaded = true;
+                    if was_clean {
+                        this.global_memory_raw_input.update(cx, |s, cx| {
+                            s.set_value(raw, window, cx);
+                        });
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Reloads the active project's `.entropy/MEMORY.md` off the UI thread, syncing raw input
+    /// if it wasn't dirty against the previous snapshot.
+    pub(super) fn refresh_project_editor_memory_in(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_id, project_root)) = self
+            .editing_project
+            .as_ref()
+            .map(|ed| (ed.project.id.clone(), ed.project.main().to_path_buf()))
+        else {
+            return;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                let path = project_memory_path(&project_root);
+                let raw = load_memory_file(&path).unwrap_or_default();
+                let notes = parse_memory_notes(&raw);
+                (raw, notes)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(loaded);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok((raw, notes)) = rx.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(ed) = this.editing_project.as_mut()
+                        && ed.project.id == project_id
+                    {
+                        let was_clean = !ed.memory_raw_mode
+                            || ed.memory_raw_input.read(cx).value().trim()
+                                == ed.memory_raw.trim();
+                        if ed.memory_notes != notes {
+                            ed.memory_edit_index = None;
+                        }
+                        ed.memory_raw = raw.clone();
+                        ed.memory_notes = notes;
+                        if was_clean {
+                            ed.memory_raw_input.update(cx, |s, cx| {
+                                s.set_value(raw, window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -120,8 +220,12 @@ impl SettingsWindow {
                 self.global_memory_raw_input.update(cx, |s, cx| {
                     s.set_value(raw, window, cx);
                 });
-                if self.global_memory_edit_index == Some(idx) {
-                    self.global_memory_edit_index = None;
+                if let Some(edit_idx) = self.global_memory_edit_index {
+                    if edit_idx == idx {
+                        self.global_memory_edit_index = None;
+                    } else if edit_idx > idx {
+                        self.global_memory_edit_index = Some(edit_idx - 1);
+                    }
                 }
                 self.confirm_clear_global_memory = false;
                 self.set_notice("Removed global memory note.".to_string(), false, cx);
@@ -275,8 +379,12 @@ impl SettingsWindow {
                     ed.memory_raw_input.update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
                     ed.memory_raw = raw;
                     ed.memory_notes = notes;
-                    if ed.memory_edit_index == Some(idx) {
-                        ed.memory_edit_index = None;
+                    if let Some(edit_idx) = ed.memory_edit_index {
+                        if edit_idx == idx {
+                            ed.memory_edit_index = None;
+                        } else if edit_idx > idx {
+                            ed.memory_edit_index = Some(edit_idx - 1);
+                        }
                     }
                     ed.confirm_clear_memory = false;
                 }
@@ -421,11 +529,8 @@ impl SettingsWindow {
                                                 this.global_memory_raw_mode =
                                                     !this.global_memory_raw_mode;
                                                 if this.global_memory_raw_mode {
-                                                    let raw = if this.global_memory_raw.trim().is_empty() {
-                                                        format!("# {GLOBAL_MEMORY_HEADER}\n\n- ")
-                                                    } else {
-                                                        this.global_memory_raw.clone()
-                                                    };
+                                                    this.global_memory_edit_index = None;
+                                                    let raw = this.global_memory_raw.clone();
                                                     this.global_memory_raw_input.update(
                                                         cx,
                                                         |s, cx| s.set_value(raw, window, cx),
@@ -895,12 +1000,8 @@ impl SettingsWindow {
                                                 if let Some(ed) = this.editing_project.as_mut() {
                                                     ed.memory_raw_mode = !ed.memory_raw_mode;
                                                     if ed.memory_raw_mode {
-                                                        let raw = if ed.memory_raw.trim().is_empty()
-                                                        {
-                                                            format!("# {PROJECT_MEMORY_HEADER}\n\n- ")
-                                                        } else {
-                                                            ed.memory_raw.clone()
-                                                        };
+                                                        ed.memory_edit_index = None;
+                                                        let raw = ed.memory_raw.clone();
                                                         ed.memory_raw_input.update(cx, |s, cx| {
                                                             s.set_value(raw, window, cx);
                                                         });

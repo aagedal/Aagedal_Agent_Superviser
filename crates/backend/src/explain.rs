@@ -322,7 +322,7 @@ pub async fn ask_side_chat(
     };
 
     let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
-    for (role, text) in history.iter().rev().take(10).rev() {
+    for (role, text) in normalize_side_chat_history(history, 10) {
         messages.push(json!({ "role": role, "content": text }));
     }
     messages.push(json!({ "role": "user", "content": question }));
@@ -360,6 +360,45 @@ pub async fn ask_side_chat(
         anyhow::bail!("The model returned an empty reply.");
     }
     Ok(content)
+}
+
+/// Normalizes side-chat history into strictly alternating `("user", ...)` / `("assistant", ...)`
+/// pairs ending on `"assistant"` (up to `max_messages` messages, rounded down to an even pair
+/// count), so appending the next `"user"` question never violates strict Jinja chat templates.
+fn normalize_side_chat_history<'a>(
+    history: &'a [(String, String)],
+    max_messages: usize,
+) -> Vec<(&'static str, &'a str)> {
+    let mut pairs: Vec<(&'a str, &'a str)> = Vec::new();
+    let mut pending_user: Option<&'a str> = None;
+
+    for (role, text) in history {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match role.as_str() {
+            "user" => {
+                // Keep the latest consecutive user message (drops unanswered/errored turns).
+                pending_user = Some(trimmed);
+            }
+            "assistant" => {
+                if let Some(u) = pending_user.take() {
+                    pairs.push((u, trimmed));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let max_pairs = max_messages / 2;
+    let start = pairs.len().saturating_sub(max_pairs);
+    let mut out = Vec::with_capacity((pairs.len() - start) * 2);
+    for (u, a) in &pairs[start..] {
+        out.push(("user", *u));
+        out.push(("assistant", *a));
+    }
+    out
 }
 
 struct RawToken {
@@ -2077,5 +2116,35 @@ mod tests {
         assert!(tf[4].explanation.is_some());
         assert!(tf[5].explanation.is_some());
         assert!(tf[7].explanation.is_some());
+    }
+
+    #[test]
+    fn normalize_side_chat_history_enforces_alternating_pairs() {
+        let raw = vec![
+            ("assistant".to_string(), "stray leading".to_string()),
+            ("system".to_string(), "injected".to_string()),
+            ("user".to_string(), "q1".to_string()),
+            ("assistant".to_string(), "a1".to_string()),
+            // Failed turn left an unanswered user message before q3:
+            ("user".to_string(), "q2-failed".to_string()),
+            ("user".to_string(), "q3".to_string()),
+            ("assistant".to_string(), "a3".to_string()),
+            // Trailing unanswered user turn (e.g. concurrent submit):
+            ("user".to_string(), "q4-dangling".to_string()),
+        ];
+        assert_eq!(
+            normalize_side_chat_history(&raw, 10),
+            vec![
+                ("user", "q1"),
+                ("assistant", "a1"),
+                ("user", "q3"),
+                ("assistant", "a3"),
+            ]
+        );
+        // Trimming to max 2 messages keeps only the newest complete (user, assistant) pair.
+        assert_eq!(
+            normalize_side_chat_history(&raw, 2),
+            vec![("user", "q3"), ("assistant", "a3")]
+        );
     }
 }

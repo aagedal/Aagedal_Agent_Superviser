@@ -4523,6 +4523,18 @@ impl ChatWindow {
                                 .hover(|d| d.bg(p.accent.opacity(0.16)))
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    // Expand any collapsed turn fold containing the quoted block before jumping.
+                                    let folds = turn_folding::derive_turn_folds(
+                                        &this.blocks,
+                                        this.busy,
+                                        this.tool_visibility,
+                                    );
+                                    for fold in folds {
+                                        if jump_idx >= fold.start && jump_idx < fold.end {
+                                            this.expanded_turn_folds.insert(fold.turn_key);
+                                            this.block_content_tops.borrow_mut().clear();
+                                        }
+                                    }
                                     this.jump_to_block(jump_idx, cx);
                                 }))
                                 .child(
@@ -6541,38 +6553,15 @@ impl Render for ChatWindow {
                 Vec::new(),
             )
         } else {
-        let (all_active_sessions, archived_sessions) = self.filtered_sessions(cx);
-        let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
-        let group_by_project = self.sidebar_group_by_project
-            && search_empty
-            && self.filter_project.is_none()
-            && self.sidebar_filter == SidebarFilter::All;
-        let use_working_shelf = !group_by_project
-            && search_empty
-            && self.sidebar_filter == SidebarFilter::All;
-        let mut pinned_sessions: Vec<(SessionMeta, usize)> = Vec::new();
-        let mut active_sessions: Vec<(SessionMeta, usize)> = Vec::new();
-        let mut working_sessions: Vec<(SessionMeta, usize)> = Vec::new();
-        let mut settled_sessions: Vec<(SessionMeta, usize)> = Vec::new();
-        for (s, depth) in all_active_sessions {
-            if self.is_settled(&s.project_id, &s.id) {
-                settled_sessions.push((s, 0));
-            } else if self.is_pinned(&s.project_id, &s.id) {
-                pinned_sessions.push((s, 0));
-            } else {
-                let is_bg_working = use_working_shelf
-                    && self.working_since_by_session.contains_key(&s.id)
-                    && !self
-                        .pending_approvals_by_session
-                        .get(&s.id)
-                        .is_some_and(|l| !l.is_empty());
-                if is_bg_working {
-                    working_sessions.push((s, 0));
-                } else {
-                    active_sessions.push((s, depth));
-                }
-            }
-        }
+        let (
+            pinned_sessions,
+            active_sessions,
+            working_sessions,
+            settled_sessions,
+            archived_sessions,
+            group_by_project,
+            search_empty,
+        ) = self.partition_sidebar_sessions(cx);
         // Sidebar Shift Guard: detect non-user order changes so background arrivals/completions
         // cannot hijack a click that was already on its way.
         let current_order: Vec<(String, String)> = pinned_sessions
@@ -6788,6 +6777,7 @@ impl Render for ChatWindow {
                                         .items_center()
                                         .gap_1p5()
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mark_sidebar_user_action();
                                             if !this.collapsed_projects.remove(&pid_toggle) {
                                                 this.collapsed_projects.insert(pid_toggle.clone());
                                             }
@@ -7033,6 +7023,7 @@ impl Render for ChatWindow {
             Vec::new()
         };
         let mut bi = 0;
+        let mut expanded_fold_end: usize = 0;
         while bi < self.blocks.len() {
             if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
                 let has_find_hit = active_find_matches
@@ -7048,6 +7039,7 @@ impl Render for ChatWindow {
                     bi = fold.end;
                     continue;
                 }
+                expanded_fold_end = expanded_fold_end.max(fold.end);
             }
             if is_work_block(&self.blocks[bi]) {
                 let start = bi;
@@ -7060,9 +7052,11 @@ impl Render for ChatWindow {
                 let has_find_hit = active_find_matches
                     .iter()
                     .any(|&m| m >= start && m < bi);
+                let inside_expanded_fold = start < expanded_fold_end;
                 if self.tool_visibility == turn_folding::ToolCallVisibility::ShowAll
                     || is_live
                     || has_find_hit
+                    || inside_expanded_fold
                 {
                     rendered_blocks.push(
                         self.render_work_group(group_id, slice, is_live, window, cx)
@@ -7489,6 +7483,7 @@ impl Render for ChatWindow {
                         .text_color(if active { p.text } else { p.muted })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.sidebar_filter != target {
+                                this.mark_sidebar_user_action();
                                 this.sidebar_filter = target;
                                 cx.notify();
                             }
@@ -7760,6 +7755,7 @@ impl Render for ChatWindow {
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if this.sidebar_group_by_project {
+                                                    this.mark_sidebar_user_action();
                                                     this.sidebar_group_by_project = false;
                                                     if let Err(e) = this
                                                         .backend
@@ -7803,6 +7799,7 @@ impl Render for ChatWindow {
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if !this.sidebar_group_by_project {
+                                                    this.mark_sidebar_user_action();
                                                     this.sidebar_group_by_project = true;
                                                     if let Err(e) = this
                                                         .backend
@@ -9293,6 +9290,8 @@ impl Render for ChatWindow {
                                                 });
                                                 this.pending_images.clear();
                                                 this.pending_referenced_threads.clear();
+                                                this.pending_pasted_texts.clear();
+                                                this.pending_quotes.clear();
                                                 this.active_skill = None;
                                                 this.attach_notice = None;
                                             }

@@ -860,7 +860,19 @@ impl CatalogModel {
     /// KV-cache memory capacity from the model's native capability and any user context cap.
     pub fn estimate_context(&self, hardware: &Hardware, options: FitOptions) -> ContextEstimate {
         let fit = self.fit_for_hardware(hardware, options);
-        let kv = match fit {
+        let uncapped_fit = if options.context_target == ContextTarget::MaxNative {
+            fit
+        } else {
+            self.fit_for_hardware(
+                hardware,
+                FitOptions {
+                    context_target: ContextTarget::MaxNative,
+                    ..options
+                },
+            )
+        };
+        let capacity_fit = uncapped_fit.or(fit);
+        let kv = match capacity_fit {
             Some(f) => f.kv,
             None => {
                 if options.kv_policy == KvCachePolicy::Auto && self.format.is_gguf() {
@@ -870,9 +882,8 @@ impl CatalogModel {
                 }
             }
         };
-        let kv_per_tok = kv
-            .bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN))
-            .max(1);
+        let raw_kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
+        let kv_per_tok = raw_kv_per_tok.max(1);
         let kv_fixed = kv.bytes(self.kv_fixed_bytes);
         let resident = self
             .quant
@@ -880,7 +891,7 @@ impl CatalogModel {
             .saturating_sub(self.lazy_bytes)
             .saturating_add(self.splash_draft_bytes());
 
-        let use_ram_kv = match fit {
+        let use_ram_kv = match capacity_fit {
             Some(f) => f.kv_in_ram,
             None => {
                 self.format.is_gguf()
@@ -911,18 +922,28 @@ impl CatalogModel {
             hardware.model_budget.saturating_sub(base_req)
         };
 
-        let memory_max_tokens = kv_budget_bytes / kv_per_tok;
         let model_max_tokens = self.context_length;
+        let memory_max_tokens = if raw_kv_per_tok == 0 {
+            if fit.is_some() {
+                model_max_tokens.unwrap_or(EXTENDED_CONTEXTS[0])
+            } else {
+                0
+            }
+        } else {
+            kv_budget_bytes / kv_per_tok
+        };
 
         let limiter = match fit {
             None => ContextLimiter::DoesNotFit,
             Some(f) => {
-                let user_cap = options.context_target.max_tokens();
-                if model_max_tokens.is_some_and(|m| f.context >= m) {
+                let cap_reached = match model_max_tokens {
+                    Some(m) => f.context >= m || (f.context >= EXTENDED_CONTEXTS[0] && memory_max_tokens >= f.context),
+                    None => f.context >= MIN_CONTEXT && memory_max_tokens >= f.context,
+                };
+                if cap_reached {
                     ContextLimiter::ModelCapability
                 } else if options.context_target != ContextTarget::MaxNative
-                    && f.context >= user_cap
-                    && memory_max_tokens > user_cap
+                    && uncapped_fit.is_some_and(|u| u.context > f.context)
                 {
                     ContextLimiter::UserCap
                 } else {

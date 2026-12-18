@@ -24,8 +24,10 @@ pub(super) struct MinimapItem {
 }
 
 /// Strips common Markdown syntax into a clean single-line prose preview for the minimap card.
+/// Falls back to fenced code contents when a reply consists exclusively of code blocks.
 pub(super) fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(raw.len().min(max_chars + 32));
+    let mut code_fallback = String::new();
     let mut in_fence = false;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -34,6 +36,13 @@ pub(super) fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
             continue;
         }
         if in_fence {
+            if out.is_empty() && !trimmed.is_empty() && code_fallback.chars().count() < max_chars + 16
+            {
+                if !code_fallback.is_empty() {
+                    code_fallback.push(' ');
+                }
+                code_fallback.push_str(trimmed);
+            }
             continue;
         }
         if trimmed.is_empty() {
@@ -76,12 +85,19 @@ pub(super) fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
                 && let Some(close_bracket) = chars[i + 1..].iter().position(|&ch| ch == ']')
             {
                 let close_idx = i + 1 + close_bracket;
-                if close_idx + 1 < chars.len() && chars[close_idx + 1] == '('
+                if close_idx + 1 < chars.len()
+                    && chars[close_idx + 1] == '('
                     && let Some(close_paren) =
                         chars[close_idx + 2..].iter().position(|&ch| ch == ')')
                 {
-                    for &lc in &chars[i + 1..close_idx] {
-                        if !matches!(lc, '*' | '_' | '`') {
+                    let inner = &chars[i + 1..close_idx];
+                    for (j, &lc) in inner.iter().enumerate() {
+                        let is_word_underscore = lc == '_'
+                            && j > 0
+                            && j + 1 < inner.len()
+                            && inner[j - 1].is_alphanumeric()
+                            && inner[j + 1].is_alphanumeric();
+                        if !matches!(lc, '*' | '`') && (lc != '_' || is_word_underscore) {
                             out.push(lc);
                         }
                     }
@@ -89,7 +105,13 @@ pub(super) fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
                     continue;
                 }
             }
-            if !matches!(c, '*' | '_' | '`' | '~') {
+            // Keep underscores inside snake_case identifiers; only strip boundary emphasis `_`.
+            let is_word_underscore = c == '_'
+                && i > 0
+                && i + 1 < chars.len()
+                && chars[i - 1].is_alphanumeric()
+                && chars[i + 1].is_alphanumeric();
+            if !matches!(c, '*' | '`' | '~') && (c != '_' || is_word_underscore) {
                 out.push(c);
             }
             i += 1;
@@ -99,8 +121,13 @@ pub(super) fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
         }
     }
 
+    let source = if out.trim().is_empty() {
+        &code_fallback
+    } else {
+        &out
+    };
     // Collapse runs of whitespace.
-    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed: String = source.split_whitespace().collect::<Vec<_>>().join(" ");
     let char_count = collapsed.chars().count();
     if char_count <= max_chars {
         collapsed
@@ -193,7 +220,7 @@ pub(super) fn resolve_mark_count(item_count: usize, rail_height: f32) -> usize {
 
 /// Maps an item index onto its nearest visual mark index.
 pub(super) fn resolve_mark_index(item_index: usize, item_count: usize, mark_count: usize) -> usize {
-    if item_count <= 1 || mark_count >= item_count {
+    if item_count <= 1 || mark_count <= 1 || mark_count >= item_count {
         return item_index.min(mark_count.saturating_sub(1));
     }
     let frac = (item_index as f32) / ((item_count - 1) as f32);

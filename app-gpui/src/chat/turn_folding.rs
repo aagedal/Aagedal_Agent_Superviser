@@ -127,7 +127,12 @@ pub(super) fn work_block_visible(block: &ChatBlock, visibility: ToolCallVisibili
                 tc.approval.is_some()
                     || matches!(
                         tc.status.as_str(),
-                        "waiting for you" | "failed" | "blocked" | "blocked by guard"
+                        "running…"
+                            | "waiting for you"
+                            | "failed"
+                            | "declined"
+                            | "blocked"
+                            | "blocked by guard"
                     )
             }
             ChatBlock::Thinking { .. } => false,
@@ -153,15 +158,20 @@ pub(super) fn derive_turn_folds(
     let mut folds = Vec::new();
     for (ti, &user_idx) in user_positions.iter().enumerate() {
         let next_user = user_positions.get(ti + 1).copied();
-        let turn_end = next_user.unwrap_or(blocks.len());
-        let is_last_turn = next_user.is_none();
+        let raw_turn_end = next_user.unwrap_or(blocks.len());
+        // Never span a turn fold across a `/clear` SessionDivider.
+        let divider_pos = (user_idx + 1..raw_turn_end)
+            .find(|&i| matches!(blocks[i], ChatBlock::SessionDivider { .. }));
+        let turn_end = divider_pos.unwrap_or(raw_turn_end);
+        let is_last_turn = next_user.is_none() && divider_pos.is_none();
         if is_last_turn && is_busy {
             // Never fold the currently active streaming turn.
             continue;
         }
-        let cut_off_by_steer = next_user.is_some_and(|ni| {
-            matches!(blocks.get(ni), Some(ChatBlock::User { steered: true, .. }))
-        });
+        let cut_off_by_steer = divider_pos.is_none()
+            && next_user.is_some_and(|ni| {
+                matches!(blocks.get(ni), Some(ChatBlock::User { steered: true, .. }))
+            });
 
         let body_start = user_idx + 1;
         if body_start >= turn_end {
@@ -187,10 +197,17 @@ pub(super) fn derive_turn_folds(
         }
         let span = &blocks[body_start..fold_end];
 
-        // Never fold away pending approvals, compaction cards, or error status notes.
+        // Never fold away pending approvals, failed/blocked/running tool calls, dividers,
+        // compaction cards, or error status notes.
         let has_pinned_block = span.iter().any(|b| match b {
-            ChatBlock::ToolCall(tc) => tc.approval.is_some(),
-            ChatBlock::Compaction { .. } => true,
+            ChatBlock::ToolCall(tc) => {
+                tc.approval.is_some()
+                    || matches!(
+                        tc.status.as_str(),
+                        "running…" | "waiting for you" | "failed" | "blocked" | "blocked by guard"
+                    )
+            }
+            ChatBlock::Compaction { .. } | ChatBlock::SessionDivider { .. } => true,
             ChatBlock::StatusNote { is_error: true, .. } => true,
             ChatBlock::Assistant { guard_notes, .. } if !guard_notes.is_empty() => true,
             _ => false,
@@ -247,6 +264,7 @@ pub(super) fn derive_turn_folds(
 impl ChatWindow {
     pub(super) fn cycle_tool_visibility(&mut self, cx: &mut Context<Self>) {
         self.tool_visibility = self.tool_visibility.next();
+        self.block_content_tops.borrow_mut().clear();
         self.show_toast(
             format!("Tool calls in chat: {}", self.tool_visibility.label()),
             None,
@@ -283,6 +301,7 @@ impl ChatWindow {
                 if !this.expanded_turn_folds.remove(&turn_key) {
                     this.expanded_turn_folds.insert(turn_key);
                 }
+                this.block_content_tops.borrow_mut().clear();
                 cx.notify();
             }))
             .child(

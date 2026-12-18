@@ -95,6 +95,7 @@ pub(super) struct StashedPrompt {
     pub(super) images: Vec<AttachedImage>,
     pub(super) referenced_threads: Vec<ReferencedThread>,
     pub(super) pasted_texts: Vec<PastedTextAttachment>,
+    pub(super) quotes: Vec<side_chat::AssistantQuote>,
     pub(super) created_at: Instant,
 }
 
@@ -123,6 +124,13 @@ impl StashedPrompt {
                 if self.pasted_texts.len() == 1 { "" } else { "s" }
             ));
         }
+        if !self.quotes.is_empty() {
+            parts.push(format!(
+                "{} quote{}",
+                self.quotes.len(),
+                if self.quotes.len() == 1 { "" } else { "s" }
+            ));
+        }
         if !self.referenced_threads.is_empty() {
             parts.push(format!(
                 "{} thread ref{}",
@@ -139,6 +147,31 @@ impl StashedPrompt {
 }
 
 impl ChatWindow {
+    fn stash_current_composer_if_non_empty(&mut self, cx: &App) -> bool {
+        let cur_text = self.composer.read(cx).value().to_string();
+        let has_draft = !cur_text.trim().is_empty()
+            || !self.pending_images.is_empty()
+            || !self.pending_referenced_threads.is_empty()
+            || !self.pending_pasted_texts.is_empty()
+            || !self.pending_quotes.is_empty();
+        if !has_draft {
+            return false;
+        }
+        let id = self.alloc_image_id();
+        let entry = StashedPrompt {
+            id,
+            text: cur_text,
+            images: std::mem::take(&mut self.pending_images),
+            referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
+            pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
+            quotes: std::mem::take(&mut self.pending_quotes),
+            created_at: Instant::now(),
+        };
+        self.prompt_stash.insert(0, entry);
+        self.prompt_stash.truncate(MAX_STASHED_PROMPTS);
+        true
+    }
+
     /// Stashes the current non-empty composer draft onto the local stash stack, or restores /
     /// opens the stash picker when the composer is empty (`⌘S`).
     pub(super) fn handle_prompt_stash_shortcut(
@@ -146,24 +179,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cur_text = self.composer.read(cx).value().to_string();
-        let has_draft = !cur_text.trim().is_empty()
-            || !self.pending_images.is_empty()
-            || !self.pending_referenced_threads.is_empty()
-            || !self.pending_pasted_texts.is_empty();
-
-        if has_draft {
-            let id = self.alloc_image_id();
-            let entry = StashedPrompt {
-                id,
-                text: cur_text,
-                images: std::mem::take(&mut self.pending_images),
-                referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
-                pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
-                created_at: Instant::now(),
-            };
-            self.prompt_stash.insert(0, entry);
-            self.prompt_stash.truncate(MAX_STASHED_PROMPTS);
+        if self.stash_current_composer_if_non_empty(cx) {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
             self.show_stash_drawer = false;
             self.show_toast(
@@ -201,6 +217,8 @@ impl ChatWindow {
             return;
         }
         let entry = self.prompt_stash.remove(idx);
+        // Preserve any non-empty current draft in the stash rather than silently clobbering it.
+        self.stash_current_composer_if_non_empty(cx);
         self.composer.update(cx, |s, cx| {
             s.set_value(entry.text, window, cx);
             s.focus(window, cx);
@@ -208,6 +226,7 @@ impl ChatWindow {
         self.pending_images = entry.images;
         self.pending_referenced_threads = entry.referenced_threads;
         self.pending_pasted_texts = entry.pasted_texts;
+        self.pending_quotes = entry.quotes;
         self.show_stash_drawer = false;
         self.stash_selected = 0;
         cx.notify();
@@ -236,32 +255,24 @@ impl ChatWindow {
         let Some(last) = self.queued_followups.pop() else {
             return false;
         };
-        let cur_text = self.composer.read(cx).value().to_string();
-        if !cur_text.trim().is_empty()
-            || !self.pending_images.is_empty()
-            || !self.pending_referenced_threads.is_empty()
-            || !self.pending_pasted_texts.is_empty()
-        {
-            let id = self.alloc_image_id();
-            self.prompt_stash.insert(
-                0,
-                StashedPrompt {
-                    id,
-                    text: cur_text,
-                    images: std::mem::take(&mut self.pending_images),
-                    referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
-                    pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
-                    created_at: Instant::now(),
-                },
-            );
-            self.prompt_stash.truncate(MAX_STASHED_PROMPTS);
-        }
+        self.stash_current_composer_if_non_empty(cx);
+        let restored_text = if last.pasted_texts.is_empty() && last.quotes.is_empty() {
+            if !last.raw_text.is_empty() {
+                last.raw_text
+            } else {
+                last.prompt_text
+            }
+        } else {
+            last.raw_text
+        };
         self.composer.update(cx, |s, cx| {
-            s.set_value(last.display_text, window, cx);
+            s.set_value(restored_text, window, cx);
             s.focus(window, cx);
         });
         self.pending_images = last.images;
         self.pending_referenced_threads = last.referenced_threads;
+        self.pending_pasted_texts = last.pasted_texts;
+        self.pending_quotes = last.quotes;
         self.show_toast("Loaded queued follow-up into composer.".into(), None, cx);
         cx.notify();
         true
@@ -278,7 +289,13 @@ impl ChatWindow {
     ) {
         let was_draft = self.active_session.is_none();
         let pid_before = self.selected_project.clone();
+        let gen_before = self.last_dispatch_gen;
         self.send_current(window, cx);
+        // Only navigate away if a turn was actually dispatched (not paused on room confirmation,
+        // handled as a local slash command, or rejected due to missing model).
+        if self.last_dispatch_gen == gen_before {
+            return;
+        }
         if was_draft {
             if let Some(pid) = pid_before {
                 self.start_new_chat_in_project(pid, window, cx);
@@ -332,13 +349,25 @@ impl ChatWindow {
     ) {
         let candidates = self.recent_switcher_candidates(cx);
         if candidates.len() < 2 {
+            self.show_recent_switcher = false;
             self.switch_mru_chat(reverse, window, cx);
+            cx.notify();
             return;
         }
         if !self.show_recent_switcher {
             self.close_all_modals();
             self.show_recent_switcher = true;
-            self.recent_switcher_selected = if reverse { candidates.len() - 1 } else { 1 };
+            let first_is_current = candidates.first().is_some_and(|c| {
+                self.selected_project.as_deref() == Some(c.project_id.as_str())
+                    && self.active_session.as_deref() == Some(c.id.as_str())
+            });
+            self.recent_switcher_selected = if reverse {
+                candidates.len() - 1
+            } else if first_is_current {
+                1
+            } else {
+                0
+            };
         } else {
             let len = candidates.len();
             self.recent_switcher_selected = if reverse {
@@ -715,6 +744,7 @@ mod tests {
             images: Vec::new(),
             referenced_threads: Vec::new(),
             pasted_texts: Vec::new(),
+            quotes: Vec::new(),
             created_at: Instant::now(),
         };
         assert_eq!(s.snippet(), "hello world");
@@ -725,6 +755,7 @@ mod tests {
             images: Vec::new(),
             referenced_threads: Vec::new(),
             pasted_texts: vec![PastedTextAttachment::from_text(1, "abc".into())],
+            quotes: Vec::new(),
             created_at: Instant::now(),
         };
         assert_eq!(empty_with_paste.snippet(), "(1 pasted text)");

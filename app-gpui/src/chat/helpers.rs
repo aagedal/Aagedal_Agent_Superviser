@@ -652,8 +652,12 @@ pub(super) fn order_sessions_tree(sessions: Vec<SessionMeta>) -> Vec<(SessionMet
 /// thread on a different harness (e.g. Local → Claude, or Antigravity → Codex).
 pub(super) fn build_harness_handoff_context(from_label: &str, blocks: &[ChatBlock]) -> String {
     const MAX_CHARS: usize = 12_000;
+    let start = blocks
+        .iter()
+        .rposition(|b| matches!(b, ChatBlock::SessionDivider { .. }))
+        .map_or(0, |idx| idx + 1);
     let mut entries: Vec<String> = Vec::new();
-    for block in blocks {
+    for block in &blocks[start..] {
         match block {
             ChatBlock::User { text, images, .. } => {
                 let trimmed = text.trim();
