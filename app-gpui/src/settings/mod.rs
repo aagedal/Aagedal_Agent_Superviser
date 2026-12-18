@@ -270,7 +270,9 @@ impl ProjectEditor {
 struct ConnectInfo {
     llama_ver: String,
     api_key: String,
-    hf_token_set: bool,
+    hf_token_source: Option<secrets::HfTokenSource>,
+    hf_keychain_token_set: bool,
+    hf_auth_checked: bool,
     harnesses: Vec<(sandbox::ExternalHarness, bool)>,
     configured_harnesses: HashSet<AutoSetupHarness>,
 }
@@ -280,7 +282,9 @@ impl Default for ConnectInfo {
         Self {
             llama_ver: "Checking llama-server…".into(),
             api_key: "(loading…)".into(),
-            hf_token_set: false,
+            hf_token_source: None,
+            hf_keychain_token_set: false,
+            hf_auth_checked: false,
             harnesses: sandbox::ExternalHarness::ALL
                 .iter()
                 .map(|&h| (h, h == sandbox::ExternalHarness::Shell))
@@ -1337,7 +1341,9 @@ impl SettingsWindow {
                     .unwrap_or_else(|| "llama-server not found on PATH.".into()),
                 api_key: secrets::local_api_key(&paths)
                     .unwrap_or_else(|_| "(not generated yet)".into()),
-                hf_token_set: secrets::hf_token().is_some(),
+                hf_token_source: secrets::hf_token_source(),
+                hf_keychain_token_set: secrets::hf_keychain_token_set(),
+                hf_auth_checked: true,
                 harnesses: sandbox::ExternalHarness::ALL
                     .iter()
                     .map(|&h| (h, h.installed()))
@@ -2243,7 +2249,9 @@ impl SettingsWindow {
                         this.hf_token_input.update(cx, |s, cx| {
                             s.set_value("", window, cx);
                         });
-                        this.connect_info.hf_token_set = true;
+                        this.connect_info.hf_token_source = Some(secrets::HfTokenSource::Keychain);
+                        this.connect_info.hf_keychain_token_set = true;
+                        this.connect_info.hf_auth_checked = true;
                         this.set_notice("Saved Hugging Face token to Keychain.", false, cx);
                     }
                     Err(e) => this.set_notice(e, true, cx),
@@ -2257,7 +2265,9 @@ impl SettingsWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(|| {
-                secrets::set_hf_token(None).map_err(|e| format!("{e:#}"))
+                secrets::set_hf_token(None)
+                    .map(|()| secrets::hf_token_source())
+                    .map_err(|e| format!("{e:#}"))
             })
             .await
             .unwrap_or_else(|e| Err(format!("Keychain task failed: {e}")));
@@ -2266,11 +2276,86 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| match res {
-                    Ok(()) => {
-                        this.connect_info.hf_token_set = false;
-                        this.set_notice("Removed Hugging Face token.", false, cx);
+                    Ok(fallback_source) => {
+                        this.connect_info.hf_token_source = fallback_source;
+                        this.connect_info.hf_keychain_token_set = false;
+                        this.connect_info.hf_auth_checked = true;
+                        this.set_notice("Removed Hugging Face Keychain token.", false, cx);
                     }
                     Err(e) => this.set_notice(e, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn launch_hf_cli_login(&mut self, cx: &mut Context<Self>) {
+        let paths = self.backend.app.paths.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_core::hub::launch_hf_cli_login(&paths)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("Hugging Face login task failed: {e}")))
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(cmd) => {
+                        this.set_notice(
+                            format!(
+                                "Opened Terminal for Hugging Face CLI sign-in (`{cmd}`). Click Check again once signed in."
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => this.set_notice(e, true, cx),
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_hf_auth_status(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(|| {
+                (secrets::hf_token_source(), secrets::hf_keychain_token_set())
+            })
+            .await;
+            if let Ok(pair) = res {
+                let _ = tx.send(pair);
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((source, keychain_set)) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.connect_info.hf_token_source = source;
+                    this.connect_info.hf_keychain_token_set = keychain_set;
+                    this.connect_info.hf_auth_checked = true;
+                    match source {
+                        Some(src) => {
+                            this.set_notice(
+                                format!(
+                                    "Hugging Face connected ({}). Model downloads will use your account.",
+                                    src.label()
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
+                        None => {
+                            this.set_notice(
+                                "No Hugging Face sign-in detected yet. Finish signing in in Terminal, then click Check again.",
+                                false,
+                                cx,
+                            );
+                        }
+                    }
                 });
             }
         })
@@ -2825,6 +2910,49 @@ impl SettingsWindow {
                 self.set_notice(e, true, cx);
             }
         }
+    }
+
+    pub(super) fn enable_moeshift_from_local(
+        &mut self,
+        target: CatalogModel,
+        source_id: String,
+        select_in_available: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.backend.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                backend.enable_moeshift_from_local(target, &source_id)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("MoEShift setup task failed: {e}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(inst) => {
+                        if select_in_available {
+                            this.models_selected_available =
+                                Some(AvailableSelection::Local(inst.id.clone()));
+                        }
+                        this.set_notice(
+                            format!(
+                                "MoEShift ready using your existing {} GGUF. Click Load to prepare SSD experts and start.",
+                                inst.model.quant.label
+                            ),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        this.set_notice(e, true, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn fetch_model_addons(&mut self, model_id: String, cx: &mut Context<Self>) {
@@ -4676,7 +4804,12 @@ impl SettingsWindow {
         let local_match = installed.iter().find(|m| {
             m.id == catalog_id
                 || (m.model.format == catalog_model.format
-                    && m.model.repo.eq_ignore_ascii_case(&catalog_model.repo))
+                    && (m.model.repo.eq_ignore_ascii_case(&catalog_model.repo)
+                        || (catalog_model.format.is_moeshift()
+                            && !catalog_model.arch.is_empty()
+                            && m.model.arch.eq_ignore_ascii_case(&catalog_model.arch)
+                            && installed::normalized_model_name(&m.model.name)
+                                == installed::normalized_model_name(&catalog_model.name))))
         });
         let is_downloading = self.downloads.contains_key(&catalog_id);
 
@@ -4797,6 +4930,46 @@ impl SettingsWindow {
             Tag::secondary()
                 .small()
                 .child("Downloading…")
+                .into_any_element()
+        } else if let Some(reuse) = installed::find_reusable_local_gguf(catalog_model, installed)
+            && catalog_model.format.is_moeshift()
+        {
+            let model_clone = catalog_model.clone();
+            let source_id = reuse.source().id.clone();
+            let source_quant = reuse.source().model.quant.label.clone();
+            Button::new((key_prefix, idx))
+                .primary()
+                .small()
+                .label("Use existing GGUF")
+                .tooltip(format!(
+                    "Reuse your downloaded {source_quant} GGUF with MoEShift (no model download; prepares SSD experts on first load)"
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.enable_moeshift_from_local(
+                        model_clone.clone(),
+                        source_id.clone(),
+                        false,
+                        cx,
+                    );
+                }))
+                .into_any_element()
+        } else if let Some(reuse) = installed::find_reusable_local_gguf(catalog_model, installed)
+            && catalog_model.format.is_splash()
+            && reuse.is_exact()
+        {
+            let model_clone = catalog_model.clone();
+            let draft_size = catalog_model.splash_draft_bytes();
+            Button::new((key_prefix, idx))
+                .primary()
+                .small()
+                .label(format!(
+                    "Download draft ({})",
+                    crate::format::format_bytes_compact(draft_size)
+                ))
+                .tooltip("Reuses your downloaded GGUF and downloads only the DFlash 2 draft")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_download(model_clone.clone(), cx);
+                }))
                 .into_any_element()
         } else {
             let model_clone = catalog_model.clone();

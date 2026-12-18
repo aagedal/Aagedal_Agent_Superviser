@@ -275,6 +275,18 @@ impl Backend {
             .map_err(|e| format!("{e:#}"))
     }
 
+    /// Sets up a MoEShift model by reusing the already-downloaded GGUF shards of `source_id`.
+    pub fn enable_moeshift_from_local(
+        &self,
+        target: CatalogModel,
+        source_id: &str,
+    ) -> std::result::Result<superviser_core::installed::InstalledModel, String> {
+        let _guard = self.tokio.enter();
+        self.app
+            .enable_moeshift_from_local(target, source_id)
+            .map_err(|e| format!("{e:#}"))
+    }
+
     /// Queries Hugging Face for optional `mmproj` vision projectors and standalone `--ple` Engram
     /// tables published in an installed GGUF model's repository.
     pub fn fetch_companion_addons(

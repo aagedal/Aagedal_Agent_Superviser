@@ -557,6 +557,7 @@ impl SettingsWindow {
                                         {
                                             self.render_local_model_detail(
                                                 model,
+                                                installed,
                                                 loaded,
                                                 all_groups,
                                                 p,
@@ -691,9 +692,11 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_local_model_detail(
         &self,
         m: &installed::InstalledModel,
+        installed: &[installed::InstalledModel],
         loaded: &[superviser_backend::LoadedModel],
         all_groups: &[ModelGroup],
         p: crate::theme::Palette,
@@ -774,9 +777,15 @@ impl SettingsWindow {
             ),
         };
 
-        let catalog_group = all_groups
-            .iter()
-            .find(|g| g.name.eq_ignore_ascii_case(&m.model.name));
+        let catalog_group = all_groups.iter().find(|g| {
+            g.name.eq_ignore_ascii_case(&m.model.name)
+                || (!m.model.repo.is_empty()
+                    && g.variants
+                        .iter()
+                        .any(|v| v.model.repo.eq_ignore_ascii_case(&m.model.repo)))
+                || installed::normalized_model_name(&g.name)
+                    == installed::normalized_model_name(&m.model.name)
+        });
         let other_formats: Vec<ModelFormat> = catalog_group
             .map(|g| {
                 g.variants
@@ -786,6 +795,22 @@ impl SettingsWindow {
                     .collect()
             })
             .unwrap_or_default();
+        let moeshift_reuse_target: Option<CatalogModel> = if moeshift::is_supported_platform() {
+            catalog_group.and_then(|g| {
+                g.variants
+                    .iter()
+                    .map(|v| &v.model)
+                    .find(|v| {
+                        v.format.is_moeshift()
+                            && find_installed_variant(v, installed).is_none()
+                            && installed::find_reusable_local_gguf(v, std::slice::from_ref(m))
+                                .is_some()
+                    })
+                    .cloned()
+            })
+        } else {
+            None
+        };
 
         v_flex()
             .gap_4()
@@ -1079,6 +1104,8 @@ impl SettingsWindow {
             })
             // Inline guidance when model exceeds current Reserve for other apps budget
             .when(!fits, |col| {
+                let ms_reuse = moeshift_reuse_target.clone();
+                let mid_ms = mid.clone();
                 col.child(
                     h_flex()
                         .px_3()
@@ -1096,19 +1123,50 @@ impl SettingsWindow {
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(p.text)
-                                .child(format!(
-                                    "Lower \"Reserve for other apps\" (currently {reserve_gb} GB) or switch to a smaller model that fits within {}.",
-                                    gib(model_hw.model_budget)
-                                )),
+                                .child(if ms_reuse.is_some() {
+                                    format!(
+                                        "Exceeds {} AI budget in full RAM. Run it in low RAM with MoEShift SSD streaming (reuses this GGUF), or lower \"Reserve for other apps\" (currently {reserve_gb} GB).",
+                                        gib(model_hw.model_budget)
+                                    )
+                                } else {
+                                    format!(
+                                        "Lower \"Reserve for other apps\" (currently {reserve_gb} GB) or switch to a smaller model that fits within {}.",
+                                        gib(model_hw.model_budget)
+                                    )
+                                }),
                         )
                         .child(
-                            Button::new("detail-local-browse-smaller")
-                                .small()
-                                .label("Browse smaller models")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.models_view = ModelsView::Discover;
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when_some(ms_reuse, |row, ms_target| {
+                                    let mid_ms = mid_ms.clone();
+                                    row.child(
+                                        Button::new("detail-local-use-moeshift-fit")
+                                            .primary()
+                                            .small()
+                                            .label("Use with MoEShift")
+                                            .tooltip("Reuse this downloaded GGUF with MoEShift SSD streaming (no download)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.enable_moeshift_from_local(
+                                                    ms_target.clone(),
+                                                    mid_ms.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("detail-local-browse-smaller")
+                                        .small()
+                                        .label("Browse smaller models")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.models_view = ModelsView::Discover;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1159,12 +1217,16 @@ impl SettingsWindow {
             })
             // Other formats available in Discover
             .when(!other_formats.is_empty(), |col| {
-                let group_name_key = m.model.name.to_ascii_lowercase();
+                let group_name_key = catalog_group
+                    .map(|g| g.name.to_ascii_lowercase())
+                    .unwrap_or_else(|| m.model.name.to_ascii_lowercase());
                 let other_str: String = other_formats
                     .iter()
                     .map(|f| f.label())
                     .collect::<Vec<_>>()
                     .join(" & ");
+                let ms_reuse = moeshift_reuse_target.clone();
+                let mid_ms = mid.clone();
                 col.child(
                     h_flex()
                         .px_3()
@@ -1185,19 +1247,42 @@ impl SettingsWindow {
                                 )),
                         )
                         .child(
-                            Button::new("detail-compare-formats")
-                                .ghost()
-                                .xsmall()
-                                .label("Compare formats →")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.models_view = ModelsView::Discover;
-                                    this.models_selected_discover =
-                                        Some(DiscoverSelection::Catalog(group_name_key.clone()));
-                                    this.models_show_engine = false;
-                                    this.models_detail_scroll
-                                        .set_offset(gpui_kit::point(px(0.0), px(0.0)));
-                                    cx.notify();
-                                })),
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when_some(ms_reuse, |row, ms_target| {
+                                    let mid_ms = mid_ms.clone();
+                                    row.child(
+                                        Button::new("detail-use-moeshift")
+                                            .small()
+                                            .label("Use with MoEShift")
+                                            .tooltip("Reuse this downloaded GGUF with MoEShift SSD streaming (no model download)")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.enable_moeshift_from_local(
+                                                    ms_target.clone(),
+                                                    mid_ms.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("detail-compare-formats")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Compare formats →")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.models_view = ModelsView::Discover;
+                                            this.models_selected_discover =
+                                                Some(DiscoverSelection::Catalog(group_name_key.clone()));
+                                            this.models_show_engine = false;
+                                            this.models_detail_scroll
+                                                .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 )
             })
@@ -1243,6 +1328,8 @@ impl SettingsWindow {
                                         .child(div().text_size(px(11.0)).text_color(p.muted).child(
                                             if m.model.format.is_gguf() {
                                                 "Optional image vision projector (--mmproj) and higher-precision Engram table (--ple)."
+                                            } else if m.model.format.is_moeshift() {
+                                                "Optional image vision projector (--mmproj) for this MoEShift model."
                                             } else {
                                                 "Optional image vision projector (--mmproj) for this Splash model."
                                             },
@@ -2045,44 +2132,52 @@ impl SettingsWindow {
                             .child(if self.models_show_engine {
                                 self.render_engine_settings_panel(p, cx).into_any_element()
                             } else {
-                                match &effective_selection {
-                                    Some(DiscoverSelection::Catalog(key)) => {
-                                        if let Some(group) = all_groups
-                                            .iter()
-                                            .find(|g| g.name.to_ascii_lowercase() == *key)
-                                        {
-                                            let role = pick_role_by_name.get(key).copied();
-                                            self.render_catalog_group_detail(
-                                                group,
-                                                role,
-                                                installed,
-                                                loaded,
-                                                p,
-                                                cx,
-                                            )
-                                            .into_any_element()
-                                        } else {
-                                            div().into_any_element()
-                                        }
-                                    }
-                                    Some(DiscoverSelection::HuggingFace(repo)) => {
-                                        if let Some(hit) =
-                                            self.search_results.iter().find(|h| h.id == *repo)
-                                        {
-                                            self.render_hf_hit_detail(hit, installed, loaded, p, cx)
+                                v_flex()
+                                    .gap_4()
+                                    .when(
+                                        self.connect_info.hf_auth_checked
+                                            && self.connect_info.hf_token_source.is_none(),
+                                        |col| col.child(self.render_hf_faster_downloads_banner(p, cx)),
+                                    )
+                                    .child(match &effective_selection {
+                                        Some(DiscoverSelection::Catalog(key)) => {
+                                            if let Some(group) = all_groups
+                                                .iter()
+                                                .find(|g| g.name.to_ascii_lowercase() == *key)
+                                            {
+                                                let role = pick_role_by_name.get(key).copied();
+                                                self.render_catalog_group_detail(
+                                                    group,
+                                                    role,
+                                                    installed,
+                                                    loaded,
+                                                    p,
+                                                    cx,
+                                                )
                                                 .into_any_element()
-                                        } else {
-                                            div().into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            }
                                         }
-                                    }
-                                    None => div()
-                                        .py_10()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .text_center()
-                                        .child("Select a model on the left to inspect its formats and download options.")
-                                        .into_any_element(),
-                                }
+                                        Some(DiscoverSelection::HuggingFace(repo)) => {
+                                            if let Some(hit) =
+                                                self.search_results.iter().find(|h| h.id == *repo)
+                                            {
+                                                self.render_hf_hit_detail(hit, installed, loaded, p, cx)
+                                                    .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            }
+                                        }
+                                        None => div()
+                                            .py_10()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .text_center()
+                                            .child("Select a model on the left to inspect its formats and download options.")
+                                            .into_any_element(),
+                                    })
+                                    .into_any_element()
                             }),
                     ),
             )
@@ -2326,6 +2421,10 @@ impl SettingsWindow {
             .unwrap_or(top_variant);
 
         let local_active = find_installed_variant(&active.model, installed);
+        let active_reuse = local_active
+            .is_none()
+            .then(|| installed::find_reusable_local_gguf(&active.model, installed))
+            .flatten();
         let active_loaded = local_active.and_then(|l| loaded.iter().find(|m| m.id == l.id));
         let status_dot = match active_loaded.map(|l| &l.state) {
             Some(LoadState::Running { .. }) => Some(p.good),
@@ -2449,8 +2548,38 @@ impl SettingsWindow {
                                     .text_color(p.text)
                                     .child(active.model.quant.label.clone()),
                             )
-                            .child(div().text_xs().text_color(p.muted).child(if local_active.is_some() {
-                                format!("· On this Mac · {}", gib(active.model.total_download_size()))
+                            .child(div().text_xs().text_color(p.muted).child(if let Some(local) = local_active {
+                                format!("· On this Mac · {}", gib(local.model.total_download_size()))
+                            } else if let Some(reuse) = &active_reuse {
+                                if active.model.format.is_moeshift() {
+                                    if active.model.moeshift_experts_bytes > 0 && reuse.is_exact() {
+                                        format!(
+                                            "· Reuses {} GGUF · +{} SSD experts",
+                                            reuse.source().model.quant.label,
+                                            gib(active.model.moeshift_experts_bytes)
+                                        )
+                                    } else {
+                                        format!(
+                                            "· Reuses {} GGUF · prepares SSD experts on first load",
+                                            reuse.source().model.quant.label
+                                        )
+                                    }
+                                } else if active.model.format.is_splash() && reuse.is_exact() {
+                                    format!(
+                                        "· Reuses GGUF · {} draft download",
+                                        gib(active.model.splash_draft_bytes())
+                                    )
+                                } else {
+                                    format!("· {} download", gib(active.model.total_download_size()))
+                                }
+                            } else if active.model.format.is_moeshift()
+                                && active.model.moeshift_experts_bytes > 0
+                            {
+                                format!(
+                                    "· {} download (+{} SSD experts)",
+                                    gib(active.model.total_download_size()),
+                                    gib(active.model.moeshift_experts_bytes)
+                                )
                             } else {
                                 format!("· {} download", gib(active.model.total_download_size()))
                             })),
@@ -2501,23 +2630,29 @@ impl SettingsWindow {
                             })
                         });
                         let (tagline, pros_cons) = format_tradeoff_copy(fmt);
-                        let gguf_already_installed = (fmt.is_splash() || fmt.is_moeshift())
-                            && installed.iter().any(|m| {
-                                m.model.format.is_gguf()
-                                    && m.model.repo.eq_ignore_ascii_case(&variant.model.repo)
-                                    && m.model.quant.label == variant.model.quant.label
-                            });
-                        let size_chip = if gguf_already_installed && !is_downloaded {
-                            if fmt.is_splash() {
+                        let reusable = (!is_downloaded)
+                            .then(|| installed::find_reusable_local_gguf(&variant.model, installed))
+                            .flatten();
+                        let size_chip = if let Some(reuse) = reusable {
+                            if fmt.is_splash() && reuse.is_exact() {
                                 format!(
                                     "+{} draft (reuses GGUF)",
                                     gib(variant.model.splash_draft_bytes())
                                 )
+                            } else if fmt.is_moeshift() {
+                                if reuse.is_exact() && variant.model.moeshift_experts_bytes > 0 {
+                                    format!(
+                                        "+{} SSD experts (reuses GGUF)",
+                                        gib(variant.model.moeshift_experts_bytes)
+                                    )
+                                } else {
+                                    format!(
+                                        "+SSD experts (reuses {} GGUF)",
+                                        reuse.source().model.quant.label
+                                    )
+                                }
                             } else {
-                                format!(
-                                    "+{} SSD experts (reuses GGUF)",
-                                    gib(variant.model.moeshift_experts_bytes)
-                                )
+                                gib(variant.model.total_download_size())
                             }
                         } else if fmt.is_moeshift() && variant.model.moeshift_experts_bytes > 0 {
                             format!(
@@ -3950,69 +4085,72 @@ impl SettingsWindow {
                         KvCachePolicy::AlwaysQ8 => "Always keeps 8-bit KV cache precision for GGUF models; steps down context length instead.",
                     })),
             )
-            // KV cache placement card
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("KV cache placement (llama-server)"),
-                            )
-                            .child(
-                                h_flex().gap_1().children(
-                                    [
-                                        (KvOffloadPolicy::Auto, "Auto (Recommended)"),
-                                        (KvOffloadPolicy::GpuOnly, "GPU only"),
-                                        (KvOffloadPolicy::PreferRam, "Offload to RAM"),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(ix, (policy, label))| {
-                                        let selected = kv_offload_policy == policy;
-                                        let mut btn = Button::new(("kv-offload-policy", ix))
-                                            .small()
-                                            .label(label);
-                                        if selected {
-                                            btn = btn.primary();
-                                        }
-                                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) =
-                                                this.backend.app.set_kv_offload_policy(policy)
-                                            {
-                                                this.set_notice(format!("{e:#}"), true, cx);
-                                            } else if !this.backend.app.loaded_models().is_empty() {
-                                                this.set_notice(
-                                                    "KV cache placement saved. Reload running models to apply.",
-                                                    false,
-                                                    cx,
-                                                );
-                                            } else {
-                                                cx.notify();
+            // KV cache placement card (only on discrete-GPU machines with separate VRAM & host RAM;
+            // Apple Silicon Macs use unified memory where GPU/CPU share one memory pool).
+            .when(self.backend.app.hardware.has_discrete_gpu(), |col| {
+                col.child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.0))
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("KV cache placement (llama-server)"),
+                                )
+                                .child(
+                                    h_flex().gap_1().children(
+                                        [
+                                            (KvOffloadPolicy::Auto, "Auto (Recommended)"),
+                                            (KvOffloadPolicy::GpuOnly, "GPU only"),
+                                            (KvOffloadPolicy::PreferRam, "Offload to RAM"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (policy, label))| {
+                                            let selected = kv_offload_policy == policy;
+                                            let mut btn = Button::new(("kv-offload-policy", ix))
+                                                .small()
+                                                .label(label);
+                                            if selected {
+                                                btn = btn.primary();
                                             }
-                                        }))
-                                    }),
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Err(e) =
+                                                    this.backend.app.set_kv_offload_policy(policy)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else if !this.backend.app.loaded_models().is_empty() {
+                                                    this.set_notice(
+                                                        "KV cache placement saved. Reload running models to apply.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                    ),
                                 ),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(match kv_offload_policy {
-                        KvOffloadPolicy::Auto => "Keeps KV on GPU when it fits; automatically offloads to host DDR RAM on discrete-GPU PCs when needed. Never auto-offloads on Apple Silicon.",
-                        KvOffloadPolicy::GpuOnly => "Always keeps KV cache in GPU/VRAM and steps down context length instead.",
-                        KvOffloadPolicy::PreferRam => "Always offloads GGUF KV cache to host RAM (--no-kv-offload). Not recommended on Apple Silicon.",
-                    })),
-            )
+                        )
+                        .child(div().text_xs().text_color(p.muted).child(match kv_offload_policy {
+                            KvOffloadPolicy::Auto => "Keeps KV on GPU VRAM when it fits; automatically offloads to host DDR RAM when needed.",
+                            KvOffloadPolicy::GpuOnly => "Always keeps KV cache in GPU VRAM and steps down context length instead.",
+                            KvOffloadPolicy::PreferRam => "Always offloads GGUF KV cache to host DDR RAM (--no-kv-offload), freeing GPU VRAM for weights.",
+                        })),
+                )
+            })
             .child(self.render_hf_token_card(cx))
     }
 
@@ -5029,10 +5167,61 @@ impl SettingsWindow {
             )
     }
 
+    fn render_hf_faster_downloads_banner(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .rounded(px(9.0))
+            .bg(p.surface_subtle)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("Tip: Model downloads can be faster if you log in to Hugging Face CLI (higher rate limits and access to gated models)."),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Button::new("disc-hf-cli-login")
+                            .small()
+                            .label("Log in to Hugging Face CLI")
+                            .tooltip("Opens Terminal to sign in with Hugging Face CLI (`hf auth login`)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_hf_cli_login(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("disc-hf-cli-recheck")
+                            .ghost()
+                            .xsmall()
+                            .label("Check again")
+                            .tooltip("Recheck whether Hugging Face CLI sign-in is active")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_hf_auth_status(cx);
+                            })),
+                    ),
+            )
+    }
+
     fn render_hf_token_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let hf_token_set = self.connect_info.hf_token_set;
+        let hf_source = self.connect_info.hf_token_source;
+        let hf_keychain_set = self.connect_info.hf_keychain_token_set;
         let token_blank = self.hf_token_input.read(cx).value().trim().is_empty();
 
         v_flex()
@@ -5046,16 +5235,53 @@ impl SettingsWindow {
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .gap_2()
+                    .flex_wrap()
                     .child(
                         div()
                             .text_sm()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Hugging Face token (optional, for gated models)"),
+                            .child("Hugging Face (faster downloads & gated models)"),
+                    )
+                    .child(match hf_source {
+                        Some(src) => Tag::success().small().child(src.label()),
+                        None => Tag::secondary().small().child("Not signed in"),
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("Model downloads can be faster if you log in to Hugging Face CLI (higher rate limits and access to gated models). Agent Superviser automatically uses your CLI login, or you can paste an access token below to save in Keychain."),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        Button::new("engine-hf-cli-login")
+                            .small()
+                            .when(hf_source.is_none(), |b| b.primary())
+                            .label(if hf_source == Some(secrets::HfTokenSource::Cli) {
+                                "Re-authenticate Hugging Face CLI"
+                            } else {
+                                "Log in to Hugging Face CLI"
+                            })
+                            .tooltip("Opens Terminal to sign in with Hugging Face CLI (`hf auth login`)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.launch_hf_cli_login(cx);
+                            })),
                     )
                     .child(
-                        Tag::secondary()
+                        Button::new("engine-hf-cli-recheck")
+                            .ghost()
                             .small()
-                            .child(if hf_token_set { "Saved in Keychain" } else { "Not set" }),
+                            .label("Check again")
+                            .tooltip("Recheck Hugging Face CLI and Keychain sign-in status")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_hf_auth_status(cx);
+                            })),
                     ),
             )
             .child(
@@ -5064,7 +5290,7 @@ impl SettingsWindow {
                     .child(div().flex_1().child(Input::new(&self.hf_token_input)))
                     .child(
                         Button::new("save-hf-token")
-                            .primary()
+                            .when(hf_source.is_some(), |b| b.primary())
                             .small()
                             .disabled(token_blank)
                             .label("Save")
@@ -5072,7 +5298,7 @@ impl SettingsWindow {
                                 this.save_hf_token(window, cx);
                             })),
                     )
-                    .when(hf_token_set, |row| {
+                    .when(hf_keychain_set, |row| {
                         row.child(
                             Button::new("clear-hf-token")
                                 .small()
@@ -5380,7 +5606,13 @@ fn find_installed_variant<'a>(
     let catalog_id = installed::model_id(model);
     installed.iter().find(|m| {
         m.id == catalog_id
-            || (m.model.format == model.format && m.model.repo.eq_ignore_ascii_case(&model.repo))
+            || (m.model.format == model.format
+                && (m.model.repo.eq_ignore_ascii_case(&model.repo)
+                    || (model.format.is_moeshift()
+                        && !model.arch.is_empty()
+                        && m.model.arch.eq_ignore_ascii_case(&model.arch)
+                        && installed::normalized_model_name(&m.model.name)
+                            == installed::normalized_model_name(&model.name))))
     })
 }
 
