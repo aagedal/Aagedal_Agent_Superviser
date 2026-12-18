@@ -746,22 +746,21 @@ fn exec_thread_read(app: &Arc<App>, ctx: &ThreadToolContext, args: &Value) -> an
 
     // Enforce cross-project read boundary server-side regardless of transport: reading another
     // project's thread requires the user to have explicitly dragged/referenced it into this chat
-    // (or explicitly approved a one-shot ACP permission prompt for that cross-project read).
+    // (or explicitly approved a one-shot host permission prompt for that cross-project read).
     if target_project != ctx.project_id
         && !app
             .threads
             .is_read_granted(&ctx.project_id, &ctx.session_id, target_project, thread_id)
-        && !(ctx.from_mcp
-            && app.mcp_caps.consume_approval(
-                &ctx.project_id,
-                &ctx.session_id,
-                TOOL_THREAD_READ,
-                Some(target_project),
-                true,
-            ))
+        && !app.mcp_caps.consume_approval(
+            &ctx.project_id,
+            &ctx.session_id,
+            TOOL_THREAD_READ,
+            Some(target_project),
+            true,
+        )
     {
         bail!(
-            "Cannot read thread `{thread_id}` in another project (`{target_project}`) unless the user drags or references that thread into this chat."
+            "Cannot read thread `{thread_id}` in another project (`{target_project}`) unless the user drags or references that thread into this chat or explicitly approves reading it."
         );
     }
 
@@ -910,16 +909,16 @@ async fn exec_thread_message(
             );
         }
     } else if target_project != ctx.project_id
-        && (caller_approvals_never
-            || app.chats.is_auto_allow_session_for(&ctx.session_id)
-            || app
-                .chats
-                .session_allowed_tools_for(&ctx.session_id)
-                .iter()
-                .any(|t| t == "thread_message"))
+        && !app.mcp_caps.consume_approval(
+            &ctx.project_id,
+            &ctx.session_id,
+            TOOL_THREAD_MESSAGE,
+            Some(target_project),
+            true,
+        )
     {
         bail!(
-            "Refusing automatic cross-project message to `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
+            "Refusing unapproved cross-project message to `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
         );
     }
 
@@ -1144,16 +1143,16 @@ async fn exec_thread_create(
             );
         }
     } else if target_project != ctx.project_id
-        && (caller_approvals_never
-            || app.chats.is_auto_allow_session_for(&ctx.session_id)
-            || app
-                .chats
-                .session_allowed_tools_for(&ctx.session_id)
-                .iter()
-                .any(|t| t == "thread_create"))
+        && !app.mcp_caps.consume_approval(
+            &ctx.project_id,
+            &ctx.session_id,
+            TOOL_THREAD_CREATE,
+            Some(target_project),
+            true,
+        )
     {
         bail!(
-            "Refusing automatic cross-project thread creation in `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
+            "Refusing unapproved cross-project thread creation in `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
         );
     }
 
@@ -1869,6 +1868,147 @@ mod tests {
         )
         .await;
         assert_eq!(st_revoked, 401);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn builtin_cross_project_thread_read_and_message_accept_explicit_approval_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-threads-builtin-approval-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap(),
+        );
+        let mut proj_a = superviser_core::project::Project::new(proj_a_dir);
+        proj_a.approvals = superviser_core::project::Approvals::Never;
+        let proj_b = superviser_core::project::Project::new(proj_b_dir);
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+
+        // Persist a target chat inside proj_b.
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut target_chat = Chat::new(&proj_b.id);
+        target_chat.messages.push(json!({
+            "role": "user",
+            "content": "secret cross-project note"
+        }));
+        store.save(&mut target_chat).unwrap();
+
+        let ctx = ThreadToolContext {
+            project_id: proj_a.id.clone(),
+            session_id: "builtin-chat-a".into(),
+            harness: "builtin".into(),
+            model_id: None,
+            from_mcp: false,
+            trusted_host_client: true,
+            read_only: false,
+        };
+
+        // 1. Cross-project `thread_read` without approval MUST fail closed.
+        let read_args = json!({
+            "project_id": proj_b.id,
+            "thread_id": target_chat.id
+        });
+        assert!(exec_thread_read(&app, &ctx, &read_args).is_err());
+
+        // Clicking Deny records no grant -> still fails closed.
+        app.chats.record_pending_approval_for_test(
+            &proj_a.id,
+            &ctx.session_id,
+            "call-read-deny",
+            TOOL_THREAD_READ,
+            &read_args.to_string(),
+        );
+        app.chats.answer_with_scope(
+            &ctx.session_id,
+            "call-read-deny",
+            false,
+            crate::agent::ApprovalScope::Once,
+        );
+        assert!(exec_thread_read(&app, &ctx, &read_args).is_err());
+
+        // Clicking Allow records a single-use explicit approval -> succeeds once, then fails closed.
+        app.chats.record_pending_approval_for_test(
+            &proj_a.id,
+            &ctx.session_id,
+            "call-read-allow",
+            TOOL_THREAD_READ,
+            &read_args.to_string(),
+        );
+        app.chats.answer_with_scope(
+            &ctx.session_id,
+            "call-read-allow",
+            true,
+            crate::agent::ApprovalScope::Once,
+        );
+        let read_out = exec_thread_read(&app, &ctx, &read_args).unwrap();
+        assert!(read_out.contains("secret cross-project note"));
+        assert!(exec_thread_read(&app, &ctx, &read_args).is_err());
+
+        // 2. Cross-project `thread_message` under Approvals::Never fails closed without explicit
+        //    approval, succeeds after explicit user approval, and fails closed again afterwards.
+        let msg_args = json!({
+            "project_id": proj_b.id,
+            "thread_id": target_chat.id,
+            "message": "hello from project A",
+            "wake_agent": false
+        });
+        assert!(exec_thread_message(&app, &ctx, &msg_args).await.is_err());
+
+        // Non-explicit grant must not authorize cross-project mutation.
+        app.mcp_caps.record_approval(
+            &proj_a.id,
+            &ctx.session_id,
+            TOOL_THREAD_MESSAGE,
+            Some(&proj_b.id),
+            false,
+        );
+        assert!(exec_thread_message(&app, &ctx, &msg_args).await.is_err());
+
+        app.chats.record_pending_approval_for_test(
+            &proj_a.id,
+            &ctx.session_id,
+            "call-msg-allow",
+            TOOL_THREAD_MESSAGE,
+            &msg_args.to_string(),
+        );
+        app.chats.answer_with_scope(
+            &ctx.session_id,
+            "call-msg-allow",
+            true,
+            crate::agent::ApprovalScope::Once,
+        );
+        let msg_out = exec_thread_message(&app, &ctx, &msg_args).await.unwrap();
+        assert!(msg_out.contains("\"delivered\": true"));
+        assert!(exec_thread_message(&app, &ctx, &msg_args).await.is_err());
+
+        // 3. Cross-project `thread_create` under Approvals::Never also fails closed without approval.
+        let create_args = json!({
+            "project_id": proj_b.id,
+            "prompt": "spin up worker"
+        });
+        let create_err = exec_thread_create(&app, &ctx, &create_args)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            create_err.contains("Refusing unapproved cross-project thread creation"),
+            "unexpected error: {create_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -253,25 +253,41 @@ impl FeedsManager {
         news_ready || s.weather_enabled
     }
 
+    fn try_update_settings<R>(
+        &self,
+        mutate: impl FnOnce(&mut FeedsSettings) -> anyhow::Result<R>,
+    ) -> anyhow::Result<(FeedsSettings, R)> {
+        let (updated, result) = {
+            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidate = guard.clone();
+            let result = mutate(&mut candidate)?;
+            candidate.default_location = candidate
+                .default_location
+                .trim()
+                .chars()
+                .take(100)
+                .collect();
+            if !matches!(candidate.temperature_unit.as_str(), "celsius" | "fahrenheit") {
+                candidate.temperature_unit = default_celsius();
+            }
+            let payload = serde_json::to_string_pretty(&candidate)?;
+            write_private(&self.paths.feeds_state(), payload.as_bytes())
+                .context("saving feeds settings")?;
+            *guard = candidate.clone();
+            (candidate, result)
+        };
+        self.bus.emit(AppEvent::Knowledge);
+        Ok((updated, result))
+    }
+
     pub fn update_settings(
         &self,
         mutate: impl FnOnce(&mut FeedsSettings),
     ) -> anyhow::Result<FeedsSettings> {
-        let updated = {
-            let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            mutate(&mut guard);
-            guard.default_location = guard.default_location.trim().chars().take(100).collect();
-            if !matches!(guard.temperature_unit.as_str(), "celsius" | "fahrenheit") {
-                guard.temperature_unit = default_celsius();
-            }
-            guard.clone()
-        };
-        write_private(
-            &self.paths.feeds_state(),
-            serde_json::to_string_pretty(&updated)?.as_bytes(),
-        )
-        .context("saving feeds settings")?;
-        self.bus.emit(AppEvent::Knowledge);
+        let (updated, ()) = self.try_update_settings(|s| {
+            mutate(s);
+            Ok(())
+        })?;
         Ok(updated)
     }
 
@@ -296,19 +312,6 @@ impl FeedsManager {
         let parsed = validate_public_https_url(url)?;
         let normalized_url = parsed.to_string();
 
-        let existing = self.settings();
-        let custom_count = existing.feeds.iter().filter(|f| f.custom).count();
-        if custom_count >= MAX_CUSTOM_FEEDS {
-            bail!("Reached the maximum of {MAX_CUSTOM_FEEDS} custom feeds.");
-        }
-        if existing
-            .feeds
-            .iter()
-            .any(|f| f.url.eq_ignore_ascii_case(&normalized_url))
-        {
-            bail!("This feed URL is already in your list.");
-        }
-
         let slug: String = clean_name
             .to_ascii_lowercase()
             .chars()
@@ -320,24 +323,34 @@ impl FeedsManager {
         } else {
             format!("custom-{slug}")
         };
-        let mut id = base_id.clone();
-        let mut suffix = 2u32;
-        while existing.feeds.iter().any(|f| f.id == id) {
-            id = format!("{base_id}-{suffix}");
-            suffix += 1;
-        }
 
-        let entry = FeedEntry {
-            id,
-            name: clean_name,
-            url: normalized_url,
-            category: "Custom".into(),
-            enabled: true,
-            custom: true,
-        };
-        let entry_clone = entry.clone();
-        self.update_settings(|s| {
-            s.feeds.push(entry_clone);
+        let (_, entry) = self.try_update_settings(|s| {
+            let custom_count = s.feeds.iter().filter(|f| f.custom).count();
+            if custom_count >= MAX_CUSTOM_FEEDS {
+                bail!("Reached the maximum of {MAX_CUSTOM_FEEDS} custom feeds.");
+            }
+            if s.feeds
+                .iter()
+                .any(|f| f.url.eq_ignore_ascii_case(&normalized_url))
+            {
+                bail!("This feed URL is already in your list.");
+            }
+            let mut id = base_id.clone();
+            let mut suffix = 2u32;
+            while s.feeds.iter().any(|f| f.id == id) {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
+            let entry = FeedEntry {
+                id,
+                name: clean_name,
+                url: normalized_url,
+                category: "Custom".into(),
+                enabled: true,
+                custom: true,
+            };
+            s.feeds.push(entry.clone());
+            Ok(entry)
         })?;
         Ok(entry)
     }
@@ -872,12 +885,24 @@ pub fn validate_public_https_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     {
         bail!("Only standard HTTPS port 443 is allowed.");
     }
-    let host = url
-        .host_str()
-        .map(str::to_ascii_lowercase)
-        .filter(|h| !h.is_empty())
-        .context("URL is missing a hostname")?;
-    if host.parse::<IpAddr>().is_ok() {
+    // `Url::domain()` returns `None` for all `Host::Ipv4(_)` and `Host::Ipv6(_)` literals
+    // (including bracketed IPv6 and numeric/hex IPv4 encodings).
+    let Some(domain) = url.domain() else {
+        if url.host().is_some() {
+            bail!("Direct IP address URLs are not allowed.");
+        }
+        bail!("URL is missing a hostname");
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        bail!("URL is missing a hostname");
+    }
+    if host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .is_ok()
+    {
         bail!("Direct IP address URLs are not allowed.");
     }
     if host == "localhost"
@@ -900,16 +925,43 @@ fn is_global_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_global_v4(mapped);
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_doc = v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8;
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+            let is_doc = seg0 == 0x2001 && segs[1] == 0x0db8;
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use prefix (64:ff9b:1::/48).
+            let is_nat64_well_known = seg0 == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = seg0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            // Discard-only (100::/64), Teredo (2001::/32), 6to4 (2002::/16), IPv4-compatible (::/96).
+            let is_discard = seg0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_teredo = seg0 == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = seg0 == 0x2002;
+            let is_ipv4_compat = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
             !v6.is_loopback()
                 && !v6.is_unspecified()
                 && !v6.is_multicast()
                 && !is_unique_local
                 && !is_link_local
+                && !is_site_local
                 && !is_doc
+                && !is_nat64_well_known
+                && !is_nat64_local
+                && !is_discard
+                && !is_teredo
+                && !is_6to4
+                && !is_ipv4_compat
         }
     }
 }
@@ -1379,6 +1431,12 @@ mod tests {
         assert!(validate_public_https_url("https://printer.local/rss").is_err());
         assert!(validate_public_https_url("https://user:pass@example.com/rss").is_err());
         assert!(validate_public_https_url("https://example.com:8443/rss").is_err());
+        // Direct IPv6 literals and numeric IPv4 literals must be rejected directly.
+        assert!(validate_public_https_url("https://[::1]/rss").is_err());
+        assert!(validate_public_https_url("https://[2606:4700:4700::1111]/rss").is_err());
+        assert!(validate_public_https_url("https://[64:ff9b::127.0.0.1]/rss").is_err());
+        assert!(validate_public_https_url("https://2130706433/rss").is_err());
+        assert!(validate_public_https_url("https://localhost./rss").is_err());
 
         assert!(!is_global_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
         assert!(!is_global_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
@@ -1386,6 +1444,23 @@ mod tests {
         assert!(!is_global_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
         assert!(!is_global_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(is_global_ip(IpAddr::V4(Ipv4Addr::new(151, 101, 1, 69))));
+
+        // Hardened IPv6 SSRF ranges: NAT64, site-local, discard, Teredo, 6to4, IPv4-compatible.
+        for blocked in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::10.0.0.1",
+            "fec0::1",
+            "100::1",
+            "2001::1",
+            "2002:7f00:1::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_global_ip(ip), "expected IPv6 SSRF range {blocked} to be blocked");
+        }
+        assert!(is_global_ip("2606:4700:4700::1111".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -1430,6 +1505,43 @@ mod tests {
             .unwrap();
         assert!(added.custom);
         assert!(mgr.remove_custom_feed(&added.id).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn feeds_settings_and_custom_feed_rollback_on_persistence_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-feeds-rollback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let paths = Paths::at(&base);
+        let mgr = FeedsManager::new(paths.clone(), EventBus::new());
+        let before = mgr.settings();
+
+        // Replace feeds state file with a directory so `write_private` fails deterministically.
+        let state_path = paths.feeds_state();
+        let _ = std::fs::remove_file(&state_path);
+        std::fs::create_dir_all(&state_path).unwrap();
+
+        let err = mgr.update_settings(|s| {
+            s.default_location = "Atlantis".into();
+        });
+        assert!(err.is_err());
+        assert_eq!(mgr.settings().default_location, before.default_location);
+
+        let err_add = mgr.add_custom_feed("Rollback Blog", "https://example.org/rollback.xml");
+        assert!(err_add.is_err());
+        assert!(
+            !mgr.settings()
+                .feeds
+                .iter()
+                .any(|f| f.url.contains("rollback.xml"))
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

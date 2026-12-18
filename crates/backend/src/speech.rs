@@ -3708,11 +3708,15 @@ async fn exec_transcribe(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("transcribe_audio requires a non-empty `path`"))?;
 
+    let candidate = crate::docs::project_candidate_path(project, raw_path);
+    crate::docs::reject_symlinks_under_project(project, &candidate)?;
+    crate::docs::check_project_read_path(project, &candidate)?;
     let resolved = project.find(raw_path).ok_or_else(|| {
         anyhow::anyhow!(
             "Audio file '{raw_path}' was not found inside this project's allowed folders."
         )
     })?;
+    crate::docs::check_project_read_path(project, &resolved)?;
     if !resolved.is_file() {
         bail!("'{}' is not a file.", resolved.display());
     }
@@ -3729,6 +3733,16 @@ async fn exec_transcribe(
         .and_then(|v| v.as_bool())
         .unwrap_or(!read_only);
     let save_root = if save_req && !read_only {
+        let stem = resolved
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("recording");
+        let slug = slugify_filename(stem);
+        let stamp = timestamp_file_prefix();
+        let meetings_dir = project.main().join("meetings");
+        crate::docs::check_project_write_path(project, &meetings_dir)?;
+        let planned_transcript = meetings_dir.join(format!("{stamp}-{slug}.md"));
+        crate::docs::check_project_write_path(project, &planned_transcript)?;
         Some(project.main())
     } else {
         None
@@ -3823,10 +3837,13 @@ fn exec_read_meeting(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    crate::docs::check_project_read_path(project, &project.main().join("meetings"))?;
+
     if filename.is_none()
         && let Some(active) = speech.active_meeting()
         && active.project_id == project.id
     {
+        crate::docs::check_project_read_path(project, &active.transcript_path)?;
         return Ok(format_active_meeting_for_tool(&active));
     }
 
@@ -3839,22 +3856,36 @@ fn exec_read_meeting(
     }
 
     let chosen = if let Some(name) = filename {
-        meetings
+        let found = meetings
             .iter()
             .find(|m| m.filename == name || m.title.eq_ignore_ascii_case(name))
             .ok_or_else(|| {
-                let available: Vec<&str> =
-                    meetings.iter().take(10).map(|m| m.filename.as_str()).collect();
+                let available: Vec<&str> = meetings
+                    .iter()
+                    .filter(|m| crate::docs::check_project_read_path(project, &m.path).is_ok())
+                    .take(10)
+                    .map(|m| m.filename.as_str())
+                    .collect();
                 anyhow::anyhow!(
                     "Meeting transcript '{name}' not found. Available: {}",
                     available.join(", ")
                 )
-            })?
+            })?;
+        crate::docs::check_project_read_path(project, &found.path)?;
+        found
+    } else if let Some(first_visible) = meetings
+        .iter()
+        .find(|m| crate::docs::check_project_read_path(project, &m.path).is_ok())
+    {
+        first_visible
     } else {
+        // Every saved meeting matched a hidden path rule; return the policy error explicitly.
+        crate::docs::check_project_read_path(project, &meetings[0].path)?;
         &meetings[0]
     };
 
     let (_, canon_path) = validate_meeting_transcript_path(project.main(), &chosen.path)?;
+    crate::docs::check_project_read_path(project, &canon_path)?;
     let content = std::fs::read_to_string(&canon_path)
         .with_context(|| format!("reading {}", chosen.path.display()))?;
     if content.chars().nth(MAX_TOOL_TRANSCRIPT_CHARS).is_some() {
@@ -3888,7 +3919,9 @@ fn exec_search_meetings(project: &Project, args: &Value) -> anyhow::Result<Strin
         .map(|n| (n as usize).clamp(1, 25))
         .unwrap_or(10);
 
-    let hits = search_project_meetings(project.main(), query, speaker, limit);
+    crate::docs::check_project_read_path(project, &project.main().join("meetings"))?;
+    let mut hits = search_project_meetings(project.main(), query, speaker, limit);
+    hits.retain(|h| crate::docs::check_project_read_path(project, &h.path).is_ok());
     if hits.is_empty() {
         let mut msg = format!("No meetings matched \"{query}\"");
         if let Some(sp) = speaker {
@@ -4629,5 +4662,128 @@ mod tests {
         assert!(bob_hits.is_empty());
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn speech_tools_enforce_hidden_write_protected_paths_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-speech-policy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(proj_dir.join("secrets")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("public")).unwrap();
+        std::fs::create_dir_all(proj_dir.join("meetings")).unwrap();
+        std::fs::write(proj_dir.join("secrets/call.wav"), b"RIFF0000WAVE").unwrap();
+        std::fs::write(proj_dir.join("public/ok.wav"), b"RIFF0000WAVE").unwrap();
+        std::fs::write(
+            proj_dir.join("meetings/2026-12-12-secret.md"),
+            "# Secret Board\n\n## Transcript\n\n- **[00:01] Alice:** confidential roadmap\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("meetings/2026-12-11-public.md"),
+            "# Public Sync\n\n## Transcript\n\n- **[00:01] Bob:** public roadmap\n",
+        )
+        .unwrap();
+
+        let speech = Arc::new(SpeechManager::new(
+            Paths::at(&data_dir),
+            EventBus::new(),
+        ));
+        let (_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        let mut project = Project::new(proj_dir.clone());
+        project.hidden_paths = vec!["secrets/".into(), "meetings/*secret*.md".into()];
+        project.write_protected_paths = vec!["meetings/".into()];
+
+        // 1. Hidden audio file is rejected before transcription.
+        let err_hidden_audio = exec_transcribe(
+            &speech,
+            &project,
+            false,
+            &json!({ "path": "secrets/call.wav", "save_transcript": false }),
+            cancel_rx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_hidden_audio.contains("hidden path rule"),
+            "got: {err_hidden_audio}"
+        );
+
+        // 2. Write-protected meetings/ blocks saving transcripts via transcribe_audio.
+        let err_wp = exec_transcribe(
+            &speech,
+            &project,
+            false,
+            &json!({ "path": "public/ok.wav", "save_transcript": true }),
+            cancel_rx.clone(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_wp.contains("write-protected"), "got: {err_wp}");
+
+        // 3. Symlinked audio file and symlinked parent segment are rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(proj_dir.join("secrets/call.wav"), proj_dir.join("public/link.wav")).unwrap();
+            symlink(proj_dir.join("secrets"), proj_dir.join("sym_dir")).unwrap();
+
+            assert!(
+                exec_transcribe(
+                    &speech,
+                    &project,
+                    false,
+                    &json!({ "path": "public/link.wav", "save_transcript": false }),
+                    cancel_rx.clone(),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                exec_transcribe(
+                    &speech,
+                    &project,
+                    false,
+                    &json!({ "path": "sym_dir/call.wav", "save_transcript": false }),
+                    cancel_rx.clone(),
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // 4. Hidden individual meeting file is blocked by read_meeting_transcript and omitted from search_meetings.
+        let err_hidden_meeting = exec_read_meeting(
+            &speech,
+            &project,
+            &json!({ "filename": "2026-12-12-secret.md" }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_hidden_meeting.contains("hidden path rule"),
+            "got: {err_hidden_meeting}"
+        );
+
+        let search_out = exec_search_meetings(&project, &json!({ "query": "roadmap" })).unwrap();
+        assert!(search_out.contains("2026-12-11-public.md"));
+        assert!(!search_out.contains("2026-12-12-secret.md"));
+
+        // 5. Hiding the entire meetings/ directory blocks both read_meeting_transcript and search_meetings.
+        project.hidden_paths = vec!["meetings/".into()];
+        assert!(exec_read_meeting(&speech, &project, &json!({})).is_err());
+        assert!(exec_search_meetings(&project, &json!({ "query": "roadmap" })).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

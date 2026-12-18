@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::hardware::SystemMemorySnapshot;
 use superviser_core::installed::InstalledModel;
-use superviser_core::project::Approvals;
+use superviser_core::project::{Approvals, Project};
 use tokio::sync::{Notify, watch};
 
 use crate::acp::AcpBackend;
@@ -2274,6 +2274,78 @@ pub struct PrToolContext {
     pub root: PathBuf,
     pub worktree_path: Option<PathBuf>,
     pub from_mcp: bool,
+    /// `true` for trusted host-side clients (built-in Entropy or host-side subscription CLIs);
+    /// `false` for sandboxed/untrusted MCP callers (e.g. OpenCode ACP) which must never bypass
+    /// explicit PR watch opt-in or user approval grants even under `Approvals::Never`.
+    pub trusted_host_client: bool,
+}
+
+fn watch_auto_merge_allowed(
+    ctx: &PrToolContext,
+    project: &Project,
+    existing: Option<&PrWatchRecord>,
+) -> bool {
+    existing.is_some_and(|w| w.policy.on_ci_pass == PrSuccessAction::AutoMerge)
+        || (project.approvals == Approvals::Never && (!ctx.from_mcp || ctx.trusted_host_client))
+}
+
+fn check_pr_merge_authorization(
+    app: &App,
+    ctx: &PrToolContext,
+    project: &Project,
+    snap: &PrSnapshot,
+    watch: Option<&PrWatchRecord>,
+) -> Result<(), String> {
+    let approvals_never = project.approvals == Approvals::Never;
+    if ctx.from_mcp {
+        if !approvals_never || !ctx.trusted_host_client {
+            let allowed_by_watch = !ctx.session_id.is_empty()
+                && watch.is_some_and(|w| {
+                    let owned_by_session = w.session_id == ctx.session_id
+                        || w.last_fix_thread_id.as_deref() == Some(ctx.session_id.as_str());
+                    owned_by_session
+                        && w.status.is_active()
+                        && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
+                        && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
+                });
+            let authorized = allowed_by_watch
+                || app.mcp_caps.consume_approval(
+                    &ctx.project_id,
+                    &ctx.session_id,
+                    TOOL_PR_MERGE,
+                    Some(&ctx.project_id),
+                    !ctx.trusted_host_client,
+                );
+            if !authorized {
+                return Err(format!(
+                    "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or approve the host permission prompt).",
+                    snap.number
+                ));
+            }
+        }
+    } else if !approvals_never
+        && !ctx.session_id.is_empty()
+        && let Some(sw) = app
+            .pr_watcher
+            .active_for_session(&ctx.project_id, &ctx.session_id)
+        && sw.policy.on_ci_pass == PrSuccessAction::AutoMerge
+    {
+        // `PrWatchToolProvider::needs_approval` auto-allowed `pr_merge` for this session
+        // based on `sw`; enforce that the target PR is actually `sw.pr_number` and ready.
+        if sw.pr_number != snap.number {
+            return Err(format!(
+                "Refusing `pr_merge`: PR #{} does not match this session's Auto-merge watch on PR #{}.",
+                snap.number, sw.pr_number
+            ));
+        }
+        if !snap.is_ready_to_merge(sw.policy.require_approval_for_merge) {
+            return Err(format!(
+                "Refusing `pr_merge` for PR #{}: required CI checks or review approvals are not yet satisfied.",
+                snap.number
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Executes any of the 6 PR tools against `app` and returns `(text_output, is_error)`.
@@ -2372,10 +2444,8 @@ pub async fn execute_pr_tool(
             if let Some(v) = args.get("on_ci_pass").and_then(Value::as_str)
                 && let Some(parsed) = PrSuccessAction::parse_str(v)
             {
-                let already_allowed = existing
-                    .as_ref()
-                    .is_some_and(|w| w.policy.on_ci_pass == PrSuccessAction::AutoMerge)
-                    || project.approvals == Approvals::Never;
+                let already_allowed =
+                    watch_auto_merge_allowed(ctx, &project, existing.as_ref());
                 if parsed == PrSuccessAction::AutoMerge && !already_allowed {
                     // Prevent prompt injection from silently enabling unattended host auto-merge;
                     // wake the agent when CI passes so it can invoke `pr_merge` with approval,
@@ -2509,12 +2579,12 @@ pub async fn execute_pr_tool(
             }
             let approvals_never =
                 project.approvals == superviser_core::project::Approvals::Never;
-            if !approvals_never {
-                if ctx.from_mcp {
+            if ctx.from_mcp {
+                if !approvals_never || !ctx.trusted_host_client {
                     // MCP HTTP callers (including sandboxed processes holding `local_api_key` or
                     // OpenCode ACP) have no host-side interactive approval check on this endpoint:
                     // only allow pushing when an active watch for the checked-out PR branch has
-                    // explicitly opted into `auto_push_fixes`.
+                    // explicitly opted into `auto_push_fixes` or a host approval grant was recorded.
                     let allowed_by_watch = !ctx.session_id.is_empty()
                         && matching_watch.as_ref().is_some_and(|w| {
                             let owned_by_session = w.session_id == ctx.session_id
@@ -2530,7 +2600,7 @@ pub async fn execute_pr_tool(
                             &ctx.session_id,
                             TOOL_PR_PUSH_FIX,
                             Some(&ctx.project_id),
-                            true,
+                            !ctx.trusted_host_client,
                         );
                     if !authorized {
                         return (
@@ -2539,22 +2609,23 @@ pub async fn execute_pr_tool(
                             true,
                         );
                     }
-                } else if let Some(ref sw) = session_watch
-                    && sw.policy.auto_push_fixes
-                    && (current_branch.is_empty()
-                        || (!sw.head_ref.is_empty() && current_branch != sw.head_ref)
-                        || current_branch == sw.base_ref)
-                {
-                    // `PrWatchToolProvider::needs_approval` auto-allowed based on `sw.policy.auto_push_fixes`;
-                    // enforce that the checked-out branch actually matches the opted-in watch's PR branch.
-                    return (
-                        format!(
-                            "Refusing `pr_push_fix`: current branch `{current_branch}` does not match watched PR #{} branch `{}`.",
-                            sw.pr_number, sw.head_ref
-                        ),
-                        true,
-                    );
                 }
+            } else if !approvals_never
+                && let Some(ref sw) = session_watch
+                && sw.policy.auto_push_fixes
+                && (current_branch.is_empty()
+                    || (!sw.head_ref.is_empty() && current_branch != sw.head_ref)
+                    || current_branch == sw.base_ref)
+            {
+                // `PrWatchToolProvider::needs_approval` auto-allowed based on `sw.policy.auto_push_fixes`;
+                // enforce that the checked-out branch actually matches the opted-in watch's PR branch.
+                return (
+                    format!(
+                        "Refusing `pr_push_fix`: current branch `{current_branch}` does not match watched PR #{} branch `{}`.",
+                        sw.pr_number, sw.head_ref
+                    ),
+                    true,
+                );
             }
             let message = args
                 .get("message")
@@ -2613,63 +2684,8 @@ pub async fn execute_pr_tool(
             }
 
             let watch = app.pr_watcher.for_pr(&ctx.project_id, snap.number);
-            let approvals_never =
-                project.approvals == superviser_core::project::Approvals::Never;
-            if !approvals_never {
-                if ctx.from_mcp {
-                    let allowed_by_watch = !ctx.session_id.is_empty()
-                        && watch.as_ref().is_some_and(|w| {
-                            let owned_by_session = w.session_id == ctx.session_id
-                                || w.last_fix_thread_id.as_deref() == Some(ctx.session_id.as_str());
-                            owned_by_session
-                                && w.status.is_active()
-                                && w.policy.on_ci_pass == PrSuccessAction::AutoMerge
-                                && snap.is_ready_to_merge(w.policy.require_approval_for_merge)
-                        });
-                    let authorized = allowed_by_watch
-                        || app.mcp_caps.consume_approval(
-                            &ctx.project_id,
-                            &ctx.session_id,
-                            TOOL_PR_MERGE,
-                            Some(&ctx.project_id),
-                            true,
-                        );
-                    if !authorized {
-                        return (
-                            format!(
-                                "Refusing `pr_merge` for PR #{} over MCP: an active PR watch with `Auto-merge` enabled and all required CI/review checks passing is required (or approve the host permission prompt).",
-                                snap.number
-                            ),
-                            true,
-                        );
-                    }
-                } else if !ctx.session_id.is_empty()
-                    && let Some(sw) = app
-                        .pr_watcher
-                        .active_for_session(&ctx.project_id, &ctx.session_id)
-                    && sw.policy.on_ci_pass == PrSuccessAction::AutoMerge
-                {
-                    // `PrWatchToolProvider::needs_approval` auto-allowed `pr_merge` for this session
-                    // based on `sw`; enforce that the target PR is actually `sw.pr_number` and ready.
-                    if sw.pr_number != snap.number {
-                        return (
-                            format!(
-                                "Refusing `pr_merge`: PR #{} does not match this session's Auto-merge watch on PR #{}.",
-                                snap.number, sw.pr_number
-                            ),
-                            true,
-                        );
-                    }
-                    if !snap.is_ready_to_merge(sw.policy.require_approval_for_merge) {
-                        return (
-                            format!(
-                                "Refusing `pr_merge` for PR #{}: required CI checks or review approvals are not yet satisfied.",
-                                snap.number
-                            ),
-                            true,
-                        );
-                    }
-                }
+            if let Err(msg) = check_pr_merge_authorization(app, ctx, &project, &snap, watch.as_ref()) {
+                return (msg, true);
             }
             let method = args
                 .get("method")
@@ -2921,6 +2937,7 @@ pub async fn handle_pr_mcp_jsonrpc(
                 root,
                 worktree_path: worktree,
                 from_mcp: true,
+                trusted_host_client: cap.trusted_host_client,
             };
             let (text, is_error) = execute_pr_tool(app, &ctx, tool_name, args).await;
             mcp_tool_text(id, text, is_error)
@@ -3247,6 +3264,135 @@ mod tests {
         )
         .await;
         assert_eq!(st_cross, 401);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn untrusted_mcp_caller_under_approvals_never_cannot_push_merge_or_auto_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-pr-untrusted-mcp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_dir = dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap(),
+        );
+        let mut proj = Project::new(proj_dir.clone());
+        proj.approvals = Approvals::Never;
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj.clone());
+        }
+
+        // Untrusted MCP capability (OpenCode ACP): trusted_host_client = false.
+        let untrusted_cap = app.mcp_caps.issue(
+            McpEndpointKind::Pr,
+            &proj.id,
+            AcpBackend::OpenCode,
+            42,
+            Some("sess-oc"),
+            false,
+        );
+
+        // 1. `pr_push_fix` over MCP MUST be refused even with Approvals::Never when untrusted.
+        let push_body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_PR_PUSH_FIX,
+                "arguments": { "message": "unapproved push" }
+            }
+        }))
+        .unwrap();
+        let (st, payload) = handle_pr_mcp_jsonrpc(
+            &app,
+            Some(&proj.id),
+            "/pr/mcp",
+            Some(&untrusted_cap),
+            &push_body,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let val = payload.unwrap();
+        assert_eq!(val["result"]["isError"], true);
+        let text = val["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("Refusing `pr_push_fix` over MCP"),
+            "expected refusal for untrusted MCP pr_push_fix under Approvals::Never, got: {text}"
+        );
+
+        // Non-explicit (auto-allow) grant must NOT authorize untrusted MCP caller.
+        app.mcp_caps.record_approval(
+            &proj.id,
+            "sess-oc",
+            TOOL_PR_PUSH_FIX,
+            Some(&proj.id),
+            false,
+        );
+        let (_, payload_non_explicit) = handle_pr_mcp_jsonrpc(
+            &app,
+            Some(&proj.id),
+            "/pr/mcp",
+            Some(&untrusted_cap),
+            &push_body,
+        )
+        .await;
+        assert_eq!(payload_non_explicit.unwrap()["result"]["isError"], true);
+
+        // 2. `pr_merge` authorization MUST refuse untrusted MCP under Approvals::Never without
+        //    explicit opt-in or explicit user approval grant.
+        let untrusted_ctx = PrToolContext {
+            project_id: proj.id.clone(),
+            session_id: "sess-oc".into(),
+            harness: PrWatchHarness::Acp {
+                backend: AcpBackend::OpenCode,
+            },
+            model_id: None,
+            root: proj_dir.clone(),
+            worktree_path: None,
+            from_mcp: true,
+            trusted_host_client: false,
+        };
+        let snap = sample_snapshot(CiSummary::Passing, "sha-ready");
+        assert!(check_pr_merge_authorization(&app, &untrusted_ctx, &proj, &snap, None).is_err());
+
+        // Non-explicit grant still rejected for untrusted MCP pr_merge.
+        app.mcp_caps
+            .record_approval(&proj.id, "sess-oc", TOOL_PR_MERGE, Some(&proj.id), false);
+        assert!(check_pr_merge_authorization(&app, &untrusted_ctx, &proj, &snap, None).is_err());
+
+        // Explicit user approval grant authorizes one pr_merge call and is consumed.
+        app.mcp_caps
+            .record_approval(&proj.id, "sess-oc", TOOL_PR_MERGE, Some(&proj.id), true);
+        assert!(check_pr_merge_authorization(&app, &untrusted_ctx, &proj, &snap, None).is_ok());
+        assert!(check_pr_merge_authorization(&app, &untrusted_ctx, &proj, &snap, None).is_err());
+
+        // 3. `watch_pull_request(on_ci_pass = "auto_merge")` MUST NOT allow unattended auto_merge
+        //    for untrusted MCP callers even under Approvals::Never.
+        assert!(!watch_auto_merge_allowed(&untrusted_ctx, &proj, None));
+
+        // Trusted MCP caller and built-in caller under Approvals::Never ARE allowed.
+        let trusted_mcp_ctx = PrToolContext {
+            trusted_host_client: true,
+            ..untrusted_ctx.clone()
+        };
+        assert!(watch_auto_merge_allowed(&trusted_mcp_ctx, &proj, None));
+        assert!(check_pr_merge_authorization(&app, &trusted_mcp_ctx, &proj, &snap, None).is_ok());
+
+        let builtin_ctx = PrToolContext {
+            from_mcp: false,
+            trusted_host_client: true,
+            ..untrusted_ctx
+        };
+        assert!(watch_auto_merge_allowed(&builtin_ctx, &proj, None));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
