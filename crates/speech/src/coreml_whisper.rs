@@ -502,7 +502,13 @@ fn parse_http_response_bytes(raw: &[u8]) -> anyhow::Result<(u16, Vec<u8>)> {
     let body = if is_chunked {
         decode_chunked_body(body_slice)?
     } else if let Some(len) = content_length {
-        body_slice[..body_slice.len().min(len)].to_vec()
+        if body_slice.len() < len {
+            bail!(
+                "truncated HTTP response body: got {} of {len} bytes",
+                body_slice.len()
+            );
+        }
+        body_slice[..len].to_vec()
     } else {
         body_slice.to_vec()
     };
@@ -553,13 +559,72 @@ fn format_stderr_tail(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
+fn port_owned_by_child(port: u16, expected_pid: u32) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_err() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let lsof = Path::new("/usr/sbin/lsof");
+        if !lsof.is_file() {
+            return true;
+        }
+        let Ok(out) = Command::new(lsof)
+            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-F", "p"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut saw_owned = false;
+        for line in stdout.lines() {
+            if let Some(rest) = line.strip_prefix('p')
+                && let Ok(owner_pid) = rest.trim().parse::<u32>()
+            {
+                let owned = if owner_pid == expected_pid {
+                    true
+                } else {
+                    Command::new("/bin/ps")
+                        .args(["-o", "pgid=", "-p", &owner_pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .and_then(|ps| {
+                            String::from_utf8_lossy(&ps.stdout)
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                        })
+                        == Some(expected_pid)
+                };
+                if !owned {
+                    return false;
+                }
+                saw_owned = true;
+            }
+        }
+        saw_owned
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = expected_pid;
+        true
+    }
+}
+
 /// Loaded `whisper.cpp` Core ML (Apple Neural Engine) speech model supervised via a local
 /// `whisper-server` child process.
 pub struct WhisperCoreMlModel {
     child: Child,
     client: WhisperServerClient,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     context_hint: Arc<Mutex<Option<String>>>,
+    model_bin: PathBuf,
     name: String,
 }
 
@@ -636,9 +701,9 @@ impl WhisperCoreMlModel {
 
         let stderr_tail: Arc<Mutex<VecDeque<String>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_thread = child.stderr.take().and_then(|stderr| {
             let tail = stderr_tail.clone();
-            let _ = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("whisper-server-stderr".into())
                 .spawn(move || {
                     let reader = BufReader::new(stderr);
@@ -649,27 +714,33 @@ impl WhisperCoreMlModel {
                         }
                         guard.push_back(line);
                     }
-                });
-        }
+                })
+                .ok()
+        });
 
         let client = WhisperServerClient::new(port);
         let mut instance = Self {
             child,
             client,
             stderr_tail,
+            stderr_thread,
             context_hint,
+            model_bin: layout.model_bin,
             name: name.to_string(),
         };
 
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         loop {
             if let Ok(Some(status)) = instance.child.try_wait() {
+                if let Some(handle) = instance.stderr_thread.take() {
+                    let _ = handle.join();
+                }
                 let logs = format_stderr_tail(&instance.stderr_tail);
                 bail!(
                     "whisper-server exited prematurely ({status}) while loading {name}:\n{logs}"
                 );
             }
-            if instance.client.health_ok() {
+            if port_owned_by_child(port, instance.child.id()) && instance.client.health_ok() {
                 let logs = format_stderr_tail(&instance.stderr_tail);
                 if logs.contains("Core ML model loaded") {
                     tracing::info!("{name}: Core ML ANE encoder loaded cleanly");
@@ -693,6 +764,9 @@ impl WhisperCoreMlModel {
 
 impl Drop for WhisperCoreMlModel {
     fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         #[cfg(unix)]
         {
             let pid = self.child.id() as libc::pid_t;
@@ -737,11 +811,24 @@ impl SpeechModel for WhisperCoreMlModel {
         options: &TranscribeOptions,
     ) -> Result<TranscriptionResult, TranscribeError> {
         if let Ok(Some(status)) = self.child.try_wait() {
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
             let logs = format_stderr_tail(&self.stderr_tail);
-            return Err(TranscribeError::Inference(format!(
-                "whisper-server for {} stopped unexpectedly ({status}): {logs}",
+            tracing::warn!(
+                "whisper-server for {} stopped unexpectedly ({status}); restarting automatically:\n{logs}",
                 self.name
-            )));
+            );
+            let restarted =
+                Self::load(&self.model_bin, &self.name, Arc::clone(&self.context_hint)).map_err(
+                    |err| {
+                        TranscribeError::Inference(format!(
+                            "whisper-server for {} stopped unexpectedly ({status}) and failed to restart: {err:#}",
+                            self.name
+                        ))
+                    },
+                )?;
+            *self = restarted;
         }
         let hint = self
             .context_hint
@@ -898,5 +985,11 @@ mod tests {
         assert!(req_dump.contains("name=\"language\"\r\n\r\nno\r\n"));
         assert!(req_dump.contains("name=\"prompt\"\r\n\r\nAagedal Superviser\r\n"));
         assert!(req_dump.contains("name=\"response_format\"\r\n\r\nverbose_json\r\n"));
+    }
+
+    #[test]
+    fn rejects_truncated_content_length_http_response() {
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"text\":\"cut\"}";
+        assert!(parse_http_response_bytes(truncated).is_err());
     }
 }

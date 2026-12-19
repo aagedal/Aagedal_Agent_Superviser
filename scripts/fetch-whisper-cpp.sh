@@ -150,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix="superviser-whisper-cpp-") as tmp:
                 f.write(src_mm)
         else:
             sys.exit(f"Expected computeUnits line not found in {encoder_mm}")
+    else:
+        sys.exit(f"Expected Core ML encoder source not found: {encoder_mm}")
 
     build_dir = os.path.join(tmp, "build")
     jobs = str(min(max(os.cpu_count() or 4, 1), 16))

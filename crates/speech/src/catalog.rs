@@ -352,8 +352,28 @@ impl SpeechModelSpec {
 
     fn find_in_external_dir(&self, root: &Path, app_name: &str) -> Option<ResolvedSpeechModel> {
         match self.backend {
+            SpeechBackend::ParakeetCoreMl => {
+                let mut candidates: Vec<&str> = Vec::with_capacity(1 + self.external_aliases.len());
+                candidates.push(self.id);
+                candidates.extend_from_slice(self.external_aliases);
+                for folder in candidates {
+                    for dir in [root.join(folder), root.join(folder).join(folder)] {
+                        if dir.is_dir()
+                            && crate::coreml_parakeet::ParakeetCoreMlLayout::is_valid_dir(&dir)
+                        {
+                            return Some(ResolvedSpeechModel {
+                                size_bytes: dir_size_bytes_recursive(&dir),
+                                load_path: dir,
+                                source: SpeechModelSource::External {
+                                    app: (*app_name).to_string(),
+                                },
+                            });
+                        }
+                    }
+                }
+                None
+            }
             SpeechBackend::Parakeet
-            | SpeechBackend::ParakeetCoreMl
             | SpeechBackend::SenseVoice
             | SpeechBackend::Canary
             | SpeechBackend::Moonshine
@@ -952,7 +972,7 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             backend: SpeechBackend::ParakeetCoreMl,
             app: app_name.to_string(),
             load_path: dir.to_path_buf(),
-            size_bytes: dir_size_bytes(dir),
+            size_bytes: dir_size_bytes_recursive(dir),
             is_fp32: false,
             is_int4: false,
             supports_language_hint: false,
@@ -1141,13 +1161,23 @@ fn dir_size_bytes_recursive(dir: &Path) -> u64 {
             continue;
         };
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
+            if ft.is_dir() {
+                // Only recurse into real directories (never symlinked dirs) to avoid cycles.
                 stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_symlink() {
+                // Follow file symlinks (e.g. Hugging Face Hub blob pointers) without following dir symlinks.
+                if let Ok(meta) = std::fs::metadata(entry.path())
+                    && meta.is_file()
+                {
+                    total = total.saturating_add(meta.len());
+                }
             }
         }
     }
@@ -1917,8 +1947,13 @@ pub async fn download_model(
         if is_mlmodelc_zip {
             let zip_for_extract = download_dest.clone();
             let dest_for_extract = dest.clone();
+            let cancel_for_extract = cancel.clone();
             let extract_res = tokio::task::spawn_blocking(move || {
-                extract_mlmodelc_zip(&zip_for_extract, &dest_for_extract)
+                extract_mlmodelc_zip_cancellable(
+                    &zip_for_extract,
+                    &dest_for_extract,
+                    &cancel_for_extract,
+                )
             })
             .await
             .context("joining Core ML archive extraction task")?;
@@ -2165,6 +2200,18 @@ const MAX_MLMODELC_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// (e.g. `<model_dir>/ggml-large-v3-turbo-encoder.mlmodelc`), enforcing zip-slip protection,
 /// symlink rejection, entry-count & uncompressed-size caps, and atomic directory swap.
 pub fn extract_mlmodelc_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    let never = AtomicBool::new(false);
+    extract_mlmodelc_zip_cancellable(zip_path, dest_dir, &never)
+}
+
+fn extract_mlmodelc_zip_cancellable(
+    zip_path: &Path,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Speech model download cancelled.");
+    }
     let parent = dest_dir
         .parent()
         .context("Core ML encoder destination missing parent directory")?;
@@ -2252,6 +2299,9 @@ pub fn extract_mlmodelc_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<
                 .with_context(|| format!("creating {}", out_path.display()))?;
             let mut buf = [0u8; 64 * 1024];
             loop {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Speech model download cancelled.");
+                }
                 let n = std::io::Read::read(&mut entry, &mut buf)
                     .with_context(|| format!("decompressing {entry_name}"))?;
                 if n == 0 {
@@ -2268,6 +2318,9 @@ pub fn extract_mlmodelc_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<
             }
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            bail!("Speech model download cancelled.");
+        }
         if !crate::coreml_whisper::is_valid_mlmodelc_dir(&stage) {
             bail!(
                 "extracted Core ML archive {} does not contain a valid .mlmodelc bundle",
@@ -2275,9 +2328,14 @@ pub fn extract_mlmodelc_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<
             );
         }
 
-        if dest_dir.exists() {
-            std::fs::remove_dir_all(dest_dir)
-                .with_context(|| format!("replacing existing {}", dest_dir.display()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(dest_dir) {
+            if meta.is_dir() {
+                std::fs::remove_dir_all(dest_dir)
+                    .with_context(|| format!("replacing existing {}", dest_dir.display()))?;
+            } else {
+                std::fs::remove_file(dest_dir)
+                    .with_context(|| format!("replacing existing {}", dest_dir.display()))?;
+            }
         }
         std::fs::rename(&stage, dest_dir).with_context(|| {
             format!(
@@ -2573,6 +2631,23 @@ mod tests {
         let bad_dest = base.join("bad-encoder.mlmodelc");
         assert!(extract_mlmodelc_zip(&bad_zip, &bad_dest).is_err());
         assert!(!bad_dest.exists());
+
+        // 3. Replacing a leftover regular file at `dest_dir` succeeds.
+        let replace_parent = base.join("replace-case");
+        std::fs::create_dir_all(&replace_parent).unwrap();
+        let file_dest = replace_parent.join("ggml-base-encoder.mlmodelc");
+        std::fs::write(&file_dest, b"stale-file").unwrap();
+        extract_mlmodelc_zip(&good_zip, &file_dest)
+            .expect("should replace regular file at dest_dir");
+        assert!(file_dest.is_dir());
+
+        // 4. Cancellation aborts extraction without activating `dest_dir`.
+        let cancel_parent = base.join("cancel-case");
+        std::fs::create_dir_all(&cancel_parent).unwrap();
+        let cancelled_dest = cancel_parent.join("ggml-base-encoder.mlmodelc");
+        let cancel = AtomicBool::new(true);
+        assert!(extract_mlmodelc_zip_cancellable(&good_zip, &cancelled_dest, &cancel).is_err());
+        assert!(!cancelled_dest.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }
