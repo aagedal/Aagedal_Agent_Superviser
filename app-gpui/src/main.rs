@@ -9,7 +9,6 @@
 //!   cargo run -p agent-superviser-gpui
 //!   cargo run -p agent-superviser-gpui -- --tray-only
 
-mod about;
 mod automations_view;
 mod backend;
 mod chat;
@@ -34,7 +33,7 @@ use crate::theme::apply_theme;
 use crate::tray::{TrayAction, TrayController};
 use crate::windows::{
     AppGlobals, choose_project_folder, on_window_closed, open_about, open_chat, open_chat_now,
-    open_logs_folder, open_settings, open_setup, set_app_display_name, set_app_icon, switch_mode,
+    open_settings, open_setup, set_app_display_name, set_app_icon, switch_mode,
     toggle_settings_overlay,
 };
 
@@ -77,7 +76,7 @@ gpui_kit::actions!(
         OpenSetupAction,
         OpenAutomationsAction,
         OpenLearnAction,
-        OpenLogsFolder,
+        OpenLogsAction,
         SwitchModeAction,
         OpenCommandPalette,
         NewChat,
@@ -108,6 +107,8 @@ gpui_kit::actions!(
         SelectTab4,
         SelectTab5,
         SelectTab6,
+        SelectTab7,
+        SelectTab8,
         PrevTab,
         NextTab,
         FocusSearch,
@@ -136,7 +137,7 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
                 SwitchModeAction,
             ),
             MenuItem::action("Setup Guide…", OpenSetupAction),
-            MenuItem::action("Open Logs Folder", OpenLogsFolder),
+            MenuItem::action("Logs…", OpenLogsAction),
             MenuItem::separator(),
             MenuItem::action("Hide Agent Superviser", HideApp),
             MenuItem::separator(),
@@ -323,8 +324,8 @@ fn main() {
             cx.on_action(|_: &OpenLearnAction, cx| {
                 crate::windows::open_learn(cx);
             });
-            cx.on_action(|_: &OpenLogsFolder, cx| {
-                open_logs_folder(cx);
+            cx.on_action(|_: &OpenLogsAction, cx| {
+                open_settings(Some(crate::settings::SettingsTab::Logs), cx);
             });
             cx.on_action(|_: &SwitchModeAction, cx| {
                 let next = cx.global::<AppGlobals>().backend.app.mode().other();
@@ -355,7 +356,6 @@ fn main() {
                 main_window: None,
                 popout_windows: Vec::new(),
                 setup: None,
-                about: None,
                 icon_refresh_gen: 0,
             });
 
@@ -392,7 +392,8 @@ fn main() {
                     | EventMask::GUARD
                     | EventMask::DOWNLOAD
                     | EventMask::PROXY_STATS
-                    | EventMask::PR_WATCH,
+                    | EventMask::PR_WATCH
+                    | EventMask::APP_UPDATE,
             );
             let tray_app = backend.app.clone();
             let tray_tokio = backend.tokio.handle().clone();
@@ -437,6 +438,7 @@ fn main() {
                         | AppEvent::Judge
                         | AppEvent::Knowledge
                         | AppEvent::Speech
+                        | AppEvent::AppUpdate
                         | AppEvent::Mode(_) => true,
                         AppEvent::GuardCall(ev) => {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)
@@ -544,7 +546,6 @@ fn main() {
                             TrayAction::OpenAutomations => crate::windows::open_automations(cx),
                             TrayAction::OpenSetup => open_setup(cx),
                             TrayAction::OpenAbout => open_about(cx),
-                            TrayAction::OpenLogs => open_logs_folder(cx),
                             TrayAction::CopyApiUrl => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 if let Some(url) = backend.app.guard_url() {
@@ -722,6 +723,8 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-4", SelectTab4, Some("SettingsWindow")),
         KeyBinding::new("cmd-5", SelectTab5, Some("SettingsWindow")),
         KeyBinding::new("cmd-6", SelectTab6, Some("SettingsWindow")),
+        KeyBinding::new("cmd-7", SelectTab7, Some("SettingsWindow")),
+        KeyBinding::new("cmd-8", SelectTab8, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("ctrl-shift-tab", PrevTab, Some("SettingsWindow")),
         KeyBinding::new("cmd-shift-]", NextTab, Some("SettingsWindow")),
@@ -753,7 +756,6 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-]", NextStep, Some("SetupWindow > Input")),
         KeyBinding::new("alt-right", NextStep, Some("SetupWindow")),
         KeyBinding::new("escape", Dismiss, Some("SetupWindow")),
-        KeyBinding::new("escape", Dismiss, Some("AboutWindow")),
     ]
 }
 

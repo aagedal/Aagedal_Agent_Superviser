@@ -27,6 +27,9 @@ use superviser_core::providers::SubscriptionProvider;
 use superviser_core::runtime::{self, DEFAULT_SPEC_DRAFT_N_MAX, LazyEngram, LlamaRuntimeInfo, LlamaServer, ModelServer, ServerConfig, Speculative};
 use superviser_core::sandbox::{self, Isolation, Network};
 use superviser_core::splash::{self, SplashRuntimeStatus, SplashServer, SplashServerConfig};
+use superviser_core::app_update::{
+    self, AppReleaseInfo, AppUpdateState, AppUpdateStatus, StagedAppUpdate,
+};
 use superviser_core::updates::{self, RuntimeUpdateOutcome, RuntimeUpdateState};
 use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
@@ -143,7 +146,10 @@ impl Drop for DownloadCleanupGuard {
 
 /// Reads a JSON state file, backing up any corrupt file to `<path>.corrupt` and logging a warning
 /// instead of silently discarding user data on the next write.
-fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, label: &str) -> T {
+pub(crate) fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    label: &str,
+) -> T {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
@@ -443,6 +449,12 @@ pub struct Settings {
     /// Apple Silicon MLX runtime without interrupting running models.
     #[serde(default = "default_true")]
     pub auto_update_runtimes: bool,
+    /// Automatically check GitHub Releases daily for newer versions of Agent Superviser.
+    #[serde(default = "default_true")]
+    pub auto_check_app_updates: bool,
+    /// Include pre-release (`-alpha`/`-beta`/`-rc`) versions when checking for Agent Superviser updates.
+    #[serde(default)]
+    pub app_update_include_prereleases: bool,
     /// External subscription harnesses enabled for Chat Mode (Antigravity, Claude, Codex, OpenCode Go).
     #[serde(default)]
     pub enabled_subscription_providers: Vec<SubscriptionProvider>,
@@ -531,6 +543,8 @@ impl Default for Settings {
             model_run_configs: HashMap::new(),
             default_editor: None,
             auto_update_runtimes: true,
+            auto_check_app_updates: true,
+            app_update_include_prereleases: false,
             enabled_subscription_providers: Vec::new(),
             subscription_providers_configured: false,
             subscription_models: HashMap::new(),
@@ -1203,6 +1217,14 @@ pub struct App {
     pub conversations: Conversations,
     /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
     local_http: reqwest::Client,
+    /// Persisted Agent Superviser app self-update check state (cached in memory for fast UI/tray reads).
+    app_update_state: Mutex<AppUpdateState>,
+    /// Live in-memory app update check/download/staging status.
+    app_update_status: Mutex<AppUpdateStatus>,
+    /// Cancellation flag for an active app update download.
+    app_update_cancel: Arc<AtomicBool>,
+    /// Serializes concurrent app update checks/downloads.
+    app_update_lock: tokio::sync::Mutex<()>,
 }
 
 /// How a new chat thread chooses between the project's main checkout and a linked Git worktree.
@@ -1303,6 +1325,28 @@ impl McpCapabilities {
         session_id: Option<&str>,
         trusted_host_client: bool,
     ) -> String {
+        self.issue_tracked(
+            endpoint,
+            project_id,
+            backend,
+            engine_id,
+            session_id,
+            trusted_host_client,
+        )
+        .0
+    }
+
+    /// Like [`Self::issue`], returning `(token, is_newly_issued)` so callers rolling back a failed
+    /// `session/load` never revoke a reused capability token belonging to an already-open session.
+    pub fn issue_tracked(
+        &self,
+        endpoint: McpEndpointKind,
+        project_id: &str,
+        backend: crate::acp::AcpBackend,
+        engine_id: u64,
+        session_id: Option<&str>,
+        trusted_host_client: bool,
+    ) -> (String, bool) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sid) = session_id.filter(|s| !s.is_empty())
             && let Some((existing_tok, _)) = state.tokens.iter().find(|(_, cap)| {
@@ -1313,7 +1357,7 @@ impl McpCapabilities {
                     && cap.session_id.as_deref() == Some(sid)
             })
         {
-            return existing_tok.clone();
+            return (existing_tok.clone(), false);
         }
         // 256-bit OS CSPRNG token (64 hex chars + prefix).
         let a = secrets::generate_key("as-cap-");
@@ -1330,7 +1374,7 @@ impl McpCapabilities {
                 trusted_host_client,
             },
         );
-        token
+        (token, true)
     }
 
     /// Binds a newly created ACP `session_id` onto a capability token issued during `session/new`.
@@ -1551,9 +1595,14 @@ impl App {
         let mcp_caps = Arc::new(McpCapabilities::new());
         let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
         let initial_thermal_mode = settings.thermal_mode;
+        let initial_app_update_state = AppUpdateState::load(&paths);
         Ok(Self {
             conversations,
             local_http,
+            app_update_state: Mutex::new(initial_app_update_state),
+            app_update_status: Mutex::new(AppUpdateStatus::Idle),
+            app_update_cancel: Arc::new(AtomicBool::new(false)),
+            app_update_lock: tokio::sync::Mutex::new(()),
             hardware: Hardware::detect(),
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
@@ -1608,6 +1657,12 @@ impl App {
             thermal_pacer: Arc::new(ThermalPacer::new(initial_thermal_mode)),
             paths,
         })
+    }
+
+    /// Acquires the shared on-demand model load lock so concurrent background automations / PR
+    /// watches never race past `room_for` into simultaneous `load_model` calls.
+    pub(crate) async fn lock_on_demand_load(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.on_demand_load_lock.lock().await
     }
 
     /// Returns the shared localhost HTTP client (`no_proxy`, no redirects) so internal guard
@@ -1736,6 +1791,198 @@ impl App {
     pub fn set_auto_update_runtimes(&self, enabled: bool) -> anyhow::Result<()> {
         self.settings.lock().unwrap().auto_update_runtimes = enabled;
         self.save_settings()
+    }
+
+    /// Cached persisted Agent Superviser app update check state (no disk I/O).
+    pub fn app_update_state(&self) -> AppUpdateState {
+        self.app_update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Current live in-memory app update status (Idle, Checking, Downloading, Verifying, ReadyToInstall, Error).
+    pub fn app_update_status(&self) -> AppUpdateStatus {
+        self.app_update_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns the newest available Agent Superviser release strictly newer than the running version.
+    pub fn available_app_update(&self) -> Option<AppReleaseInfo> {
+        self.app_update_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available_for_current()
+            .cloned()
+    }
+
+    /// Enables or disables automatic daily background checks for Agent Superviser app updates.
+    pub fn set_auto_check_app_updates(&self, enabled: bool) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().auto_check_app_updates = enabled;
+        self.save_settings()?;
+        self.bus.emit(AppEvent::AppUpdate);
+        Ok(())
+    }
+
+    /// Enables or disables pre-release builds when checking for Agent Superviser app updates.
+    pub fn set_app_update_include_prereleases(&self, enabled: bool) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().app_update_include_prereleases = enabled;
+        self.save_settings()?;
+        self.bus.emit(AppEvent::AppUpdate);
+        Ok(())
+    }
+
+    /// Signals an active app update download to cancel.
+    pub fn cancel_app_update(&self) {
+        self.app_update_cancel.store(true, Ordering::Release);
+    }
+
+    /// Checks GitHub Releases for a newer version of Agent Superviser.
+    /// When `force` is `false`, skips the network check if already checked within 24 hours.
+    pub async fn check_app_update(&self, force: bool) -> AppUpdateState {
+        let _guard = self.app_update_lock.lock().await;
+        let now = updates::now_unix_secs();
+        let current_state = self.app_update_state();
+        if !force && !current_state.is_due(now) {
+            return current_state;
+        }
+        // Keep ReadyToInstall intact if an update is already staged and this is a passive check.
+        let was_ready = matches!(self.app_update_status(), AppUpdateStatus::ReadyToInstall(_));
+        if !force && was_ready {
+            return current_state;
+        }
+        let include_prereleases = self
+            .settings
+            .lock()
+            .unwrap()
+            .app_update_include_prereleases;
+        *self
+            .app_update_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = AppUpdateStatus::Checking;
+        self.bus.emit(AppEvent::AppUpdate);
+
+        match app_update::check_for_app_update(&self.paths, include_prereleases).await {
+            Ok(state) => {
+                *self
+                    .app_update_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = state.clone();
+                let mut status = self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !matches!(*status, AppUpdateStatus::ReadyToInstall(_)) {
+                    *status = AppUpdateStatus::Idle;
+                }
+                drop(status);
+                self.bus.emit(AppEvent::AppUpdate);
+                state
+            }
+            Err(e) => {
+                let err_msg = format!("{e:#}");
+                let updated = {
+                    let mut st = self
+                        .app_update_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.last_error = Some(err_msg.clone());
+                    st.clone()
+                };
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = if force {
+                    AppUpdateStatus::Error(err_msg)
+                } else {
+                    AppUpdateStatus::Idle
+                };
+                self.bus.emit(AppEvent::AppUpdate);
+                updated
+            }
+        }
+    }
+
+    /// Downloads, SHA-256 verifies, and (on macOS app bundles) signature-verifies & stages the
+    /// currently available Agent Superviser update.
+    pub async fn download_and_stage_app_update(&self) -> anyhow::Result<StagedAppUpdate> {
+        let _guard = self.app_update_lock.lock().await;
+        if let AppUpdateStatus::ReadyToInstall(staged) = self.app_update_status() {
+            return Ok(staged);
+        }
+        let release = self
+            .available_app_update()
+            .context("No newer Agent Superviser update is currently available.")?;
+        self.app_update_cancel.store(false, Ordering::Release);
+        let version = release.version.clone();
+        *self
+            .app_update_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = AppUpdateStatus::Downloading {
+            version: version.clone(),
+            done: 0,
+            total: release.asset_size.unwrap_or(0),
+        };
+        self.bus.emit(AppEvent::AppUpdate);
+
+        let mut last_emit = Instant::now();
+        let res = app_update::download_and_stage_update(
+            &self.paths,
+            &release,
+            &self.app_update_cancel,
+            |done, total| {
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = AppUpdateStatus::Downloading {
+                    version: version.clone(),
+                    done,
+                    total,
+                };
+                if last_emit.elapsed() >= Duration::from_millis(120) || (total > 0 && done >= total)
+                {
+                    last_emit = Instant::now();
+                    self.bus.emit(AppEvent::AppUpdate);
+                }
+            },
+            || {
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = AppUpdateStatus::Verifying {
+                    version: version.clone(),
+                };
+                self.bus.emit(AppEvent::AppUpdate);
+            },
+        )
+        .await;
+
+        match res {
+            Ok(staged) => {
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    AppUpdateStatus::ReadyToInstall(staged.clone());
+                self.bus.emit(AppEvent::AppUpdate);
+                Ok(staged)
+            }
+            Err(e) => {
+                let cancelled = self.app_update_cancel.load(Ordering::Acquire);
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = if cancelled {
+                    AppUpdateStatus::Idle
+                } else {
+                    AppUpdateStatus::Error(format!("{e:#}"))
+                };
+                self.bus.emit(AppEvent::AppUpdate);
+                Err(e)
+            }
+        }
     }
 
     /// Whether any Apple Silicon MLX model server is currently loaded or starting.
@@ -4616,9 +4863,11 @@ impl App {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip immediate first tick at startup.
             interval.tick().await;
-            // Delay the first runtime update check slightly so startup stays snappy.
+            // Delay the first update checks slightly so startup stays snappy.
             let next_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(20)));
             let update_running = Arc::new(AtomicBool::new(false));
+            let next_app_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(15)));
+            let app_update_running = Arc::new(AtomicBool::new(false));
             let call_detector = Arc::new(Mutex::new(superviser_speech::CallStartDetector::new()));
             loop {
                 interval.tick().await;
@@ -4680,6 +4929,41 @@ impl App {
                                 Duration::from_secs(5 * 60)
                             } else {
                                 // Check cheap timestamp gate hourly in case the app stays open for a week.
+                                Duration::from_secs(60 * 60)
+                            }
+                        } else {
+                            Duration::from_secs(60 * 60)
+                        };
+                        *next_bg.lock().unwrap() = Instant::now() + backoff;
+                    });
+                }
+
+                let app_update_due_now = {
+                    let next = *next_app_update_at.lock().unwrap();
+                    Instant::now() >= next
+                };
+                if app_update_due_now
+                    && app.settings.lock().unwrap().auto_check_app_updates
+                    && !app_update_running.swap(true, Ordering::AcqRel)
+                {
+                    let app_bg = Arc::clone(&app);
+                    let next_bg = Arc::clone(&next_app_update_at);
+                    let running_bg = Arc::clone(&app_update_running);
+                    tokio::spawn(async move {
+                        struct RunningFlagGuard(Arc<AtomicBool>);
+                        impl Drop for RunningFlagGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _running_guard = RunningFlagGuard(running_bg);
+                        let now = updates::now_unix_secs();
+                        let state = app_bg.app_update_state();
+                        let backoff = if state.is_due(now) {
+                            let res = app_bg.check_app_update(false).await;
+                            if res.last_error.is_some() {
+                                Duration::from_secs(6 * 60 * 60)
+                            } else {
                                 Duration::from_secs(60 * 60)
                             }
                         } else {

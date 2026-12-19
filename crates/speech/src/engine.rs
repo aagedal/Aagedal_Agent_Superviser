@@ -835,11 +835,22 @@ impl LoadedSpeechModel {
         for res in completed {
             let has_real_segments = res.segments.as_ref().is_some_and(|s| !s.is_empty());
             if has_real_segments {
+                let real_non_empty_count = res
+                    .segments
+                    .as_ref()
+                    .map(|segs| {
+                        segs.iter()
+                            .filter(|s| !clean_transcript_text(&s.text).is_empty())
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let segs = convert_segments(&res, stream.speaker);
                 if let Some(last) = segs.last() {
                     stream.last_emitted_end_secs = stream.last_emitted_end_secs.max(last.end_secs);
                 }
-                stream.emitted_segments += segs.len();
+                // Count only segments produced from `res.segments` (not the `res.text` fallback)
+                // so `finish_live`'s `.skip(emitted_segments)` never drops a real final segment.
+                stream.emitted_segments += real_non_empty_count;
                 out.extend(segs);
             } else {
                 let raw_trimmed = res.text.trim();
@@ -883,11 +894,13 @@ impl LoadedSpeechModel {
         let emitted_segments = std::mem::take(&mut stream.emitted_segments);
         let emitted_text_chunks = std::mem::take(&mut stream.emitted_text_chunks);
         let end_secs = stream.processed_samples as f32 / 16_000.0;
-        Ok(extract_unemitted_live_tail(
+        let tail_start_secs = stream.last_emitted_end_secs.min(end_secs).max(0.0);
+        Ok(extract_unemitted_live_tail_with_span(
             &final_res,
             stream.speaker,
             emitted_segments,
             &emitted_text_chunks,
+            tail_start_secs,
             end_secs,
         ))
     }
@@ -914,12 +927,31 @@ fn live_fallback_start_secs(
         .min(chunk_end_secs)
 }
 
+#[cfg(test)]
 fn extract_unemitted_live_tail(
     final_res: &transcribe_rs::TranscriptionResult,
     speaker: SpeakerChannel,
     emitted_segments: usize,
     emitted_text_chunks: &[String],
     fallback_secs: f32,
+) -> Vec<TranscriptSegment> {
+    extract_unemitted_live_tail_with_span(
+        final_res,
+        speaker,
+        emitted_segments,
+        emitted_text_chunks,
+        fallback_secs,
+        fallback_secs,
+    )
+}
+
+fn extract_unemitted_live_tail_with_span(
+    final_res: &transcribe_rs::TranscriptionResult,
+    speaker: SpeakerChannel,
+    emitted_segments: usize,
+    emitted_text_chunks: &[String],
+    start_secs: f32,
+    end_secs: f32,
 ) -> Vec<TranscriptSegment> {
     if final_res.segments.as_ref().is_some_and(|s| !s.is_empty()) {
         let all = convert_segments(final_res, speaker);
@@ -964,8 +996,8 @@ fn extract_unemitted_live_tail(
         Vec::new()
     } else {
         vec![TranscriptSegment {
-            start_secs: fallback_secs.max(0.0),
-            end_secs: fallback_secs.max(0.0),
+            start_secs: start_secs.max(0.0).min(end_secs.max(0.0)),
+            end_secs: end_secs.max(0.0),
             speaker,
             speaker_label: None,
             text: tail,

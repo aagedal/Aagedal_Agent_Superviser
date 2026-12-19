@@ -587,8 +587,18 @@ async fn download_and_build_moeshift(
         );
     }
 
+    let canon_extract = std::fs::canonicalize(&extract_dir)
+        .context("canonicalizing MoEShift extraction directory")?;
     let src_root = find_extracted_source_root(&extract_dir)
         .context("downloaded MoEShift archive did not contain CMakeLists.txt")?;
+    let canon_src = std::fs::canonicalize(&src_root)
+        .context("canonicalizing MoEShift source root")?;
+    anyhow::ensure!(
+        canon_src.starts_with(&canon_extract),
+        "extracted MoEShift source root escapes extraction directory"
+    );
+    crate::basalt::verify_no_escaping_symlinks(&canon_src, &canon_src)?;
+    let src_root = canon_src;
     let build_dir = tmp_root.join("build");
 
     on_progress(0.32, "Configuring MoEShift Metal build…");
@@ -779,7 +789,7 @@ fn ggml_type_info(type_id: u32) -> Option<(&'static str, u64, u64)> {
         6 => ("Q5_0", 32, 2 + 4 + 16),
         7 => ("Q5_1", 32, 2 + 2 + 4 + 16),
         8 => ("Q8_0", 32, 2 + 32),
-        9 => ("Q8_1", 32, 4 + 4 + 32),
+        9 => ("Q8_1", 32, 2 + 2 + 32),
         10 => ("Q2_K", QK_K, 2 + 2 + QK_K / 16 + QK_K / 4),
         11 => ("Q3_K", QK_K, 2 + QK_K / 4 + QK_K / 8 + 12),
         12 => ("Q4_K", QK_K, 2 + 2 + QK_K / 2 + 12),
@@ -1451,21 +1461,31 @@ pub fn extract_experts(
         if cancel.load(Ordering::Relaxed) {
             bail!("expert preparation cancelled");
         }
-        let stride: u64 = indices
-            .iter()
-            .map(|&i| entries[i].bytes_per_expert)
-            .sum();
+        let mut stride: u64 = 0;
+        for &i in indices {
+            stride = stride
+                .checked_add(entries[i].bytes_per_expert)
+                .context("expert stride overflow")?;
+        }
         let repacked_file = format!("layer_{layer:03}.bin");
         let mut family_offset: u64 = 0;
         for &i in indices {
             entries[i].repacked_file = repacked_file.clone();
             entries[i].repacked_offset = family_offset;
             entries[i].expert_stride = stride;
-            family_offset += entries[i].bytes_per_expert;
+            family_offset = family_offset
+                .checked_add(entries[i].bytes_per_expert)
+                .context("expert family offset overflow")?;
         }
 
         let final_path = experts_dir.join(&repacked_file);
-        let tmp_path = experts_dir.join(format!(".{repacked_file}.tmp.{}", std::process::id()));
+        let mut tmp_nonce = [0u8; 8];
+        let _ = getrandom::fill(&mut tmp_nonce);
+        let tmp_path = experts_dir.join(format!(
+            ".{repacked_file}.tmp.{}-{}",
+            std::process::id(),
+            hex::encode(tmp_nonce)
+        ));
         let write_res: anyhow::Result<()> = (|| {
             let out_file = File::create(&tmp_path)
                 .with_context(|| format!("creating {}", tmp_path.display()))?;
@@ -1474,7 +1494,10 @@ pub fn extract_experts(
                 for &i in indices {
                     let e = &entries[i];
                     let size = e.bytes_per_expert;
-                    let src_off = e.source_offset + expert * size;
+                    let src_off = expert
+                        .checked_mul(size)
+                        .and_then(|off| e.source_offset.checked_add(off))
+                        .with_context(|| format!("source offset overflow for {}", e.tensor_name))?;
                     copy_exact_range(
                         &mut sources[e.source_shard_index],
                         &mut writer,

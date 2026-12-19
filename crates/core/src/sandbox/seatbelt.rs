@@ -208,7 +208,7 @@ fn push_git_write_denies(
         write_denied.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_subpath_regex(root, rel));
     }
-    for rel in [".git", ".git/info"] {
+    for rel in [".git", ".git/info", ".claude", ".codex", ".entropy"] {
         write_denied_literals.push(root.join(rel));
         write_denied_regexes.push(case_insensitive_literal_regex(root, rel));
     }
@@ -405,6 +405,11 @@ impl Policy {
             {
                 self.hidden_regexes.push(re);
             }
+            for anc in crate::project::path_rule_ancestor_seatbelt_regexes(&real_root, rule) {
+                if !self.write_denied_regexes.contains(&anc) {
+                    self.write_denied_regexes.push(anc);
+                }
+            }
         }
     }
 
@@ -416,6 +421,11 @@ impl Policy {
                 && !self.write_denied_regexes.contains(&re)
             {
                 self.write_denied_regexes.push(re);
+            }
+            for anc in crate::project::path_rule_ancestor_seatbelt_regexes(&real_root, rule) {
+                if !self.write_denied_regexes.contains(&anc) {
+                    self.write_denied_regexes.push(anc);
+                }
             }
         }
     }

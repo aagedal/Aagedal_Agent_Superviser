@@ -897,6 +897,35 @@ impl StreamGuard {
             }
             return None;
         }
+        if kind == "message_stop" {
+            let mut out = Vec::new();
+            for held in std::mem::take(&mut self.held) {
+                out.extend(self.release_block(held).await);
+            }
+            if self.dropped_oversized_frame
+                && !self.overflowed_anthropic
+                && !self.oversized_frame_reported
+            {
+                let notice = self.guard.record_blocked("tool", OVERFLOW_REASON).await;
+                self.overflowed_anthropic = true;
+                self.oversized_frame_reported = true;
+                let notice_idx = self
+                    .anthropic_active_block
+                    .as_ref()
+                    .and_then(Value::as_u64)
+                    .map_or(0, |n| n.saturating_add(1));
+                out.extend([
+                    Item::Event(json!({"type": "content_block_start", "index": notice_idx, "content_block": {"type": "text", "text": ""}})),
+                    Item::Event(json!({"type": "content_block_delta", "index": notice_idx, "delta": {"type": "text_delta", "text": notice}})),
+                    Item::Event(json!({"type": "content_block_stop", "index": notice_idx})),
+                ]);
+            }
+            if !out.is_empty() {
+                out.push(Item::Raw(raw.to_vec()));
+                return Some(out);
+            }
+            return None;
+        }
         if kind.starts_with("response.") {
             return self.responses_event(kind, event, raw).await;
         }
@@ -1414,7 +1443,17 @@ impl StreamGuard {
     }
 
     async fn openai_chunk(&mut self, mut event: Value) -> Option<Vec<Item>> {
-        self.template = event.clone();
+        // Store only the small envelope metadata fields instead of cloning `choices` & `usage`
+        // on every single SSE token.
+        if let Some(obj) = event.as_object() {
+            let mut meta = serde_json::Map::with_capacity(6);
+            for key in ["id", "object", "created", "model", "system_fingerprint", "service_tier"] {
+                if let Some(v) = obj.get(key) {
+                    meta.insert(key.to_string(), v.clone());
+                }
+            }
+            self.template = Value::Object(meta);
+        }
         let mut changed = false;
         let mut finished = false;
         let mut out = Vec::new();

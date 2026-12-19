@@ -391,6 +391,23 @@ impl ThreadCoordinator {
         Ok(())
     }
 
+    /// Checks and records a `thread_create` spawn budget per origin thread to prevent runaway
+    /// recursive thread & worktree creation loops under `Approvals::Never`.
+    fn check_and_record_spawn(&self, origin_project: &str, origin_session: &str) -> anyhow::Result<()> {
+        let now = Instant::now();
+        let mut map = self.hop_history.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (format!("create:{origin_project}"), origin_session.to_string());
+        let list = map.entry(key).or_default();
+        list.retain(|ts| now.duration_since(*ts) < HOP_WINDOW);
+        if list.len() >= MAX_INTER_THREAD_HOPS as usize {
+            bail!(
+                "Thread creation rate limit reached ({MAX_INTER_THREAD_HOPS} threads spawned within 5 minutes). Ask the user before creating more."
+            );
+        }
+        list.push(now);
+        Ok(())
+    }
+
     /// Finds which ACP harness (if any) owns a mirrored thread.
     pub fn mirrored_harness(&self, project_id: &str, session_id: &str) -> Option<String> {
         self.acp_mirror
@@ -1108,6 +1125,8 @@ async fn exec_thread_create(
     if ctx.read_only {
         bail!("`thread_create` is not available in read-only Plan mode.");
     }
+    app.threads
+        .check_and_record_spawn(&ctx.project_id, &ctx.session_id)?;
     let proj = app
         .project(target_project)
         .with_context(|| format!("Target project `{target_project}` does not exist."))?;

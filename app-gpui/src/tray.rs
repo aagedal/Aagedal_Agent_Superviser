@@ -21,7 +21,6 @@ pub enum TrayAction {
     OpenAutomations,
     OpenSetup,
     OpenAbout,
-    OpenLogs,
     CopyApiUrl,
     ChooseProjectFolder,
     SwitchMode(AppMode),
@@ -93,12 +92,11 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "copy-api-url" => Some(TrayAction::CopyApiUrl),
         "projects" => Some(TrayAction::OpenSettings(Some(SettingsTab::Projects))),
         "server-status" => Some(TrayAction::OpenSettings(Some(SettingsTab::Status))),
-        "server-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
+        "add-models" => Some(TrayAction::OpenSettings(Some(SettingsTab::Models))),
         "connect" => Some(TrayAction::OpenSettings(Some(SettingsTab::Connect))),
         "safety" => Some(TrayAction::OpenSettings(Some(SettingsTab::Safety))),
         "setup" => Some(TrayAction::OpenSetup),
         "about" => Some(TrayAction::OpenAbout),
-        "logs" => Some(TrayAction::OpenLogs),
         "choose-project" => Some(TrayAction::ChooseProjectFolder),
         "mode:chat" => Some(TrayAction::SwitchMode(AppMode::Chat)),
         "mode:server" => Some(TrayAction::SwitchMode(AppMode::Server)),
@@ -185,6 +183,7 @@ fn build_menu(app: &App) -> Result<Menu> {
     let recording_active = app.speech.active_meeting().filter(|m| m.recording);
 
     let installed = app.installed();
+    let mut any_loadable = false;
     let model_items: Vec<CheckMenuItem> = installed
         .iter()
         .map(|m| {
@@ -204,6 +203,9 @@ fn build_menu(app: &App) -> Result<Menu> {
             let on = loaded_entry.is_some() && !is_failed;
             let is_loading = loaded_entry
                 .is_some_and(|l| matches!(l.state, LoadState::Loading { .. }));
+            if fits || on {
+                any_loadable = true;
+            }
             if is_loading {
                 label.push_str(" (loading…)");
             } else if is_failed {
@@ -214,20 +216,17 @@ fn build_menu(app: &App) -> Result<Menu> {
             CheckMenuItem::with_id(format!("load:{}", m.id), label, fits || on, on, None)
         })
         .collect();
-    let none_item = MenuItem::with_id(
-        "none",
-        match mode {
-            AppMode::Chat => "No models yet. Open Settings → Models to download one.",
-            AppMode::Server => "No models yet. Open Models to download one.",
-        },
-        false,
-        None,
-    );
-    let model_refs: Vec<&dyn IsMenuItem> = if model_items.is_empty() {
-        vec![&none_item]
-    } else {
-        model_items.iter().map(|i| i as &dyn IsMenuItem).collect()
-    };
+    let add_models_item = MenuItem::with_id("add-models", "Add Models…", true, None);
+    let add_models_sub_item = MenuItem::with_id("add-models", "Add Models…", true, None);
+    let sep_models_sub = PredefinedMenuItem::separator();
+    let mut model_refs: Vec<&dyn IsMenuItem> = model_items
+        .iter()
+        .map(|i| i as &dyn IsMenuItem)
+        .collect();
+    if !model_items.is_empty() && !any_loadable && !any_active {
+        model_refs.push(&sep_models_sub);
+        model_refs.push(&add_models_sub_item);
+    }
     let models_sub = Submenu::with_id_and_items("models", "Load Model", true, &model_refs)?;
     let stop_label = if active_count > 1 {
         "Unload All Models"
@@ -248,13 +247,11 @@ fn build_menu(app: &App) -> Result<Menu> {
         AppMode::Chat => MenuItem::with_id("mode:server", "Switch to Server Mode", true, None),
         AppMode::Server => MenuItem::with_id("mode:chat", "Switch to Chat Mode", true, None),
     };
-    let logs_item = MenuItem::with_id("logs", "Open Logs Folder", true, None);
-    let about_item = MenuItem::with_id(
-        "about",
-        format!("About Agent Superviser (v{})", env!("CARGO_PKG_VERSION")),
-        true,
-        None,
-    );
+    let about_label = match app.available_app_update() {
+        Some(rel) => format!("Update Available (v{})…", rel.version),
+        None => format!("About Agent Superviser (v{})", env!("CARGO_PKG_VERSION")),
+    };
+    let about_item = MenuItem::with_id("about", about_label, true, None);
     let quit_item = MenuItem::with_id("quit", "Quit Agent Superviser", true, None);
 
     let menu = Menu::new();
@@ -265,10 +262,18 @@ fn build_menu(app: &App) -> Result<Menu> {
         &status_item,
         &guard_item,
         &PredefinedMenuItem::separator(),
-        &models_sub,
-        &stop_item,
-        &PredefinedMenuItem::separator(),
     ])?;
+    if model_items.is_empty() && !any_active {
+        menu.append_items(&[&add_models_item, &PredefinedMenuItem::separator()])?;
+    } else if !any_loadable && !any_active {
+        menu.append_items(&[
+            &models_sub,
+            &add_models_item,
+            &PredefinedMenuItem::separator(),
+        ])?;
+    } else {
+        menu.append_items(&[&models_sub, &stop_item, &PredefinedMenuItem::separator()])?;
+    }
 
     if let Some(live) = &recording_active {
         let rec_label = format!("● Recording: {}", live.title);
@@ -319,13 +324,11 @@ fn build_menu(app: &App) -> Result<Menu> {
             )?;
             let chat_item = MenuItem::with_id("chat", "Open Chat…", true, None);
             let automations_item = MenuItem::with_id("automations", "Automations…", true, None);
-            let models_win_item = MenuItem::with_id("server-models", "Models…", true, None);
             let settings_item = MenuItem::with_id("settings", "Settings…", true, None);
             menu.append_items(&[
                 &code_sub,
                 &chat_item,
                 &automations_item,
-                &models_win_item,
                 &settings_item,
             ])?;
         }
@@ -339,7 +342,6 @@ fn build_menu(app: &App) -> Result<Menu> {
             let copy_url_item =
                 MenuItem::with_id("copy-api-url", "Copy API URL", app.guard_url().is_some(), None);
             let status_win_item = MenuItem::with_id("server-status", "Server Status…", true, None);
-            let models_win_item = MenuItem::with_id("server-models", "Models…", true, None);
             let connect_item =
                 MenuItem::with_id("connect", "Connect External Harness…", true, None);
             let safety_item = MenuItem::with_id("safety", "Safety & Guard…", true, None);
@@ -349,7 +351,6 @@ fn build_menu(app: &App) -> Result<Menu> {
                 &copy_url_item,
                 &PredefinedMenuItem::separator(),
                 &status_win_item,
-                &models_win_item,
                 &connect_item,
                 &safety_item,
                 &settings_item,
@@ -360,10 +361,25 @@ fn build_menu(app: &App) -> Result<Menu> {
     menu.append_items(&[
         &PredefinedMenuItem::separator(),
         &switch_mode_item,
-        &logs_item,
         &PredefinedMenuItem::separator(),
         &about_item,
         &quit_item,
     ])?;
     Ok(menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_ids_route_add_models_and_about_without_removed_entries() {
+        assert!(matches!(
+            parse_menu_id("add-models"),
+            Some(TrayAction::OpenSettings(Some(SettingsTab::Models)))
+        ));
+        assert!(matches!(parse_menu_id("about"), Some(TrayAction::OpenAbout)));
+        assert!(parse_menu_id("server-models").is_none());
+        assert!(parse_menu_id("logs").is_none());
+    }
 }

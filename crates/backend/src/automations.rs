@@ -51,7 +51,9 @@ const SCHEDULER_MAX_SLEEP_SECS: u64 = 30;
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_NAME_CHARS: usize = 120;
 const MAX_PRE_CHECK_CHARS: usize = 1_000;
+#[cfg(target_os = "macos")]
 const PRE_CHECK_TIMEOUT_SECS: u64 = 15;
+#[cfg(target_os = "macos")]
 const MAX_PRE_CHECK_OUTPUT_BYTES: usize = 4_096;
 
 fn now_unix_secs() -> u64 {
@@ -759,13 +761,8 @@ pub struct AutomationManager {
 impl AutomationManager {
     pub fn new(data_dir: &Path, bus: EventBus) -> Self {
         let store_path = data_dir.join(AUTOMATIONS_STORE_FILENAME);
-        let mut records: Vec<AutomationRecord> = match std::fs::read_to_string(&store_path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
-                tracing::warn!("ignoring corrupt {}: {e}", store_path.display());
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
-        };
+        let mut records: Vec<AutomationRecord> =
+            crate::state::load_json_or_backup(&store_path, AUTOMATIONS_STORE_FILENAME);
         let now = now_unix_secs();
         let mut repaired = false;
         for rec in &mut records {
@@ -1254,9 +1251,17 @@ async fn run_pre_check_command(
     rec: &AutomationRecord,
     cmd_str: &str,
 ) -> anyhow::Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    use tokio::io::AsyncReadExt as _;
     let project = app
         .project(&rec.project_id)
         .context("Project for this automation no longer exists.")?;
+    if project.isolation == superviser_core::sandbox::Isolation::LinuxVm {
+        bail!(
+            "Refusing to run automation `pre_check_command` on the host for Linux VM-isolated project `{}`.",
+            project.name
+        );
+    }
     let cwd = project.main().to_path_buf();
 
     #[cfg(target_os = "macos")]
@@ -1282,48 +1287,88 @@ async fn run_pre_check_command(
         shell(&profile, &cwd, cmd_str)
     };
     #[cfg(not(target_os = "macos"))]
-    let std_cmd = {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(cmd_str).current_dir(&cwd);
-        c
-    };
+    {
+        let _ = (cwd, cmd_str);
+        bail!(
+            "Refusing to run unsandboxed automation `pre_check_command` on this platform without Seatbelt isolation."
+        );
+    }
 
-    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
-    tokio_cmd
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    #[cfg(target_os = "macos")]
+    {
+        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+        tokio_cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        tokio_cmd.process_group(0);
 
-    let out = tokio::time::timeout(
-        Duration::from_secs(PRE_CHECK_TIMEOUT_SECS),
-        tokio_cmd.output(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "Pre-check command timed out after {PRE_CHECK_TIMEOUT_SECS}s."
+        let mut child = tokio_cmd
+            .spawn()
+            .context("spawning automation pre-check command")?;
+        let pgid = child.id();
+        let mut stdout = child.stdout.take();
+        let read_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(ref mut out) = stdout {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = out.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < MAX_PRE_CHECK_OUTPUT_BYTES + 256 {
+                        let take = (MAX_PRE_CHECK_OUTPUT_BYTES + 256 - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+            buf
+        });
+
+        let status = match tokio::time::timeout(
+            Duration::from_secs(PRE_CHECK_TIMEOUT_SECS),
+            child.wait(),
         )
-    })?
-    .context("running automation pre-check command")?;
-
-    if out.status.success() {
-        let raw_stdout = String::from_utf8_lossy(&out.stdout);
-        let trimmed = raw_stdout.trim();
-        let bounded = if trimmed.len() > MAX_PRE_CHECK_OUTPUT_BYTES {
-            let cut = trimmed
-                .char_indices()
-                .take_while(|(i, _)| *i < MAX_PRE_CHECK_OUTPUT_BYTES)
-                .last()
-                .map(|(i, c)| i + c.len_utf8())
-                .unwrap_or(0);
-            format!("{}…", &trimmed[..cut])
-        } else {
-            trimmed.to_string()
+        .await
+        {
+            Ok(res) => res.context("waiting on automation pre-check command")?,
+            Err(_) => {
+                if let Some(pid) = pgid {
+                    unsafe extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    if let Ok(p) = i32::try_from(pid)
+                        && p > 0
+                    {
+                        unsafe { kill(-p, 9) };
+                    }
+                }
+                let _ = child.kill().await;
+                read_task.abort();
+                bail!("Pre-check command timed out after {PRE_CHECK_TIMEOUT_SECS}s.");
+            }
         };
-        Ok(Some(bounded))
-    } else {
-        Ok(None)
+        let stdout_bytes = read_task.await.unwrap_or_default();
+
+        if status.success() {
+            let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
+            let trimmed = raw_stdout.trim();
+            let bounded = if trimmed.len() > MAX_PRE_CHECK_OUTPUT_BYTES {
+                let cut = trimmed
+                    .char_indices()
+                    .take_while(|(i, _)| *i < MAX_PRE_CHECK_OUTPUT_BYTES)
+                    .last()
+                    .map(|(i, c)| i + c.len_utf8())
+                    .unwrap_or(0);
+                format!("{}…", &trimmed[..cut])
+            } else {
+                trimmed.to_string()
+            };
+            Ok(Some(bounded))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -1521,6 +1566,7 @@ async fn resolve_or_autoload_local_model(
     preferred_model_id: Option<&str>,
     automation_name: &str,
 ) -> anyhow::Result<InstalledModel> {
+    let _autoload_guard = app.lock_on_demand_load().await;
     if let Some(pref_id) = preferred_model_id {
         if let Some((loaded, _)) = app.loaded(pref_id) {
             return Ok(loaded);
@@ -2235,6 +2281,13 @@ pub fn automation_tool_needs_approval(
     match tool_name {
         TOOL_AUTOMATION_LIST => false,
         TOOL_AUTOMATION_CREATE => {
+            if args
+                .get("pre_check_command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
             let target_project = args
                 .get("project_id")
                 .and_then(Value::as_str)
@@ -2247,6 +2300,14 @@ pub fn automation_tool_needs_approval(
             policy != ApprovalPolicy::Never
         }
         TOOL_AUTOMATION_UPDATE | TOOL_AUTOMATION_DELETE | TOOL_AUTOMATION_RUN_NOW => {
+            if tool_name == TOOL_AUTOMATION_UPDATE
+                && args
+                    .get("pre_check_command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
             let target_project = args
                 .get("id")
                 .and_then(Value::as_str)

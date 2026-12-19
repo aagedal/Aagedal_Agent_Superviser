@@ -638,6 +638,28 @@ pub fn matching_path_rule<'a>(rel_path: &str, rules: &'a [String]) -> Option<&'a
         .map(String::as_str)
 }
 
+/// Canonicalizes `path`, or its nearest existing ancestor plus any non-existent tail components,
+/// so newly created files under symlinked roots (e.g. `/var` → `/private/var`) or symlinked
+/// directories still resolve to their true workspace-relative path.
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = path;
+    loop {
+        let name = cur.file_name()?;
+        missing.push(name.to_os_string());
+        cur = cur.parent()?;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for comp in missing.into_iter().rev() {
+                canon.push(comp);
+            }
+            return Some(canon);
+        }
+    }
+}
+
 /// Checks whether an absolute or relative filesystem `path` matches any rule under any of `roots`.
 pub fn matching_path_rule_for_roots<'a>(
     path: &Path,
@@ -648,6 +670,7 @@ pub fn matching_path_rule_for_roots<'a>(
         return None;
     }
     let norm_path = normalize_lexical(path);
+    let canon_path = canonicalize_best_effort(&norm_path);
     for root in roots {
         let norm_root = normalize_lexical(root);
         if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
@@ -656,10 +679,10 @@ pub fn matching_path_rule_for_roots<'a>(
                 return Some(matched);
             }
         }
-        // Also try canonicalized comparison when symlinks (e.g. /var -> /private/var) are present.
-        if let (Ok(canon_root), Ok(canon_path)) =
-            (std::fs::canonicalize(root), std::fs::canonicalize(path))
-            && let Ok(rel) = canon_path.strip_prefix(&canon_root)
+        // Also try canonicalized comparison when symlinks (e.g. /var -> /private/var) or
+        // symlinked subdirectories are present (including for non-existent target files).
+        if let (Ok(canon_root), Some(canon_p)) = (std::fs::canonicalize(root), canon_path.as_deref())
+            && let Ok(rel) = canon_p.strip_prefix(&canon_root)
         {
             let rel_str = rel.to_string_lossy();
             if let Some(matched) = matching_path_rule(&rel_str, rules) {
@@ -674,6 +697,91 @@ pub fn matching_path_rule_for_roots<'a>(
         }
     }
     None
+}
+
+/// Returns case-insensitive POSIX ERE regexes matching every ancestor directory of a
+/// multi-segment path/glob rule beneath `root` (e.g. `.github` for `.github/workflows/`,
+/// `apps/[^/]+` for `apps/*/secrets/`). Used by macOS Seatbelt so renaming an ancestor
+/// directory cannot bypass descendant read/write denies.
+pub fn path_rule_ancestor_seatbelt_regexes(root: &Path, rule: &str) -> Vec<String> {
+    let Some(rule) = normalize_path_rule(rule) else {
+        return Vec::new();
+    };
+    let core = rule.trim_end_matches('/');
+    if !core.contains('/') {
+        return Vec::new();
+    }
+    let base = root.display().to_string();
+    let base = base.trim_end_matches('/');
+    let mut escaped_base = String::with_capacity(base.len() + 8);
+    for ch in base.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?'
+        ) {
+            escaped_base.push('\\');
+        }
+        escaped_base.push(ch);
+    }
+
+    let mut out = Vec::new();
+    let segments: Vec<&str> = core.split('/').collect();
+    // Emit one anchored exact-path regex per proper ancestor prefix (`segments[..k]`).
+    for k in 1..segments.len() {
+        let prefix = segments[..k].join("/");
+        // Skip bare `**` prefix since matching all directories would lock the whole workspace;
+        // once a concrete/single-segment prefix exists after `**/`, anchor it under `^base/(.*/)?`.
+        if prefix.split('/').all(|s| s == "**") {
+            continue;
+        }
+        let mut re = String::with_capacity(escaped_base.len() + prefix.len() * 4 + 16);
+        re.push('^');
+        re.push_str(&escaped_base);
+        re.push('/');
+        let chars: Vec<char> = prefix.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '*' {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        re.push_str("(.*/)?");
+                        i += 3;
+                    } else {
+                        re.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                    i += 1;
+                }
+            } else if chars[i] == '?' {
+                re.push_str("[^/]");
+                i += 1;
+            } else {
+                let ch = chars[i];
+                if ch.is_ascii_alphabetic() {
+                    re.push('[');
+                    re.push(ch.to_ascii_lowercase());
+                    re.push(ch.to_ascii_uppercase());
+                    re.push(']');
+                } else if matches!(
+                    ch,
+                    '\\' | '.' | '^' | '$' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '+'
+                ) {
+                    re.push('\\');
+                    re.push(ch);
+                } else {
+                    re.push(ch);
+                }
+                i += 1;
+            }
+        }
+        re.push('$');
+        if !out.contains(&re) {
+            out.push(re);
+        }
+    }
+    out
 }
 
 /// Converts a normalized workspace path/glob rule into a case-insensitive POSIX ERE regex
@@ -1322,5 +1430,40 @@ mod tests {
         // Overly long inputs/patterns are rejected cleanly without excessive work.
         assert!(!glob_match_ci(&"a".repeat(MAX_GLOB_PATTERN_CHARS + 1), "a"));
         assert!(!glob_match_ci("*", &"a".repeat(MAX_GLOB_TEXT_CHARS + 1)));
+    }
+
+    #[test]
+    fn path_rule_ancestor_regexes_and_nonexistent_symlink_matching() {
+        let ancs = path_rule_ancestor_seatbelt_regexes(
+            Path::new("/Users/alice/app"),
+            ".github/workflows/",
+        );
+        assert_eq!(ancs.len(), 1);
+        let re = regex::Regex::new(&ancs[0]).unwrap();
+        assert!(re.is_match("/Users/alice/app/.github"));
+        assert!(re.is_match("/Users/alice/app/.GITHUB"));
+        assert!(!re.is_match("/Users/alice/app/.github/workflows"));
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "superviser-proj-symlink-match-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("tests")).unwrap();
+            std::os::unix::fs::symlink(dir.join("tests"), dir.join("alias")).unwrap();
+            let rules = vec!["tests/".to_string()];
+            // Non-existent file under symlinked subdirectory must still match `tests/`.
+            assert_eq!(
+                matching_path_rule_for_roots(
+                    &dir.join("alias").join("new_test.rs"),
+                    std::slice::from_ref(&dir),
+                    &rules
+                ),
+                Some("tests/")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

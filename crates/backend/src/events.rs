@@ -133,6 +133,8 @@ pub enum AppEvent {
     Thread(crate::threads::ThreadEvent),
     /// Scheduled automations were created, updated, deleted, or ran.
     Automations,
+    /// App self-update check, download progress, or staged install status changed.
+    AppUpdate,
 }
 
 /// Bitmask of [`AppEvent`] categories for filtered [`EventBus`] subscriptions.
@@ -163,6 +165,7 @@ impl EventMask {
     pub const PR_WATCH: Self = Self(1 << 17);
     pub const THREAD: Self = Self(1 << 18);
     pub const AUTOMATIONS: Self = Self(1 << 19);
+    pub const APP_UPDATE: Self = Self(1 << 20);
     pub const ALL: Self = Self(u32::MAX);
 
     #[inline]
@@ -215,6 +218,7 @@ impl AppEvent {
             Self::PrWatch(_) => EventMask::PR_WATCH,
             Self::Thread(_) => EventMask::THREAD,
             Self::Automations => EventMask::AUTOMATIONS,
+            Self::AppUpdate => EventMask::APP_UPDATE,
         }
     }
 }

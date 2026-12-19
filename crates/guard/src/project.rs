@@ -465,21 +465,100 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
         }
         "script" => {
             let mut take_cmd = false;
+            let mut take_flag_val = false;
+            let mut positionals: Vec<&str> = Vec::new();
+            let mut after_ddash = false;
             for arg in argv.iter().skip(1) {
                 if take_cmd {
                     out.push((*arg).to_string());
                     take_cmd = false;
                     continue;
                 }
-                if matches!(*arg, "-c" | "--command") {
-                    take_cmd = true;
-                } else if let Some(val) = arg.strip_prefix("--command=") {
-                    out.push(val.to_string());
-                } else if let Some(val) = arg.strip_prefix("-c")
-                    && !val.is_empty()
-                {
-                    out.push(val.to_string());
+                if take_flag_val {
+                    take_flag_val = false;
+                    continue;
                 }
+                if !after_ddash && *arg == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash {
+                    if matches!(*arg, "-c" | "--command") {
+                        take_cmd = true;
+                        continue;
+                    } else if let Some(val) = arg.strip_prefix("--command=") {
+                        out.push(val.to_string());
+                        continue;
+                    } else if let Some(val) = arg.strip_prefix("-c")
+                        && !val.is_empty()
+                    {
+                        out.push(val.to_string());
+                        continue;
+                    } else if matches!(*arg, "-t" | "-F" | "-I" | "-O" | "-B" | "-T" | "--log-in" | "--log-out" | "--log-io" | "--log-timing") {
+                        take_flag_val = true;
+                        continue;
+                    } else if arg.starts_with('-') {
+                        continue;
+                    }
+                }
+                positionals.push(*arg);
+            }
+            // BSD/macOS positional form: `script [opts] [logfile [command [args...]]]`
+            if positionals.len() >= 2 {
+                let joined = positionals[1..]
+                    .iter()
+                    .map(|w| shell_quote_word(w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(joined);
+            }
+        }
+        "caffeinate" | "arch" | "ionice" | "taskset" | "doas" | "chrt" => {
+            let value_flags: &[&str] = match lower.as_str() {
+                "caffeinate" => &["-t", "-w"],
+                "arch" => &["-e"],
+                "ionice" => &["-c", "-n", "-p", "-P", "-u"],
+                "taskset" => &["-c", "-p"],
+                "doas" => &["-u", "-C"],
+                "chrt" => &["-p"],
+                _ => &[],
+            };
+            let mut skip_next = false;
+            let mut after_ddash = false;
+            let mut cmd_start = None;
+            // `taskset` and `chrt` take one non-option positional (mask/priority) before the command
+            // unless `-p` (operate on existing PID) is given.
+            let mut leading_positional = matches!(lower.as_str(), "taskset" | "chrt")
+                && !argv.iter().skip(1).any(|a| *a == "-p" || a.starts_with("-p"));
+            for (i, arg) in argv.iter().enumerate().skip(1) {
+                if skip_next {
+                    skip_next = false;
+                    continue;
+                }
+                if !after_ddash && *arg == "--" {
+                    after_ddash = true;
+                    continue;
+                }
+                if !after_ddash && arg.starts_with('-') && *arg != "-" {
+                    if value_flags.contains(arg) {
+                        skip_next = true;
+                    }
+                    continue;
+                }
+                if leading_positional {
+                    leading_positional = false;
+                    continue;
+                }
+                cmd_start = Some(i);
+                break;
+            }
+            if let Some(start) = cmd_start {
+                let joined = argv[start..]
+                    .iter()
+                    .map(|w| shell_quote_word(w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(joined);
             }
         }
         _ => {}
@@ -592,8 +671,15 @@ fn key_is_path(key: &str) -> bool {
     PATH_KEYS.contains(&normalize_key(key).as_str())
 }
 
-fn is_mutating_file_tool(tool_name: &str) -> bool {
+fn is_mutating_file_tool(tool_name: &str, obj: Option<&serde_json::Map<String, Value>>) -> bool {
     let lower = tool_name.trim().to_ascii_lowercase();
+    if lower == "file_editor"
+        && obj
+            .and_then(|m| m.get("command").and_then(Value::as_str))
+            .is_some_and(|c| c.eq_ignore_ascii_case("view"))
+    {
+        return false;
+    }
     let tail = lower
         .rsplit([':', '/', '.', '_'])
         .next()
@@ -603,9 +689,14 @@ fn is_mutating_file_tool(tool_name: &str) -> bool {
         "edit"
             | "write"
             | "patch"
+            | "apply"
             | "apply_patch"
             | "multiedit"
+            | "multi_edit"
+            | "str_replace"
+            | "search_replace"
             | "edit_file"
+            | "edit_text"
             | "write_file"
             | "write_text_file"
             | "create_file"
@@ -613,9 +704,29 @@ fn is_mutating_file_tool(tool_name: &str) -> bool {
             | "remove_file"
             | "move_file"
             | "rename_file"
+            | "replace"
+            | "replace_file"
             | "replace_file_content"
             | "multi_replace_file_content"
-    ) || matches!(tail, "edit" | "write" | "patch" | "delete" | "remove" | "rename")
+            | "save"
+            | "file_editor"
+            | "edittoolcall"
+            | "writetoolcall"
+            | "deletetoolcall"
+    ) || matches!(
+        tail,
+        "edit"
+            | "write"
+            | "patch"
+            | "delete"
+            | "remove"
+            | "rename"
+            | "replace"
+            | "save"
+            | "edittoolcall"
+            | "writetoolcall"
+            | "deletetoolcall"
+    ) || superviser_scan::tools::normalize_tool(tool_name, obj) == "write"
 }
 
 fn normalize_rel_candidate(raw: &str) -> Option<String> {
@@ -792,7 +903,11 @@ pub(crate) fn path_matches_rule(candidate: &str, rule: &str) -> bool {
     let dir_only = rule.ends_with('/');
     let core = rule.trim_end_matches('/');
     let has_internal_slash = core.contains('/');
-    let is_abs = candidate.trim().starts_with('/');
+    let raw_unquoted = candidate.trim().trim_matches(['"', '\'']);
+    let has_leading_prefix = raw_unquoted.starts_with('/')
+        || raw_unquoted.starts_with("~/")
+        || raw_unquoted.starts_with("../")
+        || raw_unquoted.starts_with('$');
 
     let matches_exact_or_child = |pat: &str, text: &str| -> bool {
         if glob_match_ci(pat, text) {
@@ -808,9 +923,10 @@ pub(crate) fn path_matches_rule(candidate: &str, rule: &str) -> bool {
         if matches_exact_or_child(core, cand) {
             return true;
         }
-        // Absolute paths (e.g. `/Users/alice/app/.github/workflows/ci.yml`) carry a workspace
-        // prefix ahead of the anchored relative rule.
-        if is_abs {
+        // Absolute or prefixed paths (e.g. `/Users/alice/app/.github/workflows/ci.yml`,
+        // `~/app/.github/workflows/ci.yml`, `../app/.github/workflows/ci.yml`, `$PWD/.github/workflows/ci.yml`)
+        // carry a workspace prefix ahead of the anchored relative rule.
+        if has_leading_prefix {
             return matches_exact_or_child(&format!("**/{core}"), cand);
         }
         false
@@ -823,6 +939,25 @@ pub(crate) fn path_matches_rule(candidate: &str, rule: &str) -> bool {
                 || glob_match_ci(&format!("**/{core}/**"), cand)
         } else {
             glob_match_ci(&format!("**/{core}"), cand)
+        }
+    }
+}
+
+fn collect_patch_paths(patch: &str, out: &mut Vec<String>) {
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Add File:",
+            "*** Update File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let path = rest.trim();
+                if !path.is_empty() {
+                    out.push(path.to_string());
+                }
+            }
         }
     }
 }
@@ -843,6 +978,12 @@ fn collect_path_values(value: &Value, out: &mut Vec<String>) {
                         }
                         _ => {}
                     }
+                } else if matches!(
+                    normalize_key(k).as_str(),
+                    "patch" | "input" | "diff" | "patchtext"
+                ) && let Some(s) = v.as_str()
+                {
+                    collect_patch_paths(s, out);
                 } else {
                     collect_path_values(v, out);
                 }
@@ -927,11 +1068,17 @@ fn is_shell_write_command(cmd: &shell::Command) -> bool {
     match lower.as_str() {
         "rm" | "mv" | "cp" | "tee" | "touch" | "truncate" | "chmod" | "chown" | "ln" | "install"
         | "mkdir" | "rmdir" | "dd" => true,
-        "sed" | "perl" | "ruby" => cmd
-            .argv()
-            .into_iter()
-            .skip(1)
-            .any(|(arg, _)| arg == "-i" || arg.starts_with("-i") || arg == "--in-place" || arg.starts_with("--in-place=")),
+        "sed" | "perl" | "ruby" => cmd.argv().into_iter().skip(1).any(|(arg, _)| {
+            arg == "--in-place"
+                || arg.starts_with("--in-place=")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
+        }),
+        "curl" => cmd.argv().into_iter().skip(1).any(|(arg, _)| {
+            arg == "-o" || arg == "-O" || arg == "--output" || arg.starts_with("--output=") || arg.starts_with("-o")
+        }),
+        "wget" => cmd.argv().into_iter().skip(1).any(|(arg, _)| {
+            arg == "-O" || arg == "--output-document" || arg.starts_with("--output-document=") || arg.starts_with("-O")
+        }),
         "git" => cmd
             .argv()
             .into_iter()
@@ -953,8 +1100,9 @@ impl ProjectRules {
         }
         let mut texts = Vec::new();
         let mut path_args = Vec::new();
-        match serde_json::from_str::<Value>(args) {
+        let mutating = match serde_json::from_str::<Value>(args) {
             Ok(Value::Object(map)) => {
+                let is_mut = is_mutating_file_tool(name, Some(&map));
                 let obj = Value::Object(map);
                 if let Err(reason) = collect_command_texts(&obj, &mut texts, &self.blocked_programs, &self.name) {
                     return Some(reason);
@@ -962,6 +1110,7 @@ impl ProjectRules {
                 if has_path_rules {
                     collect_path_values(&obj, &mut path_args);
                 }
+                is_mut
             }
             _ => {
                 // Malformed or non-object JSON: fall back to word-boundary check so blocked programs don't fail open.
@@ -970,9 +1119,8 @@ impl ProjectRules {
                 }
                 return None;
             }
-        }
+        };
         if has_path_rules {
-            let mutating = is_mutating_file_tool(name);
             for candidate in &path_args {
                 if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(candidate, r)) {
                     return Some(format!(
@@ -1000,7 +1148,7 @@ impl ProjectRules {
                 return Some(reason);
             }
             if has_path_rules
-                && let Some(reason) = self.check_shell_paths(&text)
+                && let Some(reason) = self.check_shell_paths(&text, 0)
             {
                 return Some(reason);
             }
@@ -1008,7 +1156,10 @@ impl ProjectRules {
         None
     }
 
-    fn check_shell_paths(&self, text: &str) -> Option<String> {
+    fn check_shell_paths(&self, text: &str, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
         let script = shell::parse(text);
         if !self.hidden_paths.is_empty() {
             for cmd in script.commands() {
@@ -1020,6 +1171,17 @@ impl ProjectRules {
                         ));
                     }
                 }
+                for (_, target, _) in &cmd.redirects {
+                    let target = target.as_str();
+                    if !target.starts_with("/dev/")
+                        && let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(target, r))
+                    {
+                        return Some(format!(
+                            "`{target}` matches hidden path rule `{rule}` for project {}",
+                            self.name
+                        ));
+                    }
+                }
             }
             for target in shell_redirection_targets(text) {
                 if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(&target, r)) {
@@ -1027,6 +1189,19 @@ impl ProjectRules {
                         "`{target}` matches hidden path rule `{rule}` for project {}",
                         self.name
                     ));
+                }
+            }
+            if !script.complete {
+                for tok in text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')) {
+                    let cleaned = tok.trim_matches(['"', '\'']);
+                    if !cleaned.is_empty()
+                        && let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(cleaned, r))
+                    {
+                        return Some(format!(
+                            "`{cleaned}` matches hidden path rule `{rule}` for project {}",
+                            self.name
+                        ));
+                    }
                 }
             }
         }
@@ -1044,22 +1219,74 @@ impl ProjectRules {
                 }
             }
             for cmd in script.commands() {
+                for (target, _) in shell::writes(cmd) {
+                    if !target.starts_with("/dev/")
+                        && let Some(rule) = self
+                            .write_protected_paths
+                            .iter()
+                            .find(|r| path_matches_rule(&target, r))
+                    {
+                        return Some(format!(
+                            "`{target}` matches write-protected path rule `{rule}` for project {}",
+                            self.name
+                        ));
+                    }
+                }
                 if is_shell_write_command(cmd) {
                     for (arg, _) in cmd.argv().into_iter().skip(1) {
-                        if arg.starts_with('-') {
+                        let candidate = arg
+                            .strip_prefix("of=")
+                            .or_else(|| arg.strip_prefix("--output="))
+                            .or_else(|| arg.strip_prefix("--output-document="))
+                            .unwrap_or(arg);
+                        if candidate.starts_with('-') {
                             continue;
                         }
                         if let Some(rule) = self
                             .write_protected_paths
                             .iter()
-                            .find(|r| path_matches_rule(arg, r))
+                            .find(|r| path_matches_rule(candidate, r))
                         {
                             return Some(format!(
-                                "`{arg}` matches write-protected path rule `{rule}` for project {}",
+                                "`{candidate}` matches write-protected path rule `{rule}` for project {}",
                                 self.name
                             ));
                         }
                     }
+                }
+            }
+            if !script.complete {
+                let looks_mutating = text.contains('>')
+                    || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').any(|w| {
+                        matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "rm" | "mv" | "cp" | "tee" | "touch" | "truncate" | "chmod" | "chown"
+                                | "ln" | "install" | "mkdir" | "rmdir" | "dd" | "sed" | "perl" | "ruby"
+                        )
+                    });
+                if looks_mutating {
+                    for tok in text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')) {
+                        let cleaned = tok.trim_matches(['"', '\'']);
+                        if !cleaned.is_empty()
+                            && let Some(rule) = self
+                                .write_protected_paths
+                                .iter()
+                                .find(|r| path_matches_rule(cleaned, r))
+                        {
+                            return Some(format!(
+                                "`{cleaned}` matches write-protected path rule `{rule}` for project {}",
+                                self.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Recurse through indirect wrappers (`eval`, `bash -c`, `env -S`, `xargs`, `caffeinate`, `arch`, `script`, etc.).
+        for cmd in script.commands() {
+            for sub in indirect_exec_subtext(cmd) {
+                if let Some(reason) = self.check_shell_paths(&sub, depth + 1) {
+                    return Some(reason);
                 }
             }
         }

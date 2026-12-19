@@ -272,28 +272,39 @@ fn is_safe_git_ref(raw: &str) -> bool {
 
 fn run_bounded_git_mention_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
     use std::io::Read as _;
+    if let Err(e) = crate::git::check_repo_git_config_safe(workspace_root) {
+        tracing::warn!(
+            "skipping host git @-mention in {} due to unsafe git config: {e:#}",
+            workspace_root.display()
+        );
+        return None;
+    }
     let mut cmd = std::process::Command::new("git");
-    cmd.args([
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "protocol.ext.allow=never",
-    ])
-    .args(args)
-    .current_dir(workspace_root)
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
+    crate::git::apply_hardened_git_env_sync(&mut cmd, workspace_root, true);
+    cmd.args(args);
+    if args.first().copied() == Some("diff") || args.first().copied() == Some("show") {
+        cmd.args(["--no-ext-diff", "--no-textconv"]);
+    }
+    cmd.current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
     let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
+    let mut stdout = child.stdout.take()?;
+    // Keep draining stdout past the capture cap so `git` never dies from SIGPIPE on large diffs.
     let reader = std::thread::spawn(move || -> Vec<u8> {
+        let cap = MAX_AT_MENTION_GIT_STDOUT_BYTES as usize;
         let mut buf = Vec::new();
-        let _ = stdout
-            .take(MAX_AT_MENTION_GIT_STDOUT_BYTES)
-            .read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < cap {
+                let take = (cap - buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
         buf
     });
     let deadline = Instant::now() + AT_MENTION_GIT_TIMEOUT;
@@ -1120,6 +1131,40 @@ pub async fn apply_worktree_patch_with_options(
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
     let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
+    if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
+        let patch_bytes = std::fs::read(&patch_path)
+            .with_context(|| format!("reading worktree patch {}", patch_path.display()))?;
+        let patch_text = String::from_utf8_lossy(&patch_bytes);
+        let parsed = crate::git::parse_unified_diff(&patch_text);
+        let mut touched_paths: Vec<String> = parsed.files.into_iter().map(|f| f.path).collect();
+        for line in patch_text.lines() {
+            for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    let clean = rest.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        touched_paths.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        for touched in &touched_paths {
+            if let Some(rule) =
+                superviser_core::project::matching_path_rule(touched, &project.hidden_paths)
+            {
+                bail!(
+                    "Refusing to apply worktree patch: `{touched}` matches hidden path rule `{rule}`."
+                );
+            }
+            if let Some(rule) = superviser_core::project::matching_path_rule(
+                touched,
+                &project.write_protected_paths,
+            ) {
+                bail!(
+                    "Refusing to apply worktree patch: `{touched}` matches write-protected path rule `{rule}`."
+                );
+            }
+        }
+    }
     let target_root = app
         .effective_chat_root(project_id, Some(parent_session))
         .unwrap_or_else(|| project.main().to_path_buf());
@@ -2025,13 +2070,13 @@ pub fn send_with_options(
                     message,
                 }));
             }
+            turn_guard.finished = true;
+            drop(turn_guard);
             app.bus.emit(AppEvent::Chat(ChatEvent::State {
                 chat: chat.id.clone(),
                 busy: false,
                 error: None,
             }));
-            turn_guard.finished = true;
-            drop(turn_guard);
             return;
         }
         // Emit `ChatEvent::Message` only after the checkpoint is persisted so UI listeners
@@ -2053,13 +2098,13 @@ pub fn send_with_options(
             follow_up_rx,
         )
         .await;
+        turn_guard.finished = true;
+        drop(turn_guard);
         app.bus.emit(AppEvent::Chat(ChatEvent::State {
             chat: chat.id.clone(),
             busy: false,
             error: result.err().map(|e| format!("{e:#}")),
         }));
-        turn_guard.finished = true;
-        drop(turn_guard);
     });
     Ok(id)
 }
@@ -4833,14 +4878,59 @@ fn build_fresh_review_prompt(
     prompt
 }
 
+fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
+    if hidden_paths.is_empty() || diff.is_empty() {
+        return diff.to_string();
+    }
+    let mut out = String::with_capacity(diff.len());
+    let mut skip_section = false;
+    for line in diff.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            skip_section = rest.split_whitespace().any(|tok| {
+                let p = tok
+                    .trim_matches('"')
+                    .strip_prefix("a/")
+                    .or_else(|| tok.trim_matches('"').strip_prefix("b/"))
+                    .unwrap_or(tok.trim_matches('"'));
+                superviser_core::project::matching_path_rule(p, hidden_paths).is_some()
+            });
+        }
+        if !skip_section {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String]) -> String {
+    if hidden_paths.is_empty() || status.is_empty() {
+        return status.to_string();
+    }
+    status
+        .lines()
+        .filter(|line| {
+            let path_part = line.get(3..).unwrap_or(line).trim();
+            !path_part.split(" -> ").any(|p| {
+                let clean = p.trim().trim_matches('"');
+                superviser_core::project::matching_path_rule(clean, hidden_paths).is_some()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn collect_git_review_snapshot(
     root: &Path,
     arg: &str,
+    hidden_paths: &[String],
 ) -> anyhow::Result<(String, String, String, String, Option<String>)> {
+    crate::git::check_repo_git_config_safe(root)?;
     let run_git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
-        std::process::Command::new("git")
-            .args(args)
+        let mut cmd = std::process::Command::new("git");
+        crate::git::apply_hardened_git_env_sync(&mut cmd, root, true);
+        cmd.args(args)
             .current_dir(root)
+            .stdin(std::process::Stdio::null())
             .output()
             .with_context(|| format!("running git {}", args.join(" ")))
     };
@@ -4871,35 +4961,45 @@ fn collect_git_review_snapshot(
     }
 
     let status_out = run_git(&["status", "--short"])?;
-    let status_short = String::from_utf8_lossy(&status_out.stdout).into_owned();
+    let status_short = filter_status_excluding_hidden(
+        &String::from_utf8_lossy(&status_out.stdout),
+        hidden_paths,
+    );
 
     let (target_label, diff_stat, diff_body) = if let Some(ref base) = git_ref {
-        let stat_out = run_git(&["diff", "--stat", base])?;
-        let diff_out = run_git(&["diff", "--unified=3", base])?;
+        let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", base])?;
+        let diff_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3", base])?;
         (
             format!("Diff against `{base}`"),
             String::from_utf8_lossy(&stat_out.stdout).into_owned(),
-            String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+            filter_diff_excluding_hidden(&String::from_utf8_lossy(&diff_out.stdout), hidden_paths),
         )
     } else {
         let has_head = run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
             .map(|o| o.status.success())
             .unwrap_or(false);
         if has_head {
-            let stat_out = run_git(&["diff", "--stat", "HEAD"])?;
-            let diff_out = run_git(&["diff", "--unified=3", "HEAD"])?;
+            let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"])?;
+            let diff_out =
+                run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "HEAD"])?;
             (
                 "Working tree + staged changes vs `HEAD`".to_string(),
                 String::from_utf8_lossy(&stat_out.stdout).into_owned(),
-                String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+                filter_diff_excluding_hidden(
+                    &String::from_utf8_lossy(&diff_out.stdout),
+                    hidden_paths,
+                ),
             )
         } else {
-            let stat_out = run_git(&["diff", "--stat"])?;
-            let diff_out = run_git(&["diff", "--unified=3"])?;
+            let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat"])?;
+            let diff_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3"])?;
             (
                 "Uncommitted working tree changes".to_string(),
                 String::from_utf8_lossy(&stat_out.stdout).into_owned(),
-                String::from_utf8_lossy(&diff_out.stdout).into_owned(),
+                filter_diff_excluding_hidden(
+                    &String::from_utf8_lossy(&diff_out.stdout),
+                    hidden_paths,
+                ),
             )
         }
     };
@@ -4930,10 +5030,13 @@ pub async fn run_fresh_review(
 
     let main_git = main.clone();
     let arg_owned = arg.to_string();
+    let hidden_for_review = project.hidden_paths.clone();
     let (target_label, status_short, diff_stat, diff_body, focus_note) =
-        tokio::task::spawn_blocking(move || collect_git_review_snapshot(&main_git, &arg_owned))
-            .await
-            .context("git diff task failed")??;
+        tokio::task::spawn_blocking(move || {
+            collect_git_review_snapshot(&main_git, &arg_owned, &hidden_for_review)
+        })
+        .await
+        .context("git diff task failed")??;
 
     if diff_body.trim().is_empty() && status_short.trim().is_empty() {
         return Ok(FreshReviewResult {

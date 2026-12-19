@@ -227,6 +227,16 @@ impl Paths {
         self.data.join("runtime-updates.json")
     }
 
+    /// Persisted app self-update check state (`<data>/app-update.json`).
+    pub fn app_update_state(&self) -> PathBuf {
+        self.data.join("app-update.json")
+    }
+
+    /// Staging cache directory for downloaded app update installers (`<cache>/app-update`).
+    pub fn app_update_cache_dir(&self) -> PathBuf {
+        self.cache.join("app-update")
+    }
+
     /// Offline Kiwix ZIM knowledge libraries (`<data>/knowledge/<key>/<release>/<file>.zim`).
     pub fn knowledge(&self) -> PathBuf {
         self.data.join("knowledge")

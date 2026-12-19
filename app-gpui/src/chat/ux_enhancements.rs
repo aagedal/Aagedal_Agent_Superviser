@@ -94,12 +94,28 @@ pub(super) fn markdown_to_speech_text(raw: &str) -> String {
     out.chars().take(4_000).collect()
 }
 
-/// Stops a running child process (used for TTS `say` or `afplay` voice-draft playback).
+/// Stops a running child process (used for TTS `say` or `afplay` voice-draft playback) and
+/// reaps it off the UI thread so `child.wait()` never stalls GPUI rendering.
 pub(super) fn stop_child_process(slot: &mut Option<(usize, Child)>) {
     if let Some((_, mut child)) = slot.take() {
         let _ = child.kill();
-        let _ = child.wait();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
+}
+
+/// Non-blocking check that reaps a naturally finished TTS/audio child process and returns `true`
+/// if its state transitioned from running to stopped.
+pub(super) fn reap_finished_child(slot: &mut Option<(usize, Child)>) -> bool {
+    let finished = match slot.as_mut() {
+        Some((_, child)) => !matches!(child.try_wait(), Ok(None)),
+        None => false,
+    };
+    if finished {
+        *slot = None;
+    }
+    finished
 }
 
 impl Drop for ChatWindow {
@@ -244,6 +260,7 @@ impl ChatWindow {
         self.enhancing_prompt = true;
         self.enhance_gen = self.enhance_gen.wrapping_add(1);
         let req_gen = self.enhance_gen;
+        let origin_chat_gen = self.chat_gen;
         let original_draft = draft.clone();
         cx.notify();
 
@@ -267,7 +284,7 @@ impl ChatWindow {
                 .await
                 .unwrap_or_else(|_| Err("Prompt enhancement was interrupted.".into()));
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.enhance_gen != req_gen {
+                if this.enhance_gen != req_gen || this.chat_gen != origin_chat_gen {
                     return;
                 }
                 this.enhancing_prompt = false;

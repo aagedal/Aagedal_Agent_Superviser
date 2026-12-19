@@ -995,6 +995,16 @@ impl ChatWindow {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window)
+            || self
+                .new_group_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .custom_enhance_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -2024,8 +2034,9 @@ impl ChatWindow {
             return true;
         }
 
-        // Prompt Stash (`⌘S` in composer), `⌥↑` pop queued follow-up, and `⌘↵` Background Start / Send & Next.
-        if composer_focused && mods.platform && !mods.control && !mods.alt && !mods.shift && key == "s" {
+        // Prompt Stash (`⌘S` / `Ctrl+S` in composer), `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
+        let primary_mod = mods.platform || mods.control;
+        if composer_focused && primary_mod && !mods.alt && !mods.shift && key == "s" {
             self.handle_prompt_stash_shortcut(window, cx);
             return true;
         }
@@ -2041,8 +2052,7 @@ impl ChatWindow {
             return true;
         }
         if composer_focused
-            && mods.platform
-            && !mods.control
+            && primary_mod
             && !mods.alt
             && !mods.shift
             && key == "enter"
@@ -2081,9 +2091,8 @@ impl ChatWindow {
             return true;
         }
 
-        // 1c-ter. ⌘1–⌘9 direct sidebar thread jump shortcuts (T3 Code style).
-        if mods.platform
-            && !mods.control
+        // 1c-ter. ⌘1–⌘9 / Ctrl+1–9 direct sidebar thread jump shortcuts (T3 Code style).
+        if primary_mod
             && !mods.alt
             && !mods.shift
             && !self.has_blocking_modal()
@@ -2294,6 +2303,18 @@ impl ChatWindow {
         }
         if self.renaming_session.is_some() {
             self.cancel_rename_session(window, cx);
+            return;
+        }
+        if self.show_new_group_input {
+            self.show_new_group_input = false;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.show_custom_enhance_editor {
+            self.show_custom_enhance_editor = false;
+            self.focus_composer(window, cx);
+            cx.notify();
             return;
         }
         if self.backend.app.speech.is_dictating() {

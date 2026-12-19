@@ -12,13 +12,13 @@ use regex::Regex;
 // Redirecting the harness by setting or unsetting its base-URL or config environment variable.
 static GUARD_ENV_VARS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b",
+        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG_DIR|OPENCODE_CONFIG|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b",
     )
     .unwrap()
 });
 static ENV_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*u\S*|--unset(?:=|\s)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\b(?:os\.)?(?:unsetenv|putenv)\b|os\.environ(?:\.(?:pop|update|clear|setdefault)\b|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
+        r"(?i)\b(?:ANTHROPIC_BASE_URL|ANTHROPIC_API_URL|OPENAI_BASE_URL|OPENAI_API_BASE|OPENAI_BASE|GOOGLE_GEMINI_BASE_URL|GEMINI_BASE_URL|OPENCODE_CONFIG_CONTENT|OPENCODE_CONFIG_DIR|OPENCODE_CONFIG|PI_CODING_AGENT_DIR|CODEX_HOME|CLAUDE_CONFIG_DIR)\b\s*=|\b(?:export|unset)\b|\benv\s+(?:-\S+\s+)*(?:-(?:\s|$)|-[A-Za-z]*u\S*|--unset(?:=|\s)|-[A-Za-z]*i[A-Za-z]*\b|--ignore-environment\b)|\b(?:os\.)?(?:unsetenv|putenv)\b|os\.environ(?:\.(?:pop|update|clear|setdefault)\b|\s*\[|[^\n]{0,40}del\b)|delete\s+process\.env\b|process\.env\s*[\[.]",
     )
     .unwrap()
 });
@@ -34,7 +34,7 @@ static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
 });
 // Repo-local or user-global git control files that execute unsandboxed host commands when git runs.
 static GIT_CONTROL_FILES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])(?:\.git/(?:config(?:\.[^/\s'"`]*)?|commondir\b|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|info/attributes\b)|\.gitconfig\b|\.config/git/config\b|\.gitmodules\b|\.gitattributes\b)"#).unwrap()
+    Regex::new(r#"(?i)(?:^|[\s/\\'"`=:])(?:\.git/(?:config(?:\.[^/\s'"`]*)?|commondir\b|hooks(?:/|$|[\s'"`])|modules(?:/|$|[\s'"`])|worktrees(?:/|$|[\s'"`])|info/attributes\b)|\.gitconfig\b|\.config/git/config\b|\.gitmodules\b|\.gitattributes\b)"#).unwrap()
 });
 static BASE_URL_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)base[_-]?url|api[_-]?url|model_provider|openai_base_url|\bproviders?\b|\bmodel\b|small_model|\bpermissions?\b|\blsp\b|\bhooks\b|sandbox_writable_paths").unwrap()
@@ -59,7 +59,7 @@ static PATCH_PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
 static GIT_CONFIG_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bgit\b.*\bconfig\b").unwrap());
 static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand|askPass|gitProxy)|sequence\.editor|interactive\.diffFilter|uploadpack\.packObjectsHook|web\.browser|sendemail\.sendmailCmd|pager\.[^\s'"`]+|browser\.[^\s'"`]+\.cmd|man\.[^\s'"`]+\.cmd|alias\.[A-Za-z0-9_-]+|credential\.(?:[^\s'"`]+\.)?helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|difftool\.[^\s'"`]+\.cmd|mergetool\.[^\s'"`]+\.cmd|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
+        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand|askPass|gitProxy|attributesFile)|sequence\.editor|interactive\.diffFilter|uploadpack\.packObjectsHook|web\.browser|sendemail\.(?:[^\s'"`]+\.)?(?:sendmailCmd|smtpServer)|pager\.[^\s'"`]+|browser\.[^\s'"`]+\.cmd|man\.[^\s'"`]+\.cmd|alias\.[A-Za-z0-9_-]+|credential\.(?:[^\s'"`]+\.)?helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|difftool\.[^\s'"`]+\.cmd|mergetool\.[^\s'"`]+\.cmd|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|url\.[^\s'"`]+\.insteadOf|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
     )
     .unwrap()
 });
@@ -78,12 +78,14 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
             | "core.editor"
             | "core.askpass"
             | "core.gitproxy"
+            | "core.attributesfile"
             | "sequence.editor"
             | "core.alternaterefscommand"
             | "interactive.difffilter"
             | "uploadpack.packobjectshook"
             | "web.browser"
             | "sendemail.sendmailcmd"
+            | "sendemail.smtpserver"
             | "credential.helper"
             | "diff.external"
             | "gpg.program"
@@ -94,6 +96,8 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
         || k.starts_with("hook.")
         || k.starts_with("includeif.")
         || k.starts_with("pager.")
+        || (k.starts_with("sendemail.") && (k.ends_with(".sendmailcmd") || k.ends_with(".smtpserver")))
+        || (k.starts_with("url.") && k.ends_with(".insteadof"))
         || (k.starts_with("browser.") && k.ends_with(".cmd"))
         || (k.starts_with("man.") && k.ends_with(".cmd"))
         || (k.starts_with("credential.") && k.ends_with(".helper"))

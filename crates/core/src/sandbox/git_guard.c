@@ -547,6 +547,36 @@ static bool is_path_denied(const char *abs_path, bool is_write) {
     return is_write ? is_write_denied_path(abs_path) : is_hidden_path(abs_path);
 }
 
+static bool rule_is_rename_ancestor(
+    const struct path_rule *rule,
+    const char *folded,
+    size_t flen
+) {
+    if (!rule->has_internal_slash) {
+        return false;
+    }
+    const char *core = rule->core;
+    if (strncmp(core, "**/", 3) == 0) {
+        // Any directory could contain a descendant matching a leading `**/` multi-segment rule.
+        return true;
+    }
+    size_t clen = strlen(core);
+    for (size_t k = 1; k < clen; k++) {
+        if (core[k] == '/') {
+            if (k >= PATH_MAX) {
+                return true;
+            }
+            char prefix[PATH_MAX];
+            memcpy(prefix, core, k);
+            prefix[k] = '\0';
+            if (c_glob_match_n(prefix, folded, flen)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool is_protected_rename_ancestor(const char *abs_path) {
     const char *rel = protect_root_rel_path(abs_path);
     if (!rel || rel[0] == '\0') {
@@ -568,16 +598,12 @@ static bool is_protected_rename_ancestor(const char *abs_path) {
         }
     }
     for (size_t i = 0; i < g_hidden_rule_count; i++) {
-        if (g_hidden_rules[i].has_internal_slash &&
-            strncmp(g_hidden_rules[i].core, folded, flen) == 0 &&
-            g_hidden_rules[i].core[flen] == '/') {
+        if (rule_is_rename_ancestor(&g_hidden_rules[i], folded, flen)) {
             return true;
         }
     }
     for (size_t i = 0; i < g_write_protected_rule_count; i++) {
-        if (g_write_protected_rules[i].has_internal_slash &&
-            strncmp(g_write_protected_rules[i].core, folded, flen) == 0 &&
-            g_write_protected_rules[i].core[flen] == '/') {
+        if (rule_is_rename_ancestor(&g_write_protected_rules[i], folded, flen)) {
             return true;
         }
     }
