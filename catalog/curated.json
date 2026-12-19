@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-18",
+  "generated": "2026-12-19",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -192,6 +192,38 @@
           }
         ],
         "size": 16564259744
+      }
+    },
+    {
+      "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "29b3d2c34632b7d5f2df1a915c00cba1657d00b2",
+      "name": "Muse Glimmer 1.5 30B",
+      "description": "Meta's 30B dense multimodal coding & agentic model (1M context, near-lossless INT4 QAT) with vision and DFlash-2 drafter support.",
+      "format": "gguf",
+      "capability": 10,
+      "active_params": 30.0,
+      "arch": "muse-glimmer",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 13312,
+      "kv_fixed_bytes": 102236160,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "quant": {
+        "label": "UD-Q4_K_XL",
+        "files": [
+          {
+            "path": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+            "size": 15686273120,
+            "sha256": "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+          }
+        ],
+        "size": 15686273120
       }
     },
     {
@@ -1236,10 +1268,10 @@
       }
     },
     {
-      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-      "revision": "00da9f5e09de51131679705f0e655ecf7e0412be",
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
       "name": "NemoChonk Nano 95B-A7B",
-      "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in native MXFP4 for 64 GB+ machines.",
+      "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in Unsloth Dynamic 4-bit for 64 GB+ machines.",
       "format": "gguf",
       "capability": 10,
       "active_params": 6.7,
@@ -1248,35 +1280,35 @@
       "kv_bytes_per_token": 12288,
       "kv_fixed_bytes": 0,
       "sampling": {
-        "temperature": 0.7,
-        "top_p": 0.95,
+        "temperature": 1.0,
+        "top_p": 1.0,
         "top_k": 0,
-        "min_p": 0.0,
+        "min_p": 0.005,
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
       "quant": {
-        "label": "MXFP4_MOE",
+        "label": "UD-Q4_K_XL",
         "files": [
           {
-            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
-            "size": 31282506496,
-            "sha256": "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 49524185280,
+            "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
           },
           {
-            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf",
-            "size": 22100037408,
-            "sha256": "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+            "size": 3858659584,
+            "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
           }
         ],
-        "size": 53382543904
+        "size": 53382844864
       }
     },
     {
-      "repo": "AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-      "revision": "00da9f5e09de51131679705f0e655ecf7e0412be",
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
       "name": "NemoChonk Nano 95B-A7B",
-      "description": "SSD-streamed 4-bit NemoChonk Nano 95B-A7B via MoEShift (~8.5 GB RAM, ~101 GB SSD; read-only streaming after one-time extract) — brings 95B MoE to 16 GB+ Apple Silicon Macs.",
+      "description": "SSD-streamed 4-bit NemoChonk Nano 95B-A7B via MoEShift (~8.5 GB RAM, ~100 GB SSD; read-only streaming after one-time extract) — brings 95B MoE to 16 GB+ Apple Silicon Macs.",
       "format": "moeshift",
       "capability": 10,
       "active_params": 6.7,
@@ -1285,30 +1317,273 @@
       "kv_bytes_per_token": 12288,
       "kv_fixed_bytes": 0,
       "sampling": {
-        "temperature": 0.7,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.005,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "moeshift_resident_bytes": 8281000000,
+      "moeshift_experts_bytes": 46500000000,
+      "quant": {
+        "label": "UD-Q4_K_XL",
+        "files": [
+          {
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 49524185280,
+            "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+          },
+          {
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+            "size": 3858659584,
+            "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+          }
+        ],
+        "size": 53382844864
+      }
+    },
+    {
+      "repo": "jesdga/Qwen4-35B-A3B-Basalt",
+      "revision": "e986e975935d96b01f491dd9f9bf4ca9dce112d5",
+      "name": "Qwen4 35B-A3B",
+      "description": "Basalt NVFP4 pack for NVIDIA Blackwell GPUs (sm_120/sm_121) with bundled MTP/DFlash-2 drafters, dynamic vision, and VRAM + RAM MoE offloading.",
+      "format": "basalt",
+      "capability": 10,
+      "active_params": 3.0,
+      "arch": "qwen4exp",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 25600,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
         "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "lazy_bytes": 11520258048,
+      "basalt_vram_core_bytes": 3775093286,
+      "basalt_experts_bytes": 18119557120,
+      "basalt_has_vision": true,
+      "quant": {
+        "label": "NVFP4",
+        "files": [
+          {
+            "path": "Qwen4-35B-A3B-NVFP4.basalt",
+            "size": 34384266513,
+            "sha256": "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
+          }
+        ],
+        "size": 34384266513
+      }
+    },
+    {
+      "repo": "jesdga/Qwen3.8-27B-Basalt",
+      "revision": "531b0d26ccfb8d144b46d81a4f6ed295e75098b9",
+      "name": "Qwen3.8 27B",
+      "description": "Basalt QUASAR-NVFP4 pack for NVIDIA Blackwell GPUs (sm_120/sm_121) with dynamic vision.",
+      "format": "basalt",
+      "capability": 9,
+      "active_params": 27.0,
+      "arch": "qwen35",
+      "context_length": 262144,
+      "kv_bytes_per_token": 65536,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "basalt_vram_core_bytes": 20176408576,
+      "basalt_has_vision": true,
+      "quant": {
+        "label": "NVFP4",
+        "files": [
+          {
+            "path": "Qwen3.8-27B-QUASAR-NVFP4.basalt",
+            "size": 21149505930,
+            "sha256": "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba"
+          }
+        ],
+        "size": 21149505930
+      }
+    },
+    {
+      "repo": "jesdga/Qwen3.6-35B-A3B-Basalt",
+      "revision": "e46bf8b2bb89e82f77b7de6782e1a262ecf45a15",
+      "name": "Qwen3.6 35B-A3B",
+      "description": "Basalt NVFP4 MoE pack for NVIDIA Blackwell GPUs (sm_120/sm_121) with hybrid VRAM + RAM offloading.",
+      "format": "basalt",
+      "capability": 8,
+      "active_params": 3.0,
+      "arch": "qwen35moe",
+      "context_length": 262144,
+      "kv_bytes_per_token": 20480,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "basalt_vram_core_bytes": 3569946782,
+      "basalt_experts_bytes": 18120867840,
+      "basalt_has_vision": true,
+      "quant": {
+        "label": "NVFP4",
+        "files": [
+          {
+            "path": "Qwen3.6-35B-A3B-NVFP4.basalt",
+            "size": 22642604981,
+            "sha256": "57fca1e920fce077e917c5a9d3b9e9f7052a2d94c627d67a8c26ef6472bbd536"
+          }
+        ],
+        "size": 22642604981
+      }
+    },
+    {
+      "repo": "jesdga/Inkling-2-Mini-Basalt",
+      "revision": "98f097d09dc22378360ed83602ecf41d7cad417a",
+      "name": "Inkling 2 Mini",
+      "description": "Basalt NVFP4-MX8 pack for NVIDIA Blackwell GPUs (sm_120/sm_121) with DSpark speculative decoding.",
+      "format": "basalt",
+      "capability": 8,
+      "active_params": 5.4,
+      "arch": "inkling2",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 28672,
+      "kv_fixed_bytes": 220200960,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0,
         "top_k": 0,
         "min_p": 0.0,
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
-      "moeshift_resident_bytes": 8281000000,
-      "moeshift_experts_bytes": 47915728896,
+      "reasoning_budget": 16384,
+      "basalt_vram_core_bytes": 3257070592,
+      "basalt_experts_bytes": 15670484992,
+      "basalt_has_vision": true,
       "quant": {
-        "label": "MXFP4_MOE",
+        "label": "NVFP4-MX8",
         "files": [
           {
-            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
-            "size": 31282506496,
-            "sha256": "49135fb4e723d9f8756642bb64b0b9b3aa467a59a3498468509f462d72ab34ed"
-          },
-          {
-            "path": "NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf",
-            "size": 22100037408,
-            "sha256": "d8b7bbf6b827438a287b2e8472941ebcc6c9eecf4861cc7115ca918d96e90bd7"
+            "path": "Inkling-2-Mini-NVFP4-MX8.basalt",
+            "size": 19606374189,
+            "sha256": "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99"
           }
         ],
-        "size": 53382543904
+        "size": 19606374189
+      }
+    },
+    {
+      "repo": "jesdga/Mistral-5-Nano-Basalt",
+      "revision": "dfade8767dcf25d6c7114fe32c19e442d7b7beac",
+      "name": "NemoChonk Nano 95B-A7B",
+      "description": "Basalt MXFP4 pack of Mistral 5 Nano 95B-A7B for NVIDIA Blackwell GPUs (sm_120/sm_121) — runs on 16 GB+ Blackwell GPUs with 64 GB+ RAM via hybrid expert offloading.",
+      "format": "basalt",
+      "capability": 10,
+      "active_params": 6.7,
+      "arch": "mistral5",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 101376,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.005,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "basalt_vram_core_bytes": 9554886656,
+      "basalt_experts_bytes": 49627004928,
+      "quant": {
+        "label": "MXFP4",
+        "files": [
+          {
+            "path": "Mistral-5-Nano-Preview-MXFP4.basalt",
+            "size": 59214119810,
+            "sha256": "a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200"
+          }
+        ],
+        "size": 59214119810
+      }
+    },
+    {
+      "repo": "jesdga/Gemma-4-Basalt",
+      "revision": "7e2073bb9cfd8e5cc94765656d95c03668c3b676",
+      "name": "Gemma 4 26B-A4B",
+      "description": "Basalt NVFP4-F8 pack of Gemma 4 26B-A4B for NVIDIA Blackwell GPUs (sm_120/sm_121) with hybrid VRAM + RAM offloading.",
+      "format": "basalt",
+      "capability": 7,
+      "active_params": 4.0,
+      "arch": "gemma4",
+      "context_length": 262144,
+      "kv_bytes_per_token": 34560,
+      "kv_fixed_bytes": 265420800,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "basalt_vram_core_bytes": 4345290756,
+      "basalt_experts_bytes": 12846428160,
+      "basalt_has_vision": true,
+      "quant": {
+        "label": "NVFP4-F8",
+        "files": [
+          {
+            "path": "Gemma-4-26B-A4B-it-NVFP4-F8.basalt",
+            "size": 18425226881,
+            "sha256": "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d"
+          }
+        ],
+        "size": 18425226881
+      }
+    },
+    {
+      "repo": "jesdga/Gemma-4-Basalt",
+      "revision": "7e2073bb9cfd8e5cc94765656d95c03668c3b676",
+      "name": "Gemma 4 12B",
+      "description": "Basalt FP8 pack of Gemma 4 12B for NVIDIA Blackwell GPUs (sm_120/sm_121).",
+      "format": "basalt",
+      "capability": 5,
+      "active_params": 12.0,
+      "arch": "gemma4",
+      "context_length": 262144,
+      "kv_bytes_per_token": 63488,
+      "kv_fixed_bytes": 487587840,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "basalt_vram_core_bytes": 14350065668,
+      "quant": {
+        "label": "F8",
+        "files": [
+          {
+            "path": "Gemma-4-12B-it-F8.basalt",
+            "size": 14386134288,
+            "sha256": "d6d9f4bcf403670d2de631fb151ddc48d4d4dc3308c34c98248938675188d2b8"
+          }
+        ],
+        "size": 14386134288
       }
     }
   ],

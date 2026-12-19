@@ -94,6 +94,7 @@ pub enum ModelFormat {
     Mlx,
     Splash,
     Moeshift,
+    Basalt,
 }
 
 impl ModelFormat {
@@ -103,6 +104,7 @@ impl ModelFormat {
             Self::Mlx => "MLX",
             Self::Splash => "Splash",
             Self::Moeshift => "MoEShift",
+            Self::Basalt => "Basalt",
         }
     }
 
@@ -122,13 +124,18 @@ impl ModelFormat {
         matches!(self, Self::Moeshift)
     }
 
-    /// Canonical display ordering inside a grouped model card (`GGUF` default first, then `MLX`, then `Splash`, then `MoEShift`).
+    pub fn is_basalt(self) -> bool {
+        matches!(self, Self::Basalt)
+    }
+
+    /// Canonical display ordering inside a grouped model card (`GGUF` default first, then `MLX`, `Splash`, `MoEShift`, `Basalt`).
     pub fn sort_order(self) -> u8 {
         match self {
             Self::Gguf => 0,
             Self::Mlx => 1,
             Self::Splash => 2,
             Self::Moeshift => 3,
+            Self::Basalt => 4,
         }
     }
 }
@@ -190,11 +197,29 @@ pub struct CatalogModel {
     /// Extra SSD bytes occupied by repacked `experts/layer_NNN.bin` files for [`ModelFormat::Moeshift`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub moeshift_experts_bytes: u64,
+    /// Minimum VRAM-resident core bytes (dense weights, embeddings, head, drafters) for
+    /// [`ModelFormat::Basalt`] packs, parsed from the `BASALTMF` header.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub basalt_vram_core_bytes: u64,
+    /// Routed MoE expert bytes (`experts` section) in a [`ModelFormat::Basalt`] pack that may
+    /// spill from Blackwell VRAM into pinned host RAM (`0` for dense packs).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub basalt_experts_bytes: u64,
+    /// True when a [`ModelFormat::Basalt`] pack bundles a `vision/*` projector section.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub basalt_has_vision: bool,
+    /// True when this model uses a Mixture-of-Experts architecture (`expert_count > 1`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_moe: bool,
     pub quant: QuantGroup,
 }
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Sampling a model card recommends, which llama-server uses unless a request says otherwise.
@@ -417,10 +442,20 @@ pub struct Fit {
     /// Host RAM bytes required for the KV cache when `kv_in_ram` is true (`0` when KV stays on GPU).
     #[serde(default)]
     pub kv_ram_bytes: u64,
+    /// Host RAM bytes used for offloaded MoE experts (e.g. Basalt hybrid VRAM + RAM offloading).
+    #[serde(default)]
+    pub ram_offload_bytes: u64,
     pub kv: KvType,
     /// True when the KV cache is offloaded to host RAM (`llama-server --no-kv-offload`).
     #[serde(default)]
     pub kv_in_ram: bool,
+}
+
+impl Fit {
+    /// Total host-RAM-only bytes beyond GPU-resident VRAM (`kv_ram_bytes + ram_offload_bytes`).
+    pub fn ram_only_bytes(&self) -> u64 {
+        self.kv_ram_bytes.saturating_add(self.ram_offload_bytes)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -578,21 +613,31 @@ impl Catalog {
                 ModelFormat::Mlx => apple_silicon,
                 ModelFormat::Splash => apple_silicon && hardware.splash_supported,
                 ModelFormat::Moeshift => apple_silicon,
+                ModelFormat::Basalt => hardware.basalt_supported,
             })
             .filter_map(|model| {
                 let fit = model.fit_for_hardware(hardware, options)?;
-                Some(Offer { model: model.clone(), fit, recommended: false, fast: model.fast() })
+                let fast = model.fast() && fit.ram_offload_bytes == 0;
+                Some(Offer { model: model.clone(), fit, recommended: false, fast })
             })
             .collect();
         offers.sort_by_key(|offer| std::cmp::Reverse(offer.model.quant.size));
         // A model squeezed down to the smallest context leaves no headroom: suggest the
-        // largest one that gets the full requested context, if any does (preferring GGUF as default).
+        // largest one that gets the full requested context, preferring all-VRAM GGUF over
+        // slower RAM-offloaded hybrid models.
         let full = options.context_target.max_tokens();
         let pick = offers
             .iter()
             .position(|o| {
                 o.model.format == ModelFormat::Gguf
+                    && o.fit.ram_offload_bytes == 0
                     && (o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context))
+            })
+            .or_else(|| {
+                offers.iter().position(|o| {
+                    o.fit.ram_offload_bytes == 0
+                        && (o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context))
+                })
             })
             .or_else(|| {
                 offers.iter().position(|o| {
@@ -624,8 +669,24 @@ impl Catalog {
         };
         let has_gguf = offers.iter().any(|o| o.model.format == ModelFormat::Gguf);
         let has_mlx = offers.iter().any(|o| o.model.format.is_mlx());
+        let has_basalt = offers.iter().any(|o| o.model.format.is_basalt());
         let primary_pool: Vec<&Offer> = if has_gguf {
-            offers.iter().filter(|o| o.model.format == ModelFormat::Gguf).collect()
+            let mut pool: Vec<&Offer> = offers
+                .iter()
+                .filter(|o| o.model.format == ModelFormat::Gguf)
+                .collect();
+            if has_basalt {
+                let gguf_names: std::collections::HashSet<String> = pool
+                    .iter()
+                    .map(|o| o.model.name.to_ascii_lowercase())
+                    .collect();
+                for o in offers.iter().filter(|o| o.model.format.is_basalt()) {
+                    if !gguf_names.contains(&o.model.name.to_ascii_lowercase()) {
+                        pool.push(o);
+                    }
+                }
+            }
+            pool
         } else {
             offers.iter().collect()
         };
@@ -682,6 +743,137 @@ impl Catalog {
 impl CatalogModel {
     pub fn fast(&self) -> bool {
         self.active_params.is_some_and(|b| b <= FAST_ACTIVE_PARAMS)
+    }
+
+    /// True when this model uses a Mixture-of-Experts architecture whose routed experts can be
+    /// selectively offloaded to host RAM on discrete-GPU machines.
+    pub fn is_moe_model(&self) -> bool {
+        if self.is_moe || self.basalt_experts_bytes > 0 || self.moeshift_experts_bytes > 0 {
+            return true;
+        }
+        let arch = self.arch.to_ascii_lowercase();
+        if arch.contains("moe")
+            || matches!(
+                arch.as_str(),
+                "qwen4exp"
+                    | "qwen3next"
+                    | "deepseek2"
+                    | "nemochonk"
+                    | "gpt-oss"
+                    | "inkling2_loop"
+                    | "mixtral"
+                    | "dbrx"
+                    | "arctic"
+            )
+        {
+            return true;
+        }
+        if let Some(active_b) = self.active_params
+            && active_b > 0.0
+        {
+            let resident = self.quant.size.saturating_sub(self.lazy_bytes);
+            // At ~4-bit (~0.55 bytes/param), a dense model's active params account for nearly
+            // the entire resident weight file, whereas an MoE's active params are a small slice.
+            if resident >= 10 * (1u64 << 30) && (f64::from(active_b) * 0.55e9 * 2.2) < resident as f64 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Estimates `(vram_core_bytes, routed_experts_bytes)` for a GGUF MoE model when offloading
+    /// overflow experts to host RAM (`llama-server --fit on` / `--cpu-moe`).
+    /// Keeps a conservative 22% (minimum 2 GiB) for embeddings, attention, norms, and shared
+    /// experts in VRAM, with the remaining ~78% as offloadable routed experts.
+    pub fn gguf_moe_core_and_experts(&self) -> Option<(u64, u64)> {
+        if !self.format.is_gguf() || !self.is_moe_model() {
+            return None;
+        }
+        let resident = self.quant.size.saturating_sub(self.lazy_bytes);
+        if resident == 0 {
+            return None;
+        }
+        let vram_core = ((resident / 100) * 22).max(2 << 30).min(resident);
+        let experts = resident.saturating_sub(vram_core);
+        (experts > 0).then_some((vram_core, experts))
+    }
+
+    /// Fits a GGUF MoE model on a discrete-GPU machine by keeping attention, shared layers,
+    /// KV cache, and as many routed experts as fit in VRAM while offloading overflow experts
+    /// to host DDR RAM (`llama-server --fit on` / `--cpu-moe`).
+    pub fn fit_gguf_moe_hybrid_with_kv(
+        &self,
+        hardware: &Hardware,
+        kv: KvType,
+        tiers: &[u64],
+    ) -> Option<Fit> {
+        if !self.format.is_gguf() || !hardware.has_discrete_gpu() {
+            return None;
+        }
+        let max_context = self.context_length.unwrap_or(MIN_CONTEXT);
+        if max_context < MIN_CONTEXT {
+            return None;
+        }
+        let (vram_core, experts) = self.gguf_moe_core_and_experts()?;
+        let kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
+        let kv_fixed = kv.bytes(self.kv_fixed_bytes);
+        let overhead = compute_overhead(vram_core.saturating_add(experts / 4));
+        let min_vram_base = vram_core.checked_add(overhead)?.checked_add(kv_fixed)?;
+        if min_vram_base > hardware.model_budget {
+            return None;
+        }
+        tiers
+            .iter()
+            .map(|&c| c.min(max_context))
+            .find_map(|context| {
+                let kv_bytes = kv_per_tok.checked_mul(context)?;
+                let vram_needed_before_experts = min_vram_base.checked_add(kv_bytes)?;
+                if vram_needed_before_experts > hardware.model_budget {
+                    return None;
+                }
+                let spare_vram = hardware.model_budget - vram_needed_before_experts;
+                let experts_in_vram = spare_vram.min(experts);
+                let experts_in_ram = experts.saturating_sub(experts_in_vram);
+                if experts_in_ram == 0 || experts_in_ram > hardware.ram_budget {
+                    return None;
+                }
+                let required = vram_needed_before_experts.saturating_add(experts_in_vram);
+                Some(Fit {
+                    context,
+                    required,
+                    kv_ram_bytes: 0,
+                    ram_offload_bytes: experts_in_ram,
+                    kv,
+                    kv_in_ram: false,
+                })
+            })
+    }
+
+    /// Fits a GGUF MoE model using hybrid VRAM + host RAM expert offloading under `policy` and `target`.
+    pub fn fit_gguf_moe_hybrid(
+        &self,
+        hardware: &Hardware,
+        policy: KvCachePolicy,
+        target: ContextTarget,
+    ) -> Option<Fit> {
+        let tiers = target.tiers();
+        let q8 = self.fit_gguf_moe_hybrid_with_kv(hardware, KvType::Q8, tiers);
+        if policy == KvCachePolicy::AlwaysQ8 || !self.format.is_gguf() {
+            return q8;
+        }
+        let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
+        if let Some(f) = q8
+            && f.context >= target_full
+        {
+            return Some(f);
+        }
+        let q8k4v = self.fit_gguf_moe_hybrid_with_kv(hardware, KvType::Q8K4V, tiers);
+        match (q8, q8k4v) {
+            (Some(a), Some(b)) if b.context > a.context => Some(b),
+            (Some(a), _) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Bytes occupied by a Splash model's paired DFlash 2 draft, or `0` for non-Splash models.
@@ -794,6 +986,7 @@ impl CatalogModel {
                 context,
                 required: gpu_required,
                 kv_ram_bytes,
+                ram_offload_bytes: 0,
                 kv,
                 kv_in_ram: true,
             })
@@ -822,8 +1015,104 @@ impl CatalogModel {
         }
     }
 
+    /// Fits a [`ModelFormat::Basalt`] pack to NVIDIA Blackwell `hardware` with a fixed `kv` type,
+    /// accounting for Basalt's hybrid VRAM + host RAM MoE expert offloading:
+    /// - Non-expert weights (`basalt_vram_core_bytes`), compute overhead, and KV cache stay in VRAM.
+    /// - Routed MoE experts (`basalt_experts_bytes`) fill any remaining VRAM and spill overflow
+    ///   experts into host system RAM (`hardware.ram_budget`).
+    /// - On unified-memory Blackwell Arm64 (DGX/RTX Spark), core + experts + KV share `model_budget`.
+    pub fn fit_basalt_with_kv(
+        &self,
+        hardware: &Hardware,
+        kv: KvType,
+        tiers: &[u64],
+    ) -> Option<Fit> {
+        let max_context = self.context_length.unwrap_or(MIN_CONTEXT);
+        if max_context < MIN_CONTEXT {
+            return None;
+        }
+        let (vram_core, experts) =
+            if self.basalt_vram_core_bytes > 0 || self.basalt_experts_bytes > 0 {
+                (self.basalt_vram_core_bytes, self.basalt_experts_bytes)
+            } else {
+                (self.quant.size.saturating_sub(self.lazy_bytes), 0)
+            };
+        let kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
+        let kv_fixed = kv.bytes(self.kv_fixed_bytes);
+
+        if !hardware.has_discrete_gpu() {
+            // Unified-memory Blackwell (e.g. DGX Spark / GB10): all active weights + KV share one pool.
+            let total_weights = vram_core.saturating_add(experts);
+            return fit_tiers(
+                total_weights.saturating_add(kv_fixed),
+                self.kv_bytes_per_token,
+                self.context_length,
+                hardware.model_budget,
+                kv,
+                tiers,
+            );
+        }
+
+        let overhead = compute_overhead(vram_core);
+        let min_vram_base = vram_core.checked_add(overhead)?.checked_add(kv_fixed)?;
+        if min_vram_base > hardware.model_budget {
+            return None;
+        }
+
+        tiers
+            .iter()
+            .map(|&c| c.min(max_context))
+            .find_map(|context| {
+                let kv_bytes = kv_per_tok.checked_mul(context)?;
+                let vram_needed_before_experts = min_vram_base.checked_add(kv_bytes)?;
+                if vram_needed_before_experts > hardware.model_budget {
+                    return None;
+                }
+                let spare_vram = hardware.model_budget - vram_needed_before_experts;
+                let experts_in_vram = spare_vram.min(experts);
+                let experts_in_ram = experts.saturating_sub(experts_in_vram);
+                if experts_in_ram > hardware.ram_budget {
+                    return None;
+                }
+                let required = vram_needed_before_experts.saturating_add(experts_in_vram);
+                Some(Fit {
+                    context,
+                    required,
+                    kv_ram_bytes: 0,
+                    ram_offload_bytes: experts_in_ram,
+                    kv,
+                    kv_in_ram: false,
+                })
+            })
+    }
+
+    fn basalt_supports_k8v4(&self) -> bool {
+        let lower = self.arch.to_ascii_lowercase();
+        lower.contains("qwen4") || lower.contains("qwen3")
+    }
+
     /// Fits this model to `hardware` (considering both GPU/VRAM and host RAM budgets) under `options`.
     pub fn fit_for_hardware(&self, hardware: &Hardware, options: FitOptions) -> Option<Fit> {
+        if self.format.is_basalt() {
+            let tiers = options.context_target.tiers();
+            let q8 = self.fit_basalt_with_kv(hardware, KvType::Q8, tiers);
+            if options.kv_policy == KvCachePolicy::AlwaysQ8 || !self.basalt_supports_k8v4() {
+                return q8;
+            }
+            let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
+            if let Some(f) = q8
+                && f.context >= target_full
+            {
+                return Some(f);
+            }
+            let q8k4v = self.fit_basalt_with_kv(hardware, KvType::Q8K4V, tiers);
+            return match (q8, q8k4v) {
+                (Some(a), Some(b)) if b.context > a.context => Some(b),
+                (Some(a), _) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
         let gpu_fit = self.fit_on_gpu_with_target(hardware.model_budget, options.kv_policy, options.context_target);
         if !self.format.is_gguf() || !hardware.has_discrete_gpu() {
             return gpu_fit;
@@ -832,7 +1121,8 @@ impl CatalogModel {
             KvOffloadPolicy::GpuOnly => gpu_fit,
             KvOffloadPolicy::PreferRam => self
                 .fit_kv_in_ram(hardware, options.kv_policy, options.context_target)
-                .or(gpu_fit),
+                .or(gpu_fit)
+                .or_else(|| self.fit_gguf_moe_hybrid(hardware, options.kv_policy, options.context_target)),
             KvOffloadPolicy::Auto => {
                 let tiers = options.context_target.tiers();
                 let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
@@ -846,7 +1136,9 @@ impl CatalogModel {
                     (Some(g), Some(r)) if r.context > g.context => Some(r),
                     (Some(g), _) => Some(g),
                     (None, Some(r)) => Some(r),
-                    (None, None) => None,
+                    (None, None) => {
+                        self.fit_gguf_moe_hybrid(hardware, options.kv_policy, options.context_target)
+                    }
                 }
             }
         }
@@ -855,6 +1147,9 @@ impl CatalogModel {
     /// Fits this model to `hardware` using a fixed `kv` type (e.g. during `Q8`/`F16` startup fallback).
     pub fn fit_for_hardware_with_kv(&self, hardware: &Hardware, kv: KvType, options: FitOptions) -> Option<Fit> {
         let tiers = options.context_target.tiers();
+        if self.format.is_basalt() {
+            return self.fit_basalt_with_kv(hardware, kv, tiers);
+        }
         let gpu_fit = self.fit_with_tiers(hardware.model_budget, kv, tiers);
         if !self.format.is_gguf() || !hardware.has_discrete_gpu() {
             return gpu_fit;
@@ -863,7 +1158,8 @@ impl CatalogModel {
             KvOffloadPolicy::GpuOnly => gpu_fit,
             KvOffloadPolicy::PreferRam => self
                 .fit_kv_in_ram_with(hardware, kv, options.context_target)
-                .or(gpu_fit),
+                .or(gpu_fit)
+                .or_else(|| self.fit_gguf_moe_hybrid_with_kv(hardware, kv, tiers)),
             KvOffloadPolicy::Auto => {
                 let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
                 if let Some(g) = gpu_fit
@@ -876,7 +1172,7 @@ impl CatalogModel {
                     (Some(g), Some(r)) if r.context > g.context => Some(r),
                     (Some(g), _) => Some(g),
                     (None, Some(r)) => Some(r),
-                    (None, None) => None,
+                    (None, None) => self.fit_gguf_moe_hybrid_with_kv(hardware, kv, tiers),
                 }
             }
         }
@@ -926,7 +1222,24 @@ impl CatalogModel {
             }
         };
 
-        let kv_budget_bytes = if use_ram_kv {
+        let kv_budget_bytes = if self.format.is_basalt() && hardware.has_discrete_gpu() {
+            let vram_core = if self.basalt_vram_core_bytes > 0 || self.basalt_experts_bytes > 0 {
+                self.basalt_vram_core_bytes
+            } else {
+                self.quant.size.saturating_sub(self.lazy_bytes)
+            };
+            let base_req = vram_core
+                .saturating_add(compute_overhead(vram_core))
+                .saturating_add(kv_fixed);
+            hardware.model_budget.saturating_sub(base_req)
+        } else if capacity_fit.is_some_and(|f| f.ram_offload_bytes > 0)
+            && let Some((vram_core, experts)) = self.gguf_moe_core_and_experts()
+        {
+            let base_req = vram_core
+                .saturating_add(compute_overhead(vram_core.saturating_add(experts / 4)))
+                .saturating_add(kv_fixed);
+            hardware.model_budget.saturating_sub(base_req)
+        } else if use_ram_kv {
             let weights_only = self.quant.size.saturating_sub(self.lazy_bytes);
             let gpu_req = weights_only.saturating_add(compute_overhead(weights_only));
             if gpu_req > hardware.model_budget {
@@ -1001,14 +1314,14 @@ impl CatalogModel {
     /// [`MAX_PROMPT_CACHE`]), so the agent's survives a short request in between, but never more
     /// than the model leaves free of `ram_budget`. With less, a long conversation is read again after one.
     pub fn prompt_cache(&self, fit: &Fit, ram_budget: u64) -> u64 {
-        let used = fit.required.saturating_add(fit.kv_ram_bytes);
+        let used = fit.required.saturating_add(fit.ram_only_bytes());
         self.prompt_cache_in_spare_ram(fit, ram_budget.saturating_sub(used))
     }
 
     /// Like [`Self::prompt_cache`], accounting accurately for discrete GPUs where `fit.required`
     /// lives in VRAM rather than host RAM.
     pub fn prompt_cache_for_hardware(&self, fit: &Fit, hardware: &Hardware, spare_ram_before_fit: u64) -> u64 {
-        let fit_host_ram = hardware.host_ram_for(fit.required, fit.kv_ram_bytes);
+        let fit_host_ram = hardware.host_ram_for(fit.required, fit.ram_only_bytes());
         self.prompt_cache_in_spare_ram(fit, spare_ram_before_fit.saturating_sub(fit_host_ram))
     }
 
@@ -1050,11 +1363,11 @@ impl CatalogModel {
             let group = groups.into_iter().find(|g| g.label == label).unwrap();
             let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
             let header = hub.gguf_header(repo, &info.sha, &entry.path).await;
-            let (arch, context_length, kv, has_lazy_ple) = match &header {
-                Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache(), h.has_lazy_ple_arch()),
+            let (arch, context_length, kv, has_lazy_ple, is_moe) = match &header {
+                Ok(h) => (h.arch.clone(), h.context_length(), h.kv_cache(), h.has_lazy_ple_arch(), h.is_moe()),
                 Err(e) => {
                     tracing::warn!("{repo}: {e:#}");
-                    (String::new(), None, None, false)
+                    (String::new(), None, None, false, false)
                 }
             };
             let lazy_bytes = if has_lazy_ple && group.files.len() > 1 {
@@ -1088,6 +1401,81 @@ impl CatalogModel {
                 splash_draft: None,
                 moeshift_resident_bytes: 0,
                 moeshift_experts_bytes: 0,
+                basalt_vram_core_bytes: 0,
+                basalt_experts_bytes: 0,
+                basalt_has_vision: false,
+                is_moe,
+                quant: group,
+            });
+        }
+
+        // Check for Basalt `.basalt` model packs (`BASALTMF` container).
+        let basalt_packs = hub.basalt_packs(repo, &info.sha).await?;
+        if !basalt_packs.is_empty() {
+            let group = preferred_quant
+                .and_then(|want| {
+                    let want_lower = want.to_ascii_lowercase();
+                    basalt_packs
+                        .iter()
+                        .find(|g| {
+                            g.label.eq_ignore_ascii_case(want)
+                                || g.entry_file().is_some_and(|f| {
+                                    f.path.to_ascii_lowercase().contains(&want_lower)
+                                })
+                        })
+                        .cloned()
+                })
+                .unwrap_or_else(|| basalt_packs[0].clone());
+            let entry = group
+                .entry_file()
+                .ok_or_else(|| anyhow::anyhow!("{repo}: no Part 1 .basalt file for {}", group.label))?;
+            let meta_info = hub.basalt_file_info(repo, &info.sha, &entry.path).await;
+            let (arch, context_length, kv, sampling, lazy_bytes, vram_core, experts, has_vision) =
+                match meta_info {
+                    Ok(bi) => (
+                        bi.arch,
+                        bi.context_length,
+                        bi.kv,
+                        bi.sampling,
+                        bi.lazy_bytes,
+                        bi.vram_core_bytes,
+                        bi.experts_bytes,
+                        bi.has_vision,
+                    ),
+                    Err(e) => {
+                        tracing::warn!("{repo}: {e:#}");
+                        (String::new(), None, None, None, 0, group.size, 0, false)
+                    }
+                };
+            if let Some(ctx) = context_length.filter(|c| *c < MIN_CONTEXT) {
+                anyhow::bail!(
+                    "{repo} has {}k context, which is too short for coding agents",
+                    ctx / 1024
+                );
+            }
+            return Ok(Self {
+                repo: repo.to_string(),
+                revision: info.sha,
+                name: name.map(str::to_string).unwrap_or_else(|| display_name(repo)),
+                description: description.to_string(),
+                format: ModelFormat::Basalt,
+                capability: None,
+                active_params: None,
+                arch,
+                context_length,
+                kv_bytes_per_token: kv.map(|k| k.per_token),
+                kv_fixed_bytes: kv.map_or(0, |k| k.fixed),
+                sampling,
+                reasoning_budget: None,
+                spec_draft_n_max: None,
+                lazy_bytes,
+                splash_draft: None,
+                moeshift_resident_bytes: 0,
+                moeshift_experts_bytes: 0,
+                basalt_vram_core_bytes: vram_core,
+                basalt_experts_bytes: experts,
+                basalt_has_vision: has_vision,
+                is_moe: experts > 0,
                 quant: group,
             });
         }
@@ -1095,7 +1483,7 @@ impl CatalogModel {
         // Fall back to resolving as an Apple Silicon MLX safetensors repository.
         let mlx_files = hub.mlx_repo_files(repo, &info.sha).await?;
         if mlx_files.is_empty() {
-            anyhow::bail!("{repo} has no 4-bit GGUF files or MLX safetensors weights");
+            anyhow::bail!("{repo} has no 4-bit GGUF files, .basalt packs, or MLX safetensors weights");
         }
         let config_json = hub.fetch_json(repo, &info.sha, "config.json").await?;
         let mlx_cfg = MlxConfig::parse(&config_json, repo)?;
@@ -1128,6 +1516,10 @@ impl CatalogModel {
             splash_draft: None,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 0,
+            basalt_experts_bytes: 0,
+            basalt_has_vision: false,
+            is_moe: false,
             quant: QuantGroup { label: mlx_cfg.quant_label, files: mlx_files, size },
         })
     }
@@ -1191,6 +1583,7 @@ pub fn fit_tiers(weights: u64, kv_per_token: Option<u64>, model_context: Option<
             context,
             required,
             kv_ram_bytes: 0,
+            ram_offload_bytes: 0,
             kv: kv_type,
             kv_in_ram: false,
         })
@@ -1205,6 +1598,8 @@ pub fn display_name(repo: &str) -> String {
         .or_else(|| name.strip_suffix("-gguf"))
         .or_else(|| name.strip_suffix("-MLX"))
         .or_else(|| name.strip_suffix("-mlx"))
+        .or_else(|| name.strip_suffix("-Basalt"))
+        .or_else(|| name.strip_suffix("-basalt"))
         .unwrap_or(name);
     name.replace('-', " ")
 }
@@ -1277,6 +1672,7 @@ mod tests {
             ram_budget: 14 * GIB,
             vram_total: None,
             splash_supported: false,
+            basalt_supported: false,
             unified_memory: true,
             os: "macos",
             arch: "aarch64",
@@ -1373,6 +1769,18 @@ mod tests {
                     assert!(model.moeshift_resident_bytes > 0, "{} has no moeshift_resident_bytes", model.repo);
                     assert!(model.moeshift_experts_bytes > 0, "{} has no moeshift_experts_bytes", model.repo);
                 }
+                ModelFormat::Basalt => {
+                    assert!(
+                        model.quant.entry_file().is_some_and(|f| crate::basalt::is_basalt_entry_file(&f.path)),
+                        "{} has no Part 1 .basalt entry file",
+                        model.repo
+                    );
+                    assert!(
+                        model.quant.files.iter().all(|f| crate::basalt::is_basalt_quant_allowed(&f.path)),
+                        "{} uses a sub-4-bit Basalt quant",
+                        model.repo
+                    );
+                }
             }
             assert_eq!(model.revision.len(), 40, "{} is not pinned to a commit", model.repo);
         }
@@ -1381,7 +1789,7 @@ mod tests {
     #[test]
     fn offers_leave_out_what_does_not_fit() {
         let catalog = Catalog::bundled();
-        let small = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, os: "macos", arch: "aarch64" };
+        let small = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, basalt_supported: false, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&small);
         assert!(offers.iter().all(|o| o.fit.required <= small.model_budget));
         assert!(offers.len() < catalog.models.len());
@@ -1398,7 +1806,7 @@ mod tests {
     fn picks_span_capability_speed_and_memory() {
         let catalog = Catalog::bundled();
         let names = |total: u64| {
-            let hardware = Hardware { total_memory: total, vram_total: None, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, splash_supported: true, os: "macos", arch: "aarch64" };
+            let hardware = Hardware { total_memory: total, vram_total: None, model_budget: hardware::model_budget(total, true, None), ram_budget: hardware::ram_budget(total, true), unified_memory: true, splash_supported: true, basalt_supported: false, os: "macos", arch: "aarch64" };
             Catalog::picks(&catalog.offers(&hardware), total).into_iter().map(|p| (p.role, p.offer.model.name, p.offer.model.format)).collect::<Vec<_>>()
         };
         // On 64 GB, Qwen4 35B-A3B is both the most capable and fast (3B active), so no separate Fast slot is needed.
@@ -1411,11 +1819,11 @@ mod tests {
                 (Role::Mlx, "Qwen4 35B-A3B".into(), ModelFormat::Mlx),
             ]
         );
-        // On 32 GB, dense Qwen3.8 27B is MostCapable, so Inkling 2 Mini fills the Fast slot.
+        // On 32 GB, dense Muse Glimmer 1.5 30B is MostCapable, so Inkling 2 Mini fills the Fast slot.
         assert_eq!(
             names(32 * GIB),
             [
-                (Role::MostCapable, "Qwen3.8 27B".into(), ModelFormat::Gguf),
+                (Role::MostCapable, "Muse Glimmer 1.5 30B".into(), ModelFormat::Gguf),
                 (Role::Fast, "Inkling 2 Mini".into(), ModelFormat::Gguf),
                 (Role::Light, "Gemma 4 12B".into(), ModelFormat::Gguf),
                 (Role::Basic, "Qwen3.5 4B".into(), ModelFormat::Gguf),
@@ -1458,7 +1866,7 @@ mod tests {
     fn prompt_cache_holds_one_conversation_and_stays_in_free_memory() {
         let catalog = Catalog::bundled();
         let model = catalog.models.iter().find(|m| m.repo == "unsloth/Qwen3.5-4B-GGUF").unwrap();
-        let fit = Fit { context: 32_768, required: 5 * GIB, kv_ram_bytes: 0, kv: KvType::F16, kv_in_ram: false };
+        let fit = Fit { context: 32_768, required: 5 * GIB, kv_ram_bytes: 0, ram_offload_bytes: 0, kv: KvType::F16, kv_in_ram: false };
         // 40 KiB per token at 32k context, plus room for a short one.
         assert_eq!(model.prompt_cache(&fit, 60 * GIB), (1280 + 256) << 20);
         // 8-bit: 17 + 8 KiB per token.
@@ -1495,6 +1903,10 @@ mod tests {
             splash_draft: None,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 0,
+            basalt_experts_bytes: 0,
+            basalt_has_vision: false,
+            is_moe: true,
             capability: Some(10),
             active_params: Some(3.0),
             sampling: None,
@@ -1572,6 +1984,7 @@ mod tests {
             ram_budget: hardware::ram_budget(64 * GIB, true),
             unified_memory: true,
             splash_supported: false,
+            basalt_supported: false,
             os: "macos",
             arch: "aarch64",
         };
@@ -1615,6 +2028,7 @@ mod tests {
             ram_budget: hardware::ram_budget(64 * GIB, true),
             unified_memory: true,
             splash_supported: true,
+            basalt_supported: false,
             os: "macos",
             arch: "aarch64",
         };
@@ -1651,6 +2065,7 @@ mod tests {
                 ram_budget: hardware::ram_budget(total, true),
                 unified_memory: true,
                 splash_supported: false,
+                basalt_supported: false,
                 os: "macos",
                 arch: "aarch64",
             };
@@ -1678,6 +2093,7 @@ mod tests {
             ram_budget: hardware::ram_budget(96 * GIB, true),
             unified_memory: true,
             splash_supported: true,
+            basalt_supported: false,
             os: "macos",
             arch: "aarch64",
         };
@@ -1689,5 +2105,132 @@ mod tests {
             .expect("NemoChonk Nano 95B-A7B group on 96 GiB Mac");
         let formats96: Vec<ModelFormat> = nemochonk96.variants.iter().map(|v| v.model.format).collect();
         assert_eq!(formats96, vec![ModelFormat::Gguf, ModelFormat::Moeshift]);
+    }
+
+    #[test]
+    fn basalt_hybrid_vram_and_ram_offload_fits_large_moes_on_blackwell() {
+        // Mistral 5 Nano 95B: ~9.5 GiB dense core in VRAM + ~46.2 GiB routed experts spilling to RAM.
+        let mistral_basalt = CatalogModel {
+            repo: "jesdga/Mistral-5-Nano-Basalt".into(),
+            revision: "0".repeat(40),
+            name: "NemoChonk Nano 95B-A7B".into(),
+            description: String::new(),
+            format: ModelFormat::Basalt,
+            capability: Some(10),
+            active_params: Some(6.7),
+            arch: "nemochonk".into(),
+            context_length: Some(1_048_576),
+            kv_bytes_per_token: Some(16_384),
+            kv_fixed_bytes: 0,
+            sampling: None,
+            reasoning_budget: None,
+            spec_draft_n_max: None,
+            lazy_bytes: 0,
+            splash_draft: None,
+            moeshift_resident_bytes: 0,
+            moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 9_554_886_656,
+            basalt_experts_bytes: 49_627_004_928,
+            basalt_has_vision: false,
+            is_moe: true,
+            quant: QuantGroup {
+                label: "MXFP4".into(),
+                files: Vec::new(),
+                size: 59_214_119_810,
+            },
+        };
+
+        // 16 GB RTX 5070 Ti + 64 GB RAM: fits with experts spilling to host RAM!
+        let rtx5070ti = Hardware::blackwell_pc(16 * GIB, 64 * GIB);
+        let fit = mistral_basalt
+            .fit_for_hardware(
+                &rtx5070ti,
+                FitOptions {
+                    context_target: ContextTarget::Extended128k,
+                    ..FitOptions::default()
+                },
+            )
+            .expect("Mistral 5 Nano Basalt fits 16 GB Blackwell + 64 GB RAM");
+        assert!(fit.context >= 65_536);
+        assert!(fit.required <= rtx5070ti.model_budget);
+        assert!(fit.ram_offload_bytes > 40 * GIB);
+        assert!(fit.ram_offload_bytes <= rtx5070ti.ram_budget);
+
+        // 16 GB RTX 5070 Ti + only 32 GB RAM: overflow experts (~42 GiB) exceed 28 GiB RAM budget.
+        let low_ram = Hardware::blackwell_pc(16 * GIB, 32 * GIB);
+        assert!(mistral_basalt.fit_for_hardware(&low_ram, FitOptions::default()).is_none());
+
+        // 8 GB Blackwell GPU: 9.55 GiB dense core doesn't even fit VRAM.
+        let low_vram = Hardware::blackwell_pc(8 * GIB, 128 * GIB);
+        assert!(mistral_basalt.fit_for_hardware(&low_vram, FitOptions::default()).is_none());
+
+        // Bundled catalog offers Basalt variants only on Blackwell GPUs, never on pre-Blackwell GPUs.
+        let catalog = Catalog::bundled();
+        let bw16 = Hardware::blackwell_pc(16 * GIB, 64 * GIB);
+        let bw_offers = catalog.offers(&bw16);
+        assert!(
+            bw_offers.iter().any(|o| o.model.name == "Qwen4 35B-A3B" && o.model.format == ModelFormat::Basalt),
+            "expected Qwen4 35B-A3B Basalt on 16 GB Blackwell + 64 GB RAM"
+        );
+        assert!(
+            bw_offers.iter().any(|o| o.model.name == "NemoChonk Nano 95B-A7B" && o.model.format == ModelFormat::Basalt),
+            "expected NemoChonk Nano 95B-A7B Basalt on 16 GB Blackwell + 64 GB RAM"
+        );
+        let non_bw = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+        assert!(catalog.offers(&non_bw).iter().all(|o| !o.model.format.is_basalt()));
+    }
+
+    #[test]
+    fn gguf_hybrid_vram_and_ram_offload_fits_large_moes_on_discrete_gpus() {
+        let catalog = Catalog::bundled();
+        let nemochonk = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "NemoChonk Nano 95B-A7B" && m.format == ModelFormat::Gguf)
+            .expect("NemoChonk GGUF in catalog");
+        assert!(nemochonk.is_moe_model());
+
+        // RTX 4090 (24 GB VRAM) + 64 GB DDR5 RAM: fits NemoChonk 95B-A7B via hybrid VRAM + RAM offload.
+        let rtx4090 = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+        let fit = nemochonk
+            .fit_for_hardware(&rtx4090, FitOptions::default())
+            .expect("NemoChonk GGUF fits 24 GB VRAM + 64 GB RAM with hybrid MoE offload");
+        assert!(fit.context >= 65_536);
+        assert!(fit.required <= rtx4090.model_budget);
+        assert!(fit.ram_offload_bytes > 25 * GIB, "expected >25 GiB overflow experts in RAM, got {}", fit.ram_offload_bytes);
+        assert!(fit.ram_offload_bytes <= rtx4090.ram_budget);
+        assert!(!fit.kv_in_ram);
+
+        // Strict GPU-only policy refuses hybrid RAM expert offloading.
+        assert!(nemochonk
+            .fit_for_hardware(
+                &rtx4090,
+                FitOptions {
+                    kv_offload: KvOffloadPolicy::GpuOnly,
+                    ..FitOptions::default()
+                },
+            )
+            .is_none());
+
+        // Dense 30B model (Muse Glimmer 1.5) is NOT MoE and does not silently spill to RAM on a 12 GB GPU.
+        let glimmer = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Muse Glimmer 1.5 30B" && m.format == ModelFormat::Gguf)
+            .expect("Muse Glimmer 1.5 GGUF in catalog");
+        assert!(!glimmer.is_moe_model());
+        let rtx12 = Hardware::discrete_pc(12 * GIB, 64 * GIB);
+        assert!(glimmer.fit_for_hardware(&rtx12, FitOptions::default()).is_none());
+
+        // Hybrid RAM-offloaded GGUF offers are not marked `fast`, and recommended prefers all-VRAM.
+        let offers = catalog.offers(&rtx4090);
+        let nemo_offer = offers
+            .iter()
+            .find(|o| o.model.name == "NemoChonk Nano 95B-A7B" && o.model.format == ModelFormat::Gguf)
+            .expect("NemoChonk GGUF offer on RTX 4090 + 64 GB RAM");
+        assert!(!nemo_offer.fast);
+        assert!(nemo_offer.fit.ram_offload_bytes > 0);
+        let rec = offers.iter().find(|o| o.recommended).expect("recommended offer");
+        assert_eq!(rec.fit.ram_offload_bytes, 0, "recommended should prefer all-VRAM over RAM offload");
     }
 }

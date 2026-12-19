@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::basalt::{self, BASALT_HEADER_BYTES, BasaltFileInfo, BasaltHeader};
 use crate::catalog::ModelFormat;
 use crate::gguf::{self, GgufError, GgufInfo};
 use crate::mlx;
@@ -46,9 +47,18 @@ pub struct QuantGroup {
 }
 
 impl QuantGroup {
-    /// The file to load: the only one, or the first shard.
+    /// The file to load: the only one, or the first shard / Part 1 `.basalt` file.
     pub fn entry_file(&self) -> Option<&RemoteFile> {
-        self.files.iter().find(|f| quant::is_entry_file(&f.path))
+        self.files
+            .iter()
+            .find(|f| {
+                if basalt::is_basalt_file(&f.path) {
+                    basalt::is_basalt_entry_file(&f.path)
+                } else {
+                    quant::is_entry_file(&f.path)
+                }
+            })
+            .or_else(|| self.files.first())
     }
 }
 
@@ -60,6 +70,7 @@ pub enum SearchFormat {
     All,
     Gguf,
     Mlx,
+    Basalt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,36 +162,72 @@ impl Hub {
         self.search_filtered(query, "mlx", ModelFormat::Mlx, limit).await
     }
 
-    /// Searches Hugging Face for GGUF, MLX, or both (merged and sorted by downloads).
+    /// Basalt `.basalt` pack repos matching `query`, most downloaded first.
+    pub async fn search_basalt(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_filtered(query, "basalt", ModelFormat::Basalt, limit).await
+    }
+
+    /// Searches Hugging Face for GGUF, MLX, Basalt, or all eligible formats (merged and sorted by downloads).
     pub async fn search_models(&self, query: &str, format: SearchFormat, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         match format {
             SearchFormat::Gguf => self.search(query, limit).await,
             SearchFormat::Mlx => self.search_mlx(query, limit).await,
+            SearchFormat::Basalt => self.search_basalt(query, limit).await,
             SearchFormat::All => {
-                if !mlx::is_supported_platform() {
+                let want_mlx = mlx::is_supported_platform();
+                let want_basalt = basalt::is_supported_platform();
+                if !want_mlx && !want_basalt {
                     return self.search(query, limit).await;
                 }
                 let per = limit.max(10);
-                let (gguf_res, mlx_res) = tokio::join!(self.search(query, per), self.search_mlx(query, per));
+                let gguf_fut = self.search(query, per);
+                let mlx_fut = async {
+                    if want_mlx {
+                        Some(self.search_mlx(query, per).await)
+                    } else {
+                        None
+                    }
+                };
+                let basalt_fut = async {
+                    if want_basalt {
+                        Some(self.search_basalt(query, per).await)
+                    } else {
+                        None
+                    }
+                };
+                let (gguf_res, mlx_res, basalt_res) = tokio::join!(gguf_fut, mlx_fut, basalt_fut);
                 let mut combined = Vec::new();
                 let mut seen = std::collections::HashSet::new();
-                match (gguf_res, mlx_res) {
-                    (Ok(gguf), Ok(mlx_hits)) => {
-                        for hit in gguf.into_iter().chain(mlx_hits) {
-                            if seen.insert(hit.id.clone()) {
-                                combined.push(hit);
+                let mut first_err: Option<anyhow::Error> = None;
+                let mut any_ok = false;
+
+                for (label, res) in [
+                    ("GGUF", Some(gguf_res)),
+                    ("MLX", mlx_res),
+                    ("Basalt", basalt_res),
+                ] {
+                    match res {
+                        Some(Ok(hits)) => {
+                            any_ok = true;
+                            for hit in hits {
+                                if seen.insert(hit.id.clone()) {
+                                    combined.push(hit);
+                                }
                             }
                         }
+                        Some(Err(e)) => {
+                            tracing::warn!("{label} search failed: {e:#}");
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        None => {}
                     }
-                    (Ok(gguf), Err(e)) => {
-                        tracing::warn!("MLX search failed: {e:#}");
-                        combined = gguf;
-                    }
-                    (Err(e), Ok(mlx_hits)) => {
-                        tracing::warn!("GGUF search failed: {e:#}");
-                        combined = mlx_hits;
-                    }
-                    (Err(e), Err(_)) => return Err(e),
+                }
+                if !any_ok
+                    && let Some(err) = first_err
+                {
+                    return Err(err);
                 }
                 combined.sort_by_key(|h| std::cmp::Reverse(h.downloads));
                 combined.truncate(limit);
@@ -290,6 +337,73 @@ impl Hub {
         let url = self.tree_url(repo, revision)?;
         let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
         Ok(collect_mlx_files(entries))
+    }
+
+    /// `.basalt` model packs in `repo` at `revision` (single-file and multi-part packs grouped,
+    /// sub-4-bit STQ/IQ1-3 packs excluded), sorted by preferred quant order.
+    pub async fn basalt_packs(&self, repo: &str, revision: &str) -> anyhow::Result<Vec<QuantGroup>> {
+        let url = self.tree_url(repo, revision)?;
+        let entries: Vec<TreeEntry> = self.get(&url).send().await?.error_for_status()?.json().await?;
+        Ok(collect_basalt_packs(entries))
+    }
+
+    /// Reads a remote `.basalt` Part 1 file's 64 KiB `BASALTMF` header and its `meta` JSON section
+    /// using two bounded HTTP range requests.
+    pub async fn basalt_file_info(&self, repo: &str, revision: &str, path: &str) -> anyhow::Result<BasaltFileInfo> {
+        Self::validate_repo(repo)?;
+        Self::validate_revision(revision)?;
+        let url = self.file_url(repo, revision, path);
+        let hdr_bytes = self
+            .fetch_range(&url, 0, BASALT_HEADER_BYTES as u64)
+            .await
+            .with_context(|| format!("reading BASALTMF header of {repo}/{path}"))?;
+        let header = BasaltHeader::parse(&hdr_bytes)
+            .with_context(|| format!("parsing BASALTMF header of {repo}/{path}"))?;
+        let meta_sec = header
+            .section("meta")
+            .with_context(|| format!("{repo}/{path}: .basalt header missing `meta` section"))?;
+        anyhow::ensure!(
+            meta_sec.part == 0,
+            "{repo}/{path}: `meta` section is not in part 1"
+        );
+        anyhow::ensure!(
+            meta_sec.bytes > 0 && meta_sec.bytes <= (64 << 20),
+            "{repo}/{path}: `meta` section size {} out of bounds",
+            meta_sec.bytes
+        );
+        let meta_bytes = self
+            .fetch_range(&url, meta_sec.offset, meta_sec.bytes)
+            .await
+            .with_context(|| format!("reading .basalt `meta` section of {repo}/{path}"))?;
+        basalt::parse_file_info(header, &meta_bytes)
+    }
+
+    async fn fetch_range(&self, url: &str, offset: u64, len: u64) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(len > 0, "empty range request");
+        let end = offset
+            .checked_add(len - 1)
+            .context("range offset overflow")?;
+        let response = self
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={offset}-{end}"))
+            .send()
+            .await?
+            .error_for_status()?;
+        let cap = usize::try_from(len).context("range length overflow")?;
+        let mut bytes = Vec::with_capacity(cap.min(1 << 20));
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            let remaining = cap.saturating_sub(bytes.len());
+            if remaining == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if bytes.len() >= cap {
+                break;
+            }
+        }
+        Ok(bytes)
     }
 
     /// Fetches and parses a JSON file from a Hub repository (for example `config.json`).
@@ -670,6 +784,43 @@ fn collect_mlx_files(entries: Vec<TreeEntry>) -> Vec<RemoteFile> {
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files
+}
+
+fn collect_basalt_packs(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
+    use std::collections::BTreeMap;
+    let mut by_stem: BTreeMap<String, Vec<RemoteFile>> = BTreeMap::new();
+    for entry in entries {
+        if entry.kind != "file"
+            || !basalt::is_basalt_file(&entry.path)
+            || !basalt::is_basalt_quant_allowed(&entry.path)
+        {
+            continue;
+        }
+        let Some(stem) = basalt::basalt_pack_stem(&entry.path) else {
+            continue;
+        };
+        let (size, sha256) = match entry.lfs {
+            Some(lfs) => (lfs.size, Some(lfs.oid)),
+            None => (entry.size, None),
+        };
+        by_stem
+            .entry(stem)
+            .or_default()
+            .push(RemoteFile { path: entry.path, size, sha256 });
+    }
+    let mut groups: Vec<(u8, String, QuantGroup)> = Vec::new();
+    for (stem, mut files) in by_stem {
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        if !files.iter().any(|f| basalt::is_basalt_entry_file(&f.path)) {
+            continue;
+        }
+        let size = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+        let label = basalt::basalt_quant_label(&files[0].path);
+        let rank = basalt::basalt_quant_rank(&label);
+        groups.push((rank, stem, QuantGroup { label, files, size }));
+    }
+    groups.sort_by_key(|(rank, stem, g)| (*rank, g.size, stem.clone()));
+    groups.into_iter().map(|(_, _, g)| g).collect()
 }
 
 fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {

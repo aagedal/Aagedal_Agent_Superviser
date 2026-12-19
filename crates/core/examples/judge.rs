@@ -58,6 +58,8 @@ async fn main() -> anyhow::Result<()> {
         reasoning_budget: None,
         kv: superviser_core::catalog::KvType::F16,
         kv_in_ram: false,
+        moe_offload: superviser_core::runtime::MoeOffload::None,
+        thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
         slot_dir: None,
     })

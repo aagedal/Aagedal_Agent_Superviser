@@ -868,21 +868,35 @@ impl SettingsWindow {
                             .child(format!("{} on disk", gib(m.model.total_download_size()))),
                     )
                     .when_some(fit.as_ref(), |row, f| {
+                        let has_discrete_gpu = self.backend.app.model_hardware().has_discrete_gpu();
+                        let mem_label = if f.ram_offload_bytes > 0 {
+                            format!("~{} VRAM + {} RAM", gib(f.required), gib(f.ram_offload_bytes))
+                        } else if has_discrete_gpu {
+                            format!("~{} VRAM", gib(f.required))
+                        } else {
+                            format!("~{} RAM", gib(f.required))
+                        };
                         row.child(
                             Tag::secondary()
                                 .small()
                                 .child(format!("{} context", format_context(f.context))),
                         )
-                        .child(
-                            Tag::secondary()
-                                .small()
-                                .child(format!("~{} RAM", gib(f.required))),
-                        )
+                        .child(Tag::secondary().small().child(mem_label))
+                        .when(f.ram_offload_bytes > 0, |r| {
+                            r.child(Tag::warning().small().child("Hybrid VRAM+RAM · slower"))
+                        })
                     })
+                    .when_some(
+                        self.backend
+                            .app
+                            .model_perf_stats(&m.id)
+                            .and_then(|s| s.compact_picker_summary()),
+                        |row, perf| row.child(Tag::secondary().small().child(perf)),
+                    )
                     .when(m.model.format.is_splash(), |row| {
                         row.child(Tag::secondary().small().child("DFlash 2"))
                     })
-                    .when(companions.mmproj.is_some(), |row| {
+                    .when(companions.mmproj.is_some() || m.model.basalt_has_vision, |row| {
                         row.child(Tag::success().small().child("Vision"))
                     })
                     .when_some(companions.engram.as_ref(), |row, engram| {
@@ -893,6 +907,39 @@ impl SettingsWindow {
                             .unwrap_or_else(|| "Upgraded Engram".into());
                         row.child(Tag::success().small().child(lbl))
                     }),
+            )
+            // Reduced-speed explanation when hybrid VRAM + host RAM expert offloading is active
+            .when_some(
+                fit.as_ref().filter(|f| f.ram_offload_bytes > 0),
+                |col, f| {
+                    col.child(
+                        v_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_0p5()
+                            .rounded(px(8.0))
+                            .bg(p.warn.opacity(0.10))
+                            .border_1()
+                            .border_color(p.warn.opacity(0.4))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.warn)
+                                    .child("Hybrid VRAM + RAM offloading — reduced speed"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child(format!(
+                                        "Attention, KV cache, and hot layers stay in GPU VRAM (~{}), while ~{} of overflow MoE experts run from system RAM. Because host RAM has ~10× lower bandwidth than VRAM, both token decode (tok/s) and prompt prefill will be noticeably slower than an all-VRAM model.",
+                                        gib(f.required),
+                                        gib(f.ram_offload_bytes)
+                                    )),
+                            ),
+                    )
+                },
             )
             // Unsloth-inspired primary action bar
             .child(
@@ -1785,6 +1832,7 @@ impl SettingsWindow {
                 ModelFormat::Mlx => mlx::is_supported_platform(),
                 ModelFormat::Splash => hw.splash_supported,
                 ModelFormat::Moeshift => moeshift::is_supported_platform(),
+                ModelFormat::Basalt => hw.basalt_supported,
             })
             .map(|m| m.name.to_ascii_lowercase())
             .collect();
@@ -1829,9 +1877,20 @@ impl SettingsWindow {
             .border_color(p.line.opacity(0.8))
             // Optional compact HF format filter strip when HF results exist or user is searching
             .when(
-                mlx::is_supported_platform() && (!query.is_empty() || !self.search_results.is_empty()),
+                (mlx::is_supported_platform() || hw.basalt_supported)
+                    && (!query.is_empty() || !self.search_results.is_empty()),
                 |rail| {
                     let fmt = self.search_format;
+                    let mut filter_choices: Vec<(&'static str, SearchFormat, &'static str)> = vec![
+                        ("All", SearchFormat::All, "disc-hf-all"),
+                        ("GGUF", SearchFormat::Gguf, "disc-hf-gguf"),
+                    ];
+                    if mlx::is_supported_platform() {
+                        filter_choices.push(("MLX", SearchFormat::Mlx, "disc-hf-mlx"));
+                    }
+                    if hw.basalt_supported {
+                        filter_choices.push(("Basalt", SearchFormat::Basalt, "disc-hf-basalt"));
+                    }
                     rail.child(
                         h_flex()
                             .flex_shrink_0()
@@ -1850,11 +1909,7 @@ impl SettingsWindow {
                             )
                             .child(
                                 h_flex().gap_1().children(
-                                    [
-                                        ("All", SearchFormat::All, "disc-hf-all"),
-                                        ("GGUF", SearchFormat::Gguf, "disc-hf-gguf"),
-                                        ("MLX", SearchFormat::Mlx, "disc-hf-mlx"),
-                                    ]
+                                    filter_choices
                                     .into_iter()
                                     .map(|(lbl, target, id)| {
                                         let btn = Button::new(id).xsmall().label(lbl);
@@ -2663,10 +2718,21 @@ impl SettingsWindow {
                         } else {
                             gib(variant.model.total_download_size())
                         };
+                        let mem_spec = if variant.fit.ram_offload_bytes > 0 {
+                            format!(
+                                "~{} VRAM + {} RAM",
+                                gib(variant.fit.required),
+                                gib(variant.fit.ram_offload_bytes)
+                            )
+                        } else if hw.has_discrete_gpu() {
+                            format!("~{} VRAM", gib(variant.fit.required))
+                        } else {
+                            format!("~{} RAM", gib(variant.fit.required))
+                        };
                         let spec_line = format!(
-                            "{} · ~{} RAM · {} ctx · {}",
+                            "{} · {} · {} ctx · {}",
                             variant.model.quant.label,
-                            gib(variant.fit.required),
+                            mem_spec,
                             format_context(variant.fit.context),
                             runtime_name_for_format(fmt)
                         );
@@ -2720,6 +2786,9 @@ impl SettingsWindow {
                                             })
                                             .when(is_downloaded && !is_running, |r| {
                                                 r.child(Tag::success().small().child("Downloaded"))
+                                            })
+                                            .when(variant.fit.ram_offload_bytes > 0, |r| {
+                                                r.child(Tag::warning().small().child("RAM offload · slower"))
                                             }),
                                     )
                                     .child(
@@ -2737,6 +2806,17 @@ impl SettingsWindow {
                                     .text_color(p.muted)
                                     .child(pros_cons),
                             )
+                            .when(variant.fit.ram_offload_bytes > 0, |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.warn)
+                                        .child(format!(
+                                            "Runs with ~{} overflow MoE experts in host RAM — noticeably slower decode (tok/s) and prompt prefill than all-VRAM.",
+                                            gib(variant.fit.ram_offload_bytes)
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .text_size(px(10.5))
@@ -3232,6 +3312,8 @@ impl SettingsWindow {
         let idle_unload = self.backend.app.idle_unload_minutes();
         let kv_policy = self.backend.app.kv_cache_policy();
         let kv_offload_policy = self.backend.app.kv_offload_policy();
+        let thermal_mode = self.backend.app.thermal_mode();
+        let thermal_status = self.backend.app.thermal_status();
         let context_target = self.backend.app.context_target();
         let conv_summary = &self.conv_summary;
         let installing = self.installing_mlx;
@@ -3356,6 +3438,21 @@ impl SettingsWindow {
                                             let text = match version.as_deref() {
                                                 Some(v) => format!("Splash {v} ({source})"),
                                                 None => format!("Splash ({source})"),
+                                            };
+                                            row.child(Tag::success().small().child(text))
+                                        },
+                                    )
+                                    .when_some(
+                                        match &self.basalt_status {
+                                            BasaltRuntimeStatus::Ready { version, source } => {
+                                                Some((version.clone(), source.clone()))
+                                            }
+                                            _ => None,
+                                        },
+                                        |row, (version, source)| {
+                                            let text = match version.as_deref() {
+                                                Some(v) => format!("Basalt {v} ({source})"),
+                                                None => format!("Basalt ({source})"),
                                             };
                                             row.child(Tag::success().small().child(text))
                                         },
@@ -4151,6 +4248,86 @@ impl SettingsWindow {
                         })),
                 )
             })
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Thermal mode & speed limit"),
+                                    )
+                                    .when_some(thermal_status.detail.clone(), |row, detail| {
+                                        let is_warm = !matches!(
+                                            thermal_status.level,
+                                            superviser_backend::ThermalLevel::Nominal
+                                        );
+                                        row.child(if is_warm {
+                                            Tag::warning().small().child(detail)
+                                        } else {
+                                            Tag::secondary().small().child(detail)
+                                        })
+                                    }),
+                            )
+                            .child(
+                                h_flex().gap_1().flex_wrap().children(
+                                    superviser_backend::ThermalMode::ALL
+                                        .iter()
+                                        .copied()
+                                        .enumerate()
+                                        .map(|(ix, mode)| {
+                                            let selected = thermal_mode == mode;
+                                            let mut btn = Button::new(("thermal-mode-opt", ix))
+                                                .small()
+                                                .label(mode.label());
+                                            if selected {
+                                                btn = btn.primary();
+                                            }
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                let prev = this.backend.app.thermal_mode();
+                                                if let Err(e) =
+                                                    this.backend.app.set_thermal_mode(mode)
+                                                {
+                                                    this.set_notice(format!("{e:#}"), true, cx);
+                                                } else if prev.uses_cool_runtime_flags()
+                                                    != mode.uses_cool_runtime_flags()
+                                                    && !this.backend.app.loaded_models().is_empty()
+                                                {
+                                                    this.set_notice(
+                                                        "Thermal mode saved. Cooling pauses apply immediately; reload running llama.cpp models to update runtime flags.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(thermal_mode.description()),
+                    ),
+            )
             .child(self.render_hf_token_card(cx))
     }
 
@@ -5509,6 +5686,7 @@ fn format_tint(format: ModelFormat, p: crate::theme::Palette) -> (Hsla, Hsla) {
         ModelFormat::Mlx => (p.accent.opacity(0.16), p.accent),
         ModelFormat::Splash => (p.warn.opacity(0.18), p.warn),
         ModelFormat::Moeshift => (p.good.opacity(0.16), p.good),
+        ModelFormat::Basalt => (p.good.opacity(0.16), p.good),
     }
 }
 
@@ -5596,6 +5774,7 @@ fn runtime_name_for_format(format: ModelFormat) -> &'static str {
         ModelFormat::Mlx => "mlx-lm (Apple Silicon)",
         ModelFormat::Splash => "Splash (on-demand · M3+)",
         ModelFormat::Moeshift => "MoEShift (SSD streaming)",
+        ModelFormat::Basalt => "Basalt (on-demand · Blackwell)",
     }
 }
 
@@ -5668,6 +5847,10 @@ fn format_tradeoff_copy(format: ModelFormat) -> (&'static str, &'static str) {
         ModelFormat::Moeshift => (
             "Low RAM · SSD expert streaming (16 GB+ Macs)",
             "Streams routed MoE experts read-only from SSD on demand via MoEShift (Metal), keeping active RAM compact (~5.5 GB for Qwen4 35B-A3B, ~8.5 GB for NemoChonk Nano 95B-A7B). Runs on any Apple Silicon Mac; uses extra SSD space for the one-time expert extraction.",
+        ),
+        ModelFormat::Basalt => (
+            "NVIDIA Blackwell · Native NVFP4 & VRAM+RAM MoE offload",
+            "Custom CUDA 13 kernels for RTX 50-series (sm_120) and DGX/RTX Spark (sm_121) with bundled drafters, dynamic vision, and hybrid VRAM + host RAM MoE offloading. Downloads Basalt on demand on first use.",
         ),
     }
 }

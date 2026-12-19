@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use superviser_core::awake::Awake;
+use superviser_core::basalt::{self, BasaltRuntimeStatus, BasaltServer, BasaltServerConfig};
 use superviser_core::catalog::{
     self, Catalog, CatalogModel, ContextTarget, Fit, FitOptions, KvCachePolicy, KvOffloadPolicy,
     KvType, ModelFormat, format_context,
@@ -15,7 +16,7 @@ use superviser_core::catalog::{
 use superviser_core::conversations::{self, Conversations};
 use superviser_core::discover::{self, Discovery, Locations};
 use superviser_core::entropy_runtime::{self, EntropyRuntimeStatus};
-use superviser_core::hardware::Hardware;
+use superviser_core::hardware::{Hardware, ThermalMode, ThermalPacer, ThermalStatus};
 use superviser_core::hub::{self, Hub};
 use superviser_core::installed::{self, InstalledModel, Source};
 use superviser_core::mlx::{self, MlxRuntimeStatus, MlxServer, MlxServerConfig};
@@ -173,27 +174,32 @@ fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(path: &std::pat
 struct ActiveCallGuard {
     app: Weak<App>,
     model_id: Option<String>,
+    started_at: Instant,
     _awake: AwakeAfter,
 }
 
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
-        if let (Some(app), Some(id)) = (self.app.upgrade(), self.model_id.as_deref()) {
-            // Update `last_activity` BEFORE decrementing `active_calls` (in separate scopes matching
-            // `check_health_and_idle`'s `last_activity` -> `active_calls` lock order) so a long
-            // request can never briefly observe `active_calls == 0` alongside a stale timestamp.
-            {
-                app.last_activity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id.to_string(), Instant::now());
-            }
-            {
-                let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(count) = active.get_mut(id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        active.remove(id);
+        if let Some(app) = self.app.upgrade() {
+            app.thermal_pacer
+                .record_inference_duration(self.started_at.elapsed());
+            if let Some(id) = self.model_id.as_deref() {
+                // Update `last_activity` BEFORE decrementing `active_calls` (in separate scopes matching
+                // `check_health_and_idle`'s `last_activity` -> `active_calls` lock order) so a long
+                // request can never briefly observe `active_calls == 0` alongside a stale timestamp.
+                {
+                    app.last_activity
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.to_string(), Instant::now());
+                }
+                {
+                    let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(count) = active.get_mut(id) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            active.remove(id);
+                        }
                     }
                 }
             }
@@ -311,6 +317,10 @@ pub struct Settings {
     /// passes `--no-kv-offload` for GGUF models).
     #[serde(default)]
     pub kv_offload_policy: KvOffloadPolicy,
+    /// Thermal / speed-limit mode (`full_speed`, `auto`, `quiet`, `cool`) for controlling heat
+    /// and fan noise during long local inference runs.
+    #[serde(default)]
+    pub thermal_mode: ThermalMode,
     /// Target maximum context window (capped at each model's native `context_length`).
     #[serde(default)]
     pub context_target: ContextTarget,
@@ -419,6 +429,7 @@ impl Default for Settings {
             notify_idle_unload: true,
             kv_cache_policy: KvCachePolicy::Auto,
             kv_offload_policy: KvOffloadPolicy::Auto,
+            thermal_mode: ThermalMode::FullSpeed,
             context_target: ContextTarget::MaxNative,
             context_target_configured: false,
             reserved_ram_gb: None,
@@ -503,6 +514,9 @@ pub struct LoadedModel {
     /// Host RAM bytes occupied by the KV cache when `kv_in_ram` is true.
     #[serde(default)]
     pub kv_ram_bytes: u64,
+    /// Host RAM bytes occupied by offloaded MoE experts (hybrid VRAM + RAM offloading).
+    #[serde(default)]
+    pub ram_offload_bytes: u64,
     /// Of system memory, with the conversations it keeps.
     #[serde(skip)]
     ram: u64,
@@ -556,7 +570,115 @@ impl Running {
                 "{} is loaded without a vision projector (mmproj). Open Settings → Models → On this Mac → Add-ons to download its vision projector, then reload the model.",
                 self.model.name
             )),
+            ModelServer::Basalt(_) => Some(format!(
+                "{} does not bundle a vision projector in its .basalt pack. Remove the image or switch to a multimodal model.",
+                self.model.name
+            )),
         }
+    }
+}
+
+/// Persisted per-model performance telemetry remembered across restarts for the model picker:
+/// observed decode speed (tok/s) and average tokens consumed per completed task/turn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelPerfStats {
+    /// Number of completed chat tasks/turns recorded for this model.
+    #[serde(default)]
+    pub tasks: u64,
+    /// Total tokens (prompt + completion) across completed tasks.
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// Total generated completion tokens across completed tasks.
+    #[serde(default)]
+    pub completion_tokens: u64,
+    /// Running average decode speed in tokens/sec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_decode_tps: Option<f64>,
+    /// Most recently observed decode speed in tokens/sec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_decode_tps: Option<f64>,
+    /// Count of valid decode-speed samples accumulated in `tps_sum`.
+    #[serde(default)]
+    pub tps_samples: u64,
+    /// Sum of valid decode-speed samples.
+    #[serde(default)]
+    pub tps_sum: f64,
+    /// Unix timestamp (seconds) when stats were last updated.
+    #[serde(default)]
+    pub last_used_unix: u64,
+}
+
+impl ModelPerfStats {
+    /// Observed decode speed in tokens/sec (running average, falling back to last sample).
+    pub fn decode_tps(&self) -> Option<f64> {
+        self.avg_decode_tps
+            .or(self.last_decode_tps)
+            .filter(|t| t.is_finite() && *t > 0.0)
+    }
+
+    /// Average total tokens per completed task/turn.
+    pub fn avg_tokens_per_task(&self) -> Option<u64> {
+        (self.tasks > 0 && self.total_tokens > 0).then(|| self.total_tokens / self.tasks)
+    }
+
+    /// Records a decode speed sample (tok/s), updating both `last_decode_tps` and `avg_decode_tps`.
+    pub fn record_decode_tps(&mut self, tps: f64, now_unix: u64) {
+        if !tps.is_finite() || tps <= 0.0 || tps > 100_000.0 {
+            return;
+        }
+        self.last_decode_tps = Some(tps);
+        self.tps_samples = self.tps_samples.saturating_add(1);
+        self.tps_sum += tps;
+        self.avg_decode_tps = Some(self.tps_sum / self.tps_samples as f64);
+        self.last_used_unix = now_unix;
+    }
+
+    /// Records a completed task's token usage and optional decode speed.
+    pub fn record_task(
+        &mut self,
+        decode_tps: Option<f64>,
+        total_tokens: u64,
+        completion_tokens: u64,
+        now_unix: u64,
+    ) {
+        if total_tokens > 0 || completion_tokens > 0 {
+            self.tasks = self.tasks.saturating_add(1);
+            self.total_tokens = self.total_tokens.saturating_add(total_tokens);
+            self.completion_tokens = self.completion_tokens.saturating_add(completion_tokens);
+            self.last_used_unix = now_unix;
+        }
+        if let Some(tps) = decode_tps {
+            self.record_decode_tps(tps, now_unix);
+        }
+    }
+
+    /// Formats a compact summary for model picker subtitles (e.g. `"112 tok/s · 14k tok/task"`).
+    pub fn compact_picker_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(tps) = self.decode_tps() {
+            let formatted = if tps >= 10.0 {
+                format!("{:.0} tok/s", tps)
+            } else {
+                format!("{:.1} tok/s", tps)
+            };
+            parts.push(formatted);
+        }
+        if let Some(avg_tok) = self.avg_tokens_per_task() {
+            parts.push(format!("{} tok/task", format_compact_tokens(avg_tok)));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens}")
     }
 }
 
@@ -981,6 +1103,10 @@ pub struct App {
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
     /// Custom user-assigned chat thread titles, keyed by `project/chat`.
     chat_titles: Mutex<HashMap<String, String>>,
+    /// Persisted per-model decode speed & tokens-per-task stats, keyed by model ID (or `sub:<provider>:<family>`).
+    model_stats: Mutex<HashMap<String, ModelPerfStats>>,
+    /// Shared thermal pacer throttling consecutive upstream inference calls in Auto / Quiet / Cool mode.
+    thermal_pacer: Arc<ThermalPacer>,
     /// Each model's last conversation, on disk.
     pub conversations: Conversations,
     /// Shared localhost HTTP client (`no_proxy`, no redirects) for internal guard API calls.
@@ -1332,6 +1458,7 @@ impl App {
             .context("building internal localhost HTTP client")?;
         let mcp_caps = Arc::new(McpCapabilities::new());
         let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
+        let initial_thermal_mode = settings.thermal_mode;
         Ok(Self {
             conversations,
             local_http,
@@ -1382,6 +1509,8 @@ impl App {
             settled_chats: Mutex::new(load_json_or_backup(&paths.settled_chats(), "settled_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             chat_titles: Mutex::new(load_json_or_backup(&paths.chat_titles(), "chat_titles.json")),
+            model_stats: Mutex::new(load_json_or_backup(&paths.model_stats(), "model-stats.json")),
+            thermal_pacer: Arc::new(ThermalPacer::new(initial_thermal_mode)),
             paths,
         })
     }
@@ -1409,6 +1538,11 @@ impl App {
     /// Status of the Apple Silicon MoEShift SSD-streaming runtime (`davide-troiani/moeshift`).
     pub fn moeshift_runtime_status(&self) -> MoeshiftRuntimeStatus {
         moeshift::runtime_status(&self.paths)
+    }
+
+    /// Status of the optional on-demand NVIDIA Blackwell Basalt runtime (`jesdga95/basalt`).
+    pub fn basalt_runtime_status(&self) -> BasaltRuntimeStatus {
+        basalt::runtime_status(&self.paths)
     }
 
     /// Status of the Entropy coding harness (embedded baseline vs newer out-of-band sidecar).
@@ -1470,6 +1604,28 @@ impl App {
             "Unload any running MoEShift model before removing the MoEShift runtime."
         );
         let removed = moeshift::remove_managed_runtime(&self.paths)?;
+        if removed {
+            self.bus.emit(AppEvent::Discovery);
+        }
+        Ok(removed)
+    }
+
+    /// Whether any Basalt model server is currently loaded or starting.
+    pub fn has_running_basalt_server(&self) -> bool {
+        self.models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.format.is_basalt() && !matches!(m.state, LoadState::Failed { .. }))
+    }
+
+    /// Removes the app-managed Basalt runtime when no Basalt model is currently loaded.
+    pub fn remove_basalt_runtime(&self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.has_running_basalt_server(),
+            "Unload any running Basalt model before removing the Basalt runtime."
+        );
+        let removed = basalt::remove_managed_runtime(&self.paths)?;
         if removed {
             self.bus.emit(AppEvent::Discovery);
         }
@@ -2330,6 +2486,8 @@ impl App {
             // The judge's threshold was set with a 16-bit cache.
             kv: KvType::F16,
             kv_in_ram: false,
+            moe_offload: runtime::MoeOffload::None,
+            thermal_mode: ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -2507,6 +2665,7 @@ impl App {
         };
         let config = self.build_guard_config();
         let call_app = Arc::downgrade(self);
+        let pace_app = Arc::downgrade(self);
         let load_app = Arc::downgrade(self);
         let stats_app = Arc::downgrade(self);
         let mcp_app = Arc::downgrade(self);
@@ -2526,7 +2685,16 @@ impl App {
                 Box::new(ActiveCallGuard {
                     app: call_app.clone(),
                     model_id,
+                    started_at: Instant::now(),
                     _awake: AwakeAfter(Some(Awake::hold())),
+                })
+            })),
+            before_model_call: Some(Arc::new(move || {
+                let pace_app = pace_app.clone();
+                Box::pin(async move {
+                    if let Some(app) = pace_app.upgrade() {
+                        app.thermal_pacer.wait_if_cooling().await;
+                    }
                 })
             })),
             // Load any compatible installed model on demand when a harness requests it.
@@ -3261,6 +3429,23 @@ impl App {
                 }
             });
         }
+        // Proactively download & provision Basalt in the background when the user picks a Basalt model.
+        if model.format.is_basalt()
+            && basalt::is_supported_platform()
+            && basalt::resolve_basalt(Some(&app.paths)).is_none()
+        {
+            let warmup_app = self.clone();
+            tokio::spawn(async move {
+                match basalt::install_managed_runtime_with_progress(&warmup_app.paths, |_, _| {}).await {
+                    Ok(_) => {
+                        warmup_app.bus.emit(AppEvent::Discovery);
+                    }
+                    Err(e) => {
+                        tracing::debug!("background Basalt runtime download deferred until load: {e:#}");
+                    }
+                }
+            });
+        }
         tokio::spawn(async move {
             let _awake = Awake::hold();
             let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
@@ -3854,6 +4039,25 @@ impl App {
         Ok(())
     }
 
+    /// Current Thermal Mode (`FullSpeed`, `Auto`, `Quiet`, `Cool`).
+    pub fn thermal_mode(&self) -> ThermalMode {
+        self.settings.lock().unwrap().thermal_mode
+    }
+
+    /// Persists Thermal Mode and updates the live guard thermal pacer immediately.
+    pub fn set_thermal_mode(&self, mode: ThermalMode) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().thermal_mode = mode;
+        self.thermal_pacer.set_mode(mode);
+        self.save_settings()?;
+        self.emit_status();
+        Ok(())
+    }
+
+    /// Cached host thermal snapshot (macOS thermal pressure or NVIDIA GPU temperature).
+    pub fn thermal_status(&self) -> ThermalStatus {
+        self.thermal_pacer.thermal_status()
+    }
+
     /// User-configured host RAM reserve override in whole GiB (`None` = system minimum).
     pub fn reserved_ram_gb(&self) -> Option<u32> {
         self.settings.lock().unwrap().reserved_ram_gb
@@ -4120,6 +4324,7 @@ impl App {
                         ModelFormat::Mlx => "mlx-server",
                         ModelFormat::Splash => "splash-server",
                         ModelFormat::Moeshift => "moeshift-server",
+                        ModelFormat::Basalt => "basalt-server",
                     };
                     let log_file = self.paths.logs().join(format!(
                         "{prefix}-{}.log",
@@ -4400,7 +4605,7 @@ impl App {
                 if let Some(p_fit) = p_fit {
                     let p_ram = self
                         .model_hardware()
-                        .host_ram_for(p_fit.required, p_fit.kv_ram_bytes);
+                        .host_ram_for(p_fit.required, p_fit.ram_only_bytes());
                     models.push(LoadedModel {
                         id: pending.id,
                         name: pending.model.name,
@@ -4411,6 +4616,7 @@ impl App {
                         speculative: None,
                         kv_in_ram: p_fit.kv_in_ram,
                         kv_ram_bytes: p_fit.kv_ram_bytes,
+                        ram_offload_bytes: p_fit.ram_offload_bytes,
                         ram: p_ram,
                         load_id: 0,
                     });
@@ -4486,6 +4692,7 @@ impl App {
         let is_mlx = model.model.format.is_mlx();
         let is_splash = model.model.format.is_splash();
         let is_moeshift = model.model.format.is_moeshift();
+        let is_basalt = model.model.format.is_basalt();
         let is_gguf = model.model.format.is_gguf();
         let entry = model.entry_path().context("model has no entry path")?;
         let llama_binary = if is_gguf {
@@ -4520,15 +4727,24 @@ impl App {
         } else {
             None
         };
+        let existing_basalt_runtime = if is_basalt {
+            if !basalt::is_supported_platform() {
+                bail!("{}", basalt::unsupported_reason());
+            }
+            basalt::resolve_basalt(Some(&self.paths))
+        } else {
+            None
+        };
         let needs_mlx_setup = is_mlx && existing_mlx_runtime.is_none();
         let needs_splash_setup = is_splash && existing_splash_runtime.is_none();
         let needs_moeshift_setup = is_moeshift && existing_moeshift_runtime.is_none();
+        let needs_basalt_setup = is_basalt && existing_basalt_runtime.is_none();
         secrets::upstream_api_key(&self.paths)?;
         let load_id = self.next_load_id.fetch_add(1, Ordering::Relaxed);
         let file_key = Self::model_file_key(id);
         let curated = self.catalog.curated_for(&model.model.repo, model.model.format);
         let spec_n_max = curated.and_then(|m| m.spec_draft_n_max).unwrap_or(DEFAULT_SPEC_DRAFT_N_MAX);
-        let mmproj_path = if is_mlx {
+        let mmproj_path = if is_mlx || is_basalt {
             None
         } else {
             runtime::find_companion_mmproj(&entry)
@@ -4605,7 +4821,7 @@ impl App {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
             let model_memory = base_gpu.saturating_add(draft_reserve);
-            let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
+            let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
             let (initial_lazy_engram, engram_ram_reserve) = if is_gguf && effective_engram_bytes > 0 {
                 let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_host_ram));
                 let keep_threshold = effective_engram_bytes
@@ -4633,7 +4849,7 @@ impl App {
             };
             models.retain(|m| m.id != id);
             let state = LoadState::Loading {
-                progress: Some(if needs_mlx_setup || needs_splash_setup || needs_moeshift_setup { 0.04 } else { 0.03 }),
+                progress: Some(if needs_mlx_setup || needs_splash_setup || needs_moeshift_setup || needs_basalt_setup { 0.04 } else { 0.03 }),
                 stage: Some(
                     if needs_mlx_setup {
                         "Setting up MLX runtime (first time only)…"
@@ -4641,12 +4857,16 @@ impl App {
                         "Downloading Splash runtime (first time only)…"
                     } else if needs_moeshift_setup {
                         "Setting up MoEShift runtime (first time only)…"
+                    } else if needs_basalt_setup {
+                        "Downloading Basalt runtime (first time only)…"
                     } else if is_mlx {
                         "Starting MLX server…"
                     } else if is_splash {
                         "Starting Splash server…"
                     } else if is_moeshift {
                         "Checking SSD experts…"
+                    } else if is_basalt {
+                        "Starting Basalt server…"
                     } else {
                         "Starting llama-server…"
                     }
@@ -4669,6 +4889,7 @@ impl App {
                     },
                     kv_in_ram: fit.kv_in_ram,
                     kv_ram_bytes: fit.kv_ram_bytes,
+                    ram_offload_bytes: fit.ram_offload_bytes,
                     ram: model_host_ram
                         .saturating_add(engram_ram_reserve)
                         .saturating_add(prompt_cache),
@@ -4818,6 +5039,8 @@ impl App {
                 "splash-server"
             } else if is_moeshift {
                 "moeshift-server"
+            } else if is_basalt {
+                "basalt-server"
             } else {
                 "llama-server"
             }
@@ -5286,6 +5509,147 @@ impl App {
                         Err(e.context(format!("see {}", log_file.display())))
                     }
                 }
+            } else if is_basalt {
+                let (basalt_rt, auto_installed) = match existing_basalt_runtime {
+                    Some(rt) => (rt, false),
+                    None => {
+                        let rt = basalt::install_managed_runtime_with_progress(&self.paths, |frac, stage| {
+                            let mapped = (frac * 0.45).clamp(0.02, 0.45);
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(mapped),
+                                    stage: Some(stage.to_string()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: mapped,
+                                stage: stage.to_string(),
+                            });
+                        })
+                        .await?;
+                        self.bus.emit(AppEvent::Discovery);
+                        (rt, true)
+                    }
+                };
+                if !still_active() {
+                    bail!("{} was unloaded while it loaded", model.model.name);
+                }
+                let cache_dir = save_conversations_pref
+                    .then(|| self.paths.basalt_cache_dir().join(&file_key));
+                let has_vision = model.model.basalt_has_vision
+                    || basalt::read_local_file(&entry).is_ok_and(|bi| bi.has_vision);
+                let arch = if !model.model.arch.is_empty() {
+                    model.model.arch.clone()
+                } else {
+                    basalt::read_local_file(&entry)
+                        .map(|bi| bi.arch)
+                        .unwrap_or_default()
+                };
+                let mut current_fit = fit;
+                loop {
+                    let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                    let config = BasaltServerConfig {
+                        binary: basalt_rt.path.clone(),
+                        model_path: entry.clone(),
+                        arch: arch.clone(),
+                        alias: model.alias.clone(),
+                        context: current_fit.context,
+                        port: runtime::free_port()?,
+                        api_key_file: ephemeral_key.path().to_path_buf(),
+                        log_file: log_file.clone(),
+                        run_dir: self.paths.run(),
+                        cache_dir: cache_dir.clone(),
+                        sampling: curated.and_then(|m| m.sampling).or(model.model.sampling),
+                        reasoning_budget: curated
+                            .and_then(|m| m.reasoning_budget)
+                            .or(model.model.reasoning_budget),
+                        kv: current_fit.kv,
+                        has_vision,
+                    };
+                    let mut server = BasaltServer::start(config.clone())
+                        .await?
+                        .with_ephemeral_key_file(ephemeral_key);
+                    if let Some(pid) = server.pid() {
+                        self.loading_pids.lock().unwrap().insert(load_id, pid);
+                        self.remember_pid_port(&file_key, pid, Some(config.port));
+                    }
+                    if !still_active() {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        bail!("{} was unloaded while it loaded", model.model.name);
+                    }
+                    match server
+                        .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                            let fraction = if auto_installed {
+                                (0.46 + p.fraction * 0.53).min(0.99)
+                            } else {
+                                p.fraction
+                            };
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(fraction),
+                                    stage: Some(p.stage.clone()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: fraction,
+                                stage: p.stage,
+                            });
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            fit = current_fit;
+                            break anyhow::Ok((ModelServer::Basalt(server), has_vision));
+                        }
+                        Err(_) if !still_active() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            break Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name));
+                        }
+                        Err(e) => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            if let Some(safer_kv) = current_fit.kv.safer_fallback() {
+                                let hw_now = self.model_hardware();
+                                let fit_opts = self.fit_options();
+                                if let Some(next_fit) =
+                                    model.model.fit_for_hardware_with_kv(&hw_now, safer_kv, fit_opts)
+                                {
+                                    tracing::warn!(
+                                        "{}: Basalt load failed with {} KV ({e:#}); retrying with {} KV at {}",
+                                        model.alias,
+                                        current_fit.kv.short_label(),
+                                        safer_kv.short_label(),
+                                        format_context(next_fit.context)
+                                    );
+                                    current_fit = next_fit;
+                                    continue;
+                                }
+                            }
+                            break Err(e.context(format!("see {}", log_file.display())));
+                        }
+                    }
+                }
             } else {
                 let binary = llama_binary.unwrap();
                 if let Some(mmproj) = &mmproj_path {
@@ -5320,6 +5684,16 @@ impl App {
                     && self.hardware.total_memory <= 16 * (1u64 << 30))
                     || tight_vram)
                     .then_some(256);
+                let initial_moe_offload = if fit.ram_offload_bytes > 0 {
+                    tracing::info!(
+                        "{}: using hybrid VRAM + RAM MoE offloading (~{:.1} GiB overflow experts in host RAM; speed will be reduced compared to all-VRAM)",
+                        model.alias,
+                        fit.ram_offload_bytes as f64 / (1u64 << 30) as f64
+                    );
+                    runtime::MoeOffload::AutoFit
+                } else {
+                    runtime::MoeOffload::None
+                };
                 let mut config = ServerConfig {
                     binary,
                     model_path: entry.clone(),
@@ -5338,6 +5712,8 @@ impl App {
                     lazy_engram: initial_lazy_engram,
                     kv: fit.kv,
                     kv_in_ram: fit.kv_in_ram,
+                    moe_offload: initial_moe_offload,
+                    thermal_mode: self.thermal_mode(),
                     ubatch_size: low_mem_ubatch,
                     slot_dir: slot_dir.clone(),
                 };
@@ -5426,6 +5802,22 @@ impl App {
                             })
                             .await
                             .unwrap_or_default();
+                            let log_lower = log_text.to_ascii_lowercase();
+                            if config.moe_offload == runtime::MoeOffload::AutoFit
+                                && (log_lower.contains("invalid argument: --fit")
+                                    || log_lower.contains("unknown argument: --fit")
+                                    || log_lower.contains("invalid argument: --fit-ctx"))
+                            {
+                                self.loading_pids.lock().unwrap().remove(&load_id);
+                                clear_pid_if_owned();
+                                tracing::warn!(
+                                    "{}: llama-server does not support --fit; retrying hybrid MoE offload with --cpu-moe",
+                                    model.alias
+                                );
+                                config.moe_offload = runtime::MoeOffload::AllExpertsInRam;
+                                config.port = runtime::free_port()?;
+                                continue;
+                            }
                             let hint = classify_gguf_startup_failure(&log_text);
                             let can_offload_kv_to_ram = !config.kv_in_ram
                                 && self.kv_offload_policy() != KvOffloadPolicy::GpuOnly
@@ -5520,7 +5912,7 @@ impl App {
                                         .required
                                         .saturating_add(mmproj_reserve)
                                         .saturating_add(draft_reserve);
-                                    let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
+                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
                                     if engram_ram_reserve > 0
                                         && ram_used
                                             .saturating_add(model_host_ram)
@@ -5545,10 +5937,11 @@ impl App {
                                         hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                     );
                                     if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram, m.speculative) = (
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram, m.speculative) = (
                                             model_memory,
                                             fit.kv_in_ram,
                                             fit.kv_ram_bytes,
+                                            fit.ram_offload_bytes,
                                             model_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache),
@@ -5587,7 +5980,7 @@ impl App {
                                         .required
                                         .saturating_add(mmproj_reserve)
                                         .saturating_add(draft_reserve);
-                                    let model_host_ram = hw.host_ram_for(model_memory, fit.kv_ram_bytes);
+                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
                                     if engram_ram_reserve > 0
                                         && ram_used
                                             .saturating_add(model_host_ram)
@@ -6453,6 +6846,56 @@ impl App {
         let payload = serde_json::to_string(&*models)?;
         superviser_core::paths::write_private(&self.paths.chat_models(), payload.as_bytes())?;
         Ok(())
+    }
+
+    /// Returns persisted performance stats (decode tok/s, avg tokens/task) for `model_key`.
+    pub fn model_perf_stats(&self, model_key: &str) -> Option<ModelPerfStats> {
+        self.model_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_key)
+            .cloned()
+    }
+
+    /// Snapshot of all persisted per-model performance stats (keyed by local model ID or
+    /// `sub:<provider>:<family_id>`).
+    pub fn all_model_perf_stats(&self) -> HashMap<String, ModelPerfStats> {
+        self.model_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Records a completed task's observed decode speed (tok/s) and token count for `model_key`
+    /// and persists the updated stats to `model-stats.json`.
+    pub fn record_model_task_perf(
+        &self,
+        model_key: &str,
+        decode_tps: Option<f64>,
+        total_tokens: u64,
+        completion_tokens: u64,
+    ) {
+        if model_key.trim().is_empty()
+            || (decode_tps.is_none() && total_tokens == 0 && completion_tokens == 0)
+        {
+            return;
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let payload = {
+            let mut map = self.model_stats.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(model_key.to_string()).or_default();
+            entry.record_task(decode_tps, total_tokens, completion_tokens, now_unix);
+            serde_json::to_string(&*map)
+        };
+        if let Ok(payload) = payload
+            && let Err(e) =
+                superviser_core::paths::write_private(&self.paths.model_stats(), payload.as_bytes())
+        {
+            tracing::warn!("failed to persist model-stats.json: {e}");
+        }
     }
 
     /// A project's archived chats.
@@ -7485,6 +7928,7 @@ mod tests {
             speculative: None,
             kv_in_ram: false,
             kv_ram_bytes: 0,
+            ram_offload_bytes: 0,
             ram,
             load_id: 1,
         };
@@ -7521,6 +7965,7 @@ mod tests {
                 speculative: None,
                 kv_in_ram: false,
                 kv_ram_bytes: 0,
+                ram_offload_bytes: 0,
                 ram: 1,
                 load_id: 1,
             });
@@ -7869,6 +8314,7 @@ mod tests {
                 speculative: None,
                 kv_in_ram: false,
                 kv_ram_bytes: 0,
+                ram_offload_bytes: 0,
                 ram: 1,
                 load_id: 1,
             });
@@ -8090,6 +8536,7 @@ mod tests {
             speculative: None,
             kv_in_ram: false,
             kv_ram_bytes: 0,
+            ram_offload_bytes: 0,
             memory: 8_000_000_000,
             ram: 9_000_000_000,
             state: LoadState::Loading { progress: Some(0.5), stage: Some("Loading weights…".into()) },
@@ -8212,6 +8659,38 @@ mod tests {
         let p2 = Project::new(proj2_dir);
         assert!(app.save_project(p2.clone()).is_err());
         assert!(app.project(&p2.id).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_perf_stats_persist_decode_speed_and_tokens_per_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-model-perf-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        let key = "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL";
+        app.record_model_task_perf(key, Some(112.0), 12_000, 1_500);
+        app.record_model_task_perf(key, Some(116.0), 16_000, 2_000);
+        // Non-finite or zero speeds must not poison averages.
+        app.record_model_task_perf(key, Some(f64::NAN), 0, 0);
+
+        let loaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        let stats = loaded.model_perf_stats(key).expect("persisted stats");
+        assert_eq!(stats.tasks, 2);
+        assert_eq!(stats.avg_tokens_per_task(), Some(14_000));
+        assert!((stats.decode_tps().unwrap() - 114.0).abs() < 0.01);
+        assert_eq!(
+            stats.compact_picker_summary().as_deref(),
+            Some("114 tok/s · 14k tok/task")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

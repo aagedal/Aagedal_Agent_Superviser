@@ -70,6 +70,7 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
             "mlx",
             "splash",
             "moeshift",
+            "basalt",
         ],
     ),
     (
@@ -79,8 +80,9 @@ const MAP_LAYERS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "5. Speed & Long-Context",
-        "KV cache, attention tricks & speculative decoding",
+        "Prefill vs. decode, KV cache, attention tricks & speculative decoding",
         &[
+            "prefill-decode",
             "kv-cache",
             "hybrid-attention",
             "sparse-attention",

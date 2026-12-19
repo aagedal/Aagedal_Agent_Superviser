@@ -65,6 +65,9 @@ impl InstalledModel {
             ModelFormat::Gguf | ModelFormat::Moeshift => {
                 self.model.quant.entry_file().map(|f| self.dir.join(quant::local_path(&f.path)))
             }
+            ModelFormat::Basalt => {
+                self.model.quant.entry_file().map(|f| self.dir.join(&f.path))
+            }
             ModelFormat::Mlx => Some(self.dir.clone()),
             ModelFormat::Splash => self
                 .model
@@ -92,6 +95,8 @@ pub fn model_id(model: &CatalogModel) -> String {
         format!("{}:{}:splash", model.repo, model.quant.label)
     } else if model.format.is_moeshift() {
         format!("{}:{}:moeshift", model.repo, model.quant.label)
+    } else if model.format.is_basalt() {
+        format!("{}:{}:basalt", model.repo, model.quant.label)
     } else {
         format!("{}:{}", model.repo, model.quant.label)
     }
@@ -105,6 +110,8 @@ pub fn alias(repo: &str) -> String {
         .or_else(|| name.strip_suffix("-gguf"))
         .or_else(|| name.strip_suffix("-MLX"))
         .or_else(|| name.strip_suffix("-mlx"))
+        .or_else(|| name.strip_suffix("-Basalt"))
+        .or_else(|| name.strip_suffix("-basalt"))
         .unwrap_or(name);
     let cleaned: String = name
         .to_ascii_lowercase()
@@ -114,14 +121,16 @@ pub fn alias(repo: &str) -> String {
     if cleaned.is_empty() { "model".into() } else { cleaned }
 }
 
-/// Format-aware alias: appends `-mlx` for MLX models and `-splash` for Splash models when not
-/// already present, preventing alias collisions if multiple formats of a model are loaded side by side.
+/// Format-aware alias: appends `-mlx` for MLX models, `-splash` for Splash models, `-moeshift`
+/// for MoEShift models, and `-basalt` for Basalt models when not already present, preventing
+/// alias collisions if multiple formats of a model are loaded side by side.
 pub fn alias_for(repo: &str, format: ModelFormat) -> String {
     let base = alias(repo);
     match format {
         ModelFormat::Mlx if !base.contains("mlx") => format!("{base}-mlx"),
         ModelFormat::Splash if !base.contains("splash") => format!("{base}-splash"),
         ModelFormat::Moeshift if !base.contains("moeshift") => format!("{base}-moeshift"),
+        ModelFormat::Basalt if !base.contains("basalt") => format!("{base}-basalt"),
         _ => base,
     }
 }
@@ -129,7 +138,7 @@ pub fn alias_for(repo: &str, format: ModelFormat) -> String {
 fn local_file_dest(dir: &Path, model: &CatalogModel, rel_path: &str) -> PathBuf {
     match model.format {
         ModelFormat::Gguf | ModelFormat::Moeshift => dir.join(quant::local_path(rel_path)),
-        ModelFormat::Mlx => dir.join(rel_path),
+        ModelFormat::Mlx | ModelFormat::Basalt => dir.join(rel_path),
         ModelFormat::Splash => {
             if rel_path.to_ascii_lowercase().ends_with(".gguf") {
                 dir.join(quant::local_path(rel_path))
@@ -151,6 +160,8 @@ fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
         format!("{}-splash", sanitize(&model.quant.label))
     } else if model.format.is_moeshift() {
         format!("{}-moeshift", sanitize(&model.quant.label))
+    } else if model.format.is_basalt() {
+        format!("{}-basalt", sanitize(&model.quant.label))
     } else {
         sanitize(&model.quant.label)
     };
@@ -517,6 +528,7 @@ pub fn find_reusable_local_gguf<'a>(
                     ModelFormat::Splash => 1,
                     ModelFormat::Moeshift => 2,
                     ModelFormat::Mlx => 3,
+                    ModelFormat::Basalt => 4,
                 },
             )
         });
@@ -754,6 +766,10 @@ fn install_moeshift_from_local_with_free_space(
         splash_draft: None,
         moeshift_resident_bytes,
         moeshift_experts_bytes: inspected.total_expert_bytes,
+        basalt_vram_core_bytes: 0,
+        basalt_experts_bytes: 0,
+        basalt_has_vision: false,
+        is_moe: true,
         quant: crate::hub::QuantGroup {
             label: quant_label,
             files: linked_specs.iter().map(|(_, rf)| rf.clone()).collect(),

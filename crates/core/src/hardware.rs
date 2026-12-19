@@ -1,6 +1,6 @@
 //! How much memory a model may use on this machine.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const GIB: u64 = 1 << 30;
 
@@ -32,6 +32,10 @@ pub struct Hardware {
     /// or when `SUPERVISER_SPLASH_SERVER` is explicitly set.
     #[serde(default)]
     pub splash_supported: bool,
+    /// True when this machine has an NVIDIA Blackwell GPU (`sm_120` / `sm_121`) on Linux or
+    /// Windows capable of running Basalt, or when `SUPERVISER_BASALT_SERVER` is explicitly set.
+    #[serde(default)]
+    pub basalt_supported: bool,
     pub os: &'static str,
     pub arch: &'static str,
 }
@@ -54,6 +58,7 @@ impl Hardware {
             ram_budget: ram_budget(total, unified),
             unified_memory: unified,
             splash_supported: crate::splash::is_supported_platform(),
+            basalt_supported: crate::basalt::is_supported_platform(),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
         }
@@ -254,8 +259,17 @@ impl Hardware {
             ram_budget: ram_budget(total_memory, false),
             unified_memory: false,
             splash_supported: false,
+            basalt_supported: false,
             os: "linux",
             arch: "x86_64",
+        }
+    }
+
+    /// Constructs a synthetic NVIDIA Blackwell PC profile (`sm_120`, Basalt-capable).
+    pub fn blackwell_pc(vram_total: u64, total_memory: u64) -> Self {
+        Self {
+            basalt_supported: true,
+            ..Self::discrete_pc(vram_total, total_memory)
         }
     }
 }
@@ -314,6 +328,28 @@ fn parse_vram_env(raw: &str) -> Option<u64> {
     }
     let bytes = (gb * GIB as f64).round() as u64;
     (bytes >= MIN_DISCRETE_VRAM).then_some(bytes)
+}
+
+/// Parses `nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits` output
+/// (e.g. `"12.0"` for RTX 50-series `sm_120`, `"12.1"` for DGX/RTX Spark `sm_121`) and
+/// returns `true` when at least one GPU reports NVIDIA Blackwell (`compute_cap >= 12.0`).
+pub fn parse_nvidia_blackwell_support(output: &str) -> bool {
+    for line in output.lines() {
+        let token = line.split_whitespace().next().unwrap_or("").trim().trim_end_matches(',');
+        let Some((maj_str, min_str)) = token.split_once('.') else {
+            continue;
+        };
+        let Ok(major) = maj_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(_minor) = min_str.parse::<u32>() else {
+            continue;
+        };
+        if major >= 12 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses `nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits` output (MiB per line)
@@ -792,6 +828,333 @@ fn select_best_disk_entry<'a>(
     entries.iter().max_by_key(|(_, total, _)| *total)
 }
 
+/// Controls inference speed and thermal behavior to reduce fan noise and heat during long runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalMode {
+    /// Full speed with no artificial pauses or power-saving runtime caps (default).
+    #[default]
+    FullSpeed,
+    /// Full speed while cool; automatically inserts cooling pauses between consecutive agent
+    /// turns when the host reports elevated thermal pressure or an NVIDIA GPU runs hot.
+    Auto,
+    /// Lower fan noise: applies cooler `llama-server` flags (`--poll 0`, `--prio -1`, capped
+    /// prefill batch size & CPU threads) plus moderate cooling pauses (~65% duty cycle) between
+    /// back-to-back inference calls.
+    Quiet,
+    /// Maximum cooling for laptops and warm rooms: cooler `llama-server` flags plus longer
+    /// cooling pauses (~40% duty cycle) between back-to-back inference calls.
+    Cool,
+}
+
+impl ThermalMode {
+    pub const ALL: &'static [Self] = &[Self::FullSpeed, Self::Auto, Self::Quiet, Self::Cool];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullSpeed => "Full speed",
+            Self::Auto => "Auto (on heat)",
+            Self::Quiet => "Quiet",
+            Self::Cool => "Cool",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::FullSpeed => "Full",
+            Self::Auto => "Auto",
+            Self::Quiet => "Quiet",
+            Self::Cool => "Cool",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FullSpeed => {
+                "Maximum performance with no artificial pauses or power-saving caps."
+            }
+            Self::Auto => {
+                "Runs at full speed while cool; automatically adds short GPU cooling pauses between agent turns if macOS thermal pressure rises or an NVIDIA GPU exceeds 70 °C."
+            }
+            Self::Quiet => {
+                "Reduces fan noise with cooler llama-server flags (--poll 0, low priority, capped prefill batch & CPU threads) plus ~65% duty-cycle cooling pauses between back-to-back turns across all runtimes."
+            }
+            Self::Cool => {
+                "Keeps laptops and GPUs cool during long sessions with aggressive prefill/thread caps and ~40% duty-cycle cooling pauses between back-to-back turns across all runtimes."
+            }
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::FullSpeed => 0,
+            Self::Auto => 1,
+            Self::Quiet => 2,
+            Self::Cool => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Auto,
+            2 => Self::Quiet,
+            3 => Self::Cool,
+            _ => Self::FullSpeed,
+        }
+    }
+
+    /// True when `llama-server` should be launched with lower-heat runtime flags
+    /// (`--poll 0`, `--prio -1`, capped prefill batch & CPU threads).
+    pub fn uses_cool_runtime_flags(self) -> bool {
+        matches!(self, Self::Quiet | Self::Cool)
+    }
+
+    /// Returns `(batch_size, ubatch_size)` caps to limit peak prompt-prefill power spikes.
+    pub fn cool_batch_sizes(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Quiet => Some((1024, 256)),
+            Self::Cool => Some((512, 128)),
+            Self::FullSpeed | Self::Auto => None,
+        }
+    }
+
+    /// Returns capped CPU thread count for `llama-server` when running in Quiet or Cool mode.
+    pub fn cool_threads(self, logical_cpus: usize) -> Option<u32> {
+        if logical_cpus == 0 {
+            return None;
+        }
+        let target = match self {
+            Self::Quiet => (logical_cpus / 2).max(2),
+            Self::Cool => (logical_cpus / 3).max(2),
+            Self::FullSpeed | Self::Auto => return None,
+        };
+        u32::try_from(target.min(logical_cpus)).ok()
+    }
+
+    /// Computes how long to let the GPU/CPU cool after an inference request that lasted `elapsed`.
+    pub fn cooldown_for(self, elapsed: std::time::Duration, thermal: ThermalLevel) -> std::time::Duration {
+        let secs = elapsed.as_secs_f64();
+        if !secs.is_finite() || secs <= 0.0 {
+            return std::time::Duration::ZERO;
+        }
+        let (min_elapsed, ratio, cap_secs) = match self {
+            Self::FullSpeed => return std::time::Duration::ZERO,
+            Self::Quiet => (0.5, 0.54, 8.0),
+            Self::Cool => (0.3, 1.50, 15.0),
+            Self::Auto => match thermal {
+                ThermalLevel::Nominal => return std::time::Duration::ZERO,
+                ThermalLevel::Warm => (0.5, 0.25, 3.0),
+                ThermalLevel::Hot => (0.3, 1.00, 10.0),
+                ThermalLevel::Critical => (0.2, 2.00, 18.0),
+            },
+        };
+        if secs < min_elapsed {
+            return std::time::Duration::ZERO;
+        }
+        std::time::Duration::from_secs_f64((secs * ratio).min(cap_secs))
+    }
+}
+
+/// Coarse host thermal state used by [`ThermalMode::Auto`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalLevel {
+    #[default]
+    Nominal,
+    Warm,
+    Hot,
+    Critical,
+}
+
+impl ThermalLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Nominal => "Cool",
+            Self::Warm => "Warm",
+            Self::Hot => "Hot",
+            Self::Critical => "Critical",
+        }
+    }
+}
+
+/// Snapshot of host GPU/SoC thermal pressure.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThermalStatus {
+    pub level: ThermalLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Parses `sysctl -n machdep.xcpm.cpu_thermal_level` output (`0..=100`) into a [`ThermalLevel`].
+pub fn parse_macos_thermal_level(stdout: &str) -> Option<ThermalLevel> {
+    let val: u32 = stdout.trim().parse().ok()?;
+    Some(match val {
+        0 => ThermalLevel::Nominal,
+        1..=35 => ThermalLevel::Warm,
+        36..=70 => ThermalLevel::Hot,
+        _ => ThermalLevel::Critical,
+    })
+}
+
+/// Parses `nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits` output into the
+/// hottest GPU's temperature in Celsius and corresponding [`ThermalLevel`].
+pub fn parse_nvidia_temp_c(stdout: &str) -> Option<(u32, ThermalLevel)> {
+    let max_c = stdout
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .max()?;
+    let level = match max_c {
+        0..=69 => ThermalLevel::Nominal,
+        70..=77 => ThermalLevel::Warm,
+        78..=84 => ThermalLevel::Hot,
+        _ => ThermalLevel::Critical,
+    };
+    Some((max_c, level))
+}
+
+/// Probes current host thermal status (macOS thermal level via `sysctl`, or NVIDIA GPU temp via
+/// `nvidia-smi`). Fast, non-fatal, and safe to call periodically.
+pub fn probe_thermal_status() -> ThermalStatus {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.xcpm.cpu_thermal_level"])
+            .output()
+            && out.status.success()
+            && let Some(level) = parse_macos_thermal_level(&String::from_utf8_lossy(&out.stdout))
+        {
+            let detail = match level {
+                ThermalLevel::Nominal => None,
+                other => Some(format!("macOS thermal pressure: {}", other.label())),
+            };
+            return ThermalStatus {
+                level,
+                gpu_temp_c: None,
+                detail,
+            };
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
+            .output()
+            && out.status.success()
+            && let Some((temp_c, level)) = parse_nvidia_temp_c(&String::from_utf8_lossy(&out.stdout))
+        {
+            return ThermalStatus {
+                level,
+                gpu_temp_c: Some(temp_c),
+                detail: Some(format!("GPU {temp_c} °C")),
+            };
+        }
+    }
+    ThermalStatus::default()
+}
+
+/// Shared runtime thermal pacer used by the local guard proxy to insert 0%-GPU cooling pauses
+/// between back-to-back inference requests when [`ThermalMode`] is active.
+pub struct ThermalPacer {
+    mode: std::sync::atomic::AtomicU8,
+    cooldown_until: std::sync::Mutex<Option<std::time::Instant>>,
+    cached_thermal: std::sync::Mutex<(Option<std::time::Instant>, ThermalStatus)>,
+    total_cooldown_ms: std::sync::atomic::AtomicU64,
+}
+
+impl ThermalPacer {
+    const THERMAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+    pub fn new(mode: ThermalMode) -> Self {
+        Self {
+            mode: std::sync::atomic::AtomicU8::new(mode.as_u8()),
+            cooldown_until: std::sync::Mutex::new(None),
+            cached_thermal: std::sync::Mutex::new((None, ThermalStatus::default())),
+            total_cooldown_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn mode(&self) -> ThermalMode {
+        ThermalMode::from_u8(self.mode.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set_mode(&self, mode: ThermalMode) {
+        self.mode.store(mode.as_u8(), std::sync::atomic::Ordering::Relaxed);
+        if mode == ThermalMode::FullSpeed {
+            *self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    pub fn total_cooldown_ms(&self) -> u64 {
+        self.total_cooldown_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn thermal_status(&self) -> ThermalStatus {
+        let now = std::time::Instant::now();
+        {
+            let guard = self.cached_thermal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ts) = guard.0
+                && now.saturating_duration_since(ts) < Self::THERMAL_CACHE_TTL
+            {
+                return guard.1.clone();
+            }
+        }
+        let fresh = probe_thermal_status();
+        let mut guard = self.cached_thermal.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = (Some(now), fresh.clone());
+        fresh
+    }
+
+    /// Remaining cooling pause right now (zero when FullSpeed or no active cooldown window).
+    pub fn cooldown_remaining(&self) -> std::time::Duration {
+        if self.mode() == ThermalMode::FullSpeed {
+            return std::time::Duration::ZERO;
+        }
+        let now = std::time::Instant::now();
+        let guard = self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(std::time::Duration::ZERO)
+    }
+
+    /// Sleeps asynchronously if a prior inference turn scheduled a cooling window that has not
+    /// yet elapsed. Returns immediately when the user paused naturally between prompts.
+    pub async fn wait_if_cooling(&self) {
+        let wait = self.cooldown_remaining();
+        if !wait.is_zero() {
+            self.total_cooldown_ms.fetch_add(
+                wait.as_millis().min(u64::MAX as u128) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Records the completion of one inference request and schedules a cooling window if needed.
+    pub fn record_inference_duration(&self, elapsed: std::time::Duration) {
+        let mode = self.mode();
+        if mode == ThermalMode::FullSpeed {
+            return;
+        }
+        let thermal = if mode == ThermalMode::Auto {
+            self.thermal_status().level
+        } else {
+            ThermalLevel::Nominal
+        };
+        let cooldown = mode.cooldown_for(elapsed, thermal);
+        if cooldown.is_zero() {
+            return;
+        }
+        let until = std::time::Instant::now() + cooldown;
+        let mut guard = self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(prev) => prev.max(until),
+            None => until,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,7 +1180,7 @@ mod tests {
 
     #[test]
     fn less_takes_from_both_budgets() {
-        let hardware = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, os: "macos", arch: "aarch64" };
+        let hardware = Hardware { total_memory: 16 * GIB, vram_total: None, model_budget: 10 * GIB, ram_budget: 12 * GIB, unified_memory: true, splash_supported: false, basalt_supported: false, os: "macos", arch: "aarch64" };
         let left = hardware.less(5 * GIB);
         assert_eq!((left.model_budget, left.ram_budget, left.total_memory), (5 * GIB, 7 * GIB, 16 * GIB));
         assert_eq!(hardware.less(20 * GIB).model_budget, 0);
@@ -954,6 +1317,7 @@ Pages occupied by compressor:                 205050.
             ram_budget: ram_budget(64 * GIB, true),
             unified_memory: true,
             splash_supported: false,
+            basalt_supported: false,
             os: "macos",
             arch: "aarch64",
         };
@@ -1004,10 +1368,59 @@ Pages occupied by compressor:                 205050.
             ram_budget: ram_budget(16 * GIB, true),
             unified_memory: true,
             splash_supported: false,
+            basalt_supported: false,
             os: "macos",
             arch: "aarch64",
         };
         let clamped = mac16.with_reserved_ram(Some(48));
         assert_eq!(clamped.model_budget, 6 * GIB);
+    }
+
+    #[test]
+    fn parses_nvidia_blackwell_compute_capability() {
+        assert!(parse_nvidia_blackwell_support("12.0\n"));
+        assert!(parse_nvidia_blackwell_support("12.1\n"));
+        assert!(parse_nvidia_blackwell_support("8.9\n12.0\n"));
+        assert!(!parse_nvidia_blackwell_support("8.9\n"));
+        assert!(!parse_nvidia_blackwell_support("8.6\n9.0\n"));
+        assert!(!parse_nvidia_blackwell_support(""));
+        assert!(!parse_nvidia_blackwell_support("NVIDIA-SMI has failed"));
+
+        let bw = Hardware::blackwell_pc(24 * GIB, 64 * GIB);
+        assert!(bw.basalt_supported);
+        assert!(bw.has_discrete_gpu());
+    }
+
+    #[test]
+    fn thermal_mode_parsers_cooldowns_and_pacer_behave_as_expected() {
+        use std::time::Duration;
+
+        assert_eq!(parse_macos_thermal_level("0\n"), Some(ThermalLevel::Nominal));
+        assert_eq!(parse_macos_thermal_level("20\n"), Some(ThermalLevel::Warm));
+        assert_eq!(parse_macos_thermal_level("55\n"), Some(ThermalLevel::Hot));
+        assert_eq!(parse_macos_thermal_level("90\n"), Some(ThermalLevel::Critical));
+        assert_eq!(parse_macos_thermal_level("n/a"), None);
+
+        assert_eq!(parse_nvidia_temp_c("62\n"), Some((62, ThermalLevel::Nominal)));
+        assert_eq!(parse_nvidia_temp_c("74\n"), Some((74, ThermalLevel::Warm)));
+        assert_eq!(parse_nvidia_temp_c("55\n81\n"), Some((81, ThermalLevel::Hot)));
+        assert_eq!(parse_nvidia_temp_c("88\n"), Some((88, ThermalLevel::Critical)));
+
+        assert_eq!(ThermalMode::FullSpeed.cooldown_for(Duration::from_secs(10), ThermalLevel::Critical), Duration::ZERO);
+        assert_eq!(ThermalMode::Auto.cooldown_for(Duration::from_secs(10), ThermalLevel::Nominal), Duration::ZERO);
+        assert!(ThermalMode::Auto.cooldown_for(Duration::from_secs(10), ThermalLevel::Hot) >= Duration::from_secs(9));
+        assert_eq!(ThermalMode::Quiet.cooldown_for(Duration::from_secs(100), ThermalLevel::Nominal), Duration::from_secs(8));
+        assert_eq!(ThermalMode::Cool.cooldown_for(Duration::from_secs(100), ThermalLevel::Nominal), Duration::from_secs(15));
+
+        assert_eq!(ThermalMode::FullSpeed.cool_threads(16), None);
+        assert_eq!(ThermalMode::Quiet.cool_threads(16), Some(8));
+        assert_eq!(ThermalMode::Cool.cool_threads(16), Some(5));
+
+        let pacer = ThermalPacer::new(ThermalMode::Cool);
+        pacer.record_inference_duration(Duration::from_secs(2));
+        assert!(pacer.cooldown_remaining() > Duration::from_secs(2));
+        // Switching back to FullSpeed immediately clears any pending cooldown.
+        pacer.set_mode(ThermalMode::FullSpeed);
+        assert_eq!(pacer.cooldown_remaining(), Duration::ZERO);
     }
 }

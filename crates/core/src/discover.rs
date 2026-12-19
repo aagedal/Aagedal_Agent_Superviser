@@ -22,7 +22,7 @@ use serde::Serialize;
 use crate::catalog::{CatalogModel, MIN_CONTEXT, ModelFormat, display_name};
 use crate::hub::{QuantGroup, RemoteFile};
 use crate::installed::{self, InstalledModel, Source};
-use crate::{gguf, mlx, quant};
+use crate::{basalt, gguf, mlx, quant};
 
 /// Names of models that aren't chat models: speech, embeddings, decision models, image generation.
 static NOT_CHAT: LazyLock<Regex> = LazyLock::new(|| {
@@ -159,11 +159,12 @@ struct Candidate {
 pub fn scan(locations: &Locations) -> Discovery {
     let mut discovery = Discovery::default();
     let mut candidates = Vec::new();
+    let mut basalt_candidates = Vec::new();
     for root in &locations.hf_hub {
-        scan_hf_cache(root, &mut candidates, &mut discovery);
+        scan_hf_cache(root, &mut candidates, &mut basalt_candidates, &mut discovery);
     }
     for root in &locations.lmstudio {
-        scan_publisher_tree(Source::LmStudio, root, &mut candidates, &mut discovery);
+        scan_publisher_tree(Source::LmStudio, root, &mut candidates, &mut basalt_candidates, &mut discovery);
     }
     for root in &locations.ollama {
         scan_ollama(root, &mut candidates);
@@ -290,6 +291,14 @@ pub fn scan(locations: &Locations) -> Discovery {
             }),
         }
     }
+    for c in basalt_candidates {
+        let (source, name, path) = (c.source, c.name.clone(), c.dir.join(&c.files[0]));
+        match evaluate_basalt(c) {
+            Ok(model) if !discovery.models.iter().any(|m| m.id == model.id) => discovery.models.push(model),
+            Ok(_) => {}
+            Err(reason) => discovery.skipped.push(Skipped { source, name, path, reason }),
+        }
+    }
     discovery.models.sort_by_key(|m| m.model.name.to_lowercase());
     discovery
 }
@@ -385,7 +394,46 @@ fn looks_mlx(name: &str) -> bool {
     lower.starts_with("mlx-community/") || lower.contains("mlx")
 }
 
-fn scan_hf_cache(root: &Path, candidates: &mut Vec<Candidate>, discovery: &mut Discovery) {
+fn basalt_groups(dir: &Path, depth: usize) -> Vec<(Vec<String>, PathBuf)> {
+    let mut files = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), 0)];
+    while let Some((current, level)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && level + 1 < depth {
+                stack.push((path, level + 1));
+            } else if path.is_file()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && basalt::is_basalt_file(name)
+                && let Ok(rel) = path.strip_prefix(dir)
+            {
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in files {
+        if let Some(stem) = basalt::basalt_pack_stem(&rel) {
+            grouped.entry(stem).or_default().push(rel);
+        }
+    }
+    let mut out = Vec::new();
+    for (_stem, mut group) in grouped {
+        group.sort();
+        if group.iter().any(|p| basalt::is_basalt_entry_file(p)) {
+            out.push((group, dir.to_path_buf()));
+        }
+    }
+    out
+}
+
+fn scan_hf_cache(
+    root: &Path,
+    candidates: &mut Vec<Candidate>,
+    basalt_candidates: &mut Vec<Candidate>,
+    discovery: &mut Discovery,
+) {
     for repo_dir in subdirs(root) {
         let Some(name) = repo_dir.file_name().and_then(|n| n.to_str()) else { continue };
         let Some(encoded) = name.strip_prefix("models--") else { continue };
@@ -394,7 +442,9 @@ fn scan_hf_cache(root: &Path, candidates: &mut Vec<Candidate>, discovery: &mut D
         let mut snapshots = subdirs(&repo_dir.join("snapshots"));
         snapshots.sort_by_key(|s| std::cmp::Reverse(std::fs::metadata(s).and_then(|m| m.modified()).ok()));
         let mut seen = HashSet::new();
+        let mut seen_basalt = HashSet::new();
         let mut any_gguf = false;
+        let mut any_basalt = false;
         for snapshot in &snapshots {
             for (files, dir) in gguf_groups(snapshot, 3, Source::HuggingFace, discovery) {
                 any_gguf = true;
@@ -404,8 +454,26 @@ fn scan_hf_cache(root: &Path, candidates: &mut Vec<Candidate>, discovery: &mut D
                 let revision = snapshot.file_name().unwrap().to_string_lossy().into_owned();
                 candidates.push(Candidate { source: Source::HuggingFace, repo: Some(repo.clone()), name: display_name(&repo), id: None, dir, files, revision });
             }
+            for (files, dir) in basalt_groups(snapshot, 2) {
+                any_basalt = true;
+                let Some(stem) = basalt::basalt_pack_stem(&files[0]) else { continue };
+                if !seen_basalt.insert(stem) {
+                    continue;
+                }
+                let revision = snapshot.file_name().unwrap().to_string_lossy().into_owned();
+                basalt_candidates.push(Candidate {
+                    source: Source::HuggingFace,
+                    repo: Some(repo.clone()),
+                    name: display_name(&repo),
+                    id: None,
+                    dir,
+                    files,
+                    revision,
+                });
+            }
         }
         if !any_gguf
+            && !any_basalt
             && looks_mlx(&repo)
             && let Some(snapshot) = snapshots.iter().find(|s| is_mlx_dir(s))
         {
@@ -415,7 +483,13 @@ fn scan_hf_cache(root: &Path, candidates: &mut Vec<Candidate>, discovery: &mut D
 }
 
 /// LM Studio's `PUBLISHER/REPO/…` layout.
-fn scan_publisher_tree(source: Source, root: &Path, candidates: &mut Vec<Candidate>, discovery: &mut Discovery) {
+fn scan_publisher_tree(
+    source: Source,
+    root: &Path,
+    candidates: &mut Vec<Candidate>,
+    basalt_candidates: &mut Vec<Candidate>,
+    discovery: &mut Discovery,
+) {
     for publisher in subdirs(root) {
         for repo_dir in subdirs(&publisher) {
             let repo = format!(
@@ -424,11 +498,15 @@ fn scan_publisher_tree(source: Source, root: &Path, candidates: &mut Vec<Candida
                 repo_dir.file_name().unwrap().to_string_lossy()
             );
             let groups = gguf_groups(&repo_dir, 2, source, discovery);
-            if groups.is_empty() && is_mlx_dir(&repo_dir) {
+            let b_groups = basalt_groups(&repo_dir, 2);
+            if groups.is_empty() && b_groups.is_empty() && is_mlx_dir(&repo_dir) {
                 discovery.mlx.push(MlxModel { source, name: repo.clone(), path: repo_dir.clone() });
             }
             for (files, dir) in groups {
                 candidates.push(Candidate { source, repo: Some(repo.clone()), name: display_name(&repo), id: None, dir, files, revision: String::new() });
+            }
+            for (files, dir) in b_groups {
+                basalt_candidates.push(Candidate { source, repo: Some(repo.clone()), name: display_name(&repo), id: None, dir, files, revision: String::new() });
             }
         }
     }
@@ -575,6 +653,10 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
             splash_draft: None,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 0,
+            basalt_experts_bytes: 0,
+            basalt_has_vision: false,
+            is_moe: info.is_moe(),
             quant: QuantGroup { label, files, size },
         },
         installed_at,
@@ -628,11 +710,106 @@ fn evaluate_mlx(candidate: &MlxModel) -> Result<InstalledModel, String> {
             splash_draft: None,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 0,
+            basalt_experts_bytes: 0,
+            basalt_has_vision: false,
+            is_moe: false,
             quant: QuantGroup { label, files: info.files, size: info.size },
         },
         installed_at,
         source: candidate.source,
         dir: candidate.path.clone(),
+    })
+}
+
+/// Evaluates a discovered `.basalt` pack (`BASALTMF` v2/v3) using the same quality and context
+/// rules as GGUF and MLX models.
+fn evaluate_basalt(candidate: Candidate) -> Result<InstalledModel, String> {
+    if NOT_CHAT.is_match(&candidate.name) {
+        return Err("not a chat model".into());
+    }
+    let entry = candidate
+        .files
+        .iter()
+        .find(|f| basalt::is_basalt_entry_file(f))
+        .ok_or_else(|| "missing part 1 .basalt file".to_string())?
+        .clone();
+    if !basalt::is_basalt_quant_allowed(&entry) {
+        return Err("sub-4-bit Basalt pack is below quality policy".into());
+    }
+    let info = basalt::read_local_file(&candidate.dir.join(&entry))
+        .map_err(|e| format!("could not read .basalt header: {e}"))?;
+    if is_non_chat_arch(&info.arch) {
+        return Err(format!("not a chat model ({})", info.arch));
+    }
+    if let Some(context) = info.context_length.filter(|c| *c < MIN_CONTEXT) {
+        return Err(format!("{}k context is too short for coding agents", context / 1024));
+    }
+    let expected_parts = 1usize + usize::from(info.header.extra_parts);
+    if candidate.files.len() < expected_parts {
+        return Err(format!(
+            "incomplete multi-part .basalt pack ({} of {expected_parts} parts present)",
+            candidate.files.len()
+        ));
+    }
+    let mut files = Vec::with_capacity(candidate.files.len());
+    let mut size = 0u64;
+    for rel in &candidate.files {
+        let len = std::fs::metadata(candidate.dir.join(rel))
+            .map_err(|e| format!("missing part {rel}: {e}"))?
+            .len();
+        size = size.saturating_add(len);
+        files.push(RemoteFile { path: rel.clone(), size: len, sha256: None });
+    }
+    let label = basalt::basalt_quant_label(&entry);
+    let installed_at = std::fs::metadata(candidate.dir.join(&entry))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| {
+            time::OffsetDateTime::from(t)
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default();
+    let repo = candidate.repo.unwrap_or_default();
+    let alias = installed::alias_for(
+        if repo.is_empty() { &candidate.name } else { &repo },
+        ModelFormat::Basalt,
+    );
+    let id = candidate
+        .id
+        .unwrap_or_else(|| format!("{repo}:{label}:basalt"));
+    Ok(InstalledModel {
+        id,
+        alias,
+        model: CatalogModel {
+            repo,
+            revision: candidate.revision,
+            name: info.name.unwrap_or(candidate.name),
+            description: String::new(),
+            format: ModelFormat::Basalt,
+            capability: None,
+            active_params: None,
+            arch: info.arch,
+            context_length: info.context_length,
+            kv_bytes_per_token: info.kv.map(|k| k.per_token),
+            kv_fixed_bytes: info.kv.map_or(0, |k| k.fixed),
+            sampling: info.sampling,
+            reasoning_budget: None,
+            spec_draft_n_max: None,
+            lazy_bytes: info.lazy_bytes,
+            splash_draft: None,
+            moeshift_resident_bytes: 0,
+            moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: info.vram_core_bytes,
+            basalt_experts_bytes: info.experts_bytes,
+            basalt_has_vision: info.has_vision,
+            is_moe: info.experts_bytes > 0,
+            quant: QuantGroup { label, files, size },
+        },
+        installed_at,
+        source: candidate.source,
+        dir: candidate.dir,
     })
 }
 

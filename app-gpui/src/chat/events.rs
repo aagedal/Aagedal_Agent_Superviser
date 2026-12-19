@@ -564,6 +564,16 @@ impl ChatWindow {
                         // Keychain prompts or offline endpoints aren't hammered on every turn.
                         let force = !self.provider_usage_last_failed.contains_key(&provider);
                         self.refresh_provider_usage(provider, force, cx);
+                        if stop_reason.as_deref() != Some("cancelled")
+                            && let Some(usage) = self.usage
+                            && usage.last_real_prompt > 0
+                            && let Some(res) = self.resolved_cloud_model(provider)
+                        {
+                            let key = format!("sub:{}:{}", provider.id(), res.family_id);
+                            self.backend
+                                .app
+                                .record_model_task_perf(&key, None, usage.last_real_prompt, 0);
+                        }
                     }
                 }
                 if busy {
@@ -849,6 +859,35 @@ impl ChatWindow {
                 }
             }
             ChatEvent::Metrics { chat, metrics } => {
+                let model_id = self
+                    .selected_project
+                    .as_deref()
+                    .and_then(|proj| self.backend.app.chat_model(proj, &chat))
+                    .or_else(|| self.selected_model.clone());
+                if let Some(model_id) = model_id {
+                    let proxy_tps = self
+                        .backend
+                        .app
+                        .find_installed(&model_id)
+                        .and_then(|inst| {
+                            self.backend.app.proxy_stats().and_then(|snap| {
+                                snap.models
+                                    .iter()
+                                    .find(|m| m.model.eq_ignore_ascii_case(&inst.alias))
+                                    .and_then(|m| m.last_tok_per_sec.or(m.avg_tok_per_sec))
+                            })
+                        });
+                    let decode_tps = proxy_tps.or_else(|| metrics.tokens_per_sec());
+                    let total_tokens = metrics
+                        .prompt_tokens
+                        .saturating_add(metrics.completion_tokens);
+                    self.backend.app.record_model_task_perf(
+                        &model_id,
+                        decode_tps,
+                        total_tokens,
+                        metrics.completion_tokens,
+                    );
+                }
                 if self.engine == ChatEngine::Builtin
                     && self.active_session.as_deref() == Some(chat.as_str())
                 {

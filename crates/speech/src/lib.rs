@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod catalog;
+pub mod coreml_parakeet;
 pub mod decode;
 pub mod detect;
 pub mod diarize;
@@ -18,7 +19,8 @@ pub use playback::{AudioPlayer, PlaybackState};
 pub use catalog::{
     BUNDLED_SILERO_VAD_V4, COHERE_TRANSCRIBE_2_ID, COHERE_TRANSCRIBE_2_LANGUAGES,
     COHERE_TRANSCRIBE_2_NANO_ID, DiscoveredSpeechModel, LANGUAGES, LanguageOption, MISKAL_EN_LM_ID,
-    ModelArtifact, PARAKEET_V3_ID, PARAKEET_V3_LANGUAGES, ResolvedSpeechModel, SILERO_VAD_ID,
+    ModelArtifact, PARAKEET_V3_COREML_ID, PARAKEET_V3_ID, PARAKEET_V3_LANGUAGES,
+    ResolvedSpeechModel, SILERO_VAD_ID,
     SILERO_VAD_SPEC, SPEECH_MODELS, SpeechBackend, SpeechDownloadProgress, SpeechModelSource,
     SpeechModelSpec, WHISPER_ALL_LANGUAGES, WHISPER_TURBO_Q5_ID, delete_model,
     discover_external_speech_models, discover_external_speech_models_in, download_model,

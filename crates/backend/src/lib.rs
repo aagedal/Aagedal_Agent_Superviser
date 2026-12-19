@@ -68,7 +68,7 @@ pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
     CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
     InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
-    RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room, ServerStatus, Settings,
+    ModelPerfStats, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room, ServerStatus, Settings,
     StalePinWarning, StartupModelPolicy, WorktreeMode, group_cloud_models,
     is_model_unavailable_error, recommended_default_reasoning, resolve_cloud_model,
     selection_from_legacy_raw_id,
@@ -79,6 +79,7 @@ pub use threads::{
     ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,
     format_referenced_threads_prompt,
 };
+pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{
     AgentScope, Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, CustomAgent, EditMode,
     GOAL_MAX_STEPS, HandoffResult, PromptBreakdown, ReconcileReport, RuntimeProfile, RuntimeTier,

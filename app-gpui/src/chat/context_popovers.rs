@@ -1559,6 +1559,8 @@ impl ChatWindow {
             name: String,
             format: superviser_core::catalog::ModelFormat,
             meta: String,
+            offload_warning: Option<String>,
+            perf_summary: Option<String>,
             running: bool,
             loading: bool,
             progress: Option<f32>,
@@ -1668,6 +1670,21 @@ impl ChatWindow {
         let selected_id = self.selected_model.clone();
         // When the popover is closed, avoid enumerating every installed model and computing `fit()`
         // on every frame — only resolve the active local model for the trigger pill.
+        let all_perf = if popover_open {
+            self.backend.app.all_model_perf_stats()
+        } else {
+            HashMap::new()
+        };
+        let proxy_models = if popover_open {
+            self.backend
+                .app
+                .proxy_stats()
+                .map(|s| s.models)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let thermal_mode = self.backend.app.thermal_mode();
         let rows: Vec<ModelRow> = if popover_open {
             self.backend
                 .app
@@ -1692,17 +1709,41 @@ impl ChatWindow {
                         }
                         _ => superviser_core::catalog::format_context(fit.context),
                     };
-                    let meta = if fit.kv_in_ram {
+                    let meta = if fit.ram_offload_bytes > 0 {
+                        format!(
+                            "{} · {ctx_label} · VRAM + RAM",
+                            m.model.quant.label
+                        )
+                    } else if fit.kv_in_ram {
                         format!("{} · {ctx_label} · KV RAM", m.model.quant.label)
                     } else {
                         format!("{} · {ctx_label}", m.model.quant.label)
                     };
+                    let offload_warning = (fit.ram_offload_bytes > 0).then(|| {
+                        let vram_gb = fit.required as f64 / (1u64 << 30) as f64;
+                        let ram_gb = fit.ram_offload_bytes as f64 / (1u64 << 30) as f64;
+                        format!(
+                            "Hybrid VRAM + RAM offloading (~{vram_gb:.1} GiB VRAM + ~{ram_gb:.1} GiB host RAM). Overflow MoE experts read over system RAM bandwidth, so decode (tok/s) and prompt prefill are noticeably slower than an all-VRAM model."
+                        )
+                    });
+                    let mut perf = all_perf.get(&m.id).cloned().unwrap_or_default();
+                    if perf.decode_tps().is_none()
+                        && let Some(live_tps) = proxy_models
+                            .iter()
+                            .find(|pm| pm.model.eq_ignore_ascii_case(&m.alias))
+                            .and_then(|pm| pm.avg_tok_per_sec.or(pm.last_tok_per_sec))
+                    {
+                        perf.record_decode_tps(live_tps, 0);
+                    }
+                    let perf_summary = perf.compact_picker_summary();
                     let selected = selected_id.as_deref() == Some(m.id.as_str());
                     Some(ModelRow {
                         id: m.id,
                         name: m.model.name,
                         format: m.model.format,
                         meta,
+                        offload_warning,
+                        perf_summary,
                         running,
                         loading,
                         progress,
@@ -1731,6 +1772,8 @@ impl ChatWindow {
                         name,
                         format: superviser_core::catalog::ModelFormat::Gguf,
                         meta: String::new(),
+                        offload_warning: None,
+                        perf_summary: None,
                         running: matches!(state, Some(LoadState::Running { .. })),
                         loading: matches!(state, Some(LoadState::Loading { .. })),
                         progress: match state {
@@ -2369,12 +2412,19 @@ impl ChatWindow {
                                                 .latest_version()
                                                 .map(|v| v.version_label.clone())
                                                 .unwrap_or_else(|| "Latest".into());
-                                            let version_subtitle = if let Some(ref pk) = pinned_ver_key {
+                                            let base_subtitle = if let Some(ref pk) = pinned_ver_key {
                                                 format!("Pinned · {pk}")
                                             } else if latest_label != "Default" {
                                                 format!("Latest · {latest_label}")
                                             } else {
                                                 "Latest".into()
+                                            };
+                                            let sub_perf = all_perf
+                                                .get(&format!("sub:{}:{}", provider.id(), fam.family_id))
+                                                .and_then(|s| s.compact_picker_summary());
+                                            let version_subtitle = match sub_perf {
+                                                Some(perf) => format!("{base_subtitle} · {perf}"),
+                                                None => base_subtitle,
                                             };
                                             let has_multiple_versions = fam.versions.len() > 1;
                                             let is_expanded = expanded_family
@@ -2736,7 +2786,29 @@ impl ChatWindow {
                                                                 ("pop-model-fmt", i),
                                                                 row.format,
                                                                 p,
-                                                            )),
+                                                            ))
+                                                            .when_some(row.offload_warning.clone(), |r, warn_tip| {
+                                                                r.child(
+                                                                    div()
+                                                                        .id(("pop-model-offload-warn", i))
+                                                                        .px_1()
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(p.warn.opacity(0.16))
+                                                                        .border_1()
+                                                                        .border_color(p.warn.opacity(0.45))
+                                                                        .text_size(px(9.5))
+                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                        .text_color(p.warn)
+                                                                        .tooltip(move |w, cx| {
+                                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                                warn_tip.clone(),
+                                                                            )
+                                                                            .build(w, cx)
+                                                                        })
+                                                                        .child("Slower"),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(
                                                         div()
@@ -2744,7 +2816,17 @@ impl ChatWindow {
                                                             .text_color(sub_color)
                                                             .truncate()
                                                             .child(sub_text),
-                                                    ),
+                                                    )
+                                                    .when_some(row.perf_summary.clone(), |col, perf| {
+                                                        col.child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .font_family(crate::design::font::MONO)
+                                                                .text_color(p.accent.opacity(0.9))
+                                                                .truncate()
+                                                                .child(perf),
+                                                        )
+                                                    }),
                                             )
                                             .when(!row.running && !row.loading, |d| {
                                                 d.child(
@@ -2814,6 +2896,63 @@ impl ChatWindow {
                                     }))
                                     .into_any_element()
                             }),
+                        )
+                        .child(
+                            v_flex()
+                                .pt_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.muted)
+                                                .child("THERMAL MODE"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(if thermal_mode == superviser_backend::ThermalMode::FullSpeed {
+                                                    p.muted
+                                                } else {
+                                                    p.accent
+                                                })
+                                                .child(thermal_mode.label()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex().w_full().gap_1().children(
+                                        superviser_backend::ThermalMode::ALL
+                                            .iter()
+                                            .copied()
+                                            .enumerate()
+                                            .map(|(ix, mode)| {
+                                                let view_t = view_models.clone();
+                                                let active = thermal_mode == mode;
+                                                Button::new(("pop-thermal-mode", ix))
+                                                    .xsmall()
+                                                    .when(active, |b| b.primary())
+                                                    .label(mode.short_label())
+                                                    .tooltip(mode.description())
+                                                    .on_click(move |_, _, cx| {
+                                                        if let Some(v) = view_t.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                let _ = this
+                                                                    .backend
+                                                                    .app
+                                                                    .set_thermal_mode(mode);
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    })
+                                            }),
+                                    ),
+                                ),
                         )
                     }),
                 )

@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::basalt;
 use crate::entropy_runtime;
 use crate::mlx;
 use crate::moeshift;
@@ -45,6 +46,8 @@ pub struct RuntimeUpdateState {
     pub splash_last_checked_secs: u64,
     /// Last successful MoEShift check timestamp (Unix seconds).
     pub moeshift_last_checked_secs: u64,
+    /// Last successful Basalt check timestamp (Unix seconds).
+    pub basalt_last_checked_secs: u64,
     /// Last successful Entropy sidecar check timestamp (Unix seconds).
     pub entropy_last_checked_secs: u64,
     /// Most recent timestamp (Unix seconds) when a runtime was actually upgraded.
@@ -57,6 +60,8 @@ pub struct RuntimeUpdateState {
     pub last_splash_version: Option<String>,
     /// Last MoEShift version installed by the auto-updater (e.g. `"v0.1.0-alpha.11"`).
     pub last_moeshift_version: Option<String>,
+    /// Last Basalt version installed by the auto-updater (e.g. `"v0.9.0"`).
+    pub last_basalt_version: Option<String>,
     /// Last out-of-band Entropy sidecar version installed by the auto-updater (e.g. `"0.11.0"`).
     pub last_entropy_version: Option<String>,
     /// Last non-fatal check error, cleared on a clean check.
@@ -103,6 +108,13 @@ impl RuntimeUpdateState {
                 || now_secs.saturating_sub(self.moeshift_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
     }
 
+    pub fn basalt_due(&self, paths: &Paths, now_secs: u64) -> bool {
+        basalt::is_supported_platform()
+            && basalt::managed_basalt(paths).is_some()
+            && (self.basalt_last_checked_secs == 0
+                || now_secs.saturating_sub(self.basalt_last_checked_secs) >= WEEKLY_INTERVAL_SECS)
+    }
+
     pub fn entropy_due(&self, now_secs: u64) -> bool {
         entropy_runtime::is_supported_platform()
             && (self.entropy_last_checked_secs == 0
@@ -118,6 +130,7 @@ impl RuntimeUpdateState {
             || self.mlx_due(now_secs)
             || self.splash_due(paths, now_secs)
             || self.moeshift_due(paths, now_secs)
+            || self.basalt_due(paths, now_secs)
             || self.entropy_due(now_secs)
     }
 }
@@ -135,6 +148,8 @@ pub struct RuntimeUpdateOutcome {
     pub splash_updated: Option<String>,
     /// Newly installed MoEShift version if upgraded (e.g. `"v0.1.0-alpha.11"`). Only updated when already installed.
     pub moeshift_updated: Option<String>,
+    /// Newly installed Basalt version if upgraded (e.g. `"v0.9.0"`). Only updated when already installed.
+    pub basalt_updated: Option<String>,
     /// Newly installed out-of-band Entropy sidecar version if upgraded (e.g. `"0.11.0"`).
     pub entropy_updated: Option<String>,
     /// True if a newer `mlx-lm` was found on PyPI, but upgrade was deferred because an MLX model is loaded.
@@ -149,6 +164,7 @@ impl RuntimeUpdateOutcome {
             || self.mlx_updated.is_some()
             || self.splash_updated.is_some()
             || self.moeshift_updated.is_some()
+            || self.basalt_updated.is_some()
             || self.entropy_updated.is_some()
     }
 }
@@ -840,10 +856,13 @@ pub async fn check_and_update_runtimes_with(
     let check_moeshift = moeshift::is_supported_platform()
         && moeshift::managed_moeshift(paths).is_some()
         && (force || state.moeshift_due(paths, now));
+    let check_basalt = basalt::is_supported_platform()
+        && basalt::managed_basalt(paths).is_some()
+        && (force || state.basalt_due(paths, now));
     let check_entropy = entropy_runtime::is_supported_platform() && (force || state.entropy_due(now));
 
     let mut outcome = RuntimeUpdateOutcome::default();
-    if !check_llama && !check_mlx && !check_splash && !check_moeshift && !check_entropy {
+    if !check_llama && !check_mlx && !check_splash && !check_moeshift && !check_basalt && !check_entropy {
         return outcome;
     }
     outcome.checked = true;
@@ -929,6 +948,26 @@ pub async fn check_and_update_runtimes_with(
             }
             Err(err) => {
                 let msg = format!("MoEShift update check failed: {err:#}");
+                tracing::warn!("{msg}");
+                any_error = Some(msg.clone());
+                outcome.errors.push(msg);
+            }
+        }
+    }
+
+    if check_basalt {
+        match basalt::update_basalt_if_installed(paths).await {
+            Ok(updated) => {
+                state.basalt_last_checked_secs = now;
+                state.last_checked_secs = now;
+                if let Some(ver) = updated {
+                    state.last_basalt_version = Some(ver.clone());
+                    state.last_updated_secs = Some(now);
+                    outcome.basalt_updated = Some(ver);
+                }
+            }
+            Err(err) => {
+                let msg = format!("Basalt update check failed: {err:#}");
                 tracing::warn!("{msg}");
                 any_error = Some(msg.clone());
                 outcome.errors.push(msg);

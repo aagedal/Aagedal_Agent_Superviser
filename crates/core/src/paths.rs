@@ -133,6 +133,12 @@ impl Paths {
         self.data.join("chat-titles.json")
     }
 
+    /// Observed per-model performance statistics (decode tok/s and average tokens per task),
+    /// remembered across restarts for the model picker.
+    pub fn model_stats(&self) -> PathBuf {
+        self.data.join("model-stats.json")
+    }
+
     /// Root folder where per-thread Git worktrees are checked out. Kept outside `paths.data` and
     /// `paths.cache` (which macOS Seatbelt hides from the sandbox) so sandboxed agents can read,
     /// edit, and build inside their own worktree while the main checkout stays untouched.
@@ -164,9 +170,16 @@ impl Paths {
         self.data.join("mlx-venv")
     }
 
-    /// App-managed standalone `uv` executable bootstrapped on demand for MLX setup.
+    /// App-managed standalone `uv` executable bootstrapped on demand for MLX and Basalt setup.
     pub fn managed_uv(&self) -> PathBuf {
-        self.data.join("bin").join("uv")
+        #[cfg(windows)]
+        {
+            self.data.join("bin").join("uv.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            self.data.join("bin").join("uv")
+        }
     }
 
     /// App-managed auto-updated `llama.cpp` builds (`<data>/llama.cpp/<tag>/llama-server` + `current`).
@@ -187,6 +200,16 @@ impl Paths {
     /// App-managed MoEShift builds (`<data>/moeshift/<tag>/moeshift` + `current`).
     pub fn managed_moeshift_dir(&self) -> PathBuf {
         self.data.join("moeshift")
+    }
+
+    /// App-managed on-demand Basalt builds (`<data>/basalt/<tag>/bin/basalt` + `current`).
+    pub fn managed_basalt_dir(&self) -> PathBuf {
+        self.data.join("basalt")
+    }
+
+    /// Persistent Basalt conversation disk cache (`<cache>/basalt-conversations`).
+    pub fn basalt_cache_dir(&self) -> PathBuf {
+        self.cache.join("basalt-conversations")
     }
 
     /// Writable Splash prepared-model data folder (`SPLASH_DATA_DIR`).

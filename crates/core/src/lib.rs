@@ -5,6 +5,7 @@
 pub mod antigravity;
 pub mod autostart;
 pub mod awake;
+pub mod basalt;
 pub mod catalog;
 pub mod connect;
 pub mod conversations;

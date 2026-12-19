@@ -59,6 +59,9 @@ pub struct ProxyOptions {
     /// dropped once the response has been sent in full (the app keeps the Mac awake and tracks
     /// per-model activity with it).
     pub on_model_call: Option<CallHook>,
+    /// Optional async hook invoked right before forwarding an inference request upstream
+    /// (used by Thermal Mode to let the GPU/CPU cool between back-to-back agent turns).
+    pub before_model_call: Option<BeforeCallHook>,
     /// Optional on-demand model loader invoked when a request names a model that isn't currently
     /// loaded (or when no model is loaded at all). Returns the loaded [`UpstreamTarget`].
     pub on_load_model: Option<LoadModelHook>,
@@ -80,6 +83,10 @@ pub struct ProxyOptions {
 
 /// See [`ProxyOptions::on_model_call`].
 pub type CallHook = Arc<dyn Fn(Option<&str>) -> Box<dyn Send> + Send + Sync>;
+
+/// See [`ProxyOptions::before_model_call`].
+pub type BeforeCallHook =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// See [`ProxyOptions::on_load_model`].
 pub type LoadModelHook = Arc<
@@ -1057,6 +1064,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     if busy.is_none() {
         busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook(model.as_deref()));
     }
+    if guard.is_some()
+        && let Some(before) = state.options.before_model_call.as_ref()
+    {
+        before().await;
+    }
 
     let url = format!("{}{path_and_query}", upstream.url);
     let mut upstream_request = state.client.request(parts.method.clone(), &url).body(body);
@@ -1438,6 +1450,7 @@ mod tests {
             cors_origins: vec!["tauri://localhost".into()],
             judge: None,
             on_model_call: None,
+            before_model_call: None,
             on_load_model: None,
             on_stats_change: None,
             on_mcp_request: None,
@@ -1759,6 +1772,7 @@ mod tests {
             cors_origins: vec![],
             judge: None,
             on_model_call: None,
+            before_model_call: None,
             on_load_model: Some(Arc::new(move |requested| {
                 let log = log_for_hook.clone();
                 let url = upstream_for_hook.clone();
