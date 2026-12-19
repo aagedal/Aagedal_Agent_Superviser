@@ -6683,8 +6683,98 @@ impl ChatWindow {
     }
 }
 
+/// Opt-in GPUI frame render telemetry enabled via `SUPERVISER_PERF_LOG=1`.
+/// Costs a single relaxed `OnceLock` check (~0 ns) when unset.
+struct RenderPerfGuard {
+    started: Option<Instant>,
+    total_blocks: usize,
+    rendered_blocks: usize,
+    sidebar_rows: usize,
+    busy: bool,
+}
+
+impl RenderPerfGuard {
+    #[inline]
+    fn start(total_blocks: usize, busy: bool) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("SUPERVISER_PERF_LOG")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false)
+        });
+        Self {
+            started: enabled.then(Instant::now),
+            total_blocks,
+            rendered_blocks: 0,
+            sidebar_rows: 0,
+            busy,
+        }
+    }
+
+    #[inline]
+    fn set_counts(&mut self, rendered_blocks: usize, sidebar_rows: usize) {
+        self.rendered_blocks = rendered_blocks;
+        self.sidebar_rows = sidebar_rows;
+    }
+}
+
+impl Drop for RenderPerfGuard {
+    fn drop(&mut self) {
+        let Some(started) = self.started else {
+            return;
+        };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+        static MAX_US: AtomicU64 = AtomicU64::new(0);
+
+        let frame_no = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let sum_us = TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed) + elapsed_us;
+        let mut prev_max = MAX_US.load(Ordering::Relaxed);
+        while elapsed_us > prev_max {
+            match MAX_US.compare_exchange_weak(
+                prev_max,
+                elapsed_us,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev_max = cur,
+            }
+        }
+        if elapsed_us >= 8_000 {
+            tracing::info!(
+                target: "superviser_perf",
+                elapsed_ms = elapsed_us as f64 / 1_000.0,
+                total_blocks = self.total_blocks,
+                rendered_blocks = self.rendered_blocks,
+                sidebar_rows = self.sidebar_rows,
+                busy = self.busy,
+                "slow ChatWindow::render frame"
+            );
+        }
+        if frame_no % 60 == 0 {
+            let max_us = MAX_US.swap(0, Ordering::Relaxed);
+            TOTAL_US.store(0, Ordering::Relaxed);
+            tracing::info!(
+                target: "superviser_perf",
+                frames = frame_no,
+                avg_ms = (sum_us as f64 / 60.0) / 1_000.0,
+                max_ms = max_us as f64 / 1_000.0,
+                total_blocks = self.total_blocks,
+                rendered_blocks = self.rendered_blocks,
+                sidebar_rows = self.sidebar_rows,
+                busy = self.busy,
+                "ChatWindow::render 60-frame summary"
+            );
+        }
+    }
+}
+
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
@@ -7533,6 +7623,14 @@ impl Render for ChatWindow {
                 bi += 1;
             }
         }
+        _perf_guard.set_counts(
+            rendered_blocks.len(),
+            rendered_pinned_sessions.len()
+                + rendered_active_sessions.len()
+                + rendered_working_sessions.len()
+                + rendered_settled_sessions.len()
+                + rendered_archived_sessions.len(),
+        );
 
         let archived_toggle_focus = window
             .use_keyed_state("toggle-archived-focus", cx, |_, cx| cx.focus_handle())
