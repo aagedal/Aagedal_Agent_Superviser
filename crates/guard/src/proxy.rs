@@ -84,9 +84,11 @@ pub struct ProxyOptions {
 /// See [`ProxyOptions::on_model_call`].
 pub type CallHook = Arc<dyn Fn(Option<&str>) -> Box<dyn Send> + Send + Sync>;
 
-/// See [`ProxyOptions::before_model_call`].
-pub type BeforeCallHook =
-    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+/// See [`ProxyOptions::before_model_call`]. May return a drop guard that lives for the duration
+/// of the upstream inference call (starting *after* any pre-call wait/cooldown completes).
+pub type BeforeCallHook = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Option<Box<dyn Send>>> + Send>> + Send + Sync,
+>;
 
 /// See [`ProxyOptions::on_load_model`].
 pub type LoadModelHook = Arc<
@@ -1064,11 +1066,13 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     if busy.is_none() {
         busy = guard.as_ref().and(state.options.on_model_call.as_ref()).map(|hook| hook(model.as_deref()));
     }
-    if guard.is_some()
+    let inference_guard = if guard.is_some()
         && let Some(before) = state.options.before_model_call.as_ref()
     {
-        before().await;
-    }
+        before().await
+    } else {
+        None
+    };
 
     let url = format!("{}{path_and_query}", upstream.url);
     let mut upstream_request = state.client.request(parts.method.clone(), &url).body(body);
@@ -1148,6 +1152,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             let mut rewriter = SseRewriter::new(guard);
             Body::from_stream(async_stream::stream! {
                 let _busy = busy;
+                let _inference_guard = inference_guard;
                 let mut tracker = tracker;
                 while let Some(chunk) = upstream.next().await {
                     match chunk {
@@ -2495,5 +2500,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn before_model_call_guard_excludes_precooling_wait() {
+        use std::time::{Duration, Instant};
+
+        let upstream = fake_upstream(
+            r#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#,
+            "application/json",
+        )
+        .await;
+        let recorded = Arc::new(std::sync::Mutex::new(None::<Duration>));
+        let recorded_hook = Arc::clone(&recorded);
+        struct MeasureDrop {
+            started: Instant,
+            out: Arc<std::sync::Mutex<Option<Duration>>>,
+        }
+        impl Drop for MeasureDrop {
+            fn drop(&mut self) {
+                *self.out.lock().unwrap() = Some(self.started.elapsed());
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ProxyOptions {
+            api_key: Some("client-key".into()),
+            upstream_api_key: None,
+            cors_origins: vec![],
+            judge: None,
+            on_model_call: None,
+            before_model_call: Some(Arc::new(move || {
+                let out = Arc::clone(&recorded_hook);
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Some(Box::new(MeasureDrop {
+                        started: Instant::now(),
+                        out,
+                    }) as Box<dyn Send>)
+                })
+            })),
+            on_load_model: None,
+            on_stats_change: None,
+            on_mcp_request: None,
+            on_pr_mcp_request: None,
+            on_threads_mcp_request: None,
+            on_automations_mcp_request: None,
+        };
+        let server = GuardServer::start(listener, Config::default(), options)
+            .await
+            .unwrap();
+        server.set_upstream(Some(upstream));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{}/v1/chat/completions", server.addr))
+            .bearer_auth("client-key")
+            .json(&json!({"messages":[{"role":"user","content":"hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.text().await.unwrap();
+
+        let elapsed = recorded
+            .lock()
+            .unwrap()
+            .expect("before_model_call guard should drop after response");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "measured inference duration ({elapsed:?}) must not include the 120ms pre-call wait"
+        );
     }
 }
