@@ -329,7 +329,7 @@ struct glob_tok {
     unsigned char ch;
 };
 
-/* Iterative O(|p| * |t|) glob matcher matching `*`, `**`, `**/`, and `?`. */
+// Iterative O(|p| * |t|) glob matcher matching `*`, `**`, `**/`, and `?`.
 static bool c_glob_match_n(const char *pat, const char *text, size_t tlen) {
     if (tlen > PATH_MAX) {
         return false;

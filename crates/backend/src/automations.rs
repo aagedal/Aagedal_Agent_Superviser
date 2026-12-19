@@ -1282,7 +1282,7 @@ async fn run_pre_check_command(
         shell(&profile, &cwd, cmd_str)
     };
     #[cfg(not(target_os = "macos"))]
-    let mut std_cmd = {
+    let std_cmd = {
         let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(cmd_str).current_dir(&cwd);
         c
