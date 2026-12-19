@@ -125,7 +125,7 @@ pub const INFERENCE_CONCEPT: ConceptGuide = ConceptGuide {
         "What governs speed: model size and quantization set how many bytes the GPU reads per token, while the KV cache and speculative decoding cut redundant work across turns.",
     ],
     tip: Some("Tip: When you see prompt tok/s vs. generation tok/s, prompt speed is prefill and generation speed is decode."),
-    related: &["runtime", "token", "kv-cache", "quantization", "speculative"],
+    related: &["prefill-decode", "runtime", "token", "kv-cache", "quantization", "speculative"],
 };
 
 pub const TOKEN_CONCEPT: ConceptGuide = ConceptGuide {
@@ -195,18 +195,19 @@ pub const QUANTIZATION_CONCEPT: ConceptGuide = ConceptGuide {
 
 pub const MOE_CONCEPT: ConceptGuide = ConceptGuide {
     id: "moe",
-    short_name: "MoE",
+    short_name: "Dense vs. MoE",
     category: ConceptCategory::Models,
-    title: "What is Mixture of Experts (MoE)?",
+    title: "Dense vs. Mixture of Experts (MoE)",
     badge: "Architecture",
-    summary: "A Mixture-of-Experts model splits its feed-forward layers into many specialist sub-networks (experts) and activates only a small subset for each token.",
+    summary: "Every language model uses either a dense architecture (all weights run on every token) or a Mixture-of-Experts (MoE) architecture (a learned router activates only a small slice of specialist weights per token).",
     details: &[
-        "Total vs. active parameters: a model labeled like `80B-A3B` holds 80 billion weights in memory, but only reads ~3 billion active weights per token — giving the knowledge of a huge model at the decode speed of a small one.",
-        "RAM still follows total size: because any token can route to different experts, all expert weights stay loaded in unified memory (making 4-bit quants like Q4_K_M, MXFP4, and NVFP4 especially valuable).",
-        "Routed + shared experts: modern coding MoEs (Qwen3.5/Qwen4, DeepSeek, GLM) pair a learned router with 1–2 always-on shared experts so common syntax stays fast and consistent.",
+        "Dense models (e.g. Muse Glimmer 1.5 30B, Qwen3.8 27B): every parameter participates in every token. Decode speed (tok/s) is bound by reading the full model from memory on each step, so a 30B dense model runs slower than a 3B-active MoE — though speculative decoding (DFlash 2, MTP, Eagle-3) can significantly boost throughput.",
+        "MoE models (e.g. Qwen4 35B-A3B, NemoChonk Nano 95B-A7B): a label like `35B-A3B` or `95B-A7B` means 35–95B total weights stored, with only 3–7B active per token (typically 1–2 always-on shared experts plus a few routed specialists) — giving large-model knowledge at small-model decode speed.",
+        "Memory vs. speed trade-off: dense models pack more capability per gigabyte of RAM or VRAM, while MoE models normally keep every expert loaded in memory — unless overflow experts are streamed via hybrid VRAM + RAM offloading (`llama.cpp` or Basalt on discrete GPUs) or SSD streaming (MoEShift on Apple Silicon).",
+        "When to pick which: pick a dense model for maximum capability per GB of memory (e.g. 27B–30B on a 24–32 GB machine) or deep single-pass reasoning; pick an MoE for snappy tok/s in long coding-agent loops when you have the RAM/VRAM (or expert offloading) for the full pool.",
     ],
-    tip: Some("Tip: MoE models shine on Macs with generous unified memory (32–128 GB+) — big capacity, fast tok/s."),
-    related: &["inference", "quantization", "hybrid-attention", "sparse-attention", "runtime"],
+    tip: Some("Tip: Look at the active parameter count (the `A3B` / `A7B` suffix) to predict tok/s, and the total size to predict RAM or VRAM needed."),
+    related: &["prefill-decode", "inference", "quantization", "moeshift", "basalt", "speculative", "hybrid-attention", "sparse-attention", "runtime"],
 };
 
 pub const GGUF_CONCEPT: ConceptGuide = ConceptGuide {
@@ -273,20 +274,53 @@ pub const MOESHIFT_CONCEPT: ConceptGuide = ConceptGuide {
     related: &["runtime", "moe", "gguf", "engram", "kv-cache"],
 };
 
+pub const BASALT_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "basalt",
+    short_name: "Basalt",
+    category: ConceptCategory::Models,
+    title: "What is Basalt?",
+    badge: "Blackwell GPU",
+    summary: "Basalt is an open-source local inference engine built specifically for NVIDIA Blackwell GPUs (RTX 50-series sm_120 and DGX/RTX Spark sm_121) using native NVFP4/MXFP4 kernels and hybrid VRAM + host RAM MoE offloading.",
+    details: &[
+        "Native Blackwell throughput: Basalt runs custom CUDA 13 kernels for NVFP4, MXFP4, and FP8/int8 KV caches with built-in speculative drafters (MTP, DSpark, DFlash 2) and dynamic vision encoding.",
+        "Hybrid VRAM + RAM MoE offloading: hot projections and KV cache stay in VRAM while overflow Mixture-of-Experts weights stream from pinned host RAM, so 35B–95B MoE models run on 16–32 GB RTX 50-series GPUs.",
+        "Self-contained `.basalt` packs & on-demand install: each `.basalt` pack bundles weights, tokenizer, chat template, vision projector, and drafter. Choosing a Basalt variant downloads the verified GitHub release and provisions its Python environment via `uv sync` automatically.",
+    ],
+    tip: Some("Tip: Requires Linux or Windows with an NVIDIA Blackwell GPU (sm_120/sm_121), R580+ driver, and CUDA 13."),
+    related: &["runtime", "moe", "gguf", "quantization", "kv-cache", "speculative"],
+};
+
 pub const RUNTIME_CONCEPT: ConceptGuide = ConceptGuide {
     id: "runtime",
     short_name: "Inference Engine",
     category: ConceptCategory::Models,
     title: "What is an inference engine (runtime)?",
     badge: "Runtime",
-    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX, `splash` for Splash, `moeshift` for MoEShift) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
+    summary: "An inference engine (also called a runtime) is the local software (`llama.cpp` for GGUF, `mlx-lm` for MLX, `splash` for Splash, `moeshift` for MoEShift, `basalt` for NVIDIA Blackwell) that loads model weights into memory, runs GPU math for inference, and serves completions over localhost.",
     details: &[
-        "Automatic selection: `llama-server` (from llama.cpp) is the default for GGUF models, `mlx_lm.server` runs MLX models, `splash` runs M3+ Splash models, and `moeshift` streams MoE experts from SSD on Apple Silicon. Picking a model variant chooses the right runtime automatically.",
+        "Automatic selection: `llama-server` (from llama.cpp) is the default for GGUF models, `mlx_lm.server` runs MLX models, `splash` runs M3+ Splash models, `moeshift` streams MoE experts from SSD on Apple Silicon, and `basalt` runs `.basalt` packs on NVIDIA Blackwell GPUs. Picking a model variant chooses the right runtime automatically.",
         "Private behind the guard: engines bind strictly to `127.0.0.1` on a private port with an internal key. Harnesses talk to the safety guard, never directly to the raw model server.",
-        "Weekly auto-updates: `llama.cpp`, `mlx-lm`, and any installed Splash or MoEShift runtime update in the background once a week into app storage without interrupting loaded models.",
+        "Weekly auto-updates: `llama.cpp`, `mlx-lm`, and any installed Splash, MoEShift, or Basalt runtime update in the background once a week into app storage without interrupting loaded models.",
     ],
     tip: Some("Tip: Check Settings → Models → On this Mac to see active runtime versions or trigger an immediate update check."),
-    related: &["inference", "gguf", "mlx", "splash", "moeshift", "harness", "kv-cache", "speculative"],
+    related: &["inference", "gguf", "mlx", "splash", "moeshift", "basalt", "harness", "kv-cache", "speculative"],
+};
+
+pub const PREFILL_DECODE_CONCEPT: ConceptGuide = ConceptGuide {
+    id: "prefill-decode",
+    short_name: "Prefill vs. Decode",
+    category: ConceptCategory::Speed,
+    title: "Prompt prefill vs. token decode",
+    badge: "Speed",
+    summary: "Every reply has two distinct speed phases: prompt prefill (reading your input in parallel before the first token appears) and token decode (writing the answer sequentially, one step at a time).",
+    details: &[
+        "Prompt prefill (`pp`, reading speed): processes all new input tokens — system prompt, read files, and tool outputs — in parallel via big GPU matrix multiplies. Because it's compute-bound, prefill runs at hundreds to thousands of tok/s and sets your time-to-first-token (TTFT).",
+        "Token decode (`tg`, writing speed): generates output tokens sequentially, reading the active weights from memory on every single step. Because it's memory-bandwidth-bound, decode is much slower (typically tens to low hundreds of tok/s) — dense models read 100% of weights per token, while MoE models only read active experts.",
+        "Impact of hybrid VRAM + RAM / SSD offloading: spilling overflow MoE experts from GPU VRAM into system RAM (`llama.cpp` / Basalt) or SSD (MoEShift) lets oversized models run on smaller GPUs, but host RAM has ~10× less bandwidth than GPU VRAM, noticeably reducing both decode tok/s and prefill speed.",
+        "How to speed up each phase: keep conversations continuous for high KV-cache hit rates (skips repeat prefill on earlier turns), and use speculative decoding (DFlash 2, MTP, DSpark, Eagle-3, n-gram) to verify multiple drafted tokens per memory read (~1.5–2.5× faster decode with identical quality).",
+    ],
+    tip: Some("Tip: Agent Superviser remembers each model's observed decode tok/s and average tokens per task right in the Chat model picker so you can compare real-world speed at a glance."),
+    related: &["inference", "moe", "kv-cache", "speculative", "dflash", "basalt", "moeshift"],
 };
 
 pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
@@ -302,7 +336,7 @@ pub const KV_CACHE_CONCEPT: ConceptGuide = ConceptGuide {
         "Why hit rate drops: starting a new chat, compacting history, switching models, or editing an earlier message changes the prompt prefix, so the model recomputes from that point on.",
     ],
     tip: Some("Tip: Keeping one conversation going without switching models mid-chat keeps KV-cache hit rates high (often 80–98%)."),
-    related: &["inference", "token", "context-window", "hybrid-attention", "sparse-attention", "runtime", "quantization"],
+    related: &["prefill-decode", "inference", "token", "context-window", "hybrid-attention", "sparse-attention", "runtime", "quantization"],
 };
 
 pub const HYBRID_ATTENTION_CONCEPT: ConceptGuide = ConceptGuide {
@@ -724,7 +758,9 @@ pub const ALL_CONCEPTS: &[&ConceptGuide] = &[
     &MLX_CONCEPT,
     &SPLASH_CONCEPT,
     &MOESHIFT_CONCEPT,
+    &BASALT_CONCEPT,
     &RUNTIME_CONCEPT,
+    &PREFILL_DECODE_CONCEPT,
     &KV_CACHE_CONCEPT,
     &HYBRID_ATTENTION_CONCEPT,
     &SPARSE_ATTENTION_CONCEPT,
@@ -1478,6 +1514,14 @@ pub fn format_badge(
             p.good,
             "MoEShift · SSD expert streaming",
             "Streams routed MoE experts from SSD on demand on any Apple Silicon Mac so 4-bit Qwen4 35B-A3B runs in ~5.5 GB RAM (needs ~56 GB SSD).",
+        ),
+        ModelFormat::Basalt => (
+            "Basalt",
+            p.good.opacity(0.16),
+            p.good.opacity(0.45),
+            p.good,
+            "Basalt · NVIDIA Blackwell GPU",
+            "Native NVFP4/MXFP4 Blackwell CUDA kernels with hybrid VRAM + host RAM MoE offloading, built-in drafters, and dynamic vision.",
         ),
     };
     div()
