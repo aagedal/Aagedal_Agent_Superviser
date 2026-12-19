@@ -172,6 +172,7 @@ pub struct ChatWindow {
     copied_block: Option<usize>,
     copied_code_key: Option<u64>,
     usage: Option<UsageTelemetry>,
+    acp_usage_updated_this_turn: bool,
     last_turn_metrics: Option<TurnMetrics>,
     session_metrics: TurnMetrics,
     chat_mode: ChatMode,
@@ -1159,6 +1160,7 @@ impl ChatWindow {
             copied_block: None,
             copied_code_key: None,
             usage: None,
+            acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
             chat_mode: if initial_desk_mode {

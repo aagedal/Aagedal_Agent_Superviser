@@ -796,18 +796,16 @@ impl SettingsWindow {
             })
             .unwrap_or_default();
         let moeshift_reuse_target: Option<CatalogModel> = if moeshift::is_supported_platform() {
-            catalog_group.and_then(|g| {
-                g.variants
-                    .iter()
-                    .map(|v| &v.model)
-                    .find(|v| {
-                        v.format.is_moeshift()
-                            && find_installed_variant(v, installed).is_none()
-                            && installed::find_reusable_local_gguf(v, std::slice::from_ref(m))
-                                .is_some()
-                    })
-                    .cloned()
-            })
+            all_groups
+                .iter()
+                .flat_map(|g| g.variants.iter().map(|v| &v.model))
+                .find(|v| {
+                    v.format.is_moeshift()
+                        && find_installed_variant(v, installed).is_none()
+                        && installed::find_reusable_local_gguf(v, std::slice::from_ref(m))
+                            .is_some()
+                })
+                .cloned()
         } else {
             None
         };
@@ -2601,7 +2599,10 @@ impl SettingsWindow {
                                     .text_xs()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
-                                    .child(active.model.quant.label.clone()),
+                                    .child(local_active.map_or_else(
+                                        || active.model.quant.label.clone(),
+                                        |local| local.model.quant.label.clone(),
+                                    )),
                             )
                             .child(div().text_xs().text_color(p.muted).child(if let Some(local) = local_active {
                                 format!("· On this Mac · {}", gib(local.model.total_download_size()))
@@ -2907,7 +2908,12 @@ impl SettingsWindow {
                                     gib(model.total_download_size()),
                                     format_context(fit.context),
                                     gib(fit.required),
-                                    if fit.kv_in_ram {
+                                    if fit.ram_offload_bytes > 0 {
+                                        format!(
+                                            " VRAM + {} RAM (slower)",
+                                            gib(fit.ram_offload_bytes)
+                                        )
+                                    } else if fit.kv_in_ram {
                                         format!(" GPU + {} KV in RAM", gib(fit.kv_ram_bytes))
                                     } else {
                                         " RAM".into()
@@ -3290,12 +3296,17 @@ impl SettingsWindow {
         let found_gguf = discovery
             .models
             .iter()
-            .filter(|m| !m.model.format.is_mlx())
+            .filter(|m| !m.model.format.is_mlx() && !m.model.format.is_basalt())
             .count();
         let found_mlx = discovery
             .models
             .iter()
             .filter(|m| m.model.format.is_mlx())
+            .count();
+        let found_basalt = discovery
+            .models
+            .iter()
+            .filter(|m| m.model.format.is_basalt())
             .count();
         drop(discovery);
 
@@ -3618,11 +3629,15 @@ impl SettingsWindow {
                     .child(
                         Checkbox::new("auto-update-runtimes")
                             .checked(auto_update)
-                            .label(if mlx::is_supported_platform() {
-                                "Auto-update local runtimes & Entropy harness in the background once a week"
-                            } else {
-                                "Auto-update llama.cpp & Entropy harness in the background once a week"
-                            })
+                            .label(
+                                if mlx::is_supported_platform()
+                                    || self.backend.app.hardware.basalt_supported
+                                {
+                                    "Auto-update local runtimes & Entropy harness in the background once a week"
+                                } else {
+                                    "Auto-update llama.cpp & Entropy harness in the background once a week"
+                                },
+                            )
                             .on_click(cx.listener(|this, checked, _, cx| {
                                 if let Err(e) =
                                     this.backend.app.set_auto_update_runtimes(*checked)
@@ -3680,9 +3695,15 @@ impl SettingsWindow {
                                     })),
                             ),
                     )
-                    .child(div().text_xs().text_color(p.muted).child(format!(
-                        "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
-                    ))),
+                    .child(div().text_xs().text_color(p.muted).child(if found_basalt > 0 {
+                        format!(
+                            "Found {found_gguf} usable GGUF models, {found_mlx} usable MLX models, and {found_basalt} usable Basalt models from other apps."
+                        )
+                    } else {
+                        format!(
+                            "Found {found_gguf} usable GGUF models and {found_mlx} usable MLX models from other apps."
+                        )
+                    })),
             )
             // Saved conversations card
             .child(
