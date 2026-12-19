@@ -293,6 +293,7 @@ pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u6
             if !(name_str.starts_with("llama-update-")
                 || name_str.starts_with("splash-update-")
                 || name_str.starts_with("moeshift-update-")
+                || name_str.starts_with("basalt-update-")
                 || name_str.starts_with("entropy-update-")
                 || name_str.starts_with("uv-bootstrap-"))
             {
@@ -504,6 +505,7 @@ pub fn find_reusable_local_gguf<'a>(
         .iter()
         .filter(|m| {
             is_gguf_backed(m.model.format)
+                && !(target.format.is_moeshift() && m.model.format.is_moeshift())
                 && m.id != target_id
                 && m.entry_path().is_some_and(|p| p.is_file())
         })
@@ -658,6 +660,11 @@ fn install_moeshift_from_local_with_free_space(
     free_override: Option<Option<u64>>,
 ) -> anyhow::Result<InstalledModel> {
     anyhow::ensure!(target.format.is_moeshift(), "target model must use MoEShift format");
+    anyhow::ensure!(
+        !source.model.format.is_moeshift(),
+        "source model {} is already a MoEShift installation",
+        source.model.name
+    );
     let source_entry = source
         .entry_path()
         .filter(|p| p.is_file())
@@ -778,6 +785,11 @@ fn install_moeshift_from_local_with_free_space(
     };
 
     let dir = model_dir(paths, &moeshift_model)?;
+    anyhow::ensure!(
+        dir != source.dir,
+        "MoEShift target directory {} would overwrite source installation",
+        dir.display()
+    );
     let experts_missing = if dir.join("experts").join("manifest.json").is_file() {
         0
     } else {
@@ -788,7 +800,36 @@ fn install_moeshift_from_local_with_free_space(
         check_space(&moeshift_model.name, experts_missing, free)?;
     }
 
+    let dir_existed = dir.exists();
     std::fs::create_dir_all(&dir)?;
+
+    struct LinkRollback {
+        dir: PathBuf,
+        dir_existed: bool,
+        created_files: Vec<PathBuf>,
+        committed: bool,
+    }
+    impl Drop for LinkRollback {
+        fn drop(&mut self) {
+            if self.committed {
+                return;
+            }
+            for f in self.created_files.drain(..) {
+                let _ = std::fs::remove_file(&f);
+            }
+            if !self.dir_existed {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+    }
+
+    let mut rollback = LinkRollback {
+        dir: dir.clone(),
+        dir_existed,
+        created_files: Vec::new(),
+        committed: false,
+    };
+
     for (src, rf) in &linked_specs {
         let dest = local_file_dest(&dir, &moeshift_model, &rf.path);
         anyhow::ensure!(dest.starts_with(&dir) && !rf.path.contains(".."), "unsafe file path {}", rf.path);
@@ -798,7 +839,8 @@ fn install_moeshift_from_local_with_free_space(
         let real_src = std::fs::canonicalize(src)
             .with_context(|| format!("resolving local GGUF {}", src.display()))?;
         if dest.exists() || dest.symlink_metadata().is_ok() {
-            let same_target = std::fs::canonicalize(&dest).ok().is_some_and(|d| d == real_src);
+            let same_target = std::fs::canonicalize(&dest).ok().is_some_and(|d| d == real_src)
+                || same_file_inode(&dest, &real_src);
             if same_target {
                 continue;
             }
@@ -822,6 +864,7 @@ fn install_moeshift_from_local_with_free_space(
                 });
             }
         }
+        rollback.created_files.push(dest);
     }
 
     let installed = InstalledModel {
@@ -837,7 +880,24 @@ fn install_moeshift_from_local_with_free_space(
         &dir.join(MANIFEST),
         serde_json::to_string_pretty(&installed)?.as_bytes(),
     )?;
+    rollback.committed = true;
     Ok(installed)
+}
+
+fn same_file_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// The judge's model: kept in its own folder, so it isn't listed with the chat models.
@@ -908,10 +968,17 @@ pub async fn install_to_with_existing(
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
+                if dest.exists() || dest.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&dest);
+                }
                 if hard_link_resolving_symlink(&local_src, &dest).is_ok() {
                     finished += file.size;
                     progress(Progress { done: finished, total });
                     continue;
+                }
+                // Hard link failed (e.g. EXDEV across volumes); verify disk space before downloading.
+                if let Some(free) = available_space(&dir) {
+                    check_space(&model.name, file.size, free)?;
                 }
             }
         }
@@ -1551,6 +1618,21 @@ mod tests {
             find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&splash_installed))
                 .expect("should reuse Splash GGUF shards");
         assert!(splash_reuse.is_exact());
+
+        // 5. A MoEShift model must not be reused as a source for itself (prevents self-overwrite).
+        assert!(
+            find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&installed_ms))
+                .is_none()
+        );
+        assert!(
+            install_moeshift_from_local_with_free_space(
+                &paths,
+                &moeshift_target,
+                &installed_ms,
+                Some(Some(100 << 30)),
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(tmp);
     }
