@@ -708,8 +708,9 @@ impl SettingsWindow {
         let is_loaded = loaded_entry.is_some_and(|l| {
             matches!(l.state, LoadState::Loading { .. } | LoadState::Running { .. })
         });
-        let fit = self.backend.app.fit(&m.model);
+        let fit = self.backend.app.fit_for_model_id(&m.id, &m.model);
         let fits = fit.is_some();
+        let run_cfg = self.backend.app.model_run_config(&m.id);
         let removable = m.source == Source::App;
         let can_manage_addons =
             removable && !m.model.format.is_mlx() && !m.model.repo.is_empty();
@@ -1694,6 +1695,275 @@ impl SettingsWindow {
                             }
                         }),
                 )
+            })
+            // Pre-load default run settings + shareable JSON preset
+            .child({
+                let mid_cfg = m.id.clone();
+                let cfg_cur = run_cfg.clone();
+                let cfg_copy = run_cfg.clone();
+                let mid_copy = m.id.clone();
+                let mid_paste = m.id.clone();
+                let mid_reset = m.id.clone();
+                let is_custom = !run_cfg.is_empty();
+
+                let pill = |id: SharedString, label: &'static str, active: bool| {
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(crate::design::radius::XS)
+                        .text_size(px(11.0))
+                        .font_weight(if active {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .bg(if active { p.accent } else { p.surface_subtle })
+                        .text_color(if active { p.accent_text } else { p.text })
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.line })
+                        .child(label)
+                };
+
+                let ctx_opts: &[(Option<superviser_core::catalog::ContextTarget>, &str)] = &[
+                    (None, "Global"),
+                    (Some(superviser_core::catalog::ContextTarget::Standard64k), "64k"),
+                    (Some(superviser_core::catalog::ContextTarget::Extended128k), "128k"),
+                    (Some(superviser_core::catalog::ContextTarget::Extended256k), "256k"),
+                    (Some(superviser_core::catalog::ContextTarget::Extended512k), "512k"),
+                    (Some(superviser_core::catalog::ContextTarget::MaxNative), "Auto Max"),
+                ];
+                let temp_opts: &[(Option<f32>, &str)] = &[
+                    (None, "Default"),
+                    (Some(0.0), "0.0"),
+                    (Some(0.2), "0.2"),
+                    (Some(0.6), "0.6"),
+                    (Some(0.8), "0.8"),
+                    (Some(1.0), "1.0"),
+                ];
+                let top_p_opts: &[(Option<f32>, &str)] = &[
+                    (None, "Default"),
+                    (Some(0.9), "0.90"),
+                    (Some(0.95), "0.95"),
+                    (Some(1.0), "1.00"),
+                ];
+                let reasoning_opts: &[(Option<superviser_backend::ReasoningLevel>, &str)] = &[
+                    (None, "Default"),
+                    (Some(superviser_backend::ReasoningLevel::Off), "Off"),
+                    (Some(superviser_backend::ReasoningLevel::Low), "Low"),
+                    (Some(superviser_backend::ReasoningLevel::Medium), "Medium"),
+                    (Some(superviser_backend::ReasoningLevel::High), "High"),
+                    (Some(superviser_backend::ReasoningLevel::Max), "Max"),
+                ];
+
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(if is_custom {
+                        p.accent.opacity(0.45)
+                    } else {
+                        p.line
+                    })
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Default run settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted)
+                                            .child("Edit context, sampling, and reasoning before loading — or copy/paste a JSON preset."),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("model-cfg-copy-json")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("Copy JSON")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let json = cfg_copy.to_shareable_json(&mid_copy);
+                                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json));
+                                                this.set_notice(
+                                                    "Copied shareable model run preset JSON to clipboard.",
+                                                    false,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("model-cfg-paste-json")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Paste JSON")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                                                    this.set_notice("Clipboard is empty.", true, cx);
+                                                    return;
+                                                };
+                                                match superviser_backend::ModelRunConfig::from_shareable_json(&raw) {
+                                                    Ok(parsed) => {
+                                                        match this.backend.app.set_model_run_config(&mid_paste, parsed) {
+                                                            Ok(()) => this.set_notice(
+                                                                "Applied run preset from clipboard.",
+                                                                false,
+                                                                cx,
+                                                            ),
+                                                            Err(e) => this.set_notice(
+                                                                format!("Could not save preset: {e:#}"),
+                                                                true,
+                                                                cx,
+                                                            ),
+                                                        }
+                                                    }
+                                                    Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                                                }
+                                            })),
+                                    )
+                                    .when(is_custom, |row| {
+                                        row.child(
+                                            Button::new("model-cfg-reset")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ = this.backend.app.set_model_run_config(
+                                                        &mid_reset,
+                                                        superviser_backend::ModelRunConfig::default(),
+                                                    );
+                                                    this.set_notice(
+                                                        "Reset model run settings to defaults.",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Context cap"),
+                            )
+                            .children(ctx_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                let active = cfg_cur.context_target == val;
+                                let mid_c = mid_cfg.clone();
+                                let mut next = cfg_cur.clone();
+                                next.context_target = val;
+                                pill(SharedString::from(format!("mcfg-ctx-{i}")), label, active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Temperature"),
+                            )
+                            .children(temp_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                let active = match (cfg_cur.temperature, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                                    _ => false,
+                                };
+                                let mid_c = mid_cfg.clone();
+                                let mut next = cfg_cur.clone();
+                                next.temperature = val;
+                                pill(SharedString::from(format!("mcfg-temp-{i}")), label, active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Top-P"),
+                            )
+                            .children(top_p_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                let active = match (cfg_cur.top_p, val) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => (a - b).abs() < 0.01,
+                                    _ => false,
+                                };
+                                let mid_c = mid_cfg.clone();
+                                let mut next = cfg_cur.clone();
+                                next.top_p = val;
+                                pill(SharedString::from(format!("mcfg-topp-{i}")), label, active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .w(px(88.0))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Reasoning"),
+                            )
+                            .children(reasoning_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                let active = cfg_cur.reasoning == val;
+                                let mid_c = mid_cfg.clone();
+                                let mut next = cfg_cur.clone();
+                                next.reasoning = val;
+                                pill(SharedString::from(format!("mcfg-reas-{i}")), label, active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
             })
             // Compact technical specs
             .child(
@@ -3384,6 +3654,145 @@ impl SettingsWindow {
                             })),
                     ),
             )
+            // Appearance & Theme preset card
+            .child({
+                let cur_theme = crate::theme::current_theme_config();
+                let is_dark = cx.theme().mode == ThemeMode::Dark;
+                let has_custom_hex = cur_theme.accent_dark.is_some() || cur_theme.accent_light.is_some();
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("Appearance & accent theme"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Pick a WCAG-AA accent palette or copy/paste a custom JSON theme."),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("theme-copy-json")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Copy)
+                                            .label("Copy JSON")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let json = crate::theme::current_theme_config().to_shareable_json();
+                                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(json));
+                                                this.set_notice("Copied theme JSON to clipboard.", false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("theme-paste-json")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Paste JSON")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+                                                    this.set_notice("Clipboard is empty.", true, cx);
+                                                    return;
+                                                };
+                                                match crate::theme::ThemeConfig::from_shareable_json(&raw) {
+                                                    Ok(cfg) => {
+                                                        if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                                                            this.set_notice(format!("Could not save theme: {e:#}"), true, cx);
+                                                        } else {
+                                                            this.set_notice("Applied theme JSON.", false, cx);
+                                                        }
+                                                    }
+                                                    Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                                                }
+                                            })),
+                                    )
+                                    .when(has_custom_hex || cur_theme.preset != crate::theme::ThemePreset::Forest, |row| {
+                                        row.child(
+                                            Button::new("theme-reset")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Reset")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let _ = crate::theme::set_theme_config(
+                                                        crate::theme::ThemeConfig::default(),
+                                                        cx,
+                                                    );
+                                                    this.set_notice("Reset theme to Forest.", false, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .children(crate::theme::ThemePreset::ALL.iter().enumerate().map(|(i, &preset)| {
+                                let selected = cur_theme.preset == preset && !has_custom_hex;
+                                let colors = preset.colors();
+                                let swatch_rgb = if is_dark { colors.0 } else { colors.4 };
+                                h_flex()
+                                    .id(("theme-preset-btn", i))
+                                    .cursor_pointer()
+                                    .px_2p5()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(if selected { p.selected } else { p.surface_subtle })
+                                    .border_1()
+                                    .border_color(if selected { p.accent } else { p.line })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = crate::theme::ThemeConfig {
+                                            preset,
+                                            accent_dark: None,
+                                            accent_light: None,
+                                        };
+                                        if let Err(e) = crate::theme::set_theme_config(next, cx) {
+                                            this.set_notice(format!("Could not save theme: {e:#}"), true, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(10.0))
+                                            .rounded_full()
+                                            .bg(gpui_kit::rgb(swatch_rgb)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if selected {
+                                                gpui_kit::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui_kit::FontWeight::NORMAL
+                                            })
+                                            .text_color(p.text)
+                                            .child(preset.label()),
+                                    )
+                            })),
+                    )
+            })
             .child(self.render_agent_roles_card(p, cx))
             // Local runtimes card (Splash stays hidden until installed)
             .child(

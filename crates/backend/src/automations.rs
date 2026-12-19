@@ -50,6 +50,9 @@ const MAX_INTERVAL_MINUTES: u32 = 30 * 24 * 60; // 30 days
 const SCHEDULER_MAX_SLEEP_SECS: u64 = 30;
 const MAX_PROMPT_CHARS: usize = 16_000;
 const MAX_NAME_CHARS: usize = 120;
+const MAX_PRE_CHECK_CHARS: usize = 1_000;
+const PRE_CHECK_TIMEOUT_SECS: u64 = 15;
+const MAX_PRE_CHECK_OUTPUT_BYTES: usize = 4_096;
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -655,6 +658,10 @@ pub struct AutomationRunRecord {
     pub manual: bool,
     #[serde(default)]
     pub ok: bool,
+    /// True when a scheduled run was skipped with 0 LLM tokens because its `pre_check_command`
+    /// exited non-zero.
+    #[serde(default)]
+    pub skipped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -665,6 +672,11 @@ pub struct AutomationRecord {
     pub id: String,
     pub name: String,
     pub prompt: String,
+    /// Optional zero-token shell pre-check command run before waking the LLM on scheduled runs.
+    /// If it exits `0`, the automation runs (and any stdout is prepended to the prompt); if it
+    /// exits non-zero, the scheduled run is skipped cleanly without loading/calling any model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_check_command: Option<String>,
     pub project_id: String,
     pub schedule: AutomationSchedule,
     #[serde(default)]
@@ -708,6 +720,7 @@ pub struct AutomationRecord {
 pub struct CreateAutomationRequest {
     pub name: String,
     pub prompt: String,
+    pub pre_check_command: Option<String>,
     pub project_id: String,
     pub schedule: AutomationSchedule,
     pub engine: AutomationEngine,
@@ -724,6 +737,7 @@ pub struct CreateAutomationRequest {
 pub struct UpdateAutomationRequest {
     pub name: Option<String>,
     pub prompt: Option<String>,
+    pub pre_check_command: Option<String>,
     pub project_id: Option<String>,
     pub schedule: Option<AutomationSchedule>,
     pub engine: Option<AutomationEngine>,
@@ -848,6 +862,7 @@ impl AutomationManager {
     pub fn create(&self, req: CreateAutomationRequest) -> anyhow::Result<AutomationRecord> {
         let name = sanitize_name(&req.name)?;
         let prompt = sanitize_prompt(&req.prompt)?;
+        let pre_check_command = sanitize_pre_check_command(req.pre_check_command.as_deref());
         if req.project_id.trim().is_empty() {
             bail!("Automation requires a target project.");
         }
@@ -875,6 +890,7 @@ impl AutomationManager {
             id,
             name,
             prompt,
+            pre_check_command,
             project_id: req.project_id,
             schedule,
             engine: req.engine,
@@ -924,6 +940,9 @@ impl AutomationManager {
             }
             if let Some(prompt) = patch.prompt {
                 candidate.prompt = sanitize_prompt(&prompt)?;
+            }
+            if let Some(pre_check) = patch.pre_check_command {
+                candidate.pre_check_command = sanitize_pre_check_command(Some(&pre_check));
             }
             if let Some(pid) = patch.project_id {
                 if pid.trim().is_empty() {
@@ -1213,6 +1232,101 @@ fn sanitize_prompt(raw: &str) -> anyhow::Result<String> {
     Ok(truncated)
 }
 
+fn sanitize_pre_check_command(raw: Option<&str>) -> Option<String> {
+    let collapsed = raw?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" && ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(MAX_PRE_CHECK_CHARS).collect())
+}
+
+/// Runs an automation's optional zero-token pre-check shell command inside the project's
+/// sandbox (on macOS Seatbelt) with a short timeout and bounded stdout capture.
+/// Returns `Ok(Some(stdout))` when exit status is `0` (proceed with LLM), or `Ok(None)` when
+/// exit status is non-zero (skip with 0 tokens).
+async fn run_pre_check_command(
+    app: &Arc<App>,
+    rec: &AutomationRecord,
+    cmd_str: &str,
+) -> anyhow::Result<Option<String>> {
+    let project = app
+        .project(&rec.project_id)
+        .context("Project for this automation no longer exists.")?;
+    let cwd = project.main().to_path_buf();
+
+    #[cfg(target_os = "macos")]
+    let std_cmd = {
+        use superviser_core::sandbox::seatbelt::{
+            GuardKeyAccess, ProjectPathRules, shell, write_project_profile_with_path_rules,
+        };
+        let profile = write_project_profile_with_path_rules(
+            &app.paths,
+            project.main(),
+            project.related(),
+            project.network,
+            &project.blocked_programs,
+            ProjectPathRules {
+                hidden: &project.hidden_paths,
+                write_protected: &project.write_protected_paths,
+            },
+            false,
+            &[],
+            GuardKeyAccess::None,
+            &format!("precheck-{}", rec.id),
+        )?;
+        shell(&profile, &cwd, cmd_str)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut std_cmd = {
+        let mut c = std::process::Command::new("sh");
+        c.arg("-c").arg(cmd_str).current_dir(&cwd);
+        c
+    };
+
+    let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+    tokio_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(
+        Duration::from_secs(PRE_CHECK_TIMEOUT_SECS),
+        tokio_cmd.output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "Pre-check command timed out after {PRE_CHECK_TIMEOUT_SECS}s."
+        )
+    })?
+    .context("running automation pre-check command")?;
+
+    if out.status.success() {
+        let raw_stdout = String::from_utf8_lossy(&out.stdout);
+        let trimmed = raw_stdout.trim();
+        let bounded = if trimmed.len() > MAX_PRE_CHECK_OUTPUT_BYTES {
+            let cut = trimmed
+                .char_indices()
+                .take_while(|(i, _)| *i < MAX_PRE_CHECK_OUTPUT_BYTES)
+                .last()
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            format!("{}…", &trimmed[..cut])
+        } else {
+            trimmed.to_string()
+        };
+        Ok(Some(bounded))
+    } else {
+        Ok(None)
+    }
+}
+
 fn generate_automation_id() -> String {
     let raw = secrets::generate_key("");
     let suffix: String = raw.chars().take(12).collect();
@@ -1255,7 +1369,73 @@ async fn execute_automation_run(
         armed: true,
     };
     let started_at = now_unix_secs();
-    let res = dispatch_automation_turn(&app, &rec).await;
+    // On scheduled runs, evaluate any configured zero-token pre-check gate before waking an LLM.
+    let mut pre_check_output: Option<String> = None;
+    if !manual
+        && let Some(cmd) = rec.pre_check_command.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        match run_pre_check_command(&app, &rec, cmd).await {
+            Ok(None) => {
+                let finished_at = now_unix_secs();
+                status_guard.armed = false;
+                let run = AutomationRunRecord {
+                    started_at,
+                    finished_at: Some(finished_at),
+                    thread_id: None,
+                    harness: "pre-check".to_string(),
+                    manual: false,
+                    ok: true,
+                    skipped: true,
+                    error: None,
+                };
+                app.automations.mutate(&rec.id, |r| {
+                    r.last_error = None;
+                    r.status = if r.enabled {
+                        AutomationStatus::Idle
+                    } else {
+                        AutomationStatus::Paused
+                    };
+                    r.history.insert(0, run.clone());
+                    r.history.truncate(MAX_HISTORY_PER_AUTOMATION);
+                });
+                return run;
+            }
+            Ok(Some(stdout)) => {
+                if !stdout.is_empty() {
+                    pre_check_output = Some(stdout);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "automation `{}` ({}) pre-check failed: {e:#}",
+                    rec.name,
+                    rec.id
+                );
+                let finished_at = now_unix_secs();
+                status_guard.armed = false;
+                let msg = format!("{e:#}");
+                let run = AutomationRunRecord {
+                    started_at,
+                    finished_at: Some(finished_at),
+                    thread_id: None,
+                    harness: "pre-check".to_string(),
+                    manual: false,
+                    ok: false,
+                    skipped: false,
+                    error: Some(msg.clone()),
+                };
+                app.automations.mutate(&rec.id, |r| {
+                    r.last_error = Some(msg.clone());
+                    r.status = AutomationStatus::Error;
+                    r.history.insert(0, run.clone());
+                    r.history.truncate(MAX_HISTORY_PER_AUTOMATION);
+                });
+                return run;
+            }
+        }
+    }
+
+    let res = dispatch_automation_turn(&app, &rec, pre_check_output.as_deref()).await;
     let finished_at = now_unix_secs();
     status_guard.armed = false;
 
@@ -1268,6 +1448,7 @@ async fn execute_automation_run(
                 harness: harness.clone(),
                 manual,
                 ok: true,
+                skipped: false,
                 error: None,
             };
             app.automations.mutate(&rec.id, |r| {
@@ -1313,6 +1494,7 @@ async fn execute_automation_run(
                 harness: String::new(),
                 manual,
                 ok: false,
+                skipped: false,
                 error: Some(msg.clone()),
             };
             app.automations.mutate(&rec.id, |r| {
@@ -1498,6 +1680,7 @@ impl Drop for EphemeralWorktreeGuard {
 async fn dispatch_automation_turn(
     app: &Arc<App>,
     rec: &AutomationRecord,
+    pre_check_output: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
     if app.automations.is_stopped() {
         bail!("Automation scheduler is shutting down.");
@@ -1506,10 +1689,16 @@ async fn dispatch_automation_turn(
         .project(&rec.project_id)
         .context("Project for this automation no longer exists.")?;
 
-    let formatted_prompt = format!(
-        "[Scheduled Automation: \"{}\"]\n\n{}",
-        rec.name, rec.prompt
-    );
+    let formatted_prompt = match pre_check_output.filter(|s| !s.trim().is_empty()) {
+        Some(out) => format!(
+            "[Scheduled Automation: \"{}\"]\n\n[Pre-check output]\n```\n{}\n```\n\n{}",
+            rec.name, out, rec.prompt
+        ),
+        None => format!(
+            "[Scheduled Automation: \"{}\"]\n\n{}",
+            rec.name, rec.prompt
+        ),
+    };
     let reuse_sid = (rec.thread_mode == AutomationThreadMode::ReuseThread)
         .then(|| {
             rec.reuse_session_id
@@ -1778,6 +1967,10 @@ pub fn automation_tool_schemas() -> Vec<Value> {
                     "notify_on_run": {
                         "type": "boolean",
                         "description": "Send a macOS/system notification when the automation launches or fails (default true)."
+                    },
+                    "pre_check_command": {
+                        "type": "string",
+                        "description": "Optional zero-token shell command run before waking the LLM on scheduled ticks; exit 0 runs the automation, non-zero skips it."
                     }
                 },
                 "required": ["name", "prompt", "schedule_type"]
@@ -1792,6 +1985,10 @@ pub fn automation_tool_schemas() -> Vec<Value> {
                     "id": { "type": "string", "description": "Automation ID to update." },
                     "name": { "type": "string" },
                     "prompt": { "type": "string" },
+                    "pre_check_command": {
+                        "type": "string",
+                        "description": "Optional zero-token shell pre-check command (empty string clears it)."
+                    },
                     "enabled": { "type": "boolean" },
                     "schedule_type": {
                         "type": "string",
@@ -2010,6 +2207,7 @@ fn automation_summary_json(app: &App, rec: &AutomationRecord) -> Value {
         "engine": rec.engine.label(),
         "thread_mode": rec.thread_mode,
         "use_worktree": rec.use_worktree,
+        "pre_check_command": rec.pre_check_command,
         "enabled": rec.enabled,
         "status": rec.status,
         "run_count": rec.run_count,
@@ -2226,6 +2424,10 @@ pub async fn execute_automation_tool(
             let rec = app.automations.create(CreateAutomationRequest {
                 name: name.to_string(),
                 prompt: prompt.to_string(),
+                pre_check_command: args
+                    .get("pre_check_command")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 project_id: target_project.to_string(),
                 schedule,
                 engine,
@@ -2276,6 +2478,10 @@ pub async fn execute_automation_tool(
                     .map(str::to_string),
                 prompt: args
                     .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                pre_check_command: args
+                    .get("pre_check_command")
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 project_id: None,
@@ -2632,6 +2838,7 @@ mod tests {
             .create(CreateAutomationRequest {
                 name: "Morning check".into(),
                 prompt: "Run git status and summarize changes.".into(),
+                pre_check_command: Some("test -n \"$(git status --porcelain)\"".into()),
                 project_id: "proj-1".into(),
                 schedule: AutomationSchedule::Interval { every_minutes: 30 },
                 engine: AutomationEngine::Auto,
@@ -2944,5 +3151,14 @@ mod tests {
         assert!(!app.automations.get(&auto_id).unwrap().enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pre_check_command_sanitizes_and_clears_on_empty() {
+        assert_eq!(sanitize_pre_check_command(Some("   \n  ")), None);
+        assert_eq!(
+            sanitize_pre_check_command(Some("  git fetch \n  git status --porcelain  ")),
+            Some("git fetch && git status --porcelain".into())
+        );
     }
 }

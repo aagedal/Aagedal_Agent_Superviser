@@ -56,19 +56,20 @@ pub use pr_watch::{
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
 };
 pub use speech::{
-    ActiveMeetingSnapshot, MeetingDetail, MeetingFileSummary, MeetingSearchHit,
-    MeetingSearchSnippet, MeetingSummaryTemplate, ParsedTranscriptLine, ProjectAudioFile,
-    SpeechManager, SpeechSettings, SpeechToolProvider, TOOL_READ_MEETING_TRANSCRIPT,
-    TOOL_SEARCH_MEETINGS, TOOL_TRANSCRIBE_AUDIO, VocabularyBundle, VocabularyScope,
-    delete_project_meeting, edit_meeting_segment, list_project_audio_files, list_project_meetings,
-    read_meeting_detail, rename_meeting_speaker, save_meeting_summary, search_project_meetings,
-    update_meeting_metadata,
+    ActiveMeetingSnapshot, DictationDraftOutcome, MeetingDetail, MeetingFileSummary,
+    MeetingSearchHit, MeetingSearchSnippet, MeetingSummaryTemplate, ParsedTranscriptLine,
+    ProjectAudioFile, SpeechManager, SpeechSettings, SpeechToolProvider,
+    TOOL_READ_MEETING_TRANSCRIPT, TOOL_SEARCH_MEETINGS, TOOL_TRANSCRIBE_AUDIO, VocabularyBundle,
+    VocabularyScope, delete_project_meeting, edit_meeting_segment, list_project_audio_files,
+    list_project_meetings, read_meeting_detail, rename_meeting_speaker, save_meeting_summary,
+    search_project_meetings, update_meeting_metadata,
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
     CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
     InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
-    ModelPerfStats, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room, ServerStatus, Settings,
+    ModelPerfStats, ModelRunConfig, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room,
+    ServerStatus, Settings,
     StalePinWarning, StartupModelPolicy, WorktreeMode, group_cloud_models,
     is_model_unavailable_error, recommended_default_reasoning, resolve_cloud_model,
     selection_from_legacy_raw_id,

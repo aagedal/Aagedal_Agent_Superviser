@@ -1,8 +1,207 @@
 //! Agent Superviser color tokens applied on top of GPUI Kit's theme.
-//! Shared light/dark warm stone-and-paper neutral ramp and deepening-green setup accents.
+//! Shared light/dark warm stone-and-paper neutral ramp with curated WCAG-AA accent presets
+//! and optional JSON theme import/export.
+
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Window, hsla, rgb};
+use serde::{Deserialize, Serialize};
+
+/// Curated accent theme presets (every preset meets WCAG AA >= 4.5:1 contrast in light & dark).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    Forest,
+    Ocean,
+    Amber,
+    Violet,
+    Rose,
+    Mono,
+}
+
+impl ThemePreset {
+    pub const ALL: &'static [Self] = &[
+        Self::Forest,
+        Self::Ocean,
+        Self::Amber,
+        Self::Violet,
+        Self::Rose,
+        Self::Mono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Forest => "Forest",
+            Self::Ocean => "Ocean",
+            Self::Amber => "Amber",
+            Self::Violet => "Violet",
+            Self::Rose => "Rose",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    /// `(dark_accent, dark_accent_text, dark_bubble_bg, dark_bubble_border, light_accent, light_accent_text, light_bubble_bg, light_bubble_border)`
+    pub fn colors(self) -> (u32, u32, u32, u32, u32, u32, u32, u32) {
+        match self {
+            Self::Forest => (
+                0x46b376, 0x06150c, 0x1f2d25, 0x2d4336,
+                0x1d7a46, 0xffffff, 0xf0f5f1, 0xd7e6dc,
+            ),
+            Self::Ocean => (
+                0x56a3f5, 0x051324, 0x1a2634, 0x293d54,
+                0x1d5bbf, 0xffffff, 0xedf4fc, 0xcfdfef,
+            ),
+            Self::Amber => (
+                0xe0a83a, 0x1c1202, 0x2c2416, 0x453821,
+                0x9a5c00, 0xffffff, 0xfbf5ea, 0xe8d9be,
+            ),
+            Self::Violet => (
+                0xa58eff, 0x110829, 0x241f33, 0x393152,
+                0x5b3cc4, 0xffffff, 0xf3f0fc, 0xdcd3f5,
+            ),
+            Self::Rose => (
+                0xf2748b, 0x24060d, 0x301e23, 0x4a2c34,
+                0xb42347, 0xffffff, 0xfcf0f3, 0xefd2da,
+            ),
+            Self::Mono => (
+                0xd4d2cb, 0x141413, 0x242320, 0x383631,
+                0x2c2b27, 0xffffff, 0xf0efe9, 0xdcdad2,
+            ),
+        }
+    }
+}
+
+/// Persisted theme configuration (stored in `<data_dir>/theme.json`), shareable as JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    /// Optional custom hex accent override for dark mode (e.g. `"#46b376"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_dark: Option<String>,
+    /// Optional custom hex accent override for light mode (e.g. `"#1d7a46"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_light: Option<String>,
+}
+
+impl ThemeConfig {
+    pub fn to_shareable_json(&self) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "agent-superviser/theme/v1",
+            "preset": self.preset,
+            "accent_dark": self.accent_dark,
+            "accent_light": self.accent_light,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_shareable_json(raw: &str) -> anyhow::Result<Self> {
+        let mut parsed: Self = serde_json::from_str(raw.trim())
+            .map_err(|e| anyhow::anyhow!("Invalid theme JSON: {e}"))?;
+        if let Some(ref hex) = parsed.accent_dark
+            && parse_hex_rgb(hex).is_none()
+        {
+            anyhow::bail!("Invalid dark accent hex color `{hex}` (expected #RRGGBB)");
+        }
+        if let Some(ref hex) = parsed.accent_light
+            && parse_hex_rgb(hex).is_none()
+        {
+            anyhow::bail!("Invalid light accent hex color `{hex}` (expected #RRGGBB)");
+        }
+        parsed.accent_dark = parsed.accent_dark.map(|s| s.trim().to_string());
+        parsed.accent_light = parsed.accent_light.map(|s| s.trim().to_string());
+        Ok(parsed)
+    }
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn contrast_text_for_rgb(color_rgb: u32) -> u32 {
+    let r = ((color_rgb >> 16) & 0xff) as f32 / 255.0;
+    let g = ((color_rgb >> 8) & 0xff) as f32 / 255.0;
+    let b = (color_rgb & 0xff) as f32 / 255.0;
+    let lin = |v: f32| {
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    if lum > 0.34 { 0x111111 } else { 0xffffff }
+}
+
+static THEME_CONFIG: OnceLock<RwLock<ThemeConfig>> = OnceLock::new();
+static THEME_FILE: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn theme_store() -> &'static RwLock<ThemeConfig> {
+    THEME_CONFIG.get_or_init(|| RwLock::new(ThemeConfig::default()))
+}
+
+fn theme_file_store() -> &'static RwLock<Option<PathBuf>> {
+    THEME_FILE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn load_theme_from_dir(data_dir: &Path) {
+    let path = data_dir.join("theme.json");
+    if let Ok(mut f) = theme_file_store().write() {
+        *f = Some(path.clone());
+    }
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(cfg) = serde_json::from_str::<ThemeConfig>(&raw)
+        && let Ok(mut guard) = theme_store().write()
+    {
+        *guard = cfg;
+    }
+}
+
+pub fn current_theme_config() -> ThemeConfig {
+    theme_store()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+pub fn set_theme_config(cfg: ThemeConfig, cx: &mut App) -> anyhow::Result<()> {
+    if let Ok(mut guard) = theme_store().write() {
+        *guard = cfg.clone();
+    }
+    if let Some(path) = theme_file_store().read().ok().and_then(|g| g.clone()) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_string_pretty(&cfg)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    apply_theme_to_all_windows(cx);
+    Ok(())
+}
+
+pub fn apply_theme_to_all_windows(cx: &mut App) {
+    apply_theme(None, cx);
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, cx| {
+            apply_theme(Some(window), cx);
+            window.refresh();
+        });
+    }
+}
 
 /// Agent Superviser accent & semantic palette for light and dark mode.
 ///
@@ -43,6 +242,33 @@ pub struct Palette {
 }
 
 pub fn palette(is_dark: bool) -> Palette {
+    palette_for_config(&current_theme_config(), is_dark)
+}
+
+pub fn palette_for_config(cfg: &ThemeConfig, is_dark: bool) -> Palette {
+    let (
+        d_acc,
+        d_acc_txt,
+        d_bub_bg,
+        d_bub_bd,
+        l_acc,
+        l_acc_txt,
+        l_bub_bg,
+        l_bub_bd,
+    ) = cfg.preset.colors();
+
+    let (accent_rgb, accent_txt_rgb) = if is_dark {
+        if let Some(custom) = cfg.accent_dark.as_deref().and_then(parse_hex_rgb) {
+            (custom, contrast_text_for_rgb(custom))
+        } else {
+            (d_acc, d_acc_txt)
+        }
+    } else if let Some(custom) = cfg.accent_light.as_deref().and_then(parse_hex_rgb) {
+        (custom, contrast_text_for_rgb(custom))
+    } else {
+        (l_acc, l_acc_txt)
+    };
+
     if is_dark {
         Palette {
             bg: rgb(0x141413).into(),
@@ -54,11 +280,11 @@ pub fn palette(is_dark: bool) -> Palette {
             chip: rgb(0x262521).into(),
             hover: hsla(40.0 / 360.0, 0.10, 0.92, 0.06),
             selected: hsla(40.0 / 360.0, 0.10, 0.92, 0.10),
-            user_bubble_bg: rgb(0x1f2d25).into(),
-            user_bubble_border: rgb(0x2d4336).into(),
+            user_bubble_bg: rgb(d_bub_bg).into(),
+            user_bubble_border: rgb(d_bub_bd).into(),
             user_bubble_text: rgb(0xeceae4).into(),
-            accent: rgb(0x46b376).into(),
-            accent_text: rgb(0x06150c).into(),
+            accent: rgb(accent_rgb).into(),
+            accent_text: rgb(accent_txt_rgb).into(),
             good: rgb(0x5cc98a).into(),
             good_text: rgb(0x06150c).into(),
             warn: rgb(0xe0a83a).into(),
@@ -84,11 +310,11 @@ pub fn palette(is_dark: bool) -> Palette {
             chip: rgb(0xedece7).into(),
             hover: hsla(36.0 / 360.0, 0.08, 0.12, 0.055),
             selected: hsla(36.0 / 360.0, 0.08, 0.12, 0.09),
-            user_bubble_bg: rgb(0xf0f5f1).into(),
-            user_bubble_border: rgb(0xd7e6dc).into(),
+            user_bubble_bg: rgb(l_bub_bg).into(),
+            user_bubble_border: rgb(l_bub_bd).into(),
             user_bubble_text: rgb(0x1c1b18).into(),
-            accent: rgb(0x1d7a46).into(),
-            accent_text: rgb(0xffffff).into(),
+            accent: rgb(accent_rgb).into(),
+            accent_text: rgb(accent_txt_rgb).into(),
             good: rgb(0x1d7a46).into(),
             good_text: rgb(0xffffff).into(),
             warn: rgb(0x9a6400).into(),
@@ -198,23 +424,42 @@ mod tests {
 
     #[test]
     fn semantic_tag_pairs_meet_wcag_aa_contrast() {
-        for is_dark in [false, true] {
-            let p = palette(is_dark);
-            for (name, bg, fg) in [
-                ("accent", p.accent, p.accent_text),
-                ("good", p.good, p.good_text),
-                ("warn", p.warn, p.warn_text),
-                ("bad", p.bad, p.bad_text),
-                ("green_1", p.green_1, p.on_green_1),
-                ("green_2", p.green_2, p.on_green_2),
-                ("green_3", p.green_3, p.on_green_3),
-            ] {
-                let ratio = contrast_ratio(bg, fg);
-                assert!(
-                    ratio >= 4.5,
-                    "{name} (is_dark={is_dark}) contrast {ratio:.2} < 4.5"
-                );
+        for &preset in ThemePreset::ALL {
+            let cfg = ThemeConfig {
+                preset,
+                ..Default::default()
+            };
+            for is_dark in [false, true] {
+                let p = palette_for_config(&cfg, is_dark);
+                for (name, bg, fg) in [
+                    ("accent", p.accent, p.accent_text),
+                    ("good", p.good, p.good_text),
+                    ("warn", p.warn, p.warn_text),
+                    ("bad", p.bad, p.bad_text),
+                    ("green_1", p.green_1, p.on_green_1),
+                    ("green_2", p.green_2, p.on_green_2),
+                    ("green_3", p.green_3, p.on_green_3),
+                ] {
+                    let ratio = contrast_ratio(bg, fg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?}/{name} (is_dark={is_dark}) contrast {ratio:.2} < 4.5"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn theme_json_roundtrips_and_validates_hex() {
+        let cfg = ThemeConfig {
+            preset: ThemePreset::Ocean,
+            accent_dark: Some("#56a3f5".into()),
+            accent_light: None,
+        };
+        let raw = cfg.to_shareable_json();
+        let parsed = ThemeConfig::from_shareable_json(&raw).unwrap();
+        assert_eq!(parsed, cfg);
+        assert!(ThemeConfig::from_shareable_json(r#"{"accent_dark":"not-hex"}"#).is_err());
     }
 }
