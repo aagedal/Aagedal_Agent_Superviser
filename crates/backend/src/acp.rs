@@ -2227,12 +2227,13 @@ impl Engine {
                 ApprovalDecision::Allow
             }
         } else {
-            evaluate_external_permission(
+            evaluate_external_permission_with_explicit_name(
                 &project,
                 &normalized.canonical_name,
                 &normalized.args_json,
                 approval_rules,
                 policy,
+                explicit_tool_name.is_some(),
             )
         };
         match decision {
@@ -2394,7 +2395,7 @@ impl Engine {
                 self.vm.is_some(),
             )
         {
-            let cap_token = app.mcp_caps.issue(
+            let (cap_token, is_new) = app.mcp_caps.issue_tracked(
                 McpEndpointKind::Pr,
                 &project.id,
                 self.backend,
@@ -2410,7 +2411,9 @@ impl Engine {
                     { "name": "Authorization", "value": format!("Bearer {cap_token}") }
                 ]
             }));
-            issued_tokens.push(cap_token);
+            if is_new {
+                issued_tokens.push(cap_token);
+            }
         }
         if let Some(url) = app.threads_mcp_url(
             &project.id,
@@ -2418,7 +2421,7 @@ impl Engine {
             session,
             self.vm.is_some(),
         ) {
-            let cap_token = app.mcp_caps.issue(
+            let (cap_token, is_new) = app.mcp_caps.issue_tracked(
                 McpEndpointKind::Threads,
                 &project.id,
                 self.backend,
@@ -2434,7 +2437,9 @@ impl Engine {
                     { "name": "Authorization", "value": format!("Bearer {cap_token}") }
                 ]
             }));
-            issued_tokens.push(cap_token);
+            if is_new {
+                issued_tokens.push(cap_token);
+            }
         }
         if let Some(url) = app.automations_mcp_url(
             &project.id,
@@ -2442,7 +2447,7 @@ impl Engine {
             session,
             self.vm.is_some(),
         ) {
-            let cap_token = app.mcp_caps.issue(
+            let (cap_token, is_new) = app.mcp_caps.issue_tracked(
                 McpEndpointKind::Automations,
                 &project.id,
                 self.backend,
@@ -2458,7 +2463,9 @@ impl Engine {
                     { "name": "Authorization", "value": format!("Bearer {cap_token}") }
                 ]
             }));
-            issued_tokens.push(cap_token);
+            if is_new {
+                issued_tokens.push(cap_token);
+            }
         }
         (servers, issued_tokens)
     }
@@ -2894,9 +2901,11 @@ impl Engine {
                     error: Some(format!("{e:#}")),
                 },
             };
-            bus.emit(AppEvent::Acp(event));
+            // Release busy lock before emitting `busy: false` so immediate UI/automation
+            // follow-ups reacting to the event never race against still-active state.
             busy_guard.finished = true;
             drop(busy_guard);
+            bus.emit(AppEvent::Acp(event));
         });
         Ok(())
     }
@@ -4163,24 +4172,43 @@ fn is_superviser_pr_tool(tool_name: &str) -> bool {
         || is_prefixed_superviser_pr_write_tool(&lower)
 }
 
+#[cfg(test)]
 fn evaluate_external_permission(
+    project: &Project,
+    tool_name: &str,
+    args_json: &str,
+    approval_rules: entropy::ApprovalRules,
+    policy: ApprovalPolicy,
+) -> ApprovalDecision {
+    evaluate_external_permission_with_explicit_name(
+        project,
+        tool_name,
+        args_json,
+        approval_rules,
+        policy,
+        true,
+    )
+}
+
+fn evaluate_external_permission_with_explicit_name(
     project: &Project,
     tool_name: &str,
     args_json: &str,
     mut approval_rules: entropy::ApprovalRules,
     policy: ApprovalPolicy,
+    has_explicit_name: bool,
 ) -> ApprovalDecision {
     // Agent Superviser's own local offline knowledge MCP tools are strictly read-only and
-    // server-enforced: require the explicit `superviser-knowledge` server prefix to auto-allow
-    // in external ACP harnesses (so a third-party MCP tool named `knowledge_read` cannot bypass
-    // approval), while denying any knowledge tool when the project disables `"knowledge"`.
+    // server-enforced: require BOTH an explicit `toolCall.name` (never a fallback `title`) AND
+    // the explicit `superviser-knowledge` server prefix to auto-allow in external ACP harnesses,
+    // while denying any knowledge tool when the project disables `"knowledge"`.
     if is_superviser_knowledge_tool(tool_name) {
         if !project.allows("knowledge") {
             return ApprovalDecision::Deny {
                 reason: "Offline knowledge is disabled for this project.".into(),
             };
         }
-        if is_prefixed_superviser_knowledge_tool(tool_name) {
+        if has_explicit_name && is_prefixed_superviser_knowledge_tool(tool_name) {
             return ApprovalDecision::Allow;
         }
     }
@@ -4190,10 +4218,10 @@ fn evaluate_external_permission(
                 reason: "Pull request tools are disabled for this project.".into(),
             };
         }
-        if is_prefixed_superviser_pr_read_tool(tool_name) {
+        if has_explicit_name && is_prefixed_superviser_pr_read_tool(tool_name) {
             return ApprovalDecision::Allow;
         }
-        if is_prefixed_superviser_pr_write_tool(tool_name) {
+        if has_explicit_name && is_prefixed_superviser_pr_write_tool(tool_name) {
             return if policy == ApprovalPolicy::Never {
                 ApprovalDecision::Allow
             } else {

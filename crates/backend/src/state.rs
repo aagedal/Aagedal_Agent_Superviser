@@ -146,7 +146,10 @@ impl Drop for DownloadCleanupGuard {
 
 /// Reads a JSON state file, backing up any corrupt file to `<path>.corrupt` and logging a warning
 /// instead of silently discarding user data on the next write.
-fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(path: &std::path::Path, label: &str) -> T {
+pub(crate) fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+    label: &str,
+) -> T {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
@@ -1322,6 +1325,28 @@ impl McpCapabilities {
         session_id: Option<&str>,
         trusted_host_client: bool,
     ) -> String {
+        self.issue_tracked(
+            endpoint,
+            project_id,
+            backend,
+            engine_id,
+            session_id,
+            trusted_host_client,
+        )
+        .0
+    }
+
+    /// Like [`Self::issue`], returning `(token, is_newly_issued)` so callers rolling back a failed
+    /// `session/load` never revoke a reused capability token belonging to an already-open session.
+    pub fn issue_tracked(
+        &self,
+        endpoint: McpEndpointKind,
+        project_id: &str,
+        backend: crate::acp::AcpBackend,
+        engine_id: u64,
+        session_id: Option<&str>,
+        trusted_host_client: bool,
+    ) -> (String, bool) {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sid) = session_id.filter(|s| !s.is_empty())
             && let Some((existing_tok, _)) = state.tokens.iter().find(|(_, cap)| {
@@ -1332,7 +1357,7 @@ impl McpCapabilities {
                     && cap.session_id.as_deref() == Some(sid)
             })
         {
-            return existing_tok.clone();
+            return (existing_tok.clone(), false);
         }
         // 256-bit OS CSPRNG token (64 hex chars + prefix).
         let a = secrets::generate_key("as-cap-");
@@ -1349,7 +1374,7 @@ impl McpCapabilities {
                 trusted_host_client,
             },
         );
-        token
+        (token, true)
     }
 
     /// Binds a newly created ACP `session_id` onto a capability token issued during `session/new`.
@@ -1632,6 +1657,12 @@ impl App {
             thermal_pacer: Arc::new(ThermalPacer::new(initial_thermal_mode)),
             paths,
         })
+    }
+
+    /// Acquires the shared on-demand model load lock so concurrent background automations / PR
+    /// watches never race past `room_for` into simultaneous `load_model` calls.
+    pub(crate) async fn lock_on_demand_load(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.on_demand_load_lock.lock().await
     }
 
     /// Returns the shared localhost HTTP client (`no_proxy`, no redirects) so internal guard

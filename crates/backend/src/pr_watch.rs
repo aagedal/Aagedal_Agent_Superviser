@@ -1083,10 +1083,7 @@ impl PrWatcher {
 }
 
 fn load_watches(path: &Path) -> Vec<PrWatchRecord> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<PrWatchRecord>>(&raw).unwrap_or_default()
+    crate::state::load_json_or_backup(path, WATCH_STORE_FILENAME)
 }
 
 fn resolve_watch_root(app: &App, watch: &PrWatchRecord) -> anyhow::Result<PathBuf> {
@@ -1794,6 +1791,7 @@ async fn resolve_or_autoload_local_model(
     watch: &PrWatchRecord,
     fingerprint: &str,
 ) -> anyhow::Result<InstalledModel> {
+    let _autoload_guard = app.lock_on_demand_load().await;
     if let Some((loaded, _)) = watch
         .model_id
         .as_deref()
@@ -2536,6 +2534,34 @@ pub async fn execute_pr_tool(
                 return ("Project no longer exists.".into(), true);
             };
             let st = git::status(&ctx.root).await;
+            if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
+                for f in &st.dirty_files {
+                    if let Some(rule) = superviser_core::project::matching_path_rule(
+                        &f.path,
+                        &project.hidden_paths,
+                    ) {
+                        return (
+                            format!(
+                                "Refusing `pr_push_fix`: dirty/untracked file `{}` matches hidden path rule `{rule}`.",
+                                f.path
+                            ),
+                            true,
+                        );
+                    }
+                    if let Some(rule) = superviser_core::project::matching_path_rule(
+                        &f.path,
+                        &project.write_protected_paths,
+                    ) {
+                        return (
+                            format!(
+                                "Refusing `pr_push_fix`: modified file `{}` matches write-protected path rule `{rule}`.",
+                                f.path
+                            ),
+                            true,
+                        );
+                    }
+                }
+            }
             let current_branch = st.branch.as_deref().unwrap_or("");
             if let Some(upstream) = st.upstream.as_deref() {
                 let upstream_branch = upstream.split_once('/').map_or(upstream, |(_, b)| b);

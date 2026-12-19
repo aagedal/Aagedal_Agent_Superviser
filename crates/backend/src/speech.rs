@@ -2061,6 +2061,11 @@ impl SpeechManager {
                 let notes_w = notes.clone();
                 let segs_w = segments.clone();
                 let _ = tokio::task::spawn_blocking(move || {
+                    // Only overwrite if the meeting transcript still exists (don't resurrect a
+                    // meeting the user deleted while diarization was running).
+                    if !tp.is_file() {
+                        return Ok(());
+                    }
                     write_live_meeting_markdown(
                         &tp,
                         &title_w,
