@@ -1896,23 +1896,33 @@ mod tests {
 
     #[test]
     fn language_filtering_includes_parakeet_for_european_and_whisper_for_norwegian_and_japanese() {
+        let expected_top_parakeet = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            PARAKEET_V3_COREML_ID
+        } else {
+            PARAKEET_V3_ID
+        };
+
         let en = models_for_language("en");
-        assert_eq!(en[0].id, PARAKEET_V3_ID);
+        assert_eq!(en[0].id, expected_top_parakeet);
+        assert!(en.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(en.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
 
         // Norwegian is not in Parakeet v3's 25-language set, so Whisper Turbo leads.
         let no = models_for_language("no");
         assert!(!no.iter().any(|m| m.id == PARAKEET_V3_ID));
+        assert!(!no.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
         assert_eq!(no[0].id, WHISPER_TURBO_Q5_ID);
 
         // Japanese is Whisper-only.
         let ja = models_for_language("ja");
         assert!(!ja.iter().any(|m| m.id == PARAKEET_V3_ID));
+        assert!(!ja.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
         assert_eq!(ja[0].id, WHISPER_TURBO_Q5_ID);
 
         // Swedish IS in Parakeet v3's set.
         let sv = models_for_language("sv");
-        assert_eq!(sv[0].id, PARAKEET_V3_ID);
+        assert_eq!(sv[0].id, expected_top_parakeet);
+        assert!(sv.iter().any(|m| m.id == PARAKEET_V3_ID));
 
         // Arabic leads with Cohere Transcribe 2.0 (2B and Nano), followed by Whisper Turbo.
         let ar = models_for_language("ar");
@@ -1920,6 +1930,7 @@ mod tests {
         assert_eq!(ar[1].id, COHERE_TRANSCRIBE_2_NANO_ID);
         assert!(ar.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
         assert!(!ar.iter().any(|m| m.id == PARAKEET_V3_ID));
+        assert!(!ar.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
         assert!(!ar.iter().any(|m| m.id == MISKAL_EN_LM_ID));
 
         // Miskal English is offered for English and Auto, not for Norwegian/Arabic.
