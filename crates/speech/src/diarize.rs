@@ -135,7 +135,18 @@ pub fn diarize_segments(
     }
 
     // Agglomerative hierarchical clustering (average-linkage cosine similarity).
+    // Because every member embedding is already L2-normalized, the exact average-linkage cosine
+    // similarity between clusters A and B equals `(sum_A · sum_B) / (count_A * count_B)`,
+    // cutting clustering from O(N^3) to O(N^2) with identical results.
     let mut clusters: Vec<Vec<usize>> = core_positions.iter().map(|&p| vec![p]).collect();
+    let mut cluster_sums: Vec<[f32; EMBED_DIM]> = core_positions
+        .iter()
+        .map(|&p| norm_embeddings[p].unwrap_or([0.0; EMBED_DIM]))
+        .collect();
+    let mut cluster_counts: Vec<usize> = core_positions
+        .iter()
+        .map(|&p| usize::from(norm_embeddings[p].is_some()))
+        .collect();
     let merge_threshold = config.merge_threshold.clamp(-0.5, 0.95);
 
     while clusters.len() > 1 {
@@ -143,8 +154,16 @@ pub fn diarize_segments(
         let mut best_sim = f32::NEG_INFINITY;
 
         for i in 0..clusters.len() {
+            let ci = cluster_counts[i];
+            if ci == 0 {
+                continue;
+            }
             for j in (i + 1)..clusters.len() {
-                let sim = average_linkage_similarity(&clusters[i], &clusters[j], &norm_embeddings);
+                let cj = cluster_counts[j];
+                if cj == 0 {
+                    continue;
+                }
+                let sim = cosine_dot(&cluster_sums[i], &cluster_sums[j]) / (ci * cj) as f32;
                 if sim > best_sim {
                     best_sim = sim;
                     best_pair = (i, j);
@@ -159,7 +178,13 @@ pub fn diarize_segments(
 
         let (a, b) = best_pair;
         let removed = clusters.remove(b);
+        let removed_sum = cluster_sums.remove(b);
+        let removed_count = cluster_counts.remove(b);
         clusters[a].extend(removed);
+        for d in 0..EMBED_DIM {
+            cluster_sums[a][d] += removed_sum[d];
+        }
+        cluster_counts[a] += removed_count;
     }
 
     // Order clusters chronologically by earliest segment start time.
@@ -503,6 +528,9 @@ fn estimate_frame_pitch_hz(frame: &[f32]) -> Option<f32> {
         for i in 0..len {
             let a = frame[i];
             let b = frame[i + lag];
+            if !a.is_finite() || !b.is_finite() {
+                continue;
+            }
             num += a * b;
             e1 += a * a;
             e2 += b * b;
@@ -654,32 +682,6 @@ fn cosine_dot(a: &[f32; EMBED_DIM], b: &[f32; EMBED_DIM]) -> f32 {
         dot += a[d] * b[d];
     }
     dot
-}
-
-fn average_linkage_similarity(
-    a: &[usize],
-    b: &[usize],
-    embs: &[Option<[f32; EMBED_DIM]>],
-) -> f32 {
-    let mut sum = 0.0f32;
-    let mut count = 0usize;
-    for &i in a {
-        let Some(ea) = embs[i].as_ref() else {
-            continue;
-        };
-        for &j in b {
-            let Some(eb) = embs[j].as_ref() else {
-                continue;
-            };
-            sum += cosine_dot(ea, eb);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        f32::NEG_INFINITY
-    } else {
-        sum / count as f32
-    }
 }
 
 fn cluster_centroid(

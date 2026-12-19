@@ -1116,8 +1116,10 @@ impl ChatWindow {
                             this.subagents.iter().any(|s| s.state.is_active());
                         let visible_bg_working =
                             !this.sidebar_collapsed && !this.working_since_by_session.is_empty();
+                        let reaped_audio = ux_enhancements::reap_finished_child(&mut this.tts_child)
+                            | ux_enhancements::reap_finished_child(&mut this.voice_play_child);
                         let mut should_notify =
-                            this.busy || visible_bg_working || any_subagent_running;
+                            this.busy || visible_bg_working || any_subagent_running || reaped_audio;
                         let idle_empty_chat = this.blocks.is_empty()
                             && this.active_session.is_none()
                             && !this.busy
@@ -1640,14 +1642,7 @@ impl ChatWindow {
                     first_sample = false;
                 }
 
-                let (t_tx, t_rx) = tokio::sync::oneshot::channel();
-                tokio_handle.spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    let _ = t_tx.send(());
-                });
-                if t_rx.await.is_err() {
-                    break;
-                }
+                cx.background_executor().timer(Duration::from_secs(3)).await;
             }
         })
         .detach();

@@ -71,6 +71,8 @@ impl ChatWindow {
         self.git_status = None;
         self.git_pr_snapshot = None;
         self.git_branches.clear();
+        self.confirm_git_merge = None;
+        self.confirm_git_ship = false;
         self.draft_worktree_mode = WorktreeMode::Auto;
         self.diff_gen += 1;
         self.show_diff_drawer = false;
@@ -896,7 +898,17 @@ impl ChatWindow {
         self.citations_by_msg.clear();
         self.expanded_citation = None;
         self.expanded_citation_full = None;
+        self.loading_citation_full = None;
         self.expanded_consulted_msgs.clear();
+        self.confirm_discard_subagent_patch = None;
+        self.enhance_gen = self.enhance_gen.wrapping_add(1);
+        self.enhancing_prompt = false;
+        self.pre_enhance_draft = None;
+        self.prompt_history_idx = None;
+        self.prompt_history_draft = None;
+        self.pending_voice_drafts.clear();
+        ux_enhancements::stop_child_process(&mut self.tts_child);
+        ux_enhancements::stop_child_process(&mut self.voice_play_child);
         self.model_explanations
             .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
         // Switching chats detaches from any pending draft session creation so buffered events
@@ -3731,7 +3743,17 @@ impl ChatWindow {
         self.citations_by_msg.clear();
         self.expanded_citation = None;
         self.expanded_citation_full = None;
+        self.loading_citation_full = None;
         self.expanded_consulted_msgs.clear();
+        self.confirm_discard_subagent_patch = None;
+        self.enhance_gen = self.enhance_gen.wrapping_add(1);
+        self.enhancing_prompt = false;
+        self.pre_enhance_draft = None;
+        self.prompt_history_idx = None;
+        self.prompt_history_draft = None;
+        self.pending_voice_drafts.clear();
+        ux_enhancements::stop_child_process(&mut self.tts_child);
+        ux_enhancements::stop_child_process(&mut self.voice_play_child);
         self.queued_followups.clear();
         self.queue_paused = false;
         self.blocks.push(ChatBlock::StatusNote {

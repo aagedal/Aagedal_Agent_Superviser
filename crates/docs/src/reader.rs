@@ -666,7 +666,7 @@ fn decode_pdf_image_xobject(
         let dyn_img = crate::image_meta::decode_image_to_dynamic(&jpeg_bytes)
             .context("decoding DCTDecode PDF image stream")?;
         let mut rgba = dyn_img.to_rgba8();
-        if let Some(alpha) = extract_pdf_smask_bytes(doc, stream, width, height) {
+        if let Some(alpha) = extract_pdf_smask_bytes(doc, stream, rgba.width(), rgba.height()) {
             for (px, a) in rgba.pixels_mut().zip(alpha) {
                 px.0[3] = a;
             }
@@ -783,8 +783,7 @@ fn decode_pdf_image_xobject(
 
 fn encode_rgba_png(img: &image::RgbaImage) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
-    image::DynamicImage::ImageRgba8(img.clone())
-        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
         .context("encoding RGBA PNG")?;
     Ok(out)
 }
@@ -932,6 +931,8 @@ fn resolve_pdf_colorspace(
 // ---------------------------------------------------------------------------
 
 fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "DOCX")?;
+    validate_zip_archive_limits(path, "DOCX")?;
     let file =
         File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -950,6 +951,7 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     let (raw_pages, page_img_refs) = parse_docx_document_xml_with_images(&doc_xml)?;
     let mut units = Vec::with_capacity(raw_pages.len().max(1));
     let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
+    let mut img_budget = MAX_ARCHIVE_TOTAL_BYTES;
     let total = raw_pages.len();
     for (idx, body) in raw_pages.into_iter().enumerate() {
         let page_num = idx + 1;
@@ -966,6 +968,7 @@ fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
             &doc_rels,
             page_img_refs.get(idx).map(Vec::as_slice).unwrap_or(&[]),
             &mut img_cache,
+            &mut img_budget,
         );
         units.push(DocumentUnit {
             index: page_num,
@@ -998,6 +1001,8 @@ fn extract_docx_image(
     page_num: usize,
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
+    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "DOCX")?;
+    validate_zip_archive_limits(path, "DOCX")?;
     let file =
         File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -1396,6 +1401,8 @@ fn extract_docx_footnotes(xml: &str) -> anyhow::Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "PPTX")?;
+    validate_zip_archive_limits(path, "PPTX")?;
     let file =
         File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -1406,6 +1413,7 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
 
     let mut units = Vec::with_capacity(slide_plan.len());
     let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
+    let mut img_budget = MAX_ARCHIVE_TOTAL_BYTES;
     for (idx, (entry_name, notes_name, slide_img_rels)) in slide_plan.into_iter().enumerate() {
         let slide_num = idx + 1;
         let xml = read_zip_entry_string(&mut archive, &entry_name)?.unwrap_or_default();
@@ -1419,8 +1427,13 @@ fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
         let (paragraphs, slide_blips) = extract_drawingml_content(&xml)?;
         let title = paragraphs.first().cloned();
         let text = normalize_extracted_text(&paragraphs.join("\n"));
-        let images =
-            resolve_zip_image_refs(&mut archive, &slide_img_rels, &slide_blips, &mut img_cache);
+        let images = resolve_zip_image_refs(
+            &mut archive,
+            &slide_img_rels,
+            &slide_blips,
+            &mut img_cache,
+            &mut img_budget,
+        );
 
         let notes = match notes_name {
             Some(ref npath) => match read_zip_entry_string(&mut archive, npath)? {
@@ -1461,6 +1474,8 @@ fn extract_pptx_image(
     slide_num: usize,
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
+    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "PPTX")?;
+    validate_zip_archive_limits(path, "PPTX")?;
     let file =
         File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
     let mut archive = zip::ZipArchive::new(file)
@@ -2058,13 +2073,19 @@ fn collect_xlsx_sheet_image_refs(
     };
     let media_map = collect_xlsx_sheet_media_entries(&mut archive)?;
     let mut img_cache: HashMap<String, Option<DocumentImageRef>> = HashMap::new();
+    let mut img_budget = MAX_ARCHIVE_TOTAL_BYTES;
     let mut out = HashMap::new();
     for (sheet_name, media_list) in media_map {
         let mut refs = Vec::new();
         for (media_path, alt) in media_list {
-            if let Some(img_ref) =
-                probe_zip_image_ref_cached(&mut archive, refs.len() + 1, &media_path, alt, &mut img_cache)
-            {
+            if let Some(img_ref) = probe_zip_image_ref_cached(
+                &mut archive,
+                refs.len() + 1,
+                &media_path,
+                alt,
+                &mut img_cache,
+                &mut img_budget,
+            ) {
                 refs.push(img_ref);
             }
         }
@@ -2512,11 +2533,20 @@ fn probe_zip_image_ref_cached(
     media_path: &str,
     alt: Option<String>,
     cache: &mut HashMap<String, Option<DocumentImageRef>>,
+    remaining_budget: &mut usize,
 ) -> Option<DocumentImageRef> {
     let cached = if let Some(entry) = cache.get(media_path) {
         entry.clone()
     } else {
+        if *remaining_budget == 0 {
+            return None;
+        }
         let probed = probe_zip_image_ref(archive, 0, media_path, None);
+        if let Some(ref info) = probed
+            && let Some(sz) = info.size_bytes
+        {
+            *remaining_budget = remaining_budget.saturating_sub(sz);
+        }
         cache.insert(media_path.to_string(), probed.clone());
         probed
     };
@@ -2532,18 +2562,24 @@ fn resolve_zip_image_refs(
     rels_map: &HashMap<String, String>,
     blips: &[(String, Option<String>)],
     cache: &mut HashMap<String, Option<DocumentImageRef>>,
+    remaining_budget: &mut usize,
 ) -> Vec<DocumentImageRef> {
     let mut out = Vec::new();
     for (rid, alt) in blips {
-        if out.len() >= 32 {
+        if out.len() >= 32 || *remaining_budget == 0 {
             break;
         }
         let Some(media_path) = rels_map.get(rid) else {
             continue;
         };
-        if let Some(img_ref) =
-            probe_zip_image_ref_cached(archive, out.len() + 1, media_path, alt.clone(), cache)
-        {
+        if let Some(img_ref) = probe_zip_image_ref_cached(
+            archive,
+            out.len() + 1,
+            media_path,
+            alt.clone(),
+            cache,
+            remaining_budget,
+        ) {
             out.push(img_ref);
         }
     }
