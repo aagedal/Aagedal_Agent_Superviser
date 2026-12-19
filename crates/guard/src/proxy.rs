@@ -27,8 +27,19 @@ use crate::stats::{ProxyStats, ProxyStatsSnapshot, RequestTracker, StatsHook, Us
 
 /// Request headers not forwarded upstream; `accept-encoding` becomes `identity` so
 /// responses come back uncompressed and can be inspected. Client keys are replaced.
-const SKIP_REQUEST: &[&str] =
-    &["host", "content-length", "content-encoding", "accept-encoding", "connection", "transfer-encoding", "authorization", "x-api-key", "origin"];
+const SKIP_REQUEST: &[&str] = &[
+    "host",
+    "content-length",
+    "content-encoding",
+    "accept-encoding",
+    "connection",
+    "transfer-encoding",
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "x-superviser-mcp-token",
+    "origin",
+];
 /// Response headers not forwarded back: framing and CORS are ours, and the body may be rewritten.
 const SKIP_RESPONSE: &[&str] = &[
     "content-length",
@@ -928,7 +939,10 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             || norm_path.ends_with("/completions"));
     let is_model_endpoint = is_generation_endpoint || (parts.method == Method::POST && is_json_content);
     tracker.set_model_request(is_model_endpoint);
-    if request_json.is_none() && is_model_endpoint && !json_slice.iter().all(u8::is_ascii_whitespace) {
+    if request_json.is_none()
+        && (is_generation_endpoint
+            || (is_model_endpoint && !json_slice.iter().all(u8::is_ascii_whitespace)))
+    {
         return fail(
             tracker,
             StatusCode::BAD_REQUEST,

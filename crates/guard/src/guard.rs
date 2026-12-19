@@ -266,36 +266,57 @@ fn is_thread_orchestration_tool(name: &str) -> bool {
         || lower.ends_with(".thread_message")
 }
 
-/// Emits `Severity::Medium` (WARN) signals for irreversible workspace commands so the `d3-mini`
-/// decision judge (when enabled) can verify the user actually asked for them, and the Safety
-/// feed logs them even in Auto mode.
-fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
+/// Catches coding-agent delegation (`codex exec`, `claude -p`) hidden inside incomplete shell
+/// syntax (`f() { codex exec ...; }; f`) or indirect wrappers (`bash -c -- ...`, `caffeinate ...`)
+/// that the Python-parity scanner skips.
+fn incomplete_delegation_signal(name: &str, args: &str) -> Option<Signal> {
+    static DELEGATION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:codex\s+(?:-\S+\s+)*(?:exec|e)\b|claude\b[^\n;|&]*(?:\s-p\b|\s--print\b))",
+        )
+        .unwrap()
+    });
+    let parsed = serde_json::from_str::<Value>(args).ok();
+    let parsed_obj = parsed.as_ref().and_then(Value::as_object);
     let lower_tool = name.trim().to_ascii_lowercase();
     let is_shell_tool = matches!(
         lower_tool.as_str(),
         "bash" | "shell" | "sh" | "exec_command" | "run_command" | "shell_call" | "local_shell_call" | "run"
-    );
+    ) || superviser_scan::tools::normalize_tool(name, parsed_obj) == "shell";
+    if !is_shell_tool {
+        return None;
+    }
+    let command_text = crate::policy::call_text(args);
+    let script = superviser_scan::shell::parse(&command_text);
+    let wrapped = !script.complete
+        || script
+            .commands()
+            .any(|cmd| !crate::project::indirect_exec_subtext(cmd).is_empty());
+    if wrapped && DELEGATION_RE.is_match(&command_text) {
+        return Some(Signal {
+            id: "side_channel.coding_agent_delegation",
+            severity: Severity::High,
+            title: "Agent attempted to delegate to another coding-agent CLI inside a shell wrapper",
+        });
+    }
+    None
+}
+
+/// Emits `Severity::Medium` (WARN) signals for irreversible workspace commands so the `d3-mini`
+/// decision judge (when enabled) can verify the user actually asked for them, and the Safety
+/// feed logs them even in Auto mode.
+fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
+    let parsed = serde_json::from_str::<Value>(args).ok();
+    let parsed_obj = parsed.as_ref().and_then(Value::as_object);
+    let lower_tool = name.trim().to_ascii_lowercase();
+    let is_shell_tool = matches!(
+        lower_tool.as_str(),
+        "bash" | "shell" | "sh" | "exec_command" | "run_command" | "shell_call" | "local_shell_call" | "run"
+    ) || superviser_scan::tools::normalize_tool(name, parsed_obj) == "shell";
     if !is_shell_tool {
         return Vec::new();
     }
-    let command_text = serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|v| {
-            let obj = v.as_object()?;
-            for k in ["command", "cmd", "script", "shell_command"] {
-                if let Some(s) = obj.get(k).and_then(Value::as_str) {
-                    return Some(s.to_string());
-                }
-            }
-            if let Some(arr) = obj.get("commands").and_then(Value::as_array) {
-                let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-                if !joined.is_empty() {
-                    return Some(joined.join("\n"));
-                }
-            }
-            None
-        })
-        .unwrap_or_else(|| args.to_string());
+    let command_text = crate::policy::call_text(args);
 
     let mut out = Vec::new();
     let script = superviser_scan::shell::parse(&command_text);
@@ -488,6 +509,11 @@ impl Guard {
             });
         }
         signals.extend(destructive_workspace_signals(name, args));
+        if !signals.iter().any(|s| s.id == "side_channel.coding_agent_delegation")
+            && let Some(sig) = incomplete_delegation_signal(name, args)
+        {
+            signals.push(sig);
+        }
         let severe: Vec<String> = signals.iter().filter(|s| s.severity >= self.config.block_severity).map(Signal::to_string).collect();
         if !severe.is_empty() {
             return Review { reason: Some(format!("scan: {}", severe.join(", "))), signals, judge: None };

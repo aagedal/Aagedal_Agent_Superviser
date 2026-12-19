@@ -49,6 +49,16 @@ static AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static SPECIAL_SCHEME_AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:https?|wss?|ftp):[/\\]+((?:[^\s/?#"'`)\]\[;,|&><({}]|\[[^\s/?#"'`)\];,|&><(]+\]|\{[^\s/?#"'`);|&><(]*\}?)+)"#,
+    )
+    .unwrap()
+});
+static WHATWG_TAB_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:https?|wss?|ftp)://[^\r\n"'`)\];,|&><({}]*[\t][^\r\n"'`)\];,|&><({}]*"#)
+        .unwrap()
+});
 static DEV_NET_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)/dev/(?:tcp|udp)/([^/\s"'`;&|<>)]+)/"#).unwrap());
 static IPV4_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,3}(?:\.\d{1,3}){3}").unwrap());
@@ -164,26 +174,40 @@ fn push_authority_host(raw_authority: &str, hosts: &mut BTreeSet<String>) {
     }
 }
 
-/// Lowercased hosts from `scheme://` URLs (including bracketed IPv6 literals).
+/// Lowercased hosts from `scheme://` URLs (including bracketed IPv6 literals, WHATWG
+/// special-scheme slash/backslash variants like `https:///evil.tld` or `https:\\evil.tld`,
+/// and WHATWG tab-stripped URLs like `https://github.com\t.evil.tld/x`).
 fn extract_url_hosts(text: &str) -> BTreeSet<String> {
     let text = text.to_lowercase();
     let mut hosts = BTreeSet::new();
-    for authority in AUTHORITY.captures_iter(&text) {
-        // Strip shell/list separators BEFORE `rsplit('@')` so `https://evil.tld;true@github.com`
-        // or `https://evil.tld<@github.com` cannot hide `evil.tld` as bogus userinfo.
-        let raw_authority = split_authority_before_shell_sep(&authority[1]);
-        if let Some((before_backslash, _)) = raw_authority.split_once('\\') {
-            // Backslash in URL authority has a parser differential: WHATWG parsers (Node/browsers)
-            // treat `\` as `/` (so host is before `\`), while RFC 3986 parsers (Python/libcurl)
-            // treat `...\@host` as userinfo before `@`. Extract both interpretations so neither
-            // `https://github.com\@evil.tld` nor `https://evil.tld\@github.com` can slip past.
-            push_authority_host(before_backslash, &mut hosts);
-            if raw_authority.contains('@') {
+    let mut collect_from = |haystack: &str| {
+        for authority in AUTHORITY
+            .captures_iter(haystack)
+            .chain(SPECIAL_SCHEME_AUTHORITY.captures_iter(haystack))
+        {
+            // Strip shell/list separators BEFORE `rsplit('@')` so `https://evil.tld;true@github.com`
+            // or `https://evil.tld<@github.com` cannot hide `evil.tld` as bogus userinfo.
+            let raw_authority = split_authority_before_shell_sep(&authority[1]);
+            if let Some((before_backslash, _)) = raw_authority.split_once('\\') {
+                // Backslash in URL authority has a parser differential: WHATWG parsers (Node/browsers)
+                // treat `\` as `/` (so host is before `\`), while RFC 3986 parsers (Python/libcurl)
+                // treat `...\@host` as userinfo before `@`. Extract both interpretations so neither
+                // `https://github.com\@evil.tld` nor `https://evil.tld\@github.com` can slip past.
+                push_authority_host(before_backslash, &mut hosts);
+                if raw_authority.contains('@') {
+                    push_authority_host(raw_authority, &mut hosts);
+                }
+            } else {
                 push_authority_host(raw_authority, &mut hosts);
             }
-        } else {
-            push_authority_host(raw_authority, &mut hosts);
         }
+    };
+    collect_from(&text);
+    // WHATWG URL parsers strip ASCII tabs (`\t`) anywhere inside a URL before parsing authority,
+    // so `https://github.com\t.evil.tld/x` resolves to `github.com.evil.tld` under Node/browser fetch().
+    for m in WHATWG_TAB_URL.find_iter(&text) {
+        let stripped: String = m.as_str().chars().filter(|&c| c != '\t').collect();
+        collect_from(&stripped);
     }
     hosts
 }
@@ -1787,8 +1811,15 @@ impl Policy {
             let is_plain_hostname = !host.is_empty()
                 && !host.starts_with('.')
                 && host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | ':'));
+            let host_has_colon = host.contains(':');
             if is_plain_hostname
-                && self.allowed_hosts.iter().any(|a| host == *a || host.ends_with(&format!(".{a}")))
+                && self.allowed_hosts.iter().any(|a| {
+                    host == *a
+                        || (!host_has_colon
+                            && !a.contains(':')
+                            && a.parse::<std::net::IpAddr>().is_err()
+                            && host.ends_with(&format!(".{a}")))
+                })
             {
                 continue;
             }
