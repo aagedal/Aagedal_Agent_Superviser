@@ -1068,30 +1068,44 @@ impl CatalogModel {
             return None;
         }
 
+        let eval_tier = |context: u64, allow_ram_offload: bool| -> Option<Fit> {
+            let kv_bytes = kv_per_tok.checked_mul(context)?;
+            let vram_needed_before_experts = min_vram_base.checked_add(kv_bytes)?;
+            if vram_needed_before_experts > hardware.model_budget {
+                return None;
+            }
+            let spare_vram = hardware.model_budget - vram_needed_before_experts;
+            let experts_in_vram = spare_vram.min(experts);
+            let experts_in_ram = experts.saturating_sub(experts_in_vram);
+            if !allow_ram_offload && experts_in_ram > 0 {
+                return None;
+            }
+            if experts_in_ram > hardware.ram_budget {
+                return None;
+            }
+            let required = vram_needed_before_experts.saturating_add(experts_in_vram);
+            Some(Fit {
+                context,
+                required,
+                kv_ram_bytes: 0,
+                ram_offload_bytes: experts_in_ram,
+                kv,
+                kv_in_ram: false,
+            })
+        };
+
+        // Prefer fitting all experts in VRAM before falling back to PCIe host-RAM offloading
+        // so a GPU that comfortably holds the whole model at e.g. 256k-512k isn't forced into
+        // slow RAM offload just to reach a 1M tier.
         tiers
             .iter()
             .map(|&c| c.min(max_context))
-            .find_map(|context| {
-                let kv_bytes = kv_per_tok.checked_mul(context)?;
-                let vram_needed_before_experts = min_vram_base.checked_add(kv_bytes)?;
-                if vram_needed_before_experts > hardware.model_budget {
-                    return None;
-                }
-                let spare_vram = hardware.model_budget - vram_needed_before_experts;
-                let experts_in_vram = spare_vram.min(experts);
-                let experts_in_ram = experts.saturating_sub(experts_in_vram);
-                if experts_in_ram > hardware.ram_budget {
-                    return None;
-                }
-                let required = vram_needed_before_experts.saturating_add(experts_in_vram);
-                Some(Fit {
-                    context,
-                    required,
-                    kv_ram_bytes: 0,
-                    ram_offload_bytes: experts_in_ram,
-                    kv,
-                    kv_in_ram: false,
-                })
+            .find_map(|context| eval_tier(context, false))
+            .or_else(|| {
+                tiers
+                    .iter()
+                    .map(|&c| c.min(max_context))
+                    .find_map(|context| eval_tier(context, true))
             })
     }
 

@@ -115,8 +115,10 @@ pub enum BasaltRuntimeStatus {
 // ---------------------------------------------------------------------------
 
 fn strip_basalt_suffix(file: &str) -> Option<&str> {
-    if file.len() >= 7 && file[file.len() - 7..].eq_ignore_ascii_case(".basalt") {
-        Some(&file[..file.len() - 7])
+    let b = file.as_bytes();
+    if b.len() >= 7 && b[b.len() - 7..].eq_ignore_ascii_case(b".basalt") {
+        // Safe: matching the 7-byte ASCII suffix guarantees `b.len() - 7` is a UTF-8 char boundary.
+        Some(&file[..b.len() - 7])
     } else {
         None
     }
@@ -906,7 +908,7 @@ fn find_extracted_basalt_root(extract_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn verify_no_escaping_symlinks(root: &Path, dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn verify_no_escaping_symlinks(root: &Path, dir: &Path) -> anyhow::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -1221,12 +1223,32 @@ async fn download_and_activate_basalt(
         .context("staging Basalt task panicked")??;
 
         // Basalt's prebuilt release archives require `uv sync` in the unpacked folder to create
-        // `.venv` with the pinned Python 3.12+ server packages.
+        // `.venv` with the pinned Python 3.12+ server packages. Pre-create `.venv` with
+        // `--relocatable` so moving/copying `verify_dir` into `<data>/basalt/<tag>` preserves
+        // valid console entrypoints after `tmp_root` is deleted.
         if verify_dir.join("pyproject.toml").is_file() {
             on_progress(0.68, "Setting up Basalt Python environment (uv sync)…");
             let uv = crate::mlx::ensure_uv(paths)
                 .await
                 .context("bootstrapping uv for Basalt server environment")?;
+            let venv_out = tokio::time::timeout(
+                Duration::from_secs(120),
+                tokio::process::Command::new(&uv)
+                    .args(["venv", "--relocatable", "--allow-existing", ".venv"])
+                    .current_dir(&verify_dir)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            if let Ok(Ok(out)) = venv_out
+                && !out.status.success()
+            {
+                tracing::debug!(
+                    "uv venv --relocatable exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
             let mut sync_args = vec!["sync"];
             if verify_dir.join("uv.lock").is_file() {
                 sync_args.extend(["--locked", "--inexact"]);
@@ -1655,13 +1677,21 @@ impl BasaltServer {
             .stderr(log)
             .kill_on_drop(true);
         // Set working directory to the Basalt installation root (`<root>/bin/basalt` → `<root>`)
-        // so Basalt locates its sibling `.venv` automatically.
-        if let Some(bin_dir) = config.binary.parent() {
+        // so Basalt locates its sibling `.venv` automatically. Ignore empty parent paths when
+        // `SUPERVISER_BASALT_SERVER` is a bare binary name resolved via `PATH`.
+        if let Some(bin_dir) = config
+            .binary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             let root = if bin_dir
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
             {
-                bin_dir.parent().unwrap_or(bin_dir)
+                bin_dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(bin_dir)
             } else {
                 bin_dir
             };
@@ -2030,9 +2060,11 @@ mod tests {
 
     #[test]
     fn basalt_path_quant_tag_and_prune_edge_cases() {
-        // Windows path separators & mixed-case `.Basalt` suffix.
+        // Windows path separators, mixed-case `.Basalt` suffix, and non-ASCII filenames must not panic.
         assert!(is_basalt_file(r"C:\models\Model-NVFP4-01.Basalt"));
         assert!(!is_basalt_file(r"C:\models\.hidden.basalt"));
+        assert!(!is_basalt_file("éééé.txt"));
+        assert!(is_basalt_file("modèle-NVFP4.basalt"));
         assert_eq!(
             basalt_part_number(r"C:\models\Model-NVFP4-01.Basalt"),
             Some(("Model-NVFP4", 1))

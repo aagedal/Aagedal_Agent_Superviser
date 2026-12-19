@@ -525,10 +525,9 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         return Ok(None);
     }
 
-    let staging_dir = staged_root.join(format!(".staging-{nonce_hex}"));
-    let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+    let verify_dir = tmp_root.join("staged");
     let extract_for_copy = extract_dir.clone();
-    let staging_for_copy = staging_dir.clone();
+    let verify_for_copy = verify_dir.clone();
     let tag_for_copy = latest.tag.clone();
     let staged_bin = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<PathBuf>> {
         if ENTROPY_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
@@ -542,14 +541,11 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             canon_bin.starts_with(&canon_extract),
             "extracted entropy binary points outside extraction directory"
         );
-        if let Some(parent) = staging_for_copy.parent() {
-            std::fs::create_dir_all(parent)?;
+        if verify_for_copy.exists() {
+            let _ = std::fs::remove_dir_all(&verify_for_copy);
         }
-        if staging_for_copy.exists() {
-            let _ = std::fs::remove_dir_all(&staging_for_copy);
-        }
-        std::fs::create_dir_all(&staging_for_copy)?;
-        let staged_bin = staging_for_copy.join(binary_filename());
+        std::fs::create_dir_all(&verify_for_copy)?;
+        let staged_bin = verify_for_copy.join(binary_filename());
         std::fs::copy(&canon_bin, &staged_bin).context("copying entropy binary")?;
         #[cfg(unix)]
         {
@@ -557,7 +553,7 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
         }
         std::fs::write(
-            staging_for_copy.join("VERSION"),
+            verify_for_copy.join("VERSION"),
             format!("{}\n", tag_for_copy.trim_start_matches('v')),
         )?;
         Ok(Some(staged_bin))
@@ -605,7 +601,7 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
 
     let managed_root = staged_root.clone();
     let tag_for_swap = latest.tag.clone();
-    let staging_dir_for_swap = staging_dir.clone();
+    let verify_dir_for_swap = verify_dir.clone();
     let nonce_for_swap = nonce_hex.clone();
     let activated = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
         let _act_guard = entropy_activation_lock()
@@ -614,6 +610,33 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         if ENTROPY_REMOVE_GEN.load(Ordering::Acquire) != start_remove_gen {
             return Ok(false);
         }
+        std::fs::create_dir_all(&managed_root)?;
+        let staging_dir_for_swap = managed_root.join(format!(".staging-{nonce_for_swap}"));
+        let mut staging_guard = StagingDirGuard(Some(staging_dir_for_swap.clone()));
+        if staging_dir_for_swap.exists() {
+            let _ = std::fs::remove_dir_all(&staging_dir_for_swap);
+        }
+        std::fs::create_dir_all(&staging_dir_for_swap)?;
+        let bin_name = binary_filename();
+        std::fs::copy(
+            verify_dir_for_swap.join(bin_name),
+            staging_dir_for_swap.join(bin_name),
+        )
+        .context("copying verified entropy binary into managed staging")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                staging_dir_for_swap.join(bin_name),
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        std::fs::copy(
+            verify_dir_for_swap.join("VERSION"),
+            staging_dir_for_swap.join("VERSION"),
+        )
+        .context("copying VERSION into managed staging")?;
+
         let dest_dir = managed_root.join(&tag_for_swap);
         let backup_dir = managed_root.join(format!(".backup-{nonce_for_swap}"));
         let had_existing = dest_dir.exists();
@@ -628,6 +651,7 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             return Err(err)
                 .with_context(|| format!("moving Entropy build into {}", dest_dir.display()));
         }
+        staging_guard.0 = None;
         if let Err(err) = paths::write_private(
             &managed_root.join("current"),
             format!("{tag_for_swap}\n").as_bytes(),
@@ -649,7 +673,6 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
     if !activated {
         return Ok(None);
     }
-    staging_guard.0 = None;
     Ok(Some(latest.tag.trim_start_matches('v').to_string()))
 }
 
