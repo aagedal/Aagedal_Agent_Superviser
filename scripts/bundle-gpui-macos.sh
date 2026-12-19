@@ -22,6 +22,7 @@ BUNDLE_LLAMA=1
 BUNDLE_KIWIX=1
 BUNDLE_MLX=1
 BUNDLE_MOESHIFT=1
+BUNDLE_WHISPER=1
 DMG_PATH=""
 
 while [ "$#" -gt 0 ]; do
@@ -48,6 +49,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-moeshift)
       BUNDLE_MOESHIFT=0
+      shift
+      ;;
+    --no-whisper)
+      BUNDLE_WHISPER=0
       shift
       ;;
     --target)
@@ -165,6 +170,15 @@ if [ "$BUNDLE_MOESHIFT" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin"
     cp -R "$ROOT/app-gpui/binaries/moeshift" "$RESOURCES/moeshift"
     chmod 755 "$RESOURCES/moeshift"
     chmod +x "$RESOURCES/moeshift/moeshift"
+  fi
+fi
+
+if [ "$BUNDLE_WHISPER" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin" ]; then
+  "$ROOT/scripts/fetch-whisper-cpp.sh" --target "$RESOLVED_TARGET"
+  if [ -d "$ROOT/app-gpui/binaries/whisper.cpp" ]; then
+    cp -R "$ROOT/app-gpui/binaries/whisper.cpp" "$RESOURCES/whisper.cpp"
+    chmod 755 "$RESOURCES/whisper.cpp"
+    chmod +x "$RESOURCES/whisper.cpp/whisper-server"
   fi
 fi
 

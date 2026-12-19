@@ -212,6 +212,7 @@ LLAMA_DIR="$APP/Contents/Resources/llama.cpp"
 KIWIX_DIR="$APP/Contents/Resources/kiwix"
 MLX_DIR="$APP/Contents/Resources/mlx"
 MOESHIFT_DIR="$APP/Contents/Resources/moeshift"
+WHISPER_DIR="$APP/Contents/Resources/whisper.cpp"
 
 shopt -s nullglob
 echo "Signing llama.cpp libraries and binary..."
@@ -231,6 +232,11 @@ fi
 if [ -d "$MOESHIFT_DIR" ] && [ -f "$MOESHIFT_DIR/moeshift" ]; then
   echo "Signing moeshift binary..."
   codesign --force --options runtime --timestamp --sign "$IDENTITY" "$MOESHIFT_DIR/moeshift"
+fi
+
+if [ -d "$WHISPER_DIR" ] && [ -f "$WHISPER_DIR/whisper-server" ]; then
+  echo "Signing whisper-server binary..."
+  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$WHISPER_DIR/whisper-server"
 fi
 
 if [ -d "$MLX_DIR" ]; then

@@ -7,8 +7,8 @@
 
 use superviser_backend::VocabularyScope;
 use superviser_speech::{
-    CaptureSource, LANGUAGES, SpeechModelSource, language_label, list_input_devices,
-    models_for_language, system_audio_supported,
+    CaptureSource, LANGUAGES, SpeechBackend, SpeechModelSource, language_label,
+    list_input_devices, models_for_language, resolve_whisper_server, system_audio_supported,
 };
 
 use super::*;
@@ -88,7 +88,8 @@ impl SettingsWindow {
         self.backend.tokio.spawn_blocking(move || {
             app.speech.rescan_models();
             let devices = list_input_devices();
-            let _ = tx.send(devices);
+            let whisper_server_ok = resolve_whisper_server().is_some();
+            let _ = tx.send((devices, whisper_server_ok));
         });
         cx.spawn(async move |this, cx| {
             let res = rx.await;
@@ -97,8 +98,9 @@ impl SettingsWindow {
                     return;
                 }
                 this.speech_rescanning = false;
-                if let Ok(devices) = res {
+                if let Ok((devices, whisper_server_ok)) = res {
                     this.speech_input_devices = devices;
+                    this.speech_whisper_server_available = whisper_server_ok;
                     if notify_user {
                         this.set_notice(
                             "Rescanned Handy models and audio input devices.",
@@ -358,6 +360,13 @@ impl SettingsWindow {
             if is_active {
                 badges = badges.child(Tag::success().small().child("Active"));
             }
+            if ext.backend == SpeechBackend::WhisperCoreMl
+                && self.speech_devices_loaded
+                && !self.speech_rescanning
+                && !self.speech_whisper_server_available
+            {
+                badges = badges.child(Tag::warning().small().child("Needs whisper-server"));
+            }
 
             external_section = external_section.child(
                 h_flex()
@@ -461,6 +470,13 @@ impl SettingsWindow {
             }
             if is_active {
                 badges = badges.child(Tag::success().small().child("Active"));
+            }
+            if spec.backend == SpeechBackend::WhisperCoreMl
+                && self.speech_devices_loaded
+                && !self.speech_rescanning
+                && !self.speech_whisper_server_available
+            {
+                badges = badges.child(Tag::warning().small().child("Needs whisper-server"));
             }
 
             let mut actions = h_flex().gap_1p5().items_center();
