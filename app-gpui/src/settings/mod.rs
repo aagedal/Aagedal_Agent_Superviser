@@ -343,6 +343,12 @@ pub(super) enum ModelsView {
     Cloud,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpeechView {
+    Available,
+    Discover,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AvailableSelection {
     Local(String),
@@ -415,6 +421,9 @@ pub struct SettingsWindow {
     new_project_name_input: Entity<InputState>,
     new_project_kind: ProjectKind,
     show_all_speech_languages: bool,
+    speech_view: SpeechView,
+    speech_runner_filter: superviser_speech::SpeechRunner,
+    speech_family_selection: HashMap<String, String>,
     speech_input_devices: Vec<superviser_speech::InputDeviceInfo>,
     speech_devices_loaded: bool,
     speech_rescanning: bool,
@@ -1010,6 +1019,9 @@ impl SettingsWindow {
             new_project_name_input,
             new_project_kind: ProjectKind::Develop,
             show_all_speech_languages: false,
+            speech_view: SpeechView::Available,
+            speech_runner_filter: superviser_speech::SpeechRunner::All,
+            speech_family_selection: HashMap::new(),
             speech_input_devices: Vec::new(),
             speech_devices_loaded: false,
             speech_rescanning: false,

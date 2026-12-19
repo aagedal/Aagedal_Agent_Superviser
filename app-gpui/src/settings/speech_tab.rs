@@ -7,8 +7,9 @@
 
 use superviser_backend::VocabularyScope;
 use superviser_speech::{
-    CaptureSource, LANGUAGES, SpeechBackend, SpeechModelSource, language_label,
-    list_input_devices, models_for_language, resolve_whisper_server, system_audio_supported,
+    CaptureSource, LANGUAGES, SPEECH_MODELS, SpeechBackend, SpeechModelSource, SpeechModelSpec,
+    SpeechRunner, language_label, list_input_devices, models_for_language_and_runner,
+    resolve_whisper_server, system_audio_supported,
 };
 
 use super::*;
@@ -294,18 +295,45 @@ impl SettingsWindow {
         let selected_lang = settings.language.clone();
         let active_target = speech.resolve_active_target(Some(&selected_lang));
         let active_id = active_target.as_ref().map(|t| t.id.as_str());
-        let filtered_models = models_for_language(&selected_lang);
+        let active_runner_filter = self.speech_runner_filter;
+        let filtered_models =
+            models_for_language_and_runner(&selected_lang, active_runner_filter);
         let external_models = speech.discovered_external_models();
         let input_devices = &self.speech_input_devices;
+        let apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+        // Collect all currently available (installed managed + external Handy/HF Cache) models
+        // so the Available tab mirrors Settings → Models cleanly.
+        let installed_curated: Vec<(&'static SpeechModelSpec, superviser_speech::ResolvedSpeechModel)> =
+            SPEECH_MODELS
+                .iter()
+                .filter_map(|spec| {
+                    let loc = speech.model_location(spec.id)?;
+                    Some((spec, loc))
+                })
+                .collect();
+        let installed_curated_ids: HashSet<&str> =
+            installed_curated.iter().map(|(s, _)| s.id).collect();
+        let extra_external: Vec<_> = external_models
+            .iter()
+            .filter(|ext| {
+                ext.curated_id
+                    .as_deref()
+                    .is_none_or(|cid| !installed_curated_ids.contains(cid))
+            })
+            .collect();
+        let total_available_count = installed_curated.len() + extra_external.len();
 
         let mut visible_langs: Vec<_> = if self.show_all_speech_languages {
             LANGUAGES.iter().collect()
         } else {
             let mut quick: Vec<_> = LANGUAGES.iter().take(12).collect();
-            if let Some(ar) = LANGUAGES.iter().find(|l| l.code == "ar")
-                && !quick.iter().any(|l| l.code == "ar")
-            {
-                quick.push(ar);
+            for code in ["no", "sv", "ar"] {
+                if let Some(lang) = LANGUAGES.iter().find(|l| l.code == code)
+                    && !quick.iter().any(|l| l.code == code)
+                {
+                    quick.push(lang);
+                }
             }
             quick
         };
@@ -320,9 +348,238 @@ impl SettingsWindow {
             visible_langs.push(cur);
         }
 
-        // 1. Models already detected in external apps (e.g. Handy) — ready to use in place!
-        let mut external_section = v_flex().gap_2();
-        for (idx, ext) in external_models.iter().enumerate() {
+        // Hardware runner filter pills (shared across Available and Discover)
+        let runner_choices: Vec<SpeechRunner> = if apple_silicon {
+            vec![
+                SpeechRunner::All,
+                SpeechRunner::NeuralEngine,
+                SpeechRunner::Gpu,
+                SpeechRunner::Cpu,
+            ]
+        } else {
+            vec![SpeechRunner::All, SpeechRunner::Gpu, SpeechRunner::Cpu]
+        };
+        let render_runner_pills = |id_prefix: &'static str, cx: &mut Context<Self>| {
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .items_center()
+                .children(runner_choices.iter().enumerate().map(|(i, &runner)| {
+                    let is_sel = active_runner_filter == runner;
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-{i}")))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(if is_sel { p.accent } else { p.line })
+                        .bg(if is_sel {
+                            p.accent.opacity(0.14)
+                        } else {
+                            p.bg
+                        })
+                        .text_xs()
+                        .font_weight(if is_sel {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel { p.accent } else { p.text })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.speech_runner_filter = runner;
+                            cx.notify();
+                        }))
+                        .child(runner.label())
+                }))
+        };
+        let available_runner_pills = render_runner_pills("speech-avail-runner", cx);
+        let discover_runner_pills = render_runner_pills("speech-disc-runner", cx);
+
+        // 1. Available models list (curated installed + external Handy/HF Cache, runner-filtered)
+        let mut available_section = v_flex().gap_2();
+        let mut available_shown = 0usize;
+
+        for (spec, resolved) in &installed_curated {
+            if !active_runner_filter.matches_backend(spec.backend) {
+                continue;
+            }
+            available_shown += 1;
+            let is_active = active_id == Some(spec.id);
+            let supports_lang = spec.supports_language(&selected_lang);
+            let spec_id = spec.id.to_string();
+            let spec_name = spec.name.to_string();
+
+            let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
+            match &resolved.source {
+                SpeechModelSource::Managed => {
+                    badges = badges.child(Tag::success().small().child("Installed"));
+                }
+                SpeechModelSource::External { app } => {
+                    badges = badges.child(Tag::success().small().child(format!("Found in {app}")));
+                }
+            }
+            badges = badges.child(Tag::secondary().small().child(spec.backend.hardware_badge()));
+            if resolved.size_bytes > 0 {
+                badges = badges.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(crate::format::format_bytes_compact(resolved.size_bytes)),
+                );
+            }
+            if !supports_lang {
+                badges = badges.child(
+                    Tag::warning()
+                        .small()
+                        .child(format!("Not tuned for {}", language_label(&selected_lang))),
+                );
+            }
+            if is_active {
+                badges = badges.child(Tag::success().small().child("Active"));
+            }
+            if spec.backend == SpeechBackend::WhisperCoreMl
+                && self.speech_devices_loaded
+                && !self.speech_rescanning
+                && !self.speech_whisper_server_available
+            {
+                badges = badges.child(Tag::warning().small().child("Needs whisper-server"));
+            }
+
+            let mut actions = h_flex().gap_1p5().items_center();
+            if !is_active {
+                let id_use = spec_id.clone();
+                let name_use = spec_name.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("speech-avail-use-{spec_id}")))
+                        .small()
+                        .primary()
+                        .label("Use")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.backend.app.speech.update_settings(|s| {
+                                s.active_model_id = Some(id_use.clone());
+                            }) {
+                                Ok(_) => this.set_notice(
+                                    format!("Active speech model set to {name_use}."),
+                                    false,
+                                    cx,
+                                ),
+                                Err(e) => this.set_notice(
+                                    format!("Could not save speech setting: {e:#}"),
+                                    true,
+                                    cx,
+                                ),
+                            }
+                        })),
+                );
+            }
+            if resolved.source == SpeechModelSource::Managed {
+                let confirming_del = self.confirm_delete_speech_model.as_deref() == Some(spec.id);
+                let deleting = self.deleting_speech_models.contains(spec.id);
+                let id_del = spec_id.clone();
+                let name_del = spec_name.clone();
+                if confirming_del {
+                    actions = actions
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "speech-avail-del-yes-{spec_id}"
+                            )))
+                            .small()
+                            .danger()
+                            .disabled(deleting)
+                            .label(if deleting { "Deleting…" } else { "Confirm" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete_speech_model = None;
+                                this.deleting_speech_models.insert(id_del.clone());
+                                cx.notify();
+                                let rx = this.backend.delete_speech_model(id_del.clone());
+                                let id_done = id_del.clone();
+                                let name_done = name_del.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = rx
+                                        .await
+                                        .unwrap_or_else(|_| Err("Delete cancelled".into()));
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.deleting_speech_models.remove(&id_done);
+                                        match res {
+                                            Ok(()) => this.set_notice(
+                                                format!("Deleted {name_done}."),
+                                                false,
+                                                cx,
+                                            ),
+                                            Err(e) => this.set_notice(
+                                                format!("Could not delete {name_done}: {e}"),
+                                                true,
+                                                cx,
+                                            ),
+                                        }
+                                    });
+                                })
+                                .detach();
+                            })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "speech-avail-del-no-{spec_id}"
+                            )))
+                            .small()
+                            .ghost()
+                            .disabled(deleting)
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_delete_speech_model = None;
+                                cx.notify();
+                            })),
+                        );
+                } else {
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("speech-avail-del-{spec_id}")))
+                            .small()
+                            .ghost()
+                            .disabled(deleting)
+                            .label(if deleting { "Deleting…" } else { "Delete" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete_speech_model = Some(id_del.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+
+            available_section = available_section.child(
+                h_flex()
+                    .p_3()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .rounded(crate::design::radius::MD)
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(if is_active { p.accent } else { p.line })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(spec.name),
+                            )
+                            .child(badges),
+                    )
+                    .child(actions),
+            );
+        }
+
+        for (idx, ext) in extra_external.iter().enumerate() {
+            if !active_runner_filter.matches_backend(ext.backend) {
+                continue;
+            }
+            available_shown += 1;
             let is_active = active_id == Some(ext.id.as_str())
                 || (ext.curated_id.is_some() && active_id == ext.curated_id.as_deref());
             let supports_lang = ext.supports_language(&selected_lang);
@@ -368,7 +625,7 @@ impl SettingsWindow {
                 badges = badges.child(Tag::warning().small().child("Needs whisper-server"));
             }
 
-            external_section = external_section.child(
+            available_section = available_section.child(
                 h_flex()
                     .p_3()
                     .justify_between()
@@ -430,18 +687,48 @@ impl SettingsWindow {
             );
         }
 
-        // 2. Curated Whisper + Parakeet catalog filtered by selected language
+        // 2. Discover: Group filtered models by family (Whisper Multilingual, NB-Whisper,
+        // KB-Whisper, Parakeet, Cohere, Miskal) with a size/variant dropdown per family.
+        let mut family_order: Vec<&'static str> = Vec::new();
+        let mut families: HashMap<&'static str, Vec<&'static SpeechModelSpec>> = HashMap::new();
+        for &spec in &filtered_models {
+            let fid = spec.family_id();
+            if !families.contains_key(fid) {
+                family_order.push(fid);
+            }
+            families.entry(fid).or_default().push(spec);
+        }
+
         let mut models_list = v_flex().gap_2p5();
-        for spec in &filtered_models {
+        for (fi, fid) in family_order.iter().enumerate() {
+            let Some(variants) = families.get(fid) else {
+                continue;
+            };
+            if variants.is_empty() {
+                continue;
+            }
+            // Pick user's remembered variant for this family if compatible with current filters,
+            // else prefer the currently active variant in this family, else top-ranked default.
+            let selected_spec = self
+                .speech_family_selection
+                .get(*fid)
+                .and_then(|chosen| variants.iter().copied().find(|v| v.id == chosen))
+                .or_else(|| {
+                    active_id.and_then(|aid| variants.iter().copied().find(|v| v.id == aid))
+                })
+                .unwrap_or(variants[0]);
+
+            let spec = selected_spec;
             let loc = speech.model_location(spec.id);
             let is_active = active_id == Some(spec.id);
             let dl_key = format!("speech:{}", spec.id);
             let active_dl = self.downloads.get(&dl_key).map(|(ev, _, _)| ev.clone());
             let spec_id = spec.id.to_string();
             let spec_name = spec.name.to_string();
+            let any_rec = variants.iter().any(|v| v.recommended);
 
             let mut badges = h_flex().gap_1p5().items_center().flex_wrap();
-            if spec.recommended {
+            if any_rec {
                 badges = badges.child(Tag::secondary().small().child("Recommended"));
             }
             badges = badges.child(Tag::secondary().small().child(spec.backend.hardware_badge()));
@@ -629,9 +916,126 @@ impl SettingsWindow {
                 );
             }
 
+            // Optional variant/size dropdown menu when a family has multiple sizes or runners
+            let variant_dropdown = if variants.len() > 1 {
+                let ent_var = cx.entity();
+                let family_key = (*fid).to_string();
+                let chosen_id = spec.id.to_string();
+                let variants_owned: Vec<(&'static SpeechModelSpec, bool)> = variants
+                    .iter()
+                    .map(|&v| (v, speech.model_location(v.id).is_some()))
+                    .collect();
+                let trigger_label: SharedString = format!(
+                    "{} ({})",
+                    spec.variant_label(),
+                    crate::format::format_bytes_compact(spec.approx_bytes)
+                )
+                .into();
+                Some(
+                    Popover::new(SharedString::from(format!("speech-fam-var-{fi}")))
+                        .anchor(Anchor::BottomLeft)
+                        .arrow(false)
+                        .trigger(SpeechDropdownTrigger {
+                            id: SharedString::from(format!("speech-fam-var-trig-{fi}")),
+                            label: trigger_label,
+                            bg: p.bg,
+                            hover_bg: p.hover,
+                            border: p.line,
+                            text: p.text,
+                            muted: p.muted,
+                            selected: false,
+                        })
+                        .content(move |_, _, cx| {
+                            let pop_state = cx.entity().downgrade();
+                            let ent = ent_var.clone();
+                            let fam = family_key.clone();
+                            let cur_id = chosen_id.clone();
+                            v_flex()
+                                .w(px(330.0))
+                                .max_h(px(320.0))
+                                .overflow_y_scrollbar()
+                                .gap_0p5()
+                                .children(variants_owned.iter().enumerate().map(
+                                    |(vi, &(v, installed))| {
+                                        let is_sel = v.id == cur_id;
+                                        let vid = v.id.to_string();
+                                        let fam_pick = fam.clone();
+                                        let ent_pick = ent.clone();
+                                        let pop_pick = pop_state.clone();
+                                        h_flex()
+                                            .id(("speech-fam-opt", fi * 100 + vi))
+                                            .w_full()
+                                            .cursor_pointer()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .gap_2()
+                                            .items_center()
+                                            .justify_between()
+                                            .rounded(crate::design::radius::SM)
+                                            .when(is_sel, |d| d.bg(p.selected))
+                                            .hover(move |h| h.bg(p.hover))
+                                            .on_click(move |_, window, cx| {
+                                                if let Some(pop) = pop_pick.upgrade() {
+                                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                }
+                                                ent_pick.update(cx, |this, cx| {
+                                                    this.speech_family_selection
+                                                        .insert(fam_pick.clone(), vid.clone());
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::MEDIUM,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .truncate()
+                                                            .child(v.variant_label()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.muted)
+                                                            .child(format!(
+                                                                "{} · ~{}{}",
+                                                                v.backend.hardware_badge(),
+                                                                crate::format::format_bytes_compact(
+                                                                    v.approx_bytes
+                                                                ),
+                                                                if installed {
+                                                                    " · Installed"
+                                                                } else {
+                                                                    ""
+                                                                }
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(is_sel, |r| {
+                                                r.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(p.accent),
+                                                )
+                                            })
+                                    },
+                                ))
+                        }),
+                )
+            } else {
+                None
+            };
+
             let card = v_flex()
                 .p_3()
-                .gap_1p5()
+                .gap_2()
                 .rounded(crate::design::radius::MD)
                 .bg(p.surface_subtle)
                 .border_1()
@@ -646,16 +1050,43 @@ impl SettingsWindow {
                             v_flex()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child(spec.name),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child(spec.family_name()),
+                                        )
+                                        .when(variants.len() > 1, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted)
+                                                    .child(format!("{} options", variants.len())),
+                                            )
+                                        }),
                                 )
                                 .child(badges),
                         )
                         .child(actions),
                 )
+                .when_some(variant_dropdown, |col, dd| {
+                    col.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Size / runner:"),
+                            )
+                            .child(div().w(px(300.0)).max_w_full().child(dd)),
+                    )
+                })
                 .child(div().text_xs().text_color(p.muted).child(spec.summary));
             models_list = models_list.child(card);
         }
@@ -1093,6 +1524,18 @@ impl SettingsWindow {
         }
         let has_vocab_input = !self.speech_vocab_input.read(cx).value().trim().is_empty();
 
+        let speech_view = self.speech_view;
+        let speech_view_idx = match speech_view {
+            SpeechView::Available => 0,
+            SpeechView::Discover => 1,
+        };
+        let available_tab_label = if total_available_count > 0 {
+            format!("Available ({total_available_count})")
+        } else {
+            "Available".to_string()
+        };
+        let family_count = family_order.len();
+
         v_flex()
             .w_full()
             .gap_4()
@@ -1115,7 +1558,7 @@ impl SettingsWindow {
                             )
                             .child(
                                 div().text_sm().text_color(p.muted).child(
-                                    "Transcribe audio files, chat voice input, and live meetings 100% locally with Cohere Transcribe 2.0, Parakeet, Whisper, or ultra-light Miskal. Models already downloaded by Handy or in your Hugging Face cache are used in place without copying.",
+                                    "Transcribe audio files, chat voice input, and live meetings 100% locally with Whisper, NB-Whisper (Norwegian), KB-Whisper (Swedish), Parakeet, Cohere, or Miskal.",
                                 ),
                             ),
                     )
@@ -1133,7 +1576,105 @@ impl SettingsWindow {
                             })),
                     ),
             )
-            // Language selector card
+            // Segmented Available / Discover switcher (matching Settings → Models)
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        TabBar::new("speech-view-switcher")
+                            .segmented()
+                            .selected_index(speech_view_idx)
+                            .on_click(cx.listener(|this, ix, _, cx| {
+                                this.speech_view = match *ix {
+                                    0 => SpeechView::Available,
+                                    _ => SpeechView::Discover,
+                                };
+                                cx.notify();
+                            }))
+                            .child(Tab::new().label(available_tab_label))
+                            .child(Tab::new().label("Discover")),
+                    )
+                    .when(speech_view == SpeechView::Available, |row| {
+                        row.child(available_runner_pills)
+                    }),
+            )
+            // --- AVAILABLE VIEW ---
+            .when(speech_view == SpeechView::Available, |col| {
+                col.child(
+                    v_flex()
+                        .p_4()
+                        .gap_2p5()
+                        .rounded(crate::design::radius::LG)
+                        .bg(p.panel)
+                        .border_1()
+                        .border_color(p.line)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child(format!("Available on this Mac ({total_available_count})")),
+                                )
+                                .child(
+                                    Button::new("speech-avail-to-discover")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Browse Discover →")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.speech_view = SpeechView::Discover;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(if available_shown > 0 {
+                            available_section.into_any_element()
+                        } else if total_available_count > 0 {
+                            div()
+                                .py_4()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "No installed models match the {} filter. Switch to All runners or browse Discover.",
+                                    active_runner_filter.label()
+                                ))
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .py_4()
+                                .gap_2()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(format!(
+                                            "No local speech models installed yet. Models from Handy ({handy_path_hint}) are detected automatically, or download one from Discover."
+                                        )),
+                                )
+                                .child(
+                                    Button::new("speech-empty-discover")
+                                        .small()
+                                        .primary()
+                                        .label("Explore Discover")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.speech_view = SpeechView::Discover;
+                                            cx.notify();
+                                        })),
+                                )
+                                .into_any_element()
+                        }),
+                )
+            })
+            // Language + Hardware Runner filter card
             .child(
                 v_flex()
                     .p_4()
@@ -1161,17 +1702,49 @@ impl SettingsWindow {
                     )
                     .child(
                         div().text_xs().text_color(p.muted).child(
-                            "Models below are filtered and ranked for your selected language. Picking a specific language improves accuracy and prevents Whisper from translating into English.",
+                            "Picking a specific language improves accuracy, prevents Whisper from translating into English, and surfaces specialized models like NB-Whisper (Norwegian) and KB-Whisper (Swedish).",
                         ),
                     )
-                    .child(lang_pills),
+                    .child(lang_pills)
+                    .when(speech_view == SpeechView::Discover, |card| {
+                        card.child(
+                            div()
+                                .w_full()
+                                .h(px(1.0))
+                                .my_1()
+                                .bg(p.line.opacity(0.65)),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Hardware runner"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(format!(
+                                            "{family_count} {} · {} variants",
+                                            if family_count == 1 { "family" } else { "families" },
+                                            filtered_models.len()
+                                        )),
+                                ),
+                        )
+                        .child(discover_runner_pills)
+                    }),
             )
-            // Detected from Handy: show full card when models exist, or a compact 1-line hint when empty.
-            .when(!external_models.is_empty(), |col| {
+            // --- DISCOVER VIEW ---
+            .when(speech_view == SpeechView::Discover, |col| {
                 col.child(
                     v_flex()
                         .p_4()
-                        .gap_2p5()
+                        .gap_3()
                         .rounded(crate::design::radius::LG)
                         .bg(p.panel)
                         .border_1()
@@ -1186,65 +1759,37 @@ impl SettingsWindow {
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(p.text)
                                         .child(format!(
-                                            "Detected on this Mac ({})",
-                                            external_models.len()
+                                            "Discover models for {}",
+                                            language_label(&selected_lang)
                                         )),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child("Used in place · never copied or deleted"),
+                                        .child(active_runner_filter.label()),
                                 ),
                         )
-                        .child(external_section),
+                        .child(if family_count > 0 {
+                            models_list.into_any_element()
+                        } else {
+                            div()
+                                .py_4()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "No speech models match {} on {}. Try switching Hardware runner to All runners.",
+                                    language_label(&selected_lang),
+                                    active_runner_filter.label()
+                                ))
+                                .into_any_element()
+                        }),
                 )
             })
-            .when(external_models.is_empty(), |col| {
+            // Bundled Silero VAD v4, Speaker Diarization, Custom Vocabulary & Audio Capture
+            // (shown in the Available view so Discover stays focused on browsing & downloading)
+            .when(speech_view == SpeechView::Available, |col| {
                 col.child(
-                    div()
-                        .px_1()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(format!(
-                            "Tip: Speech models downloaded in Handy ({handy_path_hint}) are automatically detected in place — click Rescan anytime."
-                        )),
-                )
-            })
-            // Curated downloadable models card
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded(crate::design::radius::LG)
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child(format!(
-                                        "Downloadable models for {}",
-                                        language_label(&selected_lang)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child(format!("{} compatible", filtered_models.len())),
-                            ),
-                    )
-                    .child(models_list),
-            )
-            // Bundled Silero VAD v4 card
-            .child(
                 v_flex()
                     .p_4()
                     .gap_2()
@@ -1704,5 +2249,6 @@ impl SettingsWindow {
                         ),
                     ),
             )
+            })
     }
 }

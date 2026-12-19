@@ -98,7 +98,59 @@ pub enum SpeechBackend {
     SileroVad,
 }
 
+/// Hardware execution runner bucket used for filtering speech models in Settings → Speech.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeechRunner {
+    #[default]
+    All,
+    /// Apple Neural Engine via Core ML (0% Metal GPU contention on Apple Silicon).
+    NeuralEngine,
+    /// Metal GPU (macOS) or GPU/CPU via `transcribe.cpp` (Whisper GGML / GGUF ASR).
+    Gpu,
+    /// Fast CPU inference (ONNX Runtime / pure-Rust Miskal, 0% GPU contention).
+    Cpu,
+}
+
+impl SpeechRunner {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All runners",
+            Self::NeuralEngine => "Neural Engine",
+            Self::Gpu => {
+                if cfg!(target_os = "macos") {
+                    "Metal GPU"
+                } else {
+                    "GPU / CPU"
+                }
+            }
+            Self::Cpu => "CPU",
+        }
+    }
+
+    pub fn matches_backend(self, backend: SpeechBackend) -> bool {
+        match self {
+            Self::All => true,
+            _ => backend.runner() == self,
+        }
+    }
+}
+
 impl SpeechBackend {
+    pub fn runner(self) -> SpeechRunner {
+        match self {
+            Self::ParakeetCoreMl | Self::WhisperCoreMl => SpeechRunner::NeuralEngine,
+            Self::Whisper | Self::TranscribeCpp => SpeechRunner::Gpu,
+            Self::Parakeet
+            | Self::SenseVoice
+            | Self::Canary
+            | Self::Moonshine
+            | Self::Cohere
+            | Self::Miskal
+            | Self::SileroVad => SpeechRunner::Cpu,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Whisper => "Whisper",
@@ -226,6 +278,88 @@ pub struct SpeechModelSpec {
 }
 
 impl SpeechModelSpec {
+    /// Stable family identifier used to group size/quantization/runner variants into one card
+    /// with a variant dropdown in Settings → Speech → Discover.
+    pub fn family_id(&self) -> &'static str {
+        if self.id.starts_with("nb-whisper-") {
+            "nb-whisper"
+        } else if self.id.starts_with("kb-whisper-") {
+            "kb-whisper"
+        } else if self.id.starts_with("whisper-") {
+            "whisper"
+        } else if self.id.starts_with("parakeet-") {
+            "parakeet-v3"
+        } else if self.id.starts_with("cohere-transcribe-2") {
+            "cohere-transcribe-2"
+        } else if self.id.starts_with("miskal-") {
+            "miskal-en"
+        } else {
+            self.id
+        }
+    }
+
+    /// Display name for the grouped model family card.
+    pub fn family_name(&self) -> &'static str {
+        match self.family_id() {
+            "whisper" => "Whisper Multilingual",
+            "nb-whisper" => "NB-Whisper (Norwegian)",
+            "kb-whisper" => "KB-Whisper (Swedish)",
+            "parakeet-v3" => "Parakeet TDT 0.6B v3",
+            "cohere-transcribe-2" => "Cohere Transcribe 2.0",
+            "miskal-en" => "Miskal English",
+            _ => self.name,
+        }
+    }
+
+    /// Short variant label shown inside the family's size/runner dropdown menu.
+    pub fn variant_label(&self) -> &'static str {
+        match self.id {
+            PARAKEET_V3_COREML_ID => "Core ML · Neural Engine (0% GPU)",
+            PARAKEET_V3_ID => "Int8 · Fast CPU (ONNX)",
+            COHERE_TRANSCRIBE_2_ID => "2B · Q5_K_M",
+            COHERE_TRANSCRIBE_2_NANO_ID => "Nano 450M · Q8_0",
+            MISKAL_EN_LM_ID => "English + LM · 7.7 MB CPU",
+            WHISPER_TURBO_Q5_COREML_ID => "Large v3 Turbo · Q5_0 · Neural Engine",
+            "whisper-large-v3-turbo-coreml" => "Large v3 Turbo · Full F16 · Neural Engine",
+            WHISPER_MEDIUM_Q5_COREML_ID => "Medium · Q5_0 · Neural Engine",
+            WHISPER_SMALL_Q5_COREML_ID => "Small · Q5_1 · Neural Engine",
+            WHISPER_BASE_COREML_ID => "Base · F16 · Neural Engine",
+            WHISPER_TURBO_Q5_ID => "Large v3 Turbo · Q5_0",
+            "whisper-large-v3-turbo" => "Large v3 Turbo · Full F16",
+            "whisper-medium-q5_0" => "Medium · Q5_0",
+            "whisper-small-q5_1" => "Small · Q5_1",
+            "whisper-base" => "Base · F16",
+            NB_WHISPER_LARGE_Q5_COREML_ID => "Large · Q5_0 · Neural Engine",
+            "nb-whisper-large-coreml" => "Large · Full F16 · Neural Engine",
+            NB_WHISPER_LARGE_VERBATIM_Q5_COREML_ID => "Large Verbatim · Q5_0 · Neural Engine",
+            "nb-whisper-large-verbatim-coreml" => "Large Verbatim · Full F16 · Neural Engine",
+            NB_WHISPER_MEDIUM_Q5_COREML_ID => "Medium · Q5_0 · Neural Engine",
+            NB_WHISPER_SMALL_Q5_COREML_ID => "Small · Q5_0 · Neural Engine",
+            "nb-whisper-base-q5_0-coreml" => "Base · Q5_0 · Neural Engine",
+            "nb-whisper-tiny-q5_0-coreml" => "Tiny · Q5_0 · Neural Engine",
+            NB_WHISPER_LARGE_Q5_ID => "Large · Q5_0 (Recommended)",
+            NB_WHISPER_LARGE_VERBATIM_Q5_ID => "Large Verbatim · Q5_0",
+            "nb-whisper-large" => "Large · Full F16",
+            NB_WHISPER_MEDIUM_Q5_ID => "Medium · Q5_0",
+            NB_WHISPER_SMALL_Q5_ID => "Small · Q5_0",
+            "nb-whisper-base-q5_0" => "Base · Q5_0",
+            "nb-whisper-tiny-q5_0" => "Tiny · Q5_0",
+            KB_WHISPER_LARGE_Q5_COREML_ID => "Large · Q5_0 · Neural Engine",
+            "kb-whisper-large-coreml" => "Large · Full F16 · Neural Engine",
+            KB_WHISPER_MEDIUM_Q5_COREML_ID => "Medium · Q5_0 · Neural Engine",
+            KB_WHISPER_SMALL_Q5_COREML_ID => "Small · Q5_0 · Neural Engine",
+            "kb-whisper-base-q5_0-coreml" => "Base · Q5_0 · Neural Engine",
+            "kb-whisper-tiny-q5_0-coreml" => "Tiny · Q5_0 · Neural Engine",
+            KB_WHISPER_LARGE_Q5_ID => "Large · Q5_0 (Recommended)",
+            "kb-whisper-large" => "Large · Full F16",
+            KB_WHISPER_MEDIUM_Q5_ID => "Medium · Q5_0",
+            KB_WHISPER_SMALL_Q5_ID => "Small · Q5_0",
+            "kb-whisper-base-q5_0" => "Base · Q5_0",
+            "kb-whisper-tiny-q5_0" => "Tiny · Q5_0",
+            _ => self.name,
+        }
+    }
+
     /// Returns `true` if this model supports `lang_code` (`"auto"` matches every STT model).
     pub fn supports_language(&self, lang_code: &str) -> bool {
         if self.backend == SpeechBackend::SileroVad {
@@ -1299,9 +1433,26 @@ pub const WHISPER_MEDIUM_Q5_COREML_ID: &str = "whisper-medium-q5_0-coreml";
 pub const WHISPER_SMALL_Q5_COREML_ID: &str = "whisper-small-q5_1-coreml";
 pub const WHISPER_BASE_COREML_ID: &str = "whisper-base-coreml";
 pub const WHISPER_TURBO_Q5_ID: &str = "whisper-large-v3-turbo-q5_0";
+pub const NB_WHISPER_LARGE_Q5_COREML_ID: &str = "nb-whisper-large-q5_0-coreml";
+pub const NB_WHISPER_LARGE_VERBATIM_Q5_COREML_ID: &str = "nb-whisper-large-verbatim-q5_0-coreml";
+pub const NB_WHISPER_MEDIUM_Q5_COREML_ID: &str = "nb-whisper-medium-q5_0-coreml";
+pub const NB_WHISPER_SMALL_Q5_COREML_ID: &str = "nb-whisper-small-q5_0-coreml";
+pub const NB_WHISPER_LARGE_Q5_ID: &str = "nb-whisper-large-q5_0";
+pub const NB_WHISPER_LARGE_VERBATIM_Q5_ID: &str = "nb-whisper-large-verbatim-q5_0";
+pub const NB_WHISPER_MEDIUM_Q5_ID: &str = "nb-whisper-medium-q5_0";
+pub const NB_WHISPER_SMALL_Q5_ID: &str = "nb-whisper-small-q5_0";
+pub const KB_WHISPER_LARGE_Q5_COREML_ID: &str = "kb-whisper-large-q5_0-coreml";
+pub const KB_WHISPER_MEDIUM_Q5_COREML_ID: &str = "kb-whisper-medium-q5_0-coreml";
+pub const KB_WHISPER_SMALL_Q5_COREML_ID: &str = "kb-whisper-small-q5_0-coreml";
+pub const KB_WHISPER_LARGE_Q5_ID: &str = "kb-whisper-large-q5_0";
+pub const KB_WHISPER_MEDIUM_Q5_ID: &str = "kb-whisper-medium-q5_0";
+pub const KB_WHISPER_SMALL_Q5_ID: &str = "kb-whisper-small-q5_0";
 pub const COHERE_TRANSCRIBE_2_ID: &str = "cohere-transcribe-2.0-q5_k_m";
 pub const COHERE_TRANSCRIBE_2_NANO_ID: &str = "cohere-transcribe-2.0-nano-q8_0";
 pub const MISKAL_EN_LM_ID: &str = "miskal-en-lm";
+
+pub const NB_WHISPER_LANGUAGES: &[&str] = &["no", "nb", "nn", "en"];
+pub const KB_WHISPER_LANGUAGES: &[&str] = &["sv"];
 
 pub const SILERO_VAD_SPEC: SpeechModelSpec = SpeechModelSpec {
     id: SILERO_VAD_ID,
@@ -1575,6 +1726,30 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
         external_aliases: &["whisper-large-v3-turbo-q5_0.bin", "ggml-turbo-q5_0.bin"],
     },
     SpeechModelSpec {
+        id: "whisper-large-v3-turbo-coreml",
+        name: "Whisper Large v3 Turbo (Full F16 · Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Unquantized 99-language Whisper Large v3 Turbo offloading its 32-layer FP16 encoder to Apple's Neural Engine via whisper.cpp Core ML + Full F16 CPU decoder (0% GPU usage).",
+        approx_bytes: 2_797_948_289,
+        approx_ram_bytes: 2_600_000_000,
+        languages: &[],
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-large-v3-turbo.bin",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"],
+                approx_bytes: 1_624_555_275,
+            },
+            ModelArtifact {
+                filename: "ggml-large-v3-turbo-encoder.mlmodelc",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip"],
+                approx_bytes: 1_173_393_014,
+            },
+        ],
+        external_aliases: &["whisper-large-v3-turbo.bin", "ggml-turbo.bin"],
+    },
+    SpeechModelSpec {
         id: WHISPER_MEDIUM_Q5_COREML_ID,
         name: "Whisper Medium (Neural Engine)",
         backend: SpeechBackend::WhisperCoreMl,
@@ -1731,6 +1906,565 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
         }],
         external_aliases: &["whisper-base.bin"],
     },
+    // --- NB-Whisper (National Library of Norway / NbAiLab) ---
+    SpeechModelSpec {
+        id: NB_WHISPER_LARGE_Q5_COREML_ID,
+        name: "NB-Whisper Large (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "National Library of Norway's flagship Norwegian NB-Whisper Large (Bokmål, Nynorsk, and English) offloading its 32-layer encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 2_041_375_199,
+        approx_ram_bytes: 2_200_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 1_081_140_203,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-large-encoder.mlmodelc.zip"],
+                approx_bytes: 960_234_996,
+            },
+        ],
+        external_aliases: &["nb-whisper-large-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-large-coreml",
+        name: "NB-Whisper Large (Norwegian, Full F16 · Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Unquantized National Library of Norway NB-Whisper Large offloading its 32-layer FP16 encoder to Apple's Neural Engine via whisper.cpp Core ML + Full F16 CPU decoder (0% GPU usage) for maximum Norwegian Bokmål & Nynorsk accuracy.",
+        approx_bytes: 4_055_268_479,
+        approx_ram_bytes: 4_200_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model.bin"],
+                approx_bytes: 3_095_033_483,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-large-encoder.mlmodelc.zip"],
+                approx_bytes: 960_234_996,
+            },
+        ],
+        external_aliases: &["nb-whisper-large.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_LARGE_VERBATIM_Q5_COREML_ID,
+        name: "NB-Whisper Large Verbatim (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Verbatim Norwegian NB-Whisper Large offloading its 32-layer encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage). Preserves exact spoken wording for meetings and interviews.",
+        approx_bytes: 2_041_920_648,
+        approx_ram_bytes: 2_200_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-verbatim-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-large-verbatim/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 1_081_140_203,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-verbatim-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-large-verbatim-encoder.mlmodelc.zip"],
+                approx_bytes: 960_780_445,
+            },
+        ],
+        external_aliases: &["nb-whisper-large-verbatim-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-large-verbatim-coreml",
+        name: "NB-Whisper Large Verbatim (Norwegian, Full F16 · Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Unquantized verbatim Norwegian NB-Whisper Large offloading its 32-layer FP16 encoder to Apple's Neural Engine via whisper.cpp Core ML + Full F16 CPU decoder (0% GPU usage).",
+        approx_bytes: 4_055_813_928,
+        approx_ram_bytes: 4_200_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-verbatim.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-large-verbatim/resolve/main/ggml-model.bin"],
+                approx_bytes: 3_095_033_483,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-large-verbatim-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-large-verbatim-encoder.mlmodelc.zip"],
+                approx_bytes: 960_780_445,
+            },
+        ],
+        external_aliases: &["nb-whisper-large-verbatim.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_MEDIUM_Q5_COREML_ID,
+        name: "NB-Whisper Medium (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Balanced Norwegian NB-Whisper Medium offloading its encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 1_107_801_677,
+        approx_ram_bytes: 1_300_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-medium-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-medium/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 539_212_484,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-medium-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-medium-encoder.mlmodelc.zip"],
+                approx_bytes: 568_589_193,
+            },
+        ],
+        external_aliases: &["nb-whisper-medium-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_SMALL_Q5_COREML_ID,
+        name: "NB-Whisper Small (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Compact Norwegian NB-Whisper Small (~323 MB total) offloading its encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 338_461_619,
+        approx_ram_bytes: 600_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-small-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 175_209_680,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-small-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-small-encoder.mlmodelc.zip"],
+                approx_bytes: 163_251_939,
+            },
+        ],
+        external_aliases: &["nb-whisper-small-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-base-q5_0-coreml",
+        name: "NB-Whisper Base (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Lightweight Norwegian NB-Whisper Base (~89 MB total) with Core ML Neural Engine encoder offload + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 93_264_311,
+        approx_ram_bytes: 320_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-base-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-base/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 55_295_450,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-base-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-base-encoder.mlmodelc.zip"],
+                approx_bytes: 37_968_861,
+            },
+        ],
+        external_aliases: &["nb-whisper-base-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-tiny-q5_0-coreml",
+        name: "NB-Whisper Tiny (Norwegian, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Ultra-compact Norwegian NB-Whisper Tiny (~43 MB total) with Core ML Neural Engine encoder offload + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 44_963_983,
+        approx_ram_bytes: 200_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-nb-whisper-tiny-q5_0.bin",
+                urls: &["https://huggingface.co/NbAiLab/nb-whisper-tiny/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 29_875_738,
+            },
+            ModelArtifact {
+                filename: "ggml-nb-whisper-tiny-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-nb-whisper-tiny-encoder.mlmodelc.zip"],
+                approx_bytes: 15_088_245,
+            },
+        ],
+        external_aliases: &["nb-whisper-tiny-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_LARGE_Q5_ID,
+        name: "NB-Whisper Large (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "National Library of Norway's flagship Norwegian Whisper Large (Bokmål, Nynorsk, and English) quantized to Q5_0. Dramatically higher Norwegian accuracy and dialect coverage than stock Whisper.",
+        approx_bytes: 1_081_140_203,
+        approx_ram_bytes: 1_750_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-large-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 1_081_140_203,
+        }],
+        external_aliases: &["nb-whisper-large-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_LARGE_VERBATIM_Q5_ID,
+        name: "NB-Whisper Large Verbatim (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Verbatim Norwegian NB-Whisper Large preserving exact spoken wording without subtitle-style summarization (ideal for meetings and interviews).",
+        approx_bytes: 1_081_140_203,
+        approx_ram_bytes: 1_750_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-large-verbatim-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-large-verbatim/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 1_081_140_203,
+        }],
+        external_aliases: &["nb-whisper-large-verbatim-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-large",
+        name: "NB-Whisper Large (Norwegian, Full F16)",
+        backend: SpeechBackend::Whisper,
+        summary: "Unquantized National Library of Norway NB-Whisper Large (~2.9 GB) for maximum Norwegian Bokmål & Nynorsk accuracy.",
+        approx_bytes: 3_095_033_483,
+        approx_ram_bytes: 3_900_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-large.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-large/resolve/main/ggml-model.bin"],
+            approx_bytes: 3_095_033_483,
+        }],
+        external_aliases: &["nb-whisper-large.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_MEDIUM_Q5_ID,
+        name: "NB-Whisper Medium (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Balanced Norwegian NB-Whisper Medium (~514 MB) with strong dialect handling and fast Metal inference.",
+        approx_bytes: 539_212_484,
+        approx_ram_bytes: 950_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-medium-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-medium/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 539_212_484,
+        }],
+        external_aliases: &["nb-whisper-medium-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: NB_WHISPER_SMALL_Q5_ID,
+        name: "NB-Whisper Small (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Compact Norwegian NB-Whisper Small (~167 MB) for fast dictation and low-RAM setups.",
+        approx_bytes: 175_209_680,
+        approx_ram_bytes: 420_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-small-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-small/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 175_209_680,
+        }],
+        external_aliases: &["nb-whisper-small-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-base-q5_0",
+        name: "NB-Whisper Base (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Lightweight Norwegian NB-Whisper Base (~53 MB) for ultra-fast local dictation.",
+        approx_bytes: 55_295_450,
+        approx_ram_bytes: 240_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-base-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-base/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 55_295_450,
+        }],
+        external_aliases: &["nb-whisper-base-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "nb-whisper-tiny-q5_0",
+        name: "NB-Whisper Tiny (Norwegian, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Ultra-compact Norwegian NB-Whisper Tiny (~28 MB) for near-instant low-resource transcription.",
+        approx_bytes: 29_875_738,
+        approx_ram_bytes: 160_000_000,
+        languages: NB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-nb-whisper-tiny-q5_0.bin",
+            urls: &["https://huggingface.co/NbAiLab/nb-whisper-tiny/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 29_875_738,
+        }],
+        external_aliases: &["nb-whisper-tiny-q5_0.bin"],
+    },
+    // --- KB-Whisper (National Library of Sweden / KBLab) ---
+    SpeechModelSpec {
+        id: KB_WHISPER_LARGE_Q5_COREML_ID,
+        name: "KB-Whisper Large (Swedish, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "National Library of Sweden's flagship Swedish KB-Whisper Large trained on 50,000+ hours of Swedish speech, offloading its 32-layer encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 2_257_797_647,
+        approx_ram_bytes: 2_200_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-large-q5_0.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-large/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 1_081_140_203,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-large-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-large-encoder.mlmodelc.zip"],
+                approx_bytes: 1_176_657_444,
+            },
+        ],
+        external_aliases: &["kb-whisper-large-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-large-coreml",
+        name: "KB-Whisper Large (Swedish, Full F16 · Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Unquantized National Library of Sweden KB-Whisper Large offloading its 32-layer FP16 encoder to Apple's Neural Engine via whisper.cpp Core ML + Full F16 CPU decoder (0% GPU usage) for maximum Swedish accuracy.",
+        approx_bytes: 4_271_690_927,
+        approx_ram_bytes: 4_200_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-large.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-large/resolve/main/ggml-model.bin"],
+                approx_bytes: 3_095_033_483,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-large-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-large-encoder.mlmodelc.zip"],
+                approx_bytes: 1_176_657_444,
+            },
+        ],
+        external_aliases: &["kb-whisper-large.bin"],
+    },
+    SpeechModelSpec {
+        id: KB_WHISPER_MEDIUM_Q5_COREML_ID,
+        name: "KB-Whisper Medium (Swedish, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Balanced Swedish KB-Whisper Medium offloading its encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 1_108_370_299,
+        approx_ram_bytes: 1_300_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-medium-q5_0.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-medium/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 539_212_484,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-medium-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-medium-encoder.mlmodelc.zip"],
+                approx_bytes: 569_157_815,
+            },
+        ],
+        external_aliases: &["kb-whisper-medium-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: KB_WHISPER_SMALL_Q5_COREML_ID,
+        name: "KB-Whisper Small (Swedish, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Compact Swedish KB-Whisper Small (~323 MB total) offloading its encoder to Apple's Neural Engine via whisper.cpp Core ML + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 338_302_773,
+        approx_ram_bytes: 600_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-small-q5_0.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-small/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 175_209_680,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-small-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-small-encoder.mlmodelc.zip"],
+                approx_bytes: 163_093_093,
+            },
+        ],
+        external_aliases: &["kb-whisper-small-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-base-q5_0-coreml",
+        name: "KB-Whisper Base (Swedish, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Lightweight Swedish KB-Whisper Base (~89 MB total) with Core ML Neural Engine encoder offload + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 93_056_980,
+        approx_ram_bytes: 320_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-base-q5_0.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-base/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 55_295_450,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-base-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-base-encoder.mlmodelc.zip"],
+                approx_bytes: 37_761_530,
+            },
+        ],
+        external_aliases: &["kb-whisper-base-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-tiny-q5_0-coreml",
+        name: "KB-Whisper Tiny (Swedish, Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Ultra-compact Swedish KB-Whisper Tiny (~43 MB total) with Core ML Neural Engine encoder offload + Q5_0 CPU decoder (0% GPU usage).",
+        approx_bytes: 44_809_007,
+        approx_ram_bytes: 200_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-kb-whisper-tiny-q5_0.bin",
+                urls: &["https://huggingface.co/KBLab/kb-whisper-tiny/resolve/main/ggml-model-q5_0.bin"],
+                approx_bytes: 29_875_738,
+            },
+            ModelArtifact {
+                filename: "ggml-kb-whisper-tiny-encoder.mlmodelc",
+                urls: &["https://huggingface.co/taagedal/whisper-encoders-coreml/resolve/main/ggml-kb-whisper-tiny-encoder.mlmodelc.zip"],
+                approx_bytes: 14_933_269,
+            },
+        ],
+        external_aliases: &["kb-whisper-tiny-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: KB_WHISPER_LARGE_Q5_ID,
+        name: "KB-Whisper Large (Swedish, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "National Library of Sweden's flagship Swedish Whisper Large trained on 50,000+ hours of Swedish speech (Q5_0). Far higher Swedish accuracy than stock Whisper.",
+        approx_bytes: 1_081_140_203,
+        approx_ram_bytes: 1_750_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: true,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-large-q5_0.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-large/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 1_081_140_203,
+        }],
+        external_aliases: &["kb-whisper-large-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-large",
+        name: "KB-Whisper Large (Swedish, Full F16)",
+        backend: SpeechBackend::Whisper,
+        summary: "Unquantized National Library of Sweden KB-Whisper Large (~2.9 GB) for maximum Swedish transcription accuracy.",
+        approx_bytes: 3_095_033_483,
+        approx_ram_bytes: 3_900_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-large.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-large/resolve/main/ggml-model.bin"],
+            approx_bytes: 3_095_033_483,
+        }],
+        external_aliases: &["kb-whisper-large.bin"],
+    },
+    SpeechModelSpec {
+        id: KB_WHISPER_MEDIUM_Q5_ID,
+        name: "KB-Whisper Medium (Swedish, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Balanced Swedish KB-Whisper Medium (~514 MB) with strong accuracy and fast Metal inference.",
+        approx_bytes: 539_212_484,
+        approx_ram_bytes: 950_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-medium-q5_0.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-medium/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 539_212_484,
+        }],
+        external_aliases: &["kb-whisper-medium-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: KB_WHISPER_SMALL_Q5_ID,
+        name: "KB-Whisper Small (Swedish, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Compact Swedish KB-Whisper Small (~167 MB) for fast dictation and modest memory usage.",
+        approx_bytes: 175_209_680,
+        approx_ram_bytes: 420_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-small-q5_0.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-small/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 175_209_680,
+        }],
+        external_aliases: &["kb-whisper-small-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-base-q5_0",
+        name: "KB-Whisper Base (Swedish, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Lightweight Swedish KB-Whisper Base (~53 MB) for ultra-fast local dictation.",
+        approx_bytes: 55_295_450,
+        approx_ram_bytes: 240_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-base-q5_0.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-base/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 55_295_450,
+        }],
+        external_aliases: &["kb-whisper-base-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: "kb-whisper-tiny-q5_0",
+        name: "KB-Whisper Tiny (Swedish, Q5_0)",
+        backend: SpeechBackend::Whisper,
+        summary: "Ultra-compact Swedish KB-Whisper Tiny (~28 MB) for near-instant low-resource Swedish transcription.",
+        approx_bytes: 29_875_738,
+        approx_ram_bytes: 160_000_000,
+        languages: KB_WHISPER_LANGUAGES,
+        supports_language_hint: true,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "ggml-kb-whisper-tiny-q5_0.bin",
+            urls: &["https://huggingface.co/KBLab/kb-whisper-tiny/resolve/main/ggml-model-q5_0.bin"],
+            approx_bytes: 29_875_738,
+        }],
+        external_aliases: &["kb-whisper-tiny-q5_0.bin"],
+    },
 ];
 
 /// Looks up a curated speech model (including Silero VAD) by ID.
@@ -1760,26 +2494,45 @@ pub fn language_label(code: &str) -> String {
 
 /// Returns all STT models supporting `lang_code`, ordered with recommended models first.
 pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
+    models_for_language_and_runner(lang_code, SpeechRunner::All)
+}
+
+/// Returns all STT models supporting `lang_code` and matching `runner`, ordered with recommended
+/// picks first.
+pub fn models_for_language_and_runner(
+    lang_code: &str,
+    runner: SpeechRunner,
+) -> Vec<&'static SpeechModelSpec> {
     let apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let mut matching: Vec<&'static SpeechModelSpec> = SPEECH_MODELS
         .iter()
         .filter(|m| {
             m.supports_language(lang_code)
+                && runner.matches_backend(m.backend)
                 && (!matches!(
                     m.backend,
                     SpeechBackend::ParakeetCoreMl | SpeechBackend::WhisperCoreMl
                 ) || apple_silicon)
         })
         .collect();
-    // Prefer Cohere Transcribe 2.0 for Arabic (where it leads open ASR), Parakeet v3 (Core ML
-    // ANE first on Apple Silicon, then ONNX CPU) for its 25-language European set / Auto, and
-    // Whisper Turbo (Core ML ANE first on Apple Silicon, then Metal/GGML) otherwise, keeping
-    // recommended picks on top.
     let norm = lang_code.trim().to_ascii_lowercase();
-    let parakeet_native = norm == "auto" || norm.is_empty() || PARAKEET_V3_LANGUAGES.contains(&norm.as_str());
+    let parakeet_native =
+        norm == "auto" || norm.is_empty() || PARAKEET_V3_LANGUAGES.contains(&norm.as_str());
     let arabic_preferred = norm == "ar";
+    let is_norwegian = matches!(norm.as_str(), "no" | "nb" | "nn");
+    let is_swedish = norm == "sv";
     matching.sort_by_key(|m| {
         let rec_rank = if m.recommended { 0 } else { 1 };
+        let lang_specialist_rank = if (is_norwegian && m.family_id() == "nb-whisper")
+            || (is_swedish && m.family_id() == "kb-whisper")
+        {
+            0
+        } else if m.family_id() == "nb-whisper" || m.family_id() == "kb-whisper" {
+            // Keep language-specialized NB/KB models below multilingual defaults when viewing Auto/English.
+            2
+        } else {
+            1
+        };
         let engine_rank = if arabic_preferred {
             match m.backend {
                 SpeechBackend::TranscribeCpp => 0,
@@ -1808,7 +2561,7 @@ pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
                 _ => 5,
             }
         };
-        (rec_rank, engine_rank)
+        (rec_rank, engine_rank, lang_specialist_rank)
     });
     matching
 }
@@ -2374,11 +3127,17 @@ mod tests {
         assert!(en.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(en.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
 
-        // Norwegian is not in Parakeet v3's 25-language set, so Whisper Turbo leads (ANE first on Apple Silicon).
+        let expected_top_norwegian = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            NB_WHISPER_LARGE_Q5_COREML_ID
+        } else {
+            NB_WHISPER_LARGE_Q5_ID
+        };
+
+        // Norwegian is not in Parakeet v3's 25-language set, so NB-Whisper Large leads (ANE first on Apple Silicon).
         let no = models_for_language("no");
         assert!(!no.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(!no.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
-        assert_eq!(no[0].id, expected_top_whisper);
+        assert_eq!(no[0].id, expected_top_norwegian);
 
         // Japanese is Whisper/Cohere-only (no Parakeet).
         let ja = models_for_language("ja");
@@ -2408,6 +3167,35 @@ mod tests {
         // Cohere Transcribe 2.0 supports Japanese and Chinese, not Norwegian.
         assert!(ja.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
         assert!(!no.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
+
+        // NB-Whisper is offered for Norwegian/English/Auto (not Swedish/Japanese);
+        // KB-Whisper is offered for Swedish/Auto (not Norwegian/English/Japanese).
+        assert!(no.iter().any(|m| m.id == NB_WHISPER_LARGE_Q5_ID));
+        assert!(!no.iter().any(|m| m.id == KB_WHISPER_LARGE_Q5_ID));
+        assert!(sv.iter().any(|m| m.id == KB_WHISPER_LARGE_Q5_ID));
+        assert!(!sv.iter().any(|m| m.id == NB_WHISPER_LARGE_Q5_ID));
+
+        // Hardware runner filtering narrows cleanly.
+        let gpu_no = models_for_language_and_runner("no", SpeechRunner::Gpu);
+        assert!(gpu_no.iter().all(|m| m.backend.runner() == SpeechRunner::Gpu));
+        assert_eq!(gpu_no[0].id, NB_WHISPER_LARGE_Q5_ID);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let ane_no = models_for_language_and_runner("no", SpeechRunner::NeuralEngine);
+            assert!(ane_no.iter().all(|m| m.backend.runner() == SpeechRunner::NeuralEngine));
+            assert_eq!(ane_no[0].id, NB_WHISPER_LARGE_Q5_COREML_ID);
+            assert!(ane_no.iter().any(|m| m.id == NB_WHISPER_MEDIUM_Q5_COREML_ID));
+            assert!(ane_no.iter().any(|m| m.id == NB_WHISPER_SMALL_Q5_COREML_ID));
+            let ane_sv = models_for_language_and_runner("sv", SpeechRunner::NeuralEngine);
+            assert!(ane_sv.iter().all(|m| m.backend.runner() == SpeechRunner::NeuralEngine));
+            assert!(ane_sv.iter().any(|m| m.id == KB_WHISPER_LARGE_Q5_COREML_ID));
+            assert!(ane_sv.iter().any(|m| m.id == KB_WHISPER_MEDIUM_Q5_COREML_ID));
+            assert!(ane_sv.iter().any(|m| m.id == KB_WHISPER_SMALL_Q5_COREML_ID));
+        }
+        let cpu_auto = models_for_language_and_runner("auto", SpeechRunner::Cpu);
+        assert!(cpu_auto.iter().all(|m| m.backend.runner() == SpeechRunner::Cpu));
+        assert!(cpu_auto.iter().any(|m| m.id == PARAKEET_V3_ID));
+        assert!(!cpu_auto.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
     }
 
     #[test]
