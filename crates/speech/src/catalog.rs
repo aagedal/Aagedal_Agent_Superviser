@@ -74,6 +74,9 @@ pub fn ensure_bundled_silero_vad(speech_models_dir: &Path) -> anyhow::Result<Pat
 pub enum SpeechBackend {
     /// OpenAI Whisper via `transcribe.cpp` (Metal GPU on Apple Silicon, CPU/Vulkan on Linux).
     Whisper,
+    /// OpenAI Whisper via `whisper.cpp` Core ML encoder offload (Apple Neural Engine encoder +
+    /// CPU decoder, 0% GPU contention on Apple Silicon Macs).
+    WhisperCoreMl,
     /// Universal GGUF ASR model via `transcribe.cpp` (Cohere Transcribe 2.0, Parakeet Unified, Canary, Nemotron, Qwen3-ASR, etc.).
     TranscribeCpp,
     /// NVIDIA Parakeet TDT via ONNX Runtime (very fast on CPU; leaves GPU/VRAM free for LLMs).
@@ -99,6 +102,7 @@ impl SpeechBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Whisper => "Whisper",
+            Self::WhisperCoreMl => "Whisper ANE",
             Self::TranscribeCpp => "GGUF",
             Self::Parakeet => "Parakeet",
             Self::ParakeetCoreMl => "Parakeet ANE",
@@ -123,7 +127,7 @@ impl SpeechBackend {
             Self::Parakeet | Self::SenseVoice | Self::Canary | Self::Moonshine | Self::Cohere => {
                 "Fast CPU (ONNX)"
             }
-            Self::ParakeetCoreMl => "Neural Engine (0% GPU)",
+            Self::ParakeetCoreMl | Self::WhisperCoreMl => "Neural Engine (0% GPU)",
             Self::Miskal => "Ultra-light CPU",
             Self::SileroVad => "Built-in (ONNX)",
         }
@@ -264,6 +268,7 @@ impl SpeechModelSpec {
             | SpeechBackend::Cohere
             | SpeechBackend::Miskal => self.dir(speech_models_dir),
             SpeechBackend::Whisper
+            | SpeechBackend::WhisperCoreMl
             | SpeechBackend::TranscribeCpp
             | SpeechBackend::SileroVad => self.primary_file(speech_models_dir),
         }
@@ -273,11 +278,7 @@ impl SpeechModelSpec {
     pub fn is_managed_installed(&self, speech_models_dir: &Path) -> bool {
         let dir = self.dir(speech_models_dir);
         !self.files.is_empty()
-            && self.files.iter().all(|f| {
-                std::fs::metadata(dir.join(f.filename))
-                    .map(|m| m.is_file() && m.len() > 0)
-                    .unwrap_or(false)
-            })
+            && self.files.iter().all(|f| is_artifact_present(&dir, f.filename))
     }
 
     /// Resolves this model on disk—checking Agent Superviser's managed directory first, then
@@ -390,6 +391,31 @@ impl SpeechModelSpec {
                 }
                 None
             }
+            SpeechBackend::WhisperCoreMl => {
+                let mut names: Vec<&str> = Vec::new();
+                if let Some(primary) = self.files.first() {
+                    names.push(primary.filename);
+                }
+                names.extend_from_slice(self.external_aliases);
+                for fname in names {
+                    for candidate in [root.join(fname), root.join(self.id).join(fname)] {
+                        if let Ok(layout) = crate::coreml_whisper::WhisperCoreMlLayout::resolve(&candidate) {
+                            let bin_bytes = std::fs::metadata(&layout.model_bin)
+                                .map(|m| m.len())
+                                .unwrap_or(0);
+                            let enc_bytes = dir_size_bytes_recursive(&layout.encoder_mlmodelc);
+                            return Some(ResolvedSpeechModel {
+                                load_path: layout.model_bin,
+                                source: SpeechModelSource::External {
+                                    app: (*app_name).to_string(),
+                                },
+                                size_bytes: bin_bytes.saturating_add(enc_bytes),
+                            });
+                        }
+                    }
+                }
+                None
+            }
             SpeechBackend::Whisper | SpeechBackend::TranscribeCpp | SpeechBackend::SileroVad => {
                 let mut names: Vec<&str> = Vec::new();
                 if let Some(primary) = self.files.first() {
@@ -428,8 +454,7 @@ impl SpeechModelSpec {
         let dir = self.dir(speech_models_dir);
         self.files
             .iter()
-            .filter_map(|f| std::fs::metadata(dir.join(f.filename)).ok())
-            .map(|m| m.len())
+            .map(|f| artifact_bytes(&dir, f.filename))
             .sum()
     }
 
@@ -849,10 +874,21 @@ fn inspect_whisper_bin_file(
         }
     }
 
+    let coreml_layout = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        crate::coreml_whisper::WhisperCoreMlLayout::resolve(path).ok()
+    } else {
+        None
+    };
+    let backend = if coreml_layout.is_some() {
+        SpeechBackend::WhisperCoreMl
+    } else {
+        SpeechBackend::Whisper
+    };
+
     let curated_id = SPEECH_MODELS
         .iter()
         .find(|spec| {
-            spec.backend == SpeechBackend::Whisper
+            spec.backend == backend
                 && (spec.files.iter().any(|f| f.filename.eq_ignore_ascii_case(filename))
                     || spec
                         .external_aliases
@@ -866,18 +902,24 @@ fn inspect_whisper_bin_file(
         .as_deref()
         .and_then(find_model)
         .map(|s| s.name.to_string())
-        .unwrap_or_else(|| format_discovered_model_name(filename, SpeechBackend::Whisper));
+        .unwrap_or_else(|| format_discovered_model_name(filename, backend));
     let id = curated_id
         .clone()
         .unwrap_or_else(|| format!("external:{}:{}", app_name.to_ascii_lowercase(), slug_id(filename)));
+    let size_bytes = if let Some(ref layout) = coreml_layout {
+        meta.len()
+            .saturating_add(dir_size_bytes_recursive(&layout.encoder_mlmodelc))
+    } else {
+        meta.len()
+    };
 
     Some(DiscoveredSpeechModel {
         id,
         name: display_name,
-        backend: SpeechBackend::Whisper,
+        backend,
         app: app_name.to_string(),
         load_path: path.to_path_buf(),
-        size_bytes: meta.len(),
+        size_bytes,
         is_fp32: false,
         is_int4: false,
         supports_language_hint: !english_only,
@@ -1059,6 +1101,26 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
     None
 }
 
+fn is_artifact_present(dir: &Path, filename: &str) -> bool {
+    let path = dir.join(filename);
+    if filename.ends_with(".mlmodelc") {
+        crate::coreml_whisper::is_valid_mlmodelc_dir(&path)
+    } else {
+        std::fs::metadata(&path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    }
+}
+
+fn artifact_bytes(dir: &Path, filename: &str) -> u64 {
+    let path = dir.join(filename);
+    if path.is_dir() {
+        dir_size_bytes_recursive(&path)
+    } else {
+        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
 fn dir_size_bytes(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .ok()
@@ -1069,6 +1131,27 @@ fn dir_size_bytes(dir: &Path) -> u64 {
         .filter(|m| m.is_file())
         .map(|m| m.len())
         .sum()
+}
+
+fn dir_size_bytes_recursive(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    total
 }
 
 fn slug_id(raw: &str) -> String {
@@ -1181,6 +1264,10 @@ pub const LANGUAGES: &[LanguageOption] = &[
 pub const SILERO_VAD_ID: &str = "silero-vad-v4";
 pub const PARAKEET_V3_COREML_ID: &str = "parakeet-tdt-0.6b-v3-coreml";
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3-int8";
+pub const WHISPER_TURBO_Q5_COREML_ID: &str = "whisper-large-v3-turbo-q5_0-coreml";
+pub const WHISPER_MEDIUM_Q5_COREML_ID: &str = "whisper-medium-q5_0-coreml";
+pub const WHISPER_SMALL_Q5_COREML_ID: &str = "whisper-small-q5_1-coreml";
+pub const WHISPER_BASE_COREML_ID: &str = "whisper-base-coreml";
 pub const WHISPER_TURBO_Q5_ID: &str = "whisper-large-v3-turbo-q5_0";
 pub const COHERE_TRANSCRIBE_2_ID: &str = "cohere-transcribe-2.0-q5_k_m";
 pub const COHERE_TRANSCRIBE_2_NANO_ID: &str = "cohere-transcribe-2.0-nano-q8_0";
@@ -1434,6 +1521,102 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
         external_aliases: &["miskal-en", "miskal-en-lm"],
     },
     SpeechModelSpec {
+        id: WHISPER_TURBO_Q5_COREML_ID,
+        name: "Whisper Large v3 Turbo (Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "99-language Whisper Large v3 Turbo offloading its 32-layer encoder to Apple's Neural Engine via whisper.cpp Core ML + CPU decoder (0% GPU usage). Ideal for Norwegian, Japanese, and global languages alongside local LLMs.",
+        approx_bytes: 1_747_434_209,
+        approx_ram_bytes: 1_500_000_000,
+        languages: &[],
+        supports_language_hint: true,
+        recommended: true,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-large-v3-turbo-q5_0.bin",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"],
+                approx_bytes: 574_041_195,
+            },
+            ModelArtifact {
+                filename: "ggml-large-v3-turbo-encoder.mlmodelc",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-encoder.mlmodelc.zip"],
+                approx_bytes: 1_173_393_014,
+            },
+        ],
+        external_aliases: &["whisper-large-v3-turbo-q5_0.bin", "ggml-turbo-q5_0.bin"],
+    },
+    SpeechModelSpec {
+        id: WHISPER_MEDIUM_Q5_COREML_ID,
+        name: "Whisper Medium (Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Balanced 99-language Whisper Medium with whisper.cpp Core ML encoder offload on Apple's Neural Engine + CPU decoder (0% GPU usage).",
+        approx_bytes: 1_107_041_880,
+        approx_ram_bytes: 1_200_000_000,
+        languages: &[],
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-medium-q5_0.bin",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-q5_0.bin"],
+                approx_bytes: 539_212_467,
+            },
+            ModelArtifact {
+                filename: "ggml-medium-encoder.mlmodelc",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-medium-encoder.mlmodelc.zip"],
+                approx_bytes: 567_829_413,
+            },
+        ],
+        external_aliases: &["ggml-medium.bin", "whisper-medium.bin"],
+    },
+    SpeechModelSpec {
+        id: WHISPER_SMALL_Q5_COREML_ID,
+        name: "Whisper Small (Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Compact 99-language Whisper Small (~353 MB total) offloading its encoder to Apple's Neural Engine via whisper.cpp Core ML + CPU decoder (0% GPU usage).",
+        approx_bytes: 353_168_726,
+        approx_ram_bytes: 600_000_000,
+        languages: &[],
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-small-q5_1.bin",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"],
+                approx_bytes: 190_085_487,
+            },
+            ModelArtifact {
+                filename: "ggml-small-encoder.mlmodelc",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-encoder.mlmodelc.zip"],
+                approx_bytes: 163_083_239,
+            },
+        ],
+        external_aliases: &["ggml-small.bin", "whisper-small.bin"],
+    },
+    SpeechModelSpec {
+        id: WHISPER_BASE_COREML_ID,
+        name: "Whisper Base (Neural Engine)",
+        backend: SpeechBackend::WhisperCoreMl,
+        summary: "Ultra-light 99-language Whisper Base (~186 MB total) with whisper.cpp Core ML ANE encoder offload + CPU decoder (0% GPU usage).",
+        approx_bytes: 185_874_103,
+        approx_ram_bytes: 400_000_000,
+        languages: &[],
+        supports_language_hint: true,
+        recommended: false,
+        files: &[
+            ModelArtifact {
+                filename: "ggml-base.bin",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"],
+                approx_bytes: 147_951_465,
+            },
+            ModelArtifact {
+                filename: "ggml-base-encoder.mlmodelc",
+                urls: &["https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-encoder.mlmodelc.zip"],
+                approx_bytes: 37_922_638,
+            },
+        ],
+        external_aliases: &["whisper-base.bin"],
+    },
+    SpeechModelSpec {
         id: WHISPER_TURBO_Q5_ID,
         name: "Whisper Large v3 Turbo (Q5_0)",
         backend: SpeechBackend::Whisper,
@@ -1552,12 +1735,16 @@ pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
         .iter()
         .filter(|m| {
             m.supports_language(lang_code)
-                && (m.backend != SpeechBackend::ParakeetCoreMl || apple_silicon)
+                && (!matches!(
+                    m.backend,
+                    SpeechBackend::ParakeetCoreMl | SpeechBackend::WhisperCoreMl
+                ) || apple_silicon)
         })
         .collect();
     // Prefer Cohere Transcribe 2.0 for Arabic (where it leads open ASR), Parakeet v3 (Core ML
     // ANE first on Apple Silicon, then ONNX CPU) for its 25-language European set / Auto, and
-    // Whisper Turbo otherwise, keeping recommended picks on top.
+    // Whisper Turbo (Core ML ANE first on Apple Silicon, then Metal/GGML) otherwise, keeping
+    // recommended picks on top.
     let norm = lang_code.trim().to_ascii_lowercase();
     let parakeet_native = norm == "auto" || norm.is_empty() || PARAKEET_V3_LANGUAGES.contains(&norm.as_str());
     let arabic_preferred = norm == "ar";
@@ -1566,26 +1753,29 @@ pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
         let engine_rank = if arabic_preferred {
             match m.backend {
                 SpeechBackend::TranscribeCpp => 0,
-                SpeechBackend::Whisper => 1,
-                SpeechBackend::ParakeetCoreMl => 2,
-                SpeechBackend::Parakeet => 3,
-                SpeechBackend::Miskal => 4,
-                SpeechBackend::SileroVad => 5,
-                _ => 4,
+                SpeechBackend::WhisperCoreMl => 1,
+                SpeechBackend::Whisper => 2,
+                SpeechBackend::ParakeetCoreMl => 3,
+                SpeechBackend::Parakeet => 4,
+                SpeechBackend::Miskal => 5,
+                SpeechBackend::SileroVad => 6,
+                _ => 5,
             }
         } else {
             match (parakeet_native, m.backend) {
                 (true, SpeechBackend::ParakeetCoreMl) => 0,
                 (true, SpeechBackend::Parakeet) => 1,
                 (true, SpeechBackend::TranscribeCpp) => 2,
-                (true, SpeechBackend::Whisper) => 3,
-                (false, SpeechBackend::Whisper) => 0,
-                (false, SpeechBackend::TranscribeCpp) => 1,
-                (false, SpeechBackend::ParakeetCoreMl) => 2,
-                (false, SpeechBackend::Parakeet) => 3,
-                (_, SpeechBackend::Miskal) => 4,
-                (_, SpeechBackend::SileroVad) => 5,
-                _ => 4,
+                (true, SpeechBackend::WhisperCoreMl) => 3,
+                (true, SpeechBackend::Whisper) => 4,
+                (false, SpeechBackend::WhisperCoreMl) => 0,
+                (false, SpeechBackend::Whisper) => 1,
+                (false, SpeechBackend::TranscribeCpp) => 2,
+                (false, SpeechBackend::ParakeetCoreMl) => 3,
+                (false, SpeechBackend::Parakeet) => 4,
+                (_, SpeechBackend::Miskal) => 5,
+                (_, SpeechBackend::SileroVad) => 6,
+                _ => 5,
             }
         };
         (rec_rank, engine_rank)
@@ -1630,16 +1820,37 @@ pub async fn download_model(
             bail!("Download cancelled");
         }
         let dest = dir.join(artifact.filename);
+        let is_mlmodelc_zip = artifact.filename.ends_with(".mlmodelc")
+            && artifact.urls.iter().any(|u| u.ends_with(".zip"));
+        if is_artifact_present(&dir, artifact.filename) {
+            let existing_len = artifact_bytes(&dir, artifact.filename);
+            completed_before_current += existing_len;
+            on_progress(SpeechDownloadProgress {
+                done_bytes: completed_before_current,
+                total_bytes: total_estimated.max(completed_before_current),
+            });
+            continue;
+        }
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        if let Ok(meta) = tokio::fs::metadata(&dest).await
-            && meta.is_file()
-            && meta.len() > 0
+
+        // Smart local reuse: if a Whisper Core ML model needs a `.bin` file that the user already
+        // downloaded for a standard Whisper model under `speech_models_dir`, hard-link it in place
+        // (instant, zero extra disk space, independent deletion).
+        if spec.backend == SpeechBackend::WhisperCoreMl
+            && artifact.filename.ends_with(".bin")
+            && let Some(reused) = try_hardlink_existing_whisper_bin(
+                speech_models_dir,
+                spec.id,
+                artifact.filename,
+                &dest,
+            )
+            .await
         {
-            completed_before_current += meta.len();
+            completed_before_current += reused;
             on_progress(SpeechDownloadProgress {
                 done_bytes: completed_before_current,
                 total_bytes: total_estimated.max(completed_before_current),
@@ -1647,7 +1858,19 @@ pub async fn download_model(
             continue;
         }
 
-        let part = dir.join(format!("{}.part", artifact.filename));
+        let download_dest = if is_mlmodelc_zip {
+            dir.join(format!("{}.zip", artifact.filename))
+        } else {
+            dest.clone()
+        };
+        let part = dir.join(format!(
+            "{}.part",
+            if is_mlmodelc_zip {
+                format!("{}.zip", artifact.filename)
+            } else {
+                artifact.filename.to_string()
+            }
+        ));
         let mut last_err: Option<anyhow::Error> = None;
         let mut downloaded_len: Option<u64> = None;
 
@@ -1663,7 +1886,7 @@ pub async fn download_model(
                 &client,
                 url,
                 &part,
-                &dest,
+                &download_dest,
                 hf_token,
                 &cancel,
                 completed_before_current,
@@ -1691,6 +1914,17 @@ pub async fn download_model(
                 anyhow::anyhow!("no download URL configured for {}", artifact.filename)
             }));
         };
+        if is_mlmodelc_zip {
+            let zip_for_extract = download_dest.clone();
+            let dest_for_extract = dest.clone();
+            let extract_res = tokio::task::spawn_blocking(move || {
+                extract_mlmodelc_zip(&zip_for_extract, &dest_for_extract)
+            })
+            .await
+            .context("joining Core ML archive extraction task")?;
+            let _ = tokio::fs::remove_file(&download_dest).await;
+            extract_res?;
+        }
         completed_before_current += len;
     }
 
@@ -1890,6 +2124,176 @@ pub fn delete_model(spec: &SpeechModelSpec, speech_models_dir: &Path) -> anyhow:
     Ok(())
 }
 
+async fn try_hardlink_existing_whisper_bin(
+    speech_models_dir: &Path,
+    skip_id: &str,
+    filename: &str,
+    dest: &Path,
+) -> Option<u64> {
+    for other in SPEECH_MODELS {
+        if other.id == skip_id
+            || !matches!(
+                other.backend,
+                SpeechBackend::Whisper | SpeechBackend::WhisperCoreMl
+            )
+        {
+            continue;
+        }
+        let candidate = other.dir(speech_models_dir).join(filename);
+        let Ok(meta) = tokio::fs::metadata(&candidate).await else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if tokio::fs::hard_link(&candidate, dest).await.is_ok() {
+            tracing::info!(
+                "reused existing {} via hard-link at {}",
+                candidate.display(),
+                dest.display()
+            );
+            return Some(meta.len());
+        }
+    }
+    None
+}
+
+const MAX_MLMODELC_ZIP_ENTRIES: usize = 512;
+const MAX_MLMODELC_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Safely extracts a `whisper.cpp` Core ML encoder `.mlmodelc.zip` archive into `dest_dir`
+/// (e.g. `<model_dir>/ggml-large-v3-turbo-encoder.mlmodelc`), enforcing zip-slip protection,
+/// symlink rejection, entry-count & uncompressed-size caps, and atomic directory swap.
+pub fn extract_mlmodelc_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    let parent = dest_dir
+        .parent()
+        .context("Core ML encoder destination missing parent directory")?;
+    let expected_bundle_name = dest_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Core ML encoder destination missing bundle name")?;
+
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("opening Core ML archive {}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .with_context(|| format!("reading Core ML zip {}", zip_path.display()))?;
+
+    if archive.len() > MAX_MLMODELC_ZIP_ENTRIES {
+        bail!(
+            "Core ML archive {} has {} entries (exceeds cap of {MAX_MLMODELC_ZIP_ENTRIES})",
+            zip_path.display(),
+            archive.len()
+        );
+    }
+
+    let seq = SILERO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage = parent.join(format!(
+        ".{expected_bundle_name}.{}.{seq}.stage",
+        std::process::id()
+    ));
+    if stage.exists() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    std::fs::create_dir_all(&stage)
+        .with_context(|| format!("creating staging dir {}", stage.display()))?;
+
+    let res = (|| -> anyhow::Result<()> {
+        let mut total_written = 0u64;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .with_context(|| format!("reading zip entry #{i}"))?;
+            let entry_name = entry
+                .name()
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| format!("#{i}"));
+            if entry.is_symlink() {
+                bail!("refusing symlink entry `{entry_name}` inside Core ML archive");
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                bail!("refusing unsafe path `{entry_name}` inside Core ML archive");
+            };
+            // Skip macOS Finder metadata entries if present in third-party zips.
+            if enclosed
+                .components()
+                .next()
+                .and_then(|c| c.as_os_str().to_str())
+                == Some("__MACOSX")
+            {
+                continue;
+            }
+            // Strip optional top-level `<bundle>.mlmodelc/` folder so extracted contents always
+            // land directly inside `dest_dir`.
+            let rel: PathBuf = {
+                let mut comps = enclosed.components();
+                match comps.next() {
+                    Some(std::path::Component::Normal(first))
+                        if first.to_str() == Some(expected_bundle_name) =>
+                    {
+                        comps.collect()
+                    }
+                    _ => enclosed,
+                }
+            };
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = stage.join(&rel);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)
+                    .with_context(|| format!("creating {}", out_path.display()))?;
+                continue;
+            }
+            if let Some(p) = out_path.parent() {
+                std::fs::create_dir_all(p)
+                    .with_context(|| format!("creating {}", p.display()))?;
+            }
+            let mut out_file = std::fs::File::create(&out_path)
+                .with_context(|| format!("creating {}", out_path.display()))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = std::io::Read::read(&mut entry, &mut buf)
+                    .with_context(|| format!("decompressing {entry_name}"))?;
+                if n == 0 {
+                    break;
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written > MAX_MLMODELC_UNCOMPRESSED_BYTES {
+                    bail!(
+                        "Core ML archive exceeded uncompressed size limit ({MAX_MLMODELC_UNCOMPRESSED_BYTES} bytes)"
+                    );
+                }
+                std::io::Write::write_all(&mut out_file, &buf[..n])
+                    .with_context(|| format!("writing {}", out_path.display()))?;
+            }
+        }
+
+        if !crate::coreml_whisper::is_valid_mlmodelc_dir(&stage) {
+            bail!(
+                "extracted Core ML archive {} does not contain a valid .mlmodelc bundle",
+                zip_path.display()
+            );
+        }
+
+        if dest_dir.exists() {
+            std::fs::remove_dir_all(dest_dir)
+                .with_context(|| format!("replacing existing {}", dest_dir.display()))?;
+        }
+        std::fs::rename(&stage, dest_dir).with_context(|| {
+            format!(
+                "activating extracted Core ML bundle at {}",
+                dest_dir.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&stage);
+    }
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1901,23 +2305,28 @@ mod tests {
         } else {
             PARAKEET_V3_ID
         };
+        let expected_top_whisper = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            WHISPER_TURBO_Q5_COREML_ID
+        } else {
+            WHISPER_TURBO_Q5_ID
+        };
 
         let en = models_for_language("en");
         assert_eq!(en[0].id, expected_top_parakeet);
         assert!(en.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(en.iter().any(|m| m.id == WHISPER_TURBO_Q5_ID));
 
-        // Norwegian is not in Parakeet v3's 25-language set, so Whisper Turbo leads.
+        // Norwegian is not in Parakeet v3's 25-language set, so Whisper Turbo leads (ANE first on Apple Silicon).
         let no = models_for_language("no");
         assert!(!no.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(!no.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
-        assert_eq!(no[0].id, WHISPER_TURBO_Q5_ID);
+        assert_eq!(no[0].id, expected_top_whisper);
 
-        // Japanese is Whisper-only.
+        // Japanese is Whisper/Cohere-only (no Parakeet).
         let ja = models_for_language("ja");
         assert!(!ja.iter().any(|m| m.id == PARAKEET_V3_ID));
         assert!(!ja.iter().any(|m| m.id == PARAKEET_V3_COREML_ID));
-        assert_eq!(ja[0].id, WHISPER_TURBO_Q5_ID);
+        assert_eq!(ja[0].id, expected_top_whisper);
 
         // Swedish IS in Parakeet v3's set.
         let sv = models_for_language("sv");
@@ -2109,5 +2518,62 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn extracts_mlmodelc_zip_strips_wrapper_dir_and_rejects_path_traversal() {
+        use std::io::Write;
+
+        let base = std::env::temp_dir().join(format!(
+            "superviser-mlmodelc-zip-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Valid whisper.cpp-style archive with top-level `ggml-base-encoder.mlmodelc/` folder.
+        let good_zip = base.join("ggml-base-encoder.mlmodelc.zip");
+        {
+            let f = std::fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("ggml-base-encoder.mlmodelc/coremldata.bin", opts)
+                .unwrap();
+            zw.write_all(b"coreml-meta").unwrap();
+            zw.start_file("ggml-base-encoder.mlmodelc/weights/weight.bin", opts)
+                .unwrap();
+            zw.write_all(b"0123456789").unwrap();
+            zw.finish().unwrap();
+        }
+        let model_dir = base.join(WHISPER_BASE_COREML_ID);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("ggml-base.bin"), b"lmgg-weights").unwrap();
+        let dest = model_dir.join("ggml-base-encoder.mlmodelc");
+        extract_mlmodelc_zip(&good_zip, &dest).expect("valid .mlmodelc.zip should extract");
+        assert!(dest.join("coremldata.bin").is_file());
+        assert!(dest.join("weights/weight.bin").is_file());
+
+        let spec = find_model(WHISPER_BASE_COREML_ID).unwrap();
+        assert!(spec.is_managed_installed(&base));
+        assert_eq!(
+            spec.managed_bytes(&base),
+            (b"lmgg-weights".len() + b"coreml-meta".len() + b"0123456789".len()) as u64
+        );
+
+        // 2. Zip-slip traversal archive must be rejected.
+        let bad_zip = base.join("evil.zip");
+        {
+            let f = std::fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"pwn").unwrap();
+            zw.finish().unwrap();
+        }
+        let bad_dest = base.join("bad-encoder.mlmodelc");
+        assert!(extract_mlmodelc_zip(&bad_zip, &bad_dest).is_err());
+        assert!(!bad_dest.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

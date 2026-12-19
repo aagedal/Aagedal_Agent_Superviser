@@ -38,5 +38,13 @@
       "url": "https://github.com/aagedal/moeshift/archive/refs/tags/v0.1.0-alpha.12.tar.gz",
       "sha256": "5a8aad15c5dfadfb28c947d348cbe7957f3ad7fa951a0a2788a126669eb0d474"
     }
+  },
+  "whisper-server": {
+    "version": "v1.9.6",
+    "folder": "whisper.cpp",
+    "aarch64-apple-darwin": {
+      "url": "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.6.tar.gz",
+      "sha256": "7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445"
+    }
   }
 }

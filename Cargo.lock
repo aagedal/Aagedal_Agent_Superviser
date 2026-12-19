@@ -8965,6 +8965,7 @@ dependencies = [
  "futures-util",
  "hound",
  "lct-engine",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-audio",
  "objc2-core-audio-types",
@@ -8981,6 +8982,7 @@ dependencies = [
  "tracing",
  "transcribe-cpp",
  "transcribe-rs",
+ "zip",
 ]
 
 [[package]]

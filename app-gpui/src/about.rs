@@ -34,6 +34,7 @@ struct RuntimeProbe {
     splash: Option<String>,
     moeshift: Option<String>,
     basalt: Option<String>,
+    whisper_ane: Option<String>,
     entropy: String,
     kiwix: String,
 }
@@ -46,6 +47,7 @@ impl Default for RuntimeProbe {
             splash: None,
             moeshift: None,
             basalt: None,
+            whisper_ane: None,
             entropy: format!(
                 "v{} (embedded)",
                 superviser_core::entropy_runtime::EMBEDDED_VERSION
@@ -138,6 +140,12 @@ impl AboutWindow {
                         ..
                     } => format!("v{version} ({source} · embedded v{embedded_version})"),
                 };
+                let whisper_ane = superviser_speech::resolve_whisper_server().map(|info| {
+                    match info.version {
+                        Some(v) => format!("{v} ({})", info.source),
+                        None => info.source,
+                    }
+                });
                 let kiwix = match superviser_core::knowledge::resolve_kiwix_serve() {
                     Some(info) => match info.version {
                         Some(v) => format!("{v} ({})", info.source),
@@ -145,7 +153,16 @@ impl AboutWindow {
                     },
                     None => "Not found".into(),
                 };
-                RuntimeProbe { llama, mlx, splash, moeshift, basalt, entropy, kiwix }
+                RuntimeProbe {
+                    llama,
+                    mlx,
+                    splash,
+                    moeshift,
+                    basalt,
+                    whisper_ane,
+                    entropy,
+                    kiwix,
+                }
             })
             .await;
             if let Ok(p) = probe {
@@ -209,6 +226,9 @@ impl AboutWindow {
         }
         if let Some(basalt) = &self.runtimes.basalt {
             lines.push(format!("Basalt: {basalt}"));
+        }
+        if let Some(whisper_ane) = &self.runtimes.whisper_ane {
+            lines.push(format!("whisper.cpp (ANE): {whisper_ane}"));
         }
         lines.push(format!("Entropy: {}", self.runtimes.entropy));
         lines.push(format!("kiwix-serve: {}", self.runtimes.kiwix));
@@ -350,6 +370,9 @@ impl Render for AboutWindow {
                     .when_some(self.runtimes.basalt.clone(), |card, basalt| {
                         card.child(info_row("Basalt", basalt))
                     })
+                    .when_some(self.runtimes.whisper_ane.clone(), |card, whisper_ane| {
+                        card.child(info_row("whisper.cpp (ANE)", whisper_ane))
+                    })
                     .child(info_row("Entropy", self.runtimes.entropy.clone()))
                     .child(info_row("Offline docs", self.runtimes.kiwix.clone())),
             )
@@ -368,7 +391,7 @@ impl Render for AboutWindow {
                                     .text_size(px(11.0))
                                     .text_color(p.muted)
                                     .text_center()
-                                    .child("Built with Entropy, llama.cpp, MLX, MoEShift, kiwix-tools, and safeagents."),
+                                    .child("Built with Entropy, llama.cpp, whisper.cpp, MLX, MoEShift, kiwix-tools, and safeagents."),
                             )
                             .child(
                                 div()

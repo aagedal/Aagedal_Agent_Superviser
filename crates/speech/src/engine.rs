@@ -523,6 +523,15 @@ impl LoadedSpeechModel {
                     shared,
                 )?)
             }
+            SpeechBackend::WhisperCoreMl => {
+                let shared = Arc::new(Mutex::new(None));
+                context_hint = Some(shared.clone());
+                Box::new(crate::coreml_whisper::WhisperCoreMlModel::load(
+                    &target.load_path,
+                    &target.name,
+                    shared,
+                )?)
+            }
             SpeechBackend::Parakeet => {
                 let engine = ParakeetModel::load(&target.load_path, &quant)
                     .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
@@ -1044,7 +1053,7 @@ pub fn clean_transcript_text(raw: &str) -> String {
 /// Compacts free-form meeting notes / names / terms into a clean single-line conditioning prompt
 /// bounded to ~350 characters so Whisper / prompting-capable models stay well inside their prompt
 /// token budget.
-fn compact_context_prompt(raw: &str) -> Option<String> {
+pub(crate) fn compact_context_prompt(raw: &str) -> Option<String> {
     let cleaned = raw
         .lines()
         .map(|l| l.trim().trim_start_matches(['-', '*', '•', '#']).trim())
