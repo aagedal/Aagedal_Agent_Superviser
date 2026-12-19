@@ -115,6 +115,7 @@ impl SettingsWindow {
                     .when_some(judge_failed_error, |card, err| {
                         let (primary_text, log_path) = split_notice_log_path(&err);
                         let has_log = log_path.is_some();
+                        let log_path_for_btn = log_path.clone();
                         let err_copy = err.clone();
                         let copied = self.copied_field.as_deref() == Some("judge-err");
                         card.child(
@@ -147,11 +148,17 @@ impl SettingsWindow {
                                                         Button::new("judge-err-open-logs")
                                                             .ghost()
                                                             .xsmall()
-                                                            .icon(IconName::FolderOpen)
-                                                            .label("Open logs")
-                                                            .on_click(|_, _, cx| {
-                                                                open_logs_folder(cx);
-                                                            }),
+                                                            .icon(IconName::FileText)
+                                                            .label("View logs")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_logs_tab_for(
+                                                                        log_path_for_btn.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                     )
                                                 })
                                                 .child(
@@ -570,11 +577,11 @@ impl SettingsWindow {
                                         Button::new("open-logs-folder")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::FolderOpen)
+                                            .icon(IconName::FileText)
                                             .label("Logs")
-                                            .on_click(|_, _, cx| {
-                                                open_logs_folder(cx);
-                                            }),
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_tab(SettingsTab::Logs, window, cx);
+                                            })),
                                     ),
                             ),
                     )

@@ -12,8 +12,10 @@
 //! - Connect tab (Server mode): guard URL/model/API key + Regenerate, external harness setup guides
 
 use std::collections::{HashMap, HashSet};
+mod about_tab;
 mod connect_tab;
 mod knowledge_tab;
+mod logs_tab;
 mod memory_tab;
 mod models_tab;
 mod projects_tab;
@@ -80,7 +82,7 @@ use crate::windows::{
 };
 use crate::{
     Dismiss, FocusSearch, NextTab, PrevTab, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, ToggleShortcutsHelp,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, ToggleShortcutsHelp,
 };
 
 /// Which top-level full-window view is hosting [`SettingsWindow`].
@@ -101,6 +103,8 @@ pub enum SettingsTab {
     Memory,
     Speech,
     Safety,
+    Logs,
+    About,
     Connect,
 }
 
@@ -113,7 +117,9 @@ impl SettingsTab {
             | Self::Knowledge
             | Self::Memory
             | Self::Speech
-            | Self::Safety => SettingsSurface::Settings,
+            | Self::Safety
+            | Self::Logs
+            | Self::About => SettingsSurface::Settings,
         }
     }
 
@@ -127,6 +133,8 @@ impl SettingsTab {
                 Self::Memory,
                 Self::Speech,
                 Self::Safety,
+                Self::Logs,
+                Self::About,
             ],
         }
     }
@@ -140,6 +148,8 @@ impl SettingsTab {
             Self::Memory => "Memory",
             Self::Speech => "Speech",
             Self::Safety => "Safety",
+            Self::Logs => "Logs",
+            Self::About => "About",
             Self::Connect => "Connect",
         }
     }
@@ -523,6 +533,19 @@ pub struct SettingsWindow {
     global_memory_edit_input: Entity<InputState>,
     global_memory_raw_input: Entity<TextareaState>,
     confirm_clear_global_memory: bool,
+    logs_files: Vec<logs_tab::LogFileEntry>,
+    logs_selected: Option<std::path::PathBuf>,
+    logs_view: Option<logs_tab::LogFileView>,
+    logs_loading: bool,
+    logs_loaded: bool,
+    logs_refresh_gen: u64,
+    logs_search_input: Entity<InputState>,
+    logs_list_scroll: ScrollHandle,
+    logs_detail_scroll: ScrollHandle,
+    about_runtimes: about_tab::AboutRuntimeProbe,
+    about_probing: bool,
+    about_probed: bool,
+    about_probe_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -575,6 +598,9 @@ impl SettingsWindow {
             InputState::new(window, cx)
                 .placeholder("Add terms (comma-separated, e.g. PR, Git, SwiftUI)…")
         });
+        let logs_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter log lines…")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -608,6 +634,15 @@ impl SettingsWindow {
         );
         let safety_sub = cx.subscribe_in(
             &safety_search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let logs_search_sub = cx.subscribe_in(
+            &logs_search_input,
             window,
             |_this, _, event: &InputEvent, _window, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -846,7 +881,8 @@ impl SettingsWindow {
                 | superviser_backend::EventMask::JUDGE
                 | superviser_backend::EventMask::REASONING
                 | superviser_backend::EventMask::KNOWLEDGE
-                | superviser_backend::EventMask::SPEECH,
+                | superviser_backend::EventMask::SPEECH
+                | superviser_backend::EventMask::APP_UPDATE,
         );
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = rx.recv().await {
@@ -909,7 +945,8 @@ impl SettingsWindow {
                     | AppEvent::Judge
                     | AppEvent::Reasoning
                     | AppEvent::Knowledge
-                    | AppEvent::Speech => {
+                    | AppEvent::Speech
+                    | AppEvent::AppUpdate => {
                         cx.notify();
                     }
                     AppEvent::Acp(_)
@@ -1124,10 +1161,24 @@ impl SettingsWindow {
             global_memory_edit_input,
             global_memory_raw_input,
             confirm_clear_global_memory: false,
+            logs_files: Vec::new(),
+            logs_selected: None,
+            logs_view: None,
+            logs_loading: false,
+            logs_loaded: false,
+            logs_refresh_gen: 0,
+            logs_search_input,
+            logs_list_scroll: ScrollHandle::new(),
+            logs_detail_scroll: ScrollHandle::new(),
+            about_runtimes: about_tab::AboutRuntimeProbe::default(),
+            about_probing: false,
+            about_probed: false,
+            about_probe_gen: 0,
             _subscriptions: vec![
                 sub,
                 hf_sub,
                 safety_sub,
+                logs_search_sub,
                 knowledge_sub,
                 weather_loc_sub,
                 custom_feed_name_sub,
@@ -1200,6 +1251,12 @@ impl SettingsWindow {
         self.ensure_live_stats_ticker(cx);
         if self.active_tab == SettingsTab::Speech && !self.speech_devices_loaded {
             self.refresh_speech_tab_data(false, cx);
+        }
+        if self.active_tab == SettingsTab::Logs && !self.logs_loaded {
+            self.refresh_logs_tab(None, cx);
+        }
+        if self.active_tab == SettingsTab::About && !self.about_probed {
+            self.refresh_about_probe(cx);
         }
         if !self.global_memory_loaded {
             self.refresh_global_memory(cx);
@@ -1745,6 +1802,12 @@ impl SettingsWindow {
         }
         if next == SettingsTab::Memory {
             self.refresh_global_memory_in(window, cx);
+        }
+        if next == SettingsTab::Logs {
+            self.refresh_logs_tab(None, cx);
+        }
+        if next == SettingsTab::About && !self.about_probed {
+            self.refresh_about_probe(cx);
         }
         if next == SettingsTab::Knowledge
             && (!self.global_skills_loaded
@@ -2495,6 +2558,11 @@ impl SettingsWindow {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+            || self
+                .logs_search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
         {
             return true;
         }
@@ -2582,6 +2650,7 @@ impl SettingsWindow {
                 .editing_project
                 .as_ref()
                 .map_or(&self.projects_detail_scroll, |ed| &ed.scroll_handle),
+            SettingsTab::Logs => &self.logs_detail_scroll,
             _ => &self.scroll_handle,
         };
         let bounds = handle.bounds();
@@ -2726,6 +2795,13 @@ impl SettingsWindow {
             && !self.safety_search_input.read(cx).value().trim().is_empty()
         {
             self.safety_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else if self.active_tab == SettingsTab::Logs
+            && !self.logs_search_input.read(cx).value().trim().is_empty()
+        {
+            self.logs_search_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_handle.focus(window, cx);
             cx.notify();
@@ -4504,6 +4580,7 @@ impl SettingsWindow {
             let copy_msg = msg.clone();
             let copied = self.copied_field.as_deref() == Some("notice");
             let has_log = log_path.is_some();
+            let log_path_for_btn = log_path.clone();
 
             v_flex()
                 .id("settings-notice-overlay")
@@ -4551,11 +4628,16 @@ impl SettingsWindow {
                                         Button::new("open-notice-logs")
                                             .ghost()
                                             .xsmall()
-                                            .icon(IconName::FolderOpen)
-                                            .label("Open logs")
-                                            .on_click(|_, _, cx| {
-                                                open_logs_folder(cx);
-                                            }),
+                                            .icon(IconName::FileText)
+                                            .label("View logs")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.notice = None;
+                                                this.open_logs_tab_for(
+                                                    log_path_for_btn.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                 })
                                 .child(
@@ -5084,9 +5166,12 @@ impl Render for SettingsWindow {
                 this.select_tab_index(*ix, window, cx);
             }));
         let stale_knowledge = self.backend.app.knowledge.stale_update_count();
+        let has_app_update = self.backend.app.available_app_update().is_some();
         for tab in tabs {
             let label = if *tab == SettingsTab::Knowledge && stale_knowledge > 0 {
                 format!("{} ({stale_knowledge})", tab.label())
+            } else if *tab == SettingsTab::About && has_app_update {
+                format!("{} •", tab.label())
             } else {
                 tab.label().to_string()
             };
@@ -5117,6 +5202,12 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
                 this.select_tab_index(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
+                this.select_tab_index(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
+                this.select_tab_index(7, window, cx);
             }))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
                 this.cycle_tab(-1, window, cx);
@@ -5160,9 +5251,14 @@ impl Render for SettingsWindow {
                                 .update(cx, |s, cx| s.focus(window, cx));
                         }
                     }
+                    SettingsTab::Logs => {
+                        this.logs_search_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    }
                     SettingsTab::Projects
                     | SettingsTab::Memory
                     | SettingsTab::Speech
+                    | SettingsTab::About
                     | SettingsTab::Status
                     | SettingsTab::Connect => {
                         return;
@@ -5275,7 +5371,7 @@ impl Render for SettingsWindow {
             .when(self.show_shortcuts_help, |col| {
                 let shortcuts_text = match surface {
                     SettingsSurface::Settings => {
-                        "Shortcuts: ⌘1–6 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
+                        "Shortcuts: ⌘1–8 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘F search active tab · ⌘S / ⌘↵ save project · PgUp/PgDn scroll · ⌘/ shortcuts · Esc back/return"
                     }
                     SettingsSurface::Server => {
                         "Shortcuts: ⌘1–2 switch tabs · ⌃Tab / ⌘⇧[ ] cycle tabs · ⌘, Settings · ⌘F search models · PgUp/PgDn scroll · ⌘/ shortcuts"
@@ -5316,6 +5412,8 @@ impl Render for SettingsWindow {
                         self.render_projects_tab(cx).into_any_element()
                     } else if active_tab == SettingsTab::Models {
                         self.render_models_tab(cx).into_any_element()
+                    } else if active_tab == SettingsTab::Logs {
+                        self.render_logs_tab(cx).into_any_element()
                     } else {
                         div()
                             .id("settings-scroll")
@@ -5333,7 +5431,9 @@ impl Render for SettingsWindow {
                                         SettingsTab::Status => {
                                             self.render_status_tab(cx).into_any_element()
                                         }
-                                        SettingsTab::Models | SettingsTab::Projects => {
+                                        SettingsTab::Models
+                                        | SettingsTab::Projects
+                                        | SettingsTab::Logs => {
                                             unreachable!("handled by split layout branch")
                                         }
                                         SettingsTab::Knowledge => {
@@ -5347,6 +5447,9 @@ impl Render for SettingsWindow {
                                         }
                                         SettingsTab::Safety => {
                                             self.render_safety_tab(cx).into_any_element()
+                                        }
+                                        SettingsTab::About => {
+                                            self.render_about_tab(cx).into_any_element()
                                         }
                                         SettingsTab::Connect => {
                                             self.render_connect_tab(cx).into_any_element()
@@ -5501,6 +5604,8 @@ mod tests {
                 SettingsTab::Memory,
                 SettingsTab::Speech,
                 SettingsTab::Safety,
+                SettingsTab::Logs,
+                SettingsTab::About,
             ]
         );
         assert_eq!(
@@ -5539,6 +5644,8 @@ mod tests {
         assert_eq!(SettingsTab::Memory.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Speech.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Safety.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Logs.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::About.surface(), SettingsSurface::Settings);
     }
 
     #[test]
