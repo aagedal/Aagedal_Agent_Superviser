@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use serde::Serialize;
 
+use crate::basalt::BasaltServer;
 use crate::catalog::{KvType, Sampling};
 use crate::gguf::{self, DraftKind};
 use crate::mlx::MlxServer;
@@ -472,6 +473,21 @@ pub fn find_companion_engram(entry_path: &Path) -> Option<CompanionEngram> {
     found.into_iter().next().map(|(_, _, engram)| engram)
 }
 
+/// Placement of Mixture-of-Experts weights on discrete-GPU machines when the full model
+/// exceeds VRAM (`llama.cpp` hybrid VRAM + host RAM offloading).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MoeOffload {
+    /// Keep all model weights in GPU memory (default).
+    #[default]
+    None,
+    /// Let `llama-server --fit on --fit-ctx <ctx>` pack as many MoE expert layers as fit
+    /// into VRAM and spill only overflow experts to host RAM.
+    AutoFit,
+    /// Fallback for older `llama-server` builds without `--fit`: keep all routed MoE
+    /// expert tensors in host RAM (`--cpu-moe`) while keeping attention and KV on GPU.
+    AllExpertsInRam,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub binary: PathBuf,
@@ -501,6 +517,11 @@ pub struct ServerConfig {
     pub kv: KvType,
     /// When true, keep the KV cache in host system RAM (`--no-kv-offload`) rather than GPU VRAM.
     pub kv_in_ram: bool,
+    /// Hybrid VRAM + host RAM MoE expert offloading mode for oversized MoE models on discrete GPUs.
+    pub moe_offload: MoeOffload,
+    /// Thermal / speed-limit mode applied to `llama-server` flags (`--poll`, `--prio`, prefill
+    /// batch & CPU thread caps in Quiet / Cool modes).
+    pub thermal_mode: crate::hardware::ThermalMode,
     /// Optional micro-batch size (`--ubatch-size`) to keep prefill scratch memory lean when GPU headroom is tight.
     pub ubatch_size: Option<u32>,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
@@ -1076,6 +1097,20 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
     if config.kv_in_ram {
         args.push("--no-kv-offload".into());
     }
+    match config.moe_offload {
+        MoeOffload::None => {}
+        MoeOffload::AutoFit => {
+            args.extend([
+                "--fit".into(),
+                "on".into(),
+                "--fit-ctx".into(),
+                config.context.to_string(),
+            ]);
+        }
+        MoeOffload::AllExpertsInRam => {
+            args.push("--cpu-moe".into());
+        }
+    }
     if let Some(dir) = &config.slot_dir {
         args.extend(["--slot-save-path".into(), dir.display().to_string()]);
     }
@@ -1089,8 +1124,32 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
         for flag in ["--batch-size", "--ubatch-size"] {
             args.extend([flag.to_string(), config.context.to_string()]);
         }
+    } else if let Some((cool_batch, cool_ubatch)) = config.thermal_mode.cool_batch_sizes() {
+        let effective_ubatch = config.ubatch_size.map_or(cool_ubatch, |u| u.min(cool_ubatch));
+        args.extend([
+            "--batch-size".into(),
+            cool_batch.to_string(),
+            "--ubatch-size".into(),
+            effective_ubatch.to_string(),
+        ]);
     } else if let Some(ub) = config.ubatch_size {
         args.extend(["--ubatch-size".into(), ub.to_string()]);
+    }
+    if config.thermal_mode.uses_cool_runtime_flags() {
+        args.extend(["--poll".into(), "0".into(), "--prio".into(), "-1".into()]);
+        if !config.decision {
+            let cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            if let Some(threads) = config.thermal_mode.cool_threads(cpus) {
+                args.extend([
+                    "--threads".into(),
+                    threads.to_string(),
+                    "--threads-batch".into(),
+                    threads.to_string(),
+                ]);
+            }
+        }
     }
     match config.lazy_engram {
         LazyEngram::None => {}
@@ -1356,12 +1415,13 @@ impl LlamaServer {
 
 /// A running local inference server behind the guard: `llama-server` (GGUF), an Apple Silicon
 /// MLX server (`mlx_lm.server`, `vllm-mlx`, or a custom MLX sidecar), Splash (`incoai/splash`),
-/// or MoEShift (`davide-troiani/moeshift`).
+/// MoEShift (`davide-troiani/moeshift`), or Basalt (`jesdga95/basalt`).
 pub enum ModelServer {
     Llama(LlamaServer),
     Mlx(MlxServer),
     Splash(SplashServer),
     Moeshift(MoeshiftServer),
+    Basalt(BasaltServer),
 }
 
 impl ModelServer {
@@ -1371,6 +1431,7 @@ impl ModelServer {
             Self::Mlx(s) => s.base_url(),
             Self::Splash(s) => s.base_url(),
             Self::Moeshift(s) => s.base_url(),
+            Self::Basalt(s) => s.base_url(),
         }
     }
 
@@ -1380,6 +1441,7 @@ impl ModelServer {
             Self::Mlx(s) => &s.alias,
             Self::Splash(s) => &s.alias,
             Self::Moeshift(s) => &s.alias,
+            Self::Basalt(s) => &s.alias,
         }
     }
 
@@ -1389,6 +1451,7 @@ impl ModelServer {
             Self::Mlx(s) => s.pid(),
             Self::Splash(s) => s.pid(),
             Self::Moeshift(s) => s.pid(),
+            Self::Basalt(s) => s.pid(),
         }
     }
 
@@ -1398,6 +1461,7 @@ impl ModelServer {
             Self::Mlx(s) => s.is_running(),
             Self::Splash(s) => s.is_running(),
             Self::Moeshift(s) => s.is_running(),
+            Self::Basalt(s) => s.is_running(),
         }
     }
 
@@ -1407,6 +1471,7 @@ impl ModelServer {
             Self::Mlx(s) => s.stop().await,
             Self::Splash(s) => s.stop().await,
             Self::Moeshift(s) => s.stop().await,
+            Self::Basalt(s) => s.stop().await,
         }
     }
 
@@ -1415,7 +1480,7 @@ impl ModelServer {
         match self {
             Self::Llama(_) => None,
             Self::Mlx(s) => s.upstream_model_override(),
-            Self::Splash(_) | Self::Moeshift(_) => None,
+            Self::Splash(_) | Self::Moeshift(_) | Self::Basalt(_) => None,
         }
     }
 
@@ -1426,13 +1491,14 @@ impl ModelServer {
             Self::Mlx(s) => s.api_key(),
             Self::Splash(s) => s.api_key(),
             Self::Moeshift(s) => s.api_key(),
+            Self::Basalt(s) => s.api_key(),
         }
     }
 
     pub fn as_llama(&self) -> Option<&LlamaServer> {
         match self {
             Self::Llama(s) => Some(s),
-            Self::Mlx(_) | Self::Splash(_) | Self::Moeshift(_) => None,
+            Self::Mlx(_) | Self::Splash(_) | Self::Moeshift(_) | Self::Basalt(_) => None,
         }
     }
 }
@@ -1490,7 +1556,12 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                     let is_moeshift = command.contains("moeshift")
                         && command.contains("127.0.0.1")
                         && expected_port.is_some_and(|p| has_exact_port_flag(&command, p));
-                    is_llama || is_mlx || is_kiwix || is_splash || is_moeshift
+                    let is_basalt = command.contains("basalt")
+                        && command.contains("serve")
+                        && (command.contains(marker)
+                            || command.contains("--config")
+                            || expected_port.is_some_and(|p| has_exact_port_flag(&command, p)));
+                    is_llama || is_mlx || is_kiwix || is_splash || is_moeshift || is_basalt
                 })
         };
         if let Some(pid) = pid
@@ -1538,10 +1609,12 @@ mod tests {
             reasoning_budget: None,
             kv: KvType::F16,
             kv_in_ram: false,
+            moe_offload: MoeOffload::None,
+            thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };
-        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload"));
+        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
         assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
@@ -1557,6 +1630,17 @@ mod tests {
         }
         let ram_kv = args(&ServerConfig { kv: KvType::Q8, kv_in_ram: true, ..config.clone() });
         assert!(ram_kv.iter().any(|a| a == "--no-kv-offload"), "missing --no-kv-offload in {ram_kv:?}");
+        let moe_auto = args(&ServerConfig { moe_offload: MoeOffload::AutoFit, ..config.clone() });
+        for pair in [["--fit", "on"], ["--fit-ctx", "32768"]] {
+            assert!(moe_auto.windows(2).any(|w| w == pair), "{pair:?} in {moe_auto:?}");
+        }
+        let moe_cpu = args(&ServerConfig { moe_offload: MoeOffload::AllExpertsInRam, ..config.clone() });
+        assert!(moe_cpu.iter().any(|a| a == "--cpu-moe"), "missing --cpu-moe in {moe_cpu:?}");
+        let cool = args(&ServerConfig { thermal_mode: crate::hardware::ThermalMode::Cool, ..config.clone() });
+        for pair in [["--poll", "0"], ["--prio", "-1"], ["--batch-size", "512"], ["--ubatch-size", "128"]] {
+            assert!(cool.windows(2).any(|w| w == pair), "{pair:?} in {cool:?}");
+        }
+        assert!(cool.iter().any(|a| a == "--threads"), "missing --threads in {cool:?}");
         assert_eq!(LazyEngram::KeepInRam.downgrade(), Some(LazyEngram::StreamFromDisk));
         assert_eq!(LazyEngram::StreamFromDisk.downgrade(), Some(LazyEngram::None));
         assert_eq!(LazyEngram::None.downgrade(), None);
@@ -1599,6 +1683,8 @@ mod tests {
             reasoning_budget: Some(16384),
             kv: KvType::Q8,
             kv_in_ram: false,
+            moe_offload: MoeOffload::None,
+            thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -1634,6 +1720,8 @@ mod tests {
             reasoning_budget: None,
             kv: KvType::Q8,
             kv_in_ram: false,
+            moe_offload: MoeOffload::None,
+            thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -1908,6 +1996,8 @@ mod tests {
             reasoning_budget: None,
             kv: KvType::F16,
             kv_in_ram: false,
+            moe_offload: MoeOffload::None,
+            thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };
@@ -1993,6 +2083,8 @@ mod tests {
             reasoning_budget: None,
             kv: KvType::F16,
             kv_in_ram: false,
+            moe_offload: MoeOffload::None,
+            thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             slot_dir: None,
         };

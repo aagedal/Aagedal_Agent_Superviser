@@ -952,11 +952,39 @@ pub fn runtime_status(paths: &Paths) -> MlxRuntimeStatus {
     }
 }
 
-/// Pinned `uv` release version and verified SHA-256 digest for reproducible bootstrapping.
+/// Pinned `uv` release version and verified SHA-256 digests for reproducible bootstrapping.
 const UV_PINNED_VERSION: &str = "0.13.11";
 const UV_ARCHIVE_NAME_ARM64: &str = "uv-aarch64-apple-darwin.tar.gz";
 const UV_PINNED_SHA256_ARM64: &str =
     "616883f2325f29ae6788147da00ad262cadd54eae17c8c79c61f848697deefbd";
+const UV_ARCHIVE_NAME_LINUX_X64: &str = "uv-x86_64-unknown-linux-gnu.tar.gz";
+const UV_PINNED_SHA256_LINUX_X64: &str =
+    "302504ac093f11a479d0618c2ebacd08ebeae16eb396b95a306a303a1a5ae6e3";
+const UV_ARCHIVE_NAME_LINUX_ARM64: &str = "uv-aarch64-unknown-linux-gnu.tar.gz";
+const UV_PINNED_SHA256_LINUX_ARM64: &str =
+    "93abb5e26e6230ed38085027eb0bea73304c157d0313607a662bc92dbdd1b64c";
+const UV_ARCHIVE_NAME_WINDOWS_X64: &str = "uv-x86_64-pc-windows-msvc.zip";
+const UV_PINNED_SHA256_WINDOWS_X64: &str =
+    "a3d41202a941be98284f1bd00dd469e9a2450e2207885b1db85b8680ba843b8b";
+const UV_ARCHIVE_NAME_WINDOWS_ARM64: &str = "uv-aarch64-pc-windows-msvc.zip";
+const UV_PINNED_SHA256_WINDOWS_ARM64: &str =
+    "5713e09f307eca35e4dbf01decf0890938286837746995b43c818f2ad9930ab0";
+
+fn uv_target_archive() -> Option<(&'static str, &'static str)> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some((UV_ARCHIVE_NAME_ARM64, UV_PINNED_SHA256_ARM64))
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some((UV_ARCHIVE_NAME_LINUX_X64, UV_PINNED_SHA256_LINUX_X64))
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        Some((UV_ARCHIVE_NAME_LINUX_ARM64, UV_PINNED_SHA256_LINUX_ARM64))
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some((UV_ARCHIVE_NAME_WINDOWS_X64, UV_PINNED_SHA256_WINDOWS_X64))
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        Some((UV_ARCHIVE_NAME_WINDOWS_ARM64, UV_PINNED_SHA256_WINDOWS_ARM64))
+    } else {
+        None
+    }
+}
 
 /// First official PyPI `mlx-lm` release expected to include `qwen4_exp` (Qwen4-35B-A3B).
 /// Until PyPI publishes this version or newer, managed installs/upgrades pull the pinned upstream
@@ -992,12 +1020,13 @@ async fn preferred_mlx_lm_spec() -> &'static str {
 }
 
 fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
-    let direct = root.join("uv");
+    let bin_name = if cfg!(windows) { "uv.exe" } else { "uv" };
+    let direct = root.join(bin_name);
     if direct.is_file() {
         return Some(direct);
     }
     for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let nested = entry.path().join("uv");
+        let nested = entry.path().join(bin_name);
         if nested.is_file() {
             return Some(nested);
         }
@@ -1005,10 +1034,12 @@ fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     None
 }
 
-async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
+pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
     if let Some(existing) = find_uv(paths) {
         return Ok(existing);
     }
+    let (archive_name, expected_sha) = uv_target_archive()
+        .context("automatic uv download is not supported on this platform; install uv manually from https://docs.astral.sh/uv/")?;
     let target = paths.managed_uv();
     if let Some(parent) = target.parent() {
         crate::paths::private_dir(parent)?;
@@ -1040,7 +1071,7 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
 
     let result: anyhow::Result<PathBuf> = async {
         let download_url = format!(
-            "https://github.com/astral-sh/uv/releases/download/{UV_PINNED_VERSION}/{UV_ARCHIVE_NAME_ARM64}"
+            "https://github.com/astral-sh/uv/releases/download/{UV_PINNED_VERSION}/{archive_name}"
         );
         tracing::info!(
             "bootstrapping pinned standalone uv {UV_PINNED_VERSION} into {}",
@@ -1078,31 +1109,53 @@ async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(&bytes))
         };
-        if actual_sha != UV_PINNED_SHA256_ARM64 {
+        if actual_sha != expected_sha {
             bail!(
-                "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {UV_PINNED_SHA256_ARM64}, got {actual_sha}"
+                "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {expected_sha}, got {actual_sha}"
             );
         }
 
-        let archive = tmp_dir.join("uv.tar.gz");
+        let archive = tmp_dir.join(archive_name);
         std::fs::write(&archive, &bytes).context("writing uv archive")?;
 
         let extract_dir = tmp_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
-        let tar = tokio::process::Command::new("/usr/bin/tar")
-            .args(["-xzf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(&extract_dir)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .context("extracting uv archive")?;
-        if !tar.status.success() {
-            bail!(
-                "tar failed extracting uv: {}",
-                String::from_utf8_lossy(&tar.stderr).trim()
-            );
+        if archive_name.ends_with(".zip") {
+            let out = tokio::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force"])
+                .arg(&archive)
+                .arg(&extract_dir)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("extracting uv zip archive")?;
+            if !out.status.success() {
+                bail!(
+                    "PowerShell Expand-Archive failed extracting uv: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        } else {
+            let tar_bin = if Path::new("/usr/bin/tar").is_file() {
+                "/usr/bin/tar"
+            } else {
+                "tar"
+            };
+            let tar = tokio::process::Command::new(tar_bin)
+                .args(["-xzf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(&extract_dir)
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("extracting uv archive")?;
+            if !tar.status.success() {
+                bail!(
+                    "tar failed extracting uv: {}",
+                    String::from_utf8_lossy(&tar.stderr).trim()
+                );
+            }
         }
 
         let canon_extract = std::fs::canonicalize(&extract_dir)?;

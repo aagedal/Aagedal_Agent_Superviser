@@ -8,7 +8,7 @@ fn main() {
     let catalog = Catalog::bundled();
     for total_gb in [8, 16, 24, 32, 36, 48, 64, 96, 128] {
         let total = total_gb * GIB;
-        let hardware = Hardware { total_memory: total, vram_total: None, model_budget: model_budget(total, true, None), ram_budget: ram_budget(total, true), unified_memory: true, splash_supported: true, os: "macos", arch: "aarch64" };
+        let hardware = Hardware { total_memory: total, vram_total: None, model_budget: model_budget(total, true, None), ram_budget: ram_budget(total, true), unified_memory: true, splash_supported: true, basalt_supported: false, os: "macos", arch: "aarch64" };
         let offers = catalog.offers(&hardware);
         let names: Vec<String> = offers
             .iter()
@@ -39,5 +39,23 @@ fn main() {
             })
             .collect();
         println!("{vram_gb:>2} GB VRAM + {ram_gb:>2} GB RAM ({}): {}", target.short_label(), if names.is_empty() { "nothing fits".into() } else { names.join(", ") });
+    }
+    println!();
+    for (vram_gb, ram_gb, target) in [(16, 64, ContextTarget::MaxNative), (32, 64, ContextTarget::MaxNative)] {
+        let pc = Hardware::blackwell_pc(vram_gb * GIB, ram_gb * GIB);
+        let offers = catalog.offers_with_options(&pc, FitOptions { context_target: target, ..FitOptions::default() });
+        let basalt_names: Vec<String> = offers
+            .iter()
+            .filter(|o| o.model.format.is_basalt())
+            .map(|o| {
+                let offload = if o.fit.ram_offload_bytes > 0 {
+                    format!(" + {:.1} GiB RAM offload", o.fit.ram_offload_bytes as f64 / GIB as f64)
+                } else {
+                    String::new()
+                };
+                format!("{} ({}, {:.1} GiB VRAM{offload})", o.model.name, format_context(o.fit.context), o.fit.required as f64 / GIB as f64)
+            })
+            .collect();
+        println!("Blackwell {vram_gb:>2} GB VRAM + {ram_gb:>2} GB RAM Basalt ({}): {}", target.short_label(), if basalt_names.is_empty() { "nothing fits".into() } else { basalt_names.join(", ") });
     }
 }

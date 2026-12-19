@@ -378,6 +378,11 @@ impl GgufInfo {
         matches!(self.arch.as_str(), "qwen4exp" | "gemma4" | "deepseek41")
     }
 
+    /// Whether this model is a Mixture-of-Experts architecture (`{arch}.expert_count > 1`).
+    pub fn is_moe(&self) -> bool {
+        self.int("expert_count").is_some_and(|n| n > 1)
+    }
+
     /// The per-token part of [`GgufInfo::kv_cache`].
     pub fn kv_bytes_per_token(&self) -> Option<u64> {
         self.kv_cache().map(|kv| kv.per_token)

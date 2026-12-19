@@ -54,6 +54,8 @@ async fn main() -> anyhow::Result<()> {
         reasoning_budget: catalog.curated(&installed.model.repo).and_then(|m| m.reasoning_budget),
         kv: superviser_core::catalog::KvType::Q8,
         kv_in_ram: false,
+        moe_offload: superviser_core::runtime::MoeOffload::None,
+        thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
         slot_dir: None,
         speculative: superviser_core::runtime::Speculative::Ngram,

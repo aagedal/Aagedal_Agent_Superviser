@@ -62,6 +62,10 @@ async fn main() -> anyhow::Result<()> {
                 && m.repo == source.repo
                 && (m.format == ModelFormat::Splash) == is_splash
                 && (m.format == ModelFormat::Moeshift) == is_moeshift
+                && source
+                    .name
+                    .as_deref()
+                    .is_none_or(|n| m.name.eq_ignore_ascii_case(n))
         }) {
             Some(model) => model.clone(),
             None => match source.splash_draft_repo.as_deref() {

@@ -14,6 +14,7 @@ use gpui_kit::{
     IntoElement, ObjectFit, ParentElement, Render, Styled, StyledImage, Window, div, img, px,
 };
 use superviser_backend::files;
+use superviser_core::basalt::BasaltRuntimeStatus;
 use superviser_core::entropy_runtime::EntropyRuntimeStatus;
 use superviser_core::mlx::{self, MlxRuntimeStatus};
 use superviser_core::moeshift::MoeshiftRuntimeStatus;
@@ -32,6 +33,7 @@ struct RuntimeProbe {
     mlx: Option<String>,
     splash: Option<String>,
     moeshift: Option<String>,
+    basalt: Option<String>,
     entropy: String,
     kiwix: String,
 }
@@ -43,6 +45,7 @@ impl Default for RuntimeProbe {
             mlx: mlx::is_supported_platform().then(|| "Checking…".into()),
             splash: None,
             moeshift: None,
+            basalt: None,
             entropy: format!(
                 "v{} (embedded)",
                 superviser_core::entropy_runtime::EMBEDDED_VERSION
@@ -119,6 +122,13 @@ impl AboutWindow {
                     }),
                     _ => None,
                 };
+                let basalt = match app.basalt_runtime_status() {
+                    BasaltRuntimeStatus::Ready { version, source } => Some(match version {
+                        Some(v) => format!("{v} ({source})"),
+                        None => source,
+                    }),
+                    _ => None,
+                };
                 let entropy = match app.entropy_runtime_status() {
                     EntropyRuntimeStatus::Embedded { version } => format!("v{version} (embedded)"),
                     EntropyRuntimeStatus::UpdatedSidecar {
@@ -135,7 +145,7 @@ impl AboutWindow {
                     },
                     None => "Not found".into(),
                 };
-                RuntimeProbe { llama, mlx, splash, moeshift, entropy, kiwix }
+                RuntimeProbe { llama, mlx, splash, moeshift, basalt, entropy, kiwix }
             })
             .await;
             if let Ok(p) = probe {
@@ -196,6 +206,9 @@ impl AboutWindow {
         }
         if let Some(moeshift) = &self.runtimes.moeshift {
             lines.push(format!("MoEShift: {moeshift}"));
+        }
+        if let Some(basalt) = &self.runtimes.basalt {
+            lines.push(format!("Basalt: {basalt}"));
         }
         lines.push(format!("Entropy: {}", self.runtimes.entropy));
         lines.push(format!("kiwix-serve: {}", self.runtimes.kiwix));
@@ -333,6 +346,9 @@ impl Render for AboutWindow {
                     })
                     .when_some(self.runtimes.moeshift.clone(), |card, moeshift| {
                         card.child(info_row("MoEShift", moeshift))
+                    })
+                    .when_some(self.runtimes.basalt.clone(), |card, basalt| {
+                        card.child(info_row("Basalt", basalt))
                     })
                     .child(info_row("Entropy", self.runtimes.entropy.clone()))
                     .child(info_row("Offline docs", self.runtimes.kiwix.clone())),

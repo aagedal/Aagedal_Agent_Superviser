@@ -136,6 +136,13 @@ impl SettingsWindow {
                 };
                 parts.push(moeshift_part);
             }
+            if let BasaltRuntimeStatus::Ready { version, source } = &self.basalt_status {
+                let basalt_part = match version.as_deref() {
+                    Some(v) => format!("Basalt {v} ({source})"),
+                    None => format!("Basalt ({source})"),
+                };
+                parts.push(basalt_part);
+            }
             let entropy_part = match &self.entropy_status {
                 EntropyRuntimeStatus::Embedded { version } => {
                     format!("Entropy v{version} (embedded)")

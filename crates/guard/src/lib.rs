@@ -23,7 +23,9 @@ pub mod stats;
 pub use guard::{CallEvent, Config, Guard, Review, Verdict};
 pub use judge::{Judge, JudgeOptions};
 pub use project::ProjectRules;
-pub use proxy::{GuardServer, LoadModelHook, McpHook, PrMcpHook, ProxyOptions, UpstreamTarget};
+pub use proxy::{
+    BeforeCallHook, GuardServer, LoadModelHook, McpHook, PrMcpHook, ProxyOptions, UpstreamTarget,
+};
 pub use stats::{
     ActiveRequestInfo, ApiProtocol, ClientStats, ModelStats, ProxyStatsSnapshot, RequestLogEntry,
     StatsHook,
