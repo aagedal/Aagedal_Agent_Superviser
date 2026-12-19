@@ -668,20 +668,19 @@ impl Backend {
         rx
     }
 
-    /// Stops composer dictation and returns the locally transcribed text.
-    pub fn stop_dictation(
+    /// Stops composer dictation, saves the recorded audio as a resumable WAV draft, and transcribes it.
+    pub fn stop_dictation_preserving_draft(
         self: &Arc<Self>,
         vocab_scope: Option<superviser_backend::VocabularyScope>,
-    ) -> tokio::sync::oneshot::Receiver<std::result::Result<String, String>> {
+    ) -> tokio::sync::oneshot::Receiver<superviser_backend::DictationDraftOutcome> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let app = self.app.clone();
         self.tokio.spawn(async move {
-            let res = app
+            let outcome = app
                 .speech
-                .stop_dictation_and_transcribe_for_scope(vocab_scope)
-                .await
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(res);
+                .stop_dictation_preserving_draft(vocab_scope)
+                .await;
+            let _ = tx.send(outcome);
         });
         rx
     }

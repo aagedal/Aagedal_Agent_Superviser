@@ -23,6 +23,7 @@ pub struct AppGlobals {
     pub backend: Arc<Backend>,
     pub tray: Option<TrayController>,
     pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
+    pub popout_windows: Vec<(AnyWindowHandle, Entity<crate::chat::ChatWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
     pub about: Option<(AnyWindowHandle, Entity<AboutWindow>)>,
     pub icon_refresh_gen: u64,
@@ -182,20 +183,72 @@ pub fn set_app_display_name() {
 #[cfg(not(target_os = "macos"))]
 pub fn set_app_display_name() {}
 
-/// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app-gpui/icons/icon.png`
-/// so the icon appears both inside `.app` bundles and when launched directly via `cargo run` or
-/// a standalone binary.
-#[cfg(target_os = "macos")]
-pub fn set_app_icon() {
-    use objc2::AnyThread;
-    use objc2_app_kit::{NSApplication, NSImage, NSImageScaling, NSImageView};
-    use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize};
+#[derive(Default, Clone, Copy)]
+struct DockTileState {
+    progress: Option<f64>,
+    attention_count: usize,
+}
 
-    set_app_display_name();
+static DOCK_TILE_STATE: std::sync::OnceLock<std::sync::Mutex<DockTileState>> =
+    std::sync::OnceLock::new();
+
+fn dock_tile_state() -> &'static std::sync::Mutex<DockTileState> {
+    DOCK_TILE_STATE.get_or_init(|| std::sync::Mutex::new(DockTileState::default()))
+}
+
+/// Updates the optional live progress bar (`0.0..=1.0`, or `None` to hide) drawn on the macOS Dock
+/// icon during model/speech downloads and transcriptions.
+pub fn set_dock_progress(progress: Option<f64>) {
+    let normalized = progress.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    let changed = {
+        let mut st = dock_tile_state().lock().unwrap_or_else(|e| e.into_inner());
+        let same = match (st.progress, normalized) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.015,
+            _ => false,
+        };
+        if same {
+            false
+        } else {
+            st.progress = normalized;
+            true
+        }
+    };
+    if changed {
+        render_dock_tile();
+    }
+}
+
+/// Updates the macOS Dock icon red attention badge count (e.g. threads awaiting approval).
+pub fn set_dock_attention_count(count: usize) {
+    let changed = {
+        let mut st = dock_tile_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.attention_count == count {
+            false
+        } else {
+            st.attention_count = count;
+            true
+        }
+    };
+    if changed {
+        render_dock_tile();
+    }
+}
+
+/// Renders the bundled icon + optional progress bar + attention badge onto the macOS Dock tile.
+#[cfg(target_os = "macos")]
+fn render_dock_tile() {
+    use objc2::{AnyThread, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSImage, NSImageScaling, NSImageView, NSProgressIndicator,
+        NSProgressIndicatorStyle,
+    };
+    use objc2_foundation::{MainThreadMarker, NSData, NSPoint, NSRect, NSSize, NSString};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    let state = *dock_tile_state().lock().unwrap_or_else(|e| e.into_inner());
     let bytes = include_bytes!("../icons/icon.png");
     let data = NSData::with_bytes(bytes);
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
@@ -214,8 +267,43 @@ pub fn set_app_icon() {
     let image_view = NSImageView::imageViewWithImage(&image, mtm);
     image_view.setFrame(NSRect::new(NSPoint::ZERO, tile_size));
     image_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+
+    if let Some(frac) = state.progress {
+        let pad = (tile_size.width * 0.08).max(8.0);
+        let bar_h = (tile_size.height * 0.12).clamp(12.0, 18.0);
+        let bar_rect = NSRect::new(
+            NSPoint::new(pad, pad),
+            NSSize::new((tile_size.width - pad * 2.0).max(24.0), bar_h),
+        );
+        let bar = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), bar_rect);
+        bar.setStyle(NSProgressIndicatorStyle::Bar);
+        bar.setIndeterminate(false);
+        bar.setMinValue(0.0);
+        bar.setMaxValue(1.0);
+        bar.setDoubleValue(frac);
+        image_view.addSubview(&bar);
+    }
+
     dock_tile.setContentView(Some(&image_view));
+    if state.attention_count > 0 {
+        let label = NSString::from_str(&state.attention_count.to_string());
+        dock_tile.setBadgeLabel(Some(&label));
+    } else {
+        dock_tile.setBadgeLabel(None);
+    }
     dock_tile.display();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_dock_tile() {}
+
+/// Sets the macOS Dock tile and app-switcher (`⌘Tab`) icon from the bundled `app-gpui/icons/icon.png`
+/// so the icon appears both inside `.app` bundles and when launched directly via `cargo run` or
+/// a standalone binary.
+#[cfg(target_os = "macos")]
+pub fn set_app_icon() {
+    set_app_display_name();
+    render_dock_tile();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -283,6 +371,9 @@ pub fn on_window_closed(closed_id: WindowId, cx: &mut App) {
         {
             globals.main_window = None;
         }
+        globals
+            .popout_windows
+            .retain(|(h, _)| h.window_id() != closed_id);
         if globals
             .setup
             .as_ref()
@@ -388,6 +479,68 @@ fn spawn_main_window(
             None
         }
     }
+}
+
+/// Opens a dedicated pop-out desktop window focused directly on a single thread (with sidebar
+/// collapsed by default) for multi-window / dual-monitor workflows.
+pub fn open_popout_chat(
+    project_id: String,
+    session_id: String,
+    harness: String,
+    title: String,
+    cx: &mut App,
+) {
+    let backend = cx.global::<AppGlobals>().backend.clone();
+    let display_title = if title.trim().is_empty() {
+        "Agent Superviser — Thread".to_string()
+    } else {
+        format!("{} — Agent Superviser", title.trim())
+    };
+    let bounds = Bounds::centered(None, size(px(920.0), px(700.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some(display_title.into()),
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(620.0), px(460.0))),
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+    cx.defer(move |cx| {
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            apply_theme(Some(window), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    apply_theme(Some(window), cx);
+                    window.refresh();
+                })
+                .detach();
+            cx.new(|cx| {
+                let mut chat = crate::chat::ChatWindow::new(
+                    backend.clone(),
+                    Some(project_id.clone()),
+                    true,
+                    window,
+                    cx,
+                );
+                chat.configure_popout_thread(project_id, session_id, harness, window, cx);
+                chat
+            })
+        }) {
+            Ok((handle, entity)) => {
+                cx.global_mut::<AppGlobals>()
+                    .popout_windows
+                    .push((handle, entity));
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                activate_regular(cx);
+            }
+            Err(e) => {
+                tracing::warn!("opening pop-out thread window: {e:#}");
+            }
+        }
+    });
 }
 
 fn close_setup_window_now(cx: &mut App) {

@@ -76,6 +76,7 @@ struct AutomationEditor {
     dirty: bool,
     name_input: Entity<InputState>,
     prompt_input: Entity<TextareaState>,
+    pre_check_input: Entity<InputState>,
     project_id: String,
     schedule_kind: ScheduleKind,
     interval_input: Entity<InputState>,
@@ -278,6 +279,7 @@ impl AutomationsView {
             None,
             init_name,
             init_prompt,
+            "",
             default_project_id,
             schedule_kind,
             interval_val,
@@ -343,6 +345,7 @@ impl AutomationsView {
             Some(rec.id.clone()),
             &rec.name,
             &rec.prompt,
+            rec.pre_check_command.as_deref().unwrap_or(""),
             rec.project_id.clone(),
             schedule_kind,
             &interval_val,
@@ -366,6 +369,7 @@ impl AutomationsView {
         editing_id: Option<String>,
         name: &str,
         prompt: &str,
+        pre_check: &str,
         project_id: String,
         schedule_kind: ScheduleKind,
         interval_val: &str,
@@ -392,6 +396,12 @@ impl AutomationsView {
                 .rows(5)
                 .auto_grow(4, 12);
             s.set_value(prompt.to_string(), window, cx);
+            s
+        });
+        let pre_check_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Optional shell check (exit 0 to wake agent, e.g. test -n \"$(git status --porcelain)\")");
+            s.set_value(pre_check.to_string(), window, cx);
             s
         });
         let interval_input = cx.new(|cx| {
@@ -494,6 +504,20 @@ impl AutomationsView {
             },
         );
 
+        let pre_check_sub = cx.subscribe_in(
+            &pre_check_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Some(ed) = this.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.error = None;
+                    }
+                    cx.notify();
+                }
+            },
+        );
+
         name_input.update(cx, |s, cx| s.focus(window, cx));
         self.confirm_delete_id = None;
         self.notice = None;
@@ -504,6 +528,7 @@ impl AutomationsView {
             dirty: false,
             name_input,
             prompt_input,
+            pre_check_input,
             project_id,
             schedule_kind,
             interval_input,
@@ -517,7 +542,15 @@ impl AutomationsView {
             notify_on_run,
             enabled,
             error: None,
-            _subs: vec![cron_sub, time_sub, interval_sub, once_sub, name_sub, prompt_sub],
+            _subs: vec![
+                cron_sub,
+                time_sub,
+                interval_sub,
+                once_sub,
+                name_sub,
+                prompt_sub,
+                pre_check_sub,
+            ],
         });
         cx.notify();
     }
@@ -601,6 +634,7 @@ impl AutomationsView {
             }
         };
         let editing_id = editor.editing_id.clone();
+        let pre_check_command = editor.pre_check_input.read(cx).value().trim().to_string();
         let engine = editor.engine.clone();
         let thread_mode = editor.thread_mode;
         let use_worktree = editor.use_worktree;
@@ -613,6 +647,7 @@ impl AutomationsView {
                 UpdateAutomationRequest {
                     name: Some(name),
                     prompt: Some(prompt),
+                    pre_check_command: Some(pre_check_command),
                     project_id: Some(project_id),
                     schedule: Some(schedule),
                     engine: Some(engine),
@@ -626,6 +661,7 @@ impl AutomationsView {
             self.backend.app.automations.create(CreateAutomationRequest {
                 name,
                 prompt,
+                pre_check_command: (!pre_check_command.is_empty()).then_some(pre_check_command),
                 project_id,
                 schedule,
                 engine,
@@ -1458,6 +1494,19 @@ impl AutomationsView {
                                     ),
                             ),
                     )
+                    // Zero-token pre-check gate
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(section_label("ZERO-TOKEN PRE-CHECK GATE (OPTIONAL)"))
+                            .child(Input::new(&editor.pre_check_input).small())
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Runs inside the project sandbox before scheduled ticks. Exit 0 launches the agent (passing stdout as context); non-zero skips with 0 tokens. Manual \"Run now\" bypasses this gate."),
+                            ),
+                    )
                     // Prompt
                     .child(
                         v_flex()
@@ -1790,6 +1839,33 @@ impl AutomationsView {
                                     .child(rec.prompt.clone()),
                             ),
                     )
+                    .when_some(rec.pre_check_command.clone(), |col, cmd| {
+                        col.child(
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child("ZERO-TOKEN PRE-CHECK GATE"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded(crate::design::radius::MD)
+                                        .bg(p.surface_subtle)
+                                        .border_1()
+                                        .border_color(p.line)
+                                        .font_family(crate::design::font::MONO)
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(cmd),
+                                ),
+                        )
+                    })
                     // Recent Runs history
                     .child(
                         v_flex()
@@ -1851,7 +1927,13 @@ impl AutomationsView {
                                         } else {
                                             run.harness.clone()
                                         };
-                                        let dot = if run.ok { p.good } else { p.bad };
+                                        let dot = if run.skipped {
+                                            p.muted
+                                        } else if run.ok {
+                                            p.good
+                                        } else {
+                                            p.bad
+                                        };
                                         h_flex()
                                             .id(("auto-run-row", i))
                                             .w_full()
@@ -1911,7 +1993,21 @@ impl AutomationsView {
                                                                             } else {
                                                                                 "Scheduled"
                                                                             }),
-                                                                    ),
+                                                                    )
+                                                                    .when(run.skipped, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded(
+                                                                                    crate::design::radius::XS,
+                                                                                )
+                                                                                .bg(p.chip)
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(p.muted)
+                                                                                .child("Skipped · 0 tokens"),
+                                                                        )
+                                                                    }),
                                                             )
                                                             .when_some(
                                                                 run.error.clone(),

@@ -45,6 +45,11 @@ pub(super) enum PaletteAction {
     CycleToolVisibility,
     ToggleSideChat,
     ClearSessionDivider,
+    PopOutCurrentThread,
+    EnhancePromptImprove,
+    EnhancePromptRephrase,
+    NewThreadGroup,
+    CycleThemePreset,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -541,6 +546,54 @@ impl ChatWindow {
                 817,
             );
         }
+        if self.selected_project.is_some() && self.active_session.is_some() {
+            push_action(
+                "Pop out thread in new window",
+                Some("Open this thread in its own dedicated desktop window"),
+                None,
+                IconName::ExternalLink,
+                "pop out window detach thread multi monitor",
+                PaletteAction::PopOutCurrentThread,
+                816,
+            );
+        }
+        push_action(
+            "Enhance prompt: Improve",
+            Some("Rewrite your current draft for clarity and structure using the loaded local model"),
+            None,
+            IconName::Sparkles,
+            "enhance improve prompt rewrite polish",
+            PaletteAction::EnhancePromptImprove,
+            816,
+        );
+        push_action(
+            "Enhance prompt: Rephrase",
+            Some("Rephrase your draft to be concise and direct (great after voice dictation)"),
+            None,
+            IconName::Sparkles,
+            "rephrase prompt clean dictation rewrite",
+            PaletteAction::EnhancePromptRephrase,
+            815,
+        );
+        push_action(
+            "New sidebar thread group",
+            Some("Group related threads across projects in the sidebar"),
+            None,
+            IconName::Folder,
+            "thread group folder sidebar organize pin",
+            PaletteAction::NewThreadGroup,
+            815,
+        );
+        let next_preset = crate::theme::current_theme_config().preset.next();
+        push_action(
+            &format!("Accent theme → {}", next_preset.label()),
+            Some("Cycle curated WCAG-AA accent themes (Forest, Ocean, Amber, Violet, Rose, Mono)"),
+            None,
+            IconName::Sparkles,
+            "theme accent color palette appearance",
+            PaletteAction::CycleThemePreset,
+            814,
+        );
         push_action(
             "Expand / collapse all tool cards",
             None,
@@ -898,6 +951,42 @@ impl ChatWindow {
             PaletteAction::ClearSessionDivider => {
                 self.handle_clear_session_divider(cx);
                 self.focus_composer(window, cx);
+            }
+            PaletteAction::PopOutCurrentThread => {
+                self.pop_out_current_thread(cx);
+            }
+            PaletteAction::EnhancePromptImprove => {
+                self.enhance_composer_prompt(
+                    superviser_backend::explain::PromptEnhanceMode::Improve,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::EnhancePromptRephrase => {
+                self.enhance_composer_prompt(
+                    superviser_backend::explain::PromptEnhanceMode::Rephrase,
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::NewThreadGroup => {
+                self.sidebar_collapsed = false;
+                self.show_new_group_input = true;
+                self.new_group_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }
+            PaletteAction::CycleThemePreset => {
+                let next = crate::theme::current_theme_config().preset.next();
+                let cfg = crate::theme::ThemeConfig {
+                    preset: next,
+                    accent_dark: None,
+                    accent_light: None,
+                };
+                if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                    self.show_toast(format!("Could not switch theme: {e:#}"), None, cx);
+                } else {
+                    self.show_toast(format!("Switched accent theme to {}.", next.label()), None, cx);
+                }
             }
             PaletteAction::ToggleAllTools => {
                 self.toggle_all_tools(cx);

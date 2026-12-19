@@ -76,7 +76,7 @@ version_file = os.path.join(dest, "VERSION")
 os.makedirs(binaries_dir, exist_ok=True)
 
 # Bump stamp suffix when build flags / Core ML compute-unit patch change so cached binaries rebuild.
-cache_stamp = f"{expected_sha}:coreml-ane-v1"
+cache_stamp = f"{expected_sha}:coreml-ane-v2"
 
 if (
     os.path.isfile(os.path.join(dest, "whisper-server"))
@@ -165,8 +165,7 @@ with tempfile.TemporaryDirectory(prefix="superviser-whisper-cpp-") as tmp:
             "-DBUILD_SHARED_LIBS=OFF",
             "-DWHISPER_COREML=ON",
             "-DWHISPER_COREML_ALLOW_FALLBACK=ON",
-            "-DGGML_METAL=ON",
-            "-DGGML_METAL_EMBED_LIBRARY=ON",
+            "-DGGML_METAL=OFF",
             "-DGGML_NATIVE=OFF",
             "-DWHISPER_BUILD_EXAMPLES=ON",
             "-DWHISPER_BUILD_SERVER=ON",

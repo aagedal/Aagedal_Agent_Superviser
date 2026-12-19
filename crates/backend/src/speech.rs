@@ -2402,7 +2402,173 @@ impl SpeechManager {
         self.bus.emit(AppEvent::Speech);
         Ok(text)
     }
+}
 
+/// Outcome of stopping composer voice dictation when preserving the captured audio as a resumable
+/// draft WAV (so switching speech models or retrying a failed pass never loses the recording).
+#[derive(Debug, Clone)]
+pub struct DictationDraftOutcome {
+    pub text: String,
+    pub wav_path: Option<PathBuf>,
+    pub duration_secs: f32,
+    pub error: Option<String>,
+}
+
+impl SpeechManager {
+    /// Stops dictation, saves the captured 16 kHz audio to `<data_dir>/speech/drafts/`, and
+    /// transcribes it with the active speech model. Even if transcription fails or returns empty
+    /// text, the saved WAV path is returned so the user can replay or re-transcribe it.
+    pub async fn stop_dictation_preserving_draft(
+        &self,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> DictationDraftOutcome {
+        let mut taken = {
+            let mut guard = self.dictation.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(rt) = guard.take() else {
+                return DictationDraftOutcome {
+                    text: String::new(),
+                    wav_path: None,
+                    duration_secs: 0.0,
+                    error: None,
+                };
+            };
+            rt
+        };
+        if let Some(cap) = taken.capture.take() {
+            cap.stop();
+        }
+        self.bus.emit(AppEvent::Speech);
+
+        if let Some(handle) = taken.collector {
+            let _ = handle.await;
+        }
+        let samples = {
+            let mut guard = taken.samples.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if samples.len() < 1600 {
+            return DictationDraftOutcome {
+                text: String::new(),
+                wav_path: None,
+                duration_secs: 0.0,
+                error: None,
+            };
+        }
+        let duration_secs = samples.len() as f32 / 16_000.0;
+        let drafts_dir = self.paths.data.join("speech").join("drafts");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let draft_path = drafts_dir.join(format!("voice-draft-{stamp}.wav"));
+        let wav_path = {
+            let samples_for_wav = samples.clone();
+            let path_for_wav = draft_path.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = std::fs::create_dir_all(path_for_wav.parent().unwrap_or(Path::new(".")));
+                superviser_speech::write_wav_16k_mono(&path_for_wav, &samples_for_wav)
+                    .ok()
+                    .map(|()| path_for_wav)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let settings = self.settings();
+        let Some(target) = self.resolve_active_target(Some(&settings.language)) else {
+            self.bus.emit(AppEvent::Speech);
+            return DictationDraftOutcome {
+                text: String::new(),
+                wav_path,
+                duration_secs,
+                error: Some("No local speech model installed. Download one in Settings → Speech and click Retry.".to_string()),
+            };
+        };
+        let models_dir = self.models_dir();
+        let loaded_arc = self.loaded_model.clone();
+        let cfg = TranscriptionConfig {
+            language: settings.language,
+            use_vad: settings.use_vad,
+            context_hint: self.compose_context_hint(vocab_scope, None),
+            ..Default::default()
+        };
+
+        let transcribed = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let mut guard = loaded_arc.blocking_lock();
+            if guard.as_ref().map(|m| m.id != target.id).unwrap_or(true) {
+                *guard = None;
+                *guard = Some(LoadedSpeechModel::load_target(&target)?);
+            }
+            let model = guard.as_mut().unwrap();
+            let (text, _, _) =
+                model.transcribe_samples(&samples, &models_dir, &cfg, SpeakerChannel::You)?;
+            Ok(text)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("dictation worker panicked: {e}"))
+        .and_then(|r| r);
+
+        self.bus.emit(AppEvent::Speech);
+        match transcribed {
+            Ok(text) => DictationDraftOutcome {
+                text,
+                wav_path,
+                duration_secs,
+                error: None,
+            },
+            Err(e) => DictationDraftOutcome {
+                text: String::new(),
+                wav_path,
+                duration_secs,
+                error: Some(format!("{e:#}")),
+            },
+        }
+    }
+
+    /// Re-transcribes a preserved voice draft WAV file using the currently active speech model.
+    pub async fn retranscribe_voice_draft(
+        &self,
+        wav_path: PathBuf,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<String> {
+        let settings = self.settings();
+        let target = self
+            .resolve_active_target(Some(&settings.language))
+            .ok_or_else(|| anyhow::anyhow!("No local speech model installed."))?;
+        let models_dir = self.models_dir();
+        let loaded_arc = self.loaded_model.clone();
+        let cfg = TranscriptionConfig {
+            language: settings.language,
+            use_vad: settings.use_vad,
+            context_hint: self.compose_context_hint(vocab_scope, None),
+            ..Default::default()
+        };
+
+        let text = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let decoded = superviser_speech::decode_audio_file_to_16k_mono(&wav_path)?;
+            let mut guard = loaded_arc.blocking_lock();
+            if guard.as_ref().map(|m| m.id != target.id).unwrap_or(true) {
+                *guard = None;
+                *guard = Some(LoadedSpeechModel::load_target(&target)?);
+            }
+            let model = guard.as_mut().unwrap();
+            let (text, _, _) = model.transcribe_samples(
+                &decoded.samples_16k,
+                &models_dir,
+                &cfg,
+                SpeakerChannel::You,
+            )?;
+            Ok(text)
+        })
+        .await
+        .context("voice draft worker panicked")??;
+        self.bus.emit(AppEvent::Speech);
+        Ok(text)
+    }
+}
+
+impl SpeechManager {
     /// Cancels active composer voice dictation and discards all captured audio without transcribing.
     pub fn cancel_dictation(&self) {
         let mut taken = {

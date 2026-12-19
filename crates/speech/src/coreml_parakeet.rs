@@ -162,7 +162,8 @@ impl ParakeetVocab {
     }
 
     /// Detokenizes a sequence of emitted `(token_id, start_secs)` pairs into clean text and
-    /// word-level segments (SentencePiece `▁` starts a new word).
+    /// word-level segments (supporting both SentencePiece `▁` and pre-decoded leading ASCII space
+    /// word-boundary markers used by FluidInference's Core ML `parakeet_vocab.json`).
     pub fn decode_tokens(&self, emitted: &[(i32, f32)]) -> (String, Vec<TranscriptionSegment>) {
         let mut words: Vec<(String, f32, f32)> = Vec::new();
         let mut pending_space = false;
@@ -173,11 +174,14 @@ impl ParakeetVocab {
             if is_special_token(piece) {
                 continue;
             }
-            let starts_word = piece.starts_with('\u{2581}');
+            let starts_word = piece
+                .chars()
+                .next()
+                .is_some_and(|c| c == '\u{2581}' || c.is_whitespace());
             let cleaned = piece.replace('\u{2581}', " ");
             let trimmed = cleaned.trim();
             if trimmed.is_empty() {
-                if piece.contains('\u{2581}') {
+                if piece.chars().any(|c| c == '\u{2581}' || c.is_whitespace()) {
                     pending_space = true;
                 }
                 continue;
@@ -459,11 +463,80 @@ pub fn transcribe_samples_with<O: ParakeetCoreMlOps + ?Sized>(
         window_idx += 1;
     }
 
-    let (text, segments) = vocab.decode_tokens(&all_tokens);
+    let (text, word_segments) = vocab.decode_tokens(&all_tokens);
+    let segments = group_word_segments_into_utterances(word_segments);
     Ok(TranscriptionResult {
         text,
         segments: (!segments.is_empty()).then_some(segments),
     })
+}
+
+/// Groups word-level Parakeet segments into natural sentence/pause-delimited utterances so saved
+/// meeting transcripts are readable and acoustic speaker diarization receives multi-second spans.
+pub fn group_word_segments_into_utterances(
+    words: Vec<TranscriptionSegment>,
+) -> Vec<TranscriptionSegment> {
+    const MAX_PAUSE_GAP_SECS: f32 = 0.80;
+    const MAX_UTTERANCE_SECS: f32 = 10.0;
+    const MAX_UTTERANCE_WORDS: usize = 28;
+
+    let mut out: Vec<TranscriptionSegment> = Vec::new();
+    let mut cur_start = 0.0f32;
+    let mut cur_end = 0.0f32;
+    let mut cur_words: Vec<String> = Vec::new();
+
+    let flush = |out: &mut Vec<TranscriptionSegment>,
+                 words: &mut Vec<String>,
+                 start: f32,
+                 end: f32| {
+        if !words.is_empty() {
+            out.push(TranscriptionSegment {
+                start,
+                end: end.max(start),
+                text: words.join(" "),
+            });
+            words.clear();
+        }
+    };
+
+    for seg in words {
+        let word = seg.text.trim();
+        if word.is_empty() {
+            continue;
+        }
+        let gap = if cur_words.is_empty() {
+            0.0
+        } else {
+            (seg.start - cur_end).max(0.0)
+        };
+        let duration = if cur_words.is_empty() {
+            0.0
+        } else {
+            (seg.end - cur_start).max(0.0)
+        };
+        if !cur_words.is_empty()
+            && (gap >= MAX_PAUSE_GAP_SECS
+                || duration >= MAX_UTTERANCE_SECS
+                || cur_words.len() >= MAX_UTTERANCE_WORDS)
+        {
+            flush(&mut out, &mut cur_words, cur_start, cur_end);
+        }
+        if cur_words.is_empty() {
+            cur_start = seg.start;
+            cur_end = seg.end;
+        } else {
+            cur_end = cur_end.max(seg.end);
+        }
+        let ends_sentence = word
+            .trim_end_matches(['"', '\'', ')', ']'])
+            .ends_with(['.', '?', '!', '…']);
+        cur_words.push(word.to_string());
+        if ends_sentence {
+            flush(&mut out, &mut cur_words, cur_start, cur_end);
+        }
+    }
+    flush(&mut out, &mut cur_words, cur_start, cur_end);
+    out
 }
 
 /// Loaded native macOS Core ML (Apple Neural Engine) Parakeet TDT 0.6B v3 speech model.
@@ -1119,5 +1192,60 @@ mod tests {
         let (text, segs) = vocab.decode_tokens(&[(1, 0.0), (2, 0.08), (3, 0.16)]);
         assert_eq!(text, "hello world");
         assert_eq!(segs.len(), 2);
+    }
+
+    #[test]
+    fn detokenizes_fluidinference_ascii_space_prefixed_vocab() {
+        let vocab = ParakeetVocab::parse_json(
+            r#"{
+                "0": "<unk>",
+                "10": " Testing",
+                "11": " Apple",
+                "12": " Neural",
+                "13": " Eng",
+                "14": "ine",
+                "15": ",",
+                "16": " ",
+                "17": "Mac",
+                "18": "."
+            }"#,
+        )
+        .unwrap();
+        let (text, segs) = vocab.decode_tokens(&[
+            (10, 0.08),
+            (11, 0.24),
+            (12, 0.40),
+            (13, 0.56),
+            (14, 0.64),
+            (15, 0.72),
+            (16, 0.80),
+            (17, 0.88),
+            (18, 0.96),
+        ]);
+        assert_eq!(text, "Testing Apple Neural Engine, Mac.");
+        assert_eq!(segs.len(), 5);
+        assert_eq!(segs[0].text, "Testing");
+        assert_eq!(segs[3].text, "Engine,");
+        assert_eq!(segs[4].text, "Mac.");
+    }
+
+    #[test]
+    fn groups_word_segments_by_sentence_punctuation_and_pause_gaps() {
+        let words = vec![
+            TranscriptionSegment { start: 0.0, end: 0.3, text: "Hello".into() },
+            TranscriptionSegment { start: 0.35, end: 0.7, text: "world.".into() },
+            TranscriptionSegment { start: 0.8, end: 1.1, text: "Second".into() },
+            TranscriptionSegment { start: 1.15, end: 1.5, text: "clause".into() },
+            // >0.8s silence gap starts a new utterance
+            TranscriptionSegment { start: 2.5, end: 2.9, text: "After".into() },
+            TranscriptionSegment { start: 2.95, end: 3.3, text: "pause".into() },
+        ];
+        let grouped = group_word_segments_into_utterances(words);
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].text, "Hello world.");
+        assert!((grouped[0].start - 0.0).abs() < 1e-4);
+        assert!((grouped[0].end - 0.7).abs() < 1e-4);
+        assert_eq!(grouped[1].text, "Second clause");
+        assert_eq!(grouped[2].text, "After pause");
     }
 }

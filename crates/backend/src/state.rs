@@ -276,6 +276,81 @@ fn default_pr_max_fix_attempts() -> u32 {
     3
 }
 
+/// Per-model pre-load default run overrides (context cap, sampling temperature/top-p, default
+/// reasoning level) editable in Settings → Models before loading the model, and shareable as JSON.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelRunConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_target: Option<ContextTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+impl ModelRunConfig {
+    pub fn is_empty(&self) -> bool {
+        self.context_target.is_none()
+            && self.temperature.is_none()
+            && self.top_p.is_none()
+            && self.reasoning.is_none()
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.temperature = self
+            .temperature
+            .filter(|v| v.is_finite())
+            .map(|v| (v.clamp(0.0, 2.0) * 100.0).round() / 100.0);
+        self.top_p = self
+            .top_p
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v.clamp(0.05, 1.0) * 100.0).round() / 100.0);
+        self
+    }
+
+    pub fn apply_to_sampling(&self, base: Option<catalog::Sampling>) -> Option<catalog::Sampling> {
+        if self.temperature.is_none() && self.top_p.is_none() {
+            return base;
+        }
+        let mut s = base.unwrap_or(catalog::Sampling {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            repeat_penalty: 1.0,
+        });
+        if let Some(t) = self.temperature {
+            s.temperature = t;
+        }
+        if let Some(p) = self.top_p {
+            s.top_p = p;
+        }
+        Some(s)
+    }
+
+    pub fn to_shareable_json(&self, model_id: &str) -> String {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "agent-superviser/model-run-config/v1",
+            "model_id": model_id,
+            "context_target": self.context_target,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "reasoning": self.reasoning,
+        }))
+        .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn from_shareable_json(raw: &str) -> anyhow::Result<Self> {
+        let parsed: Self = serde_json::from_str(raw.trim())
+            .context("Invalid JSON preset (expected context_target, temperature, top_p, or reasoning)")?;
+        Ok(parsed.sanitized())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -358,6 +433,9 @@ pub struct Settings {
     /// Remembered reasoning level per installed model id.
     #[serde(default)]
     pub model_reasoning: HashMap<String, ReasoningLevel>,
+    /// Per-model pre-load default run overrides (context cap, temperature, top-p, reasoning).
+    #[serde(default)]
+    pub model_run_configs: HashMap<String, ModelRunConfig>,
     /// Preferred code editor app name (from `files::EDITORS`) for opening highlighted chat files.
     #[serde(default)]
     pub default_editor: Option<String>,
@@ -450,6 +528,7 @@ impl Default for Settings {
             server_startup_model: StartupModelPolicy::OnDemand,
             include_image_paths: true,
             model_reasoning: HashMap::new(),
+            model_run_configs: HashMap::new(),
             default_editor: None,
             auto_update_runtimes: true,
             enabled_subscription_providers: Vec::new(),
@@ -4157,6 +4236,64 @@ impl App {
         }
     }
 
+    /// Returns any per-model default run overrides configured for `model_id`.
+    pub fn model_run_config(&self, model_id: &str) -> ModelRunConfig {
+        self.settings
+            .lock()
+            .unwrap()
+            .model_run_configs
+            .get(model_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Saves per-model default run overrides for `model_id` (removing the entry when reset to defaults).
+    pub fn set_model_run_config(
+        &self,
+        model_id: &str,
+        cfg: ModelRunConfig,
+    ) -> anyhow::Result<()> {
+        let cleaned = cfg.sanitized();
+        {
+            let mut s = self.settings.lock().unwrap();
+            if let Some(level) = cleaned.reasoning {
+                s.model_reasoning.insert(model_id.to_string(), level);
+            }
+            if cleaned.is_empty() {
+                s.model_run_configs.remove(model_id);
+            } else {
+                s.model_run_configs.insert(model_id.to_string(), cleaned);
+            }
+        }
+        self.save_settings()?;
+        self.bus.emit(AppEvent::Discovery);
+        Ok(())
+    }
+
+    /// Fit options taking any per-model `context_target` override into account.
+    pub fn fit_options_for_model(&self, model_id: &str) -> FitOptions {
+        let mut opts = self.fit_options();
+        if let Some(target) = self.model_run_config(model_id).context_target {
+            opts.context_target = target;
+        }
+        opts
+    }
+
+    /// Resolves effective sampling defaults for `model_id` by layering per-model overrides on top
+    /// of curated/model-card sampling defaults.
+    pub fn effective_sampling_for_model(
+        &self,
+        model_id: &str,
+        base: Option<catalog::Sampling>,
+    ) -> Option<catalog::Sampling> {
+        self.model_run_config(model_id).apply_to_sampling(base)
+    }
+
+    /// Fits `model` using both global settings and any per-model context override for `model_id`.
+    pub fn fit_for_model_id(&self, model_id: &str, model: &CatalogModel) -> Option<Fit> {
+        model.fit_for_hardware(&self.model_hardware(), self.fit_options_for_model(model_id))
+    }
+
     /// Curated catalog offers sized for this machine under the active fit options.
     pub fn catalog_offers(&self) -> Vec<catalog::Offer> {
         self.catalog
@@ -4582,20 +4719,21 @@ impl App {
 
     fn fit_beside_with(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
         let rem = self.remaining_hardware(models, id)?;
-        model.fit_for_hardware_with_kv(&rem, kv, self.fit_options())
+        model.fit_for_hardware_with_kv(&rem, kv, self.fit_options_for_model(id))
     }
 
     fn fit_beside_kv_in_ram(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, kv: KvType) -> Option<Fit> {
         let rem = self.remaining_hardware(models, id)?;
-        model.fit_kv_in_ram_with(&rem, kv, self.context_target())
+        model.fit_kv_in_ram_with(&rem, kv, self.fit_options_for_model(id).context_target)
     }
 
     fn fit_beside_policy(&self, models: &[LoadedModel], model: &CatalogModel, id: &str, force_f16: bool) -> Option<Fit> {
         let rem = self.remaining_hardware(models, id)?;
+        let opts = self.fit_options_for_model(id);
         if force_f16 {
-            model.fit_with_tiers(rem.model_budget, KvType::F16, self.context_target().tiers())
+            model.fit_with_tiers(rem.model_budget, KvType::F16, opts.context_target.tiers())
         } else {
-            model.fit_for_hardware(&rem, self.fit_options())
+            model.fit_for_hardware(&rem, opts)
         }
     }
 
@@ -5140,7 +5278,7 @@ impl App {
                     port: runtime::free_port()?,
                     api_key_file: self.paths.upstream_api_key(),
                     log_file: log_file.clone(),
-                    sampling: curated.and_then(|m| m.sampling),
+                    sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
                     kv: fit.kv,
                 };
                 loop {
@@ -5296,7 +5434,7 @@ impl App {
                     log_file: log_file.clone(),
                     data_dir: self.paths.splash_data_dir(),
                     cache_dir,
-                    sampling: curated.and_then(|m| m.sampling),
+                    sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
                     reasoning_budget: curated.and_then(|m| m.reasoning_budget),
                     kv: fit.kv,
                 };
@@ -5472,7 +5610,7 @@ impl App {
                     api_key_file: ephemeral_key.path().to_path_buf(),
                     log_file: log_file.clone(),
                     prompt_cache,
-                    sampling: curated.and_then(|m| m.sampling),
+                    sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
                     kv: fit.kv,
                     selective_mmap,
                     prefill_bank,
@@ -5598,7 +5736,10 @@ impl App {
                         log_file: log_file.clone(),
                         run_dir: self.paths.run(),
                         cache_dir: cache_dir.clone(),
-                        sampling: curated.and_then(|m| m.sampling).or(model.model.sampling),
+                        sampling: self.effective_sampling_for_model(
+                            id,
+                            curated.and_then(|m| m.sampling).or(model.model.sampling),
+                        ),
                         reasoning_budget: curated
                             .and_then(|m| m.reasoning_budget)
                             .or(model.model.reasoning_budget),
@@ -5747,7 +5888,7 @@ impl App {
                     log_file: log_file.clone(),
                     prompt_cache,
                     decision: false,
-                    sampling: curated.and_then(|m| m.sampling),
+                    sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
                     reasoning_budget: curated.and_then(|m| m.reasoning_budget),
                     speculative: initial_speculative,
                     lazy_engram: initial_lazy_engram,
@@ -8749,6 +8890,45 @@ mod tests {
             stats.compact_picker_summary().as_deref(),
             Some("114 tok/s · 14k tok/task")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_run_config_persists_sanitizes_and_roundtrips_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-model-runcfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        let cfg = ModelRunConfig {
+            context_target: Some(ContextTarget::Extended128k),
+            temperature: Some(0.2),
+            top_p: Some(0.9),
+            reasoning: Some(ReasoningLevel::High),
+        };
+        let raw = cfg.to_shareable_json("demo/model");
+        let parsed = ModelRunConfig::from_shareable_json(&raw).unwrap();
+        assert_eq!(parsed, cfg);
+
+        app.set_model_run_config("demo/model", parsed.clone()).unwrap();
+        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(reloaded.model_run_config("demo/model"), cfg);
+        let eff = reloaded.effective_sampling_for_model("demo/model", None).unwrap();
+        assert!((eff.temperature - 0.2).abs() < 0.01);
+        assert!((eff.top_p - 0.9).abs() < 0.01);
+
+        // Reset removes entry cleanly.
+        reloaded
+            .set_model_run_config("demo/model", ModelRunConfig::default())
+            .unwrap();
+        assert!(reloaded.model_run_config("demo/model").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

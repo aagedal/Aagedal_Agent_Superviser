@@ -109,16 +109,24 @@ impl ChatWindow {
         self.active_presentation = None;
         self.desk_inspected_doc = None;
         self.pause_desk_audio();
+        let was_desk = self.chat_mode.is_desk();
         let prefers_desk = self
             .active_project()
             .is_some_and(|pr| pr.prefers_desk_mode());
         if prefers_desk {
+            if !was_desk {
+                self.info_panel_before_desk = Some(self.show_info_panel);
+            }
             self.chat_mode = ChatMode::Desk;
             self.show_desk_drawer = true;
             self.show_diff_drawer = false;
+            self.show_info_panel = false;
         } else {
             self.chat_mode = ChatMode::Build;
             self.show_desk_drawer = false;
+            if was_desk && let Some(prev) = self.info_panel_before_desk.take() {
+                self.show_info_panel = prev;
+            }
         }
         self.refresh_desk_files(cx);
         self.refresh_project_config_async(cx);
@@ -3737,6 +3745,7 @@ impl ChatWindow {
         } else {
             list.push((call_id, approval));
         }
+        self.sync_dock_attention_badge();
     }
 
     pub(super) fn clear_pending_approval(&mut self, session_id: &str, call_id: &str) {
@@ -3746,10 +3755,12 @@ impl ChatWindow {
                 self.pending_approvals_by_session.remove(session_id);
             }
         }
+        self.sync_dock_attention_badge();
     }
 
     pub(super) fn clear_session_approvals(&mut self, session_id: &str) {
         self.pending_approvals_by_session.remove(session_id);
+        self.sync_dock_attention_badge();
     }
 
     pub(super) fn reapply_pending_approvals(&mut self, session_id: &str) {
@@ -5136,8 +5147,11 @@ impl ChatWindow {
         if self.chat_mode == mode {
             return;
         }
+        let was_desk = self.chat_mode.is_desk();
         self.chat_mode = mode;
         if mode.is_desk() {
+            self.info_panel_before_desk = Some(self.show_info_panel);
+            self.show_info_panel = false;
             self.show_diff_drawer = false;
             self.inspected_subagent = None;
             self.subagent_full_view = false;
@@ -5146,6 +5160,9 @@ impl ChatWindow {
         } else {
             self.show_desk_drawer = false;
             self.pause_desk_audio();
+            if was_desk && let Some(prev) = self.info_panel_before_desk.take() {
+                self.show_info_panel = prev;
+            }
         }
         cx.notify();
     }

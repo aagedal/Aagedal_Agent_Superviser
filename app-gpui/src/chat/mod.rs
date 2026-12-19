@@ -89,6 +89,7 @@ mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
 mod types;
+mod ux_enhancements;
 mod visuals;
 mod workspace;
 
@@ -279,6 +280,19 @@ pub struct ChatWindow {
     pending_referenced_threads: Vec<ReferencedThread>,
     pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
     pending_quotes: Vec<side_chat::AssistantQuote>,
+    pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
+    thread_groups: Vec<ux_enhancements::ThreadGroup>,
+    show_new_group_input: bool,
+    new_group_input: Entity<InputState>,
+    _new_group_input_sub: Subscription,
+    enhancing_prompt: bool,
+    enhance_gen: u64,
+    pre_enhance_draft: Option<String>,
+    show_custom_enhance_editor: bool,
+    custom_enhance_input: Entity<InputState>,
+    tts_child: Option<(usize, std::process::Child)>,
+    voice_play_child: Option<(usize, std::process::Child)>,
+    desk_inspected_cache: HashMap<(String, String), desk_drawer::DeskInspectedDocument>,
     show_side_chat: bool,
     side_chat_focus: Option<String>,
     side_chat_messages: Vec<side_chat::SideChatMessage>,
@@ -429,8 +443,10 @@ pub struct ChatWindow {
     diff_scroll_handle: ScrollHandle,
     diff_drawer_width: f32,
     diff_resizing: Option<(f32, f32)>,
-    // Floating right-side workspace info panel (shown automatically when window is wide enough)
+    // Floating right-side workspace info panel (shown automatically when window is wide enough,
+    // hidden by default in Desk mode so the Desk drawer owns the right edge cleanly)
     show_info_panel: bool,
+    info_panel_before_desk: Option<bool>,
     info_panel_last_rendered: std::cell::Cell<Option<Instant>>,
     system_metrics: Option<superviser_core::hardware::SystemMetrics>,
     // In-chat transcript find bar (⌘⌥F)
@@ -868,6 +884,27 @@ impl ChatWindow {
                 }
             },
         );
+        let new_group_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Group name (e.g. Release v0.9)…")
+        });
+        let new_group_input_sub = cx.subscribe_in(
+            &new_group_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_thread_group_from_input(window, cx);
+                }
+            },
+        );
+        let saved_enhance_inst =
+            explain::load_custom_enhance_instruction(&backend.app.paths.data);
+        let custom_enhance_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Custom rewrite instruction for Enhance prompt…");
+            s.set_value(saved_enhance_inst, window, cx);
+            s
+        });
+        let thread_groups = ux_enhancements::load_thread_groups(&backend.app.paths.data);
         let diff_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter changed files…")
         });
@@ -1271,6 +1308,19 @@ impl ChatWindow {
             pending_referenced_threads: Vec::new(),
             pending_pasted_texts: Vec::new(),
             pending_quotes: Vec::new(),
+            pending_voice_drafts: Vec::new(),
+            thread_groups,
+            show_new_group_input: false,
+            new_group_input,
+            _new_group_input_sub: new_group_input_sub,
+            enhancing_prompt: false,
+            enhance_gen: 0,
+            pre_enhance_draft: None,
+            show_custom_enhance_editor: false,
+            custom_enhance_input,
+            tts_child: None,
+            voice_play_child: None,
+            desk_inspected_cache: HashMap::new(),
             show_side_chat: false,
             side_chat_focus: None,
             side_chat_messages: Vec::new(),
@@ -1405,7 +1455,8 @@ impl ChatWindow {
             diff_scroll_handle: ScrollHandle::new(),
             diff_drawer_width: 380.0,
             diff_resizing: None,
-            show_info_panel: true,
+            show_info_panel: !initial_desk_mode,
+            info_panel_before_desk: initial_desk_mode.then_some(true),
             info_panel_last_rendered: std::cell::Cell::new(None),
             system_metrics: None,
             show_transcript_find: false,
@@ -4293,6 +4344,12 @@ impl ChatWindow {
         {
             dock = dock.child(menu);
         }
+        if let Some(strip) = self.render_enhance_controls_strip(p, cx) {
+            dock = dock.child(strip);
+        }
+        if let Some(strip) = self.render_voice_drafts_strip(p, cx) {
+            dock = dock.child(strip);
+        }
         if !self.queued_followups.is_empty() {
             dock = dock.child(self.render_followup_queue(p, cx));
         }
@@ -5380,6 +5437,9 @@ impl ChatWindow {
                                         let ent_chk = plus_entity.clone();
                                         let ent_mem = plus_entity.clone();
                                         let ent_skills = plus_entity.clone();
+                                        let ent_enh_imp = plus_entity.clone();
+                                        let ent_enh_rep = plus_entity.clone();
+                                        let ent_enh_cus = plus_entity.clone();
                                         let chk_cmd = plus_check_cmd.clone();
                                         let ws_prov = plus_web_prov.clone();
                                         v_flex()
@@ -5782,6 +5842,156 @@ impl ChatWindow {
                                                             .text_size(px(10.5))
                                                             .text_color(p.muted)
                                                             .child(sk_right),
+                                                    )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(1.0))
+                                                    .my_0p5()
+                                                    .bg(p.line.opacity(0.65)),
+                                            )
+                                            .child({
+                                                let pop_imp = cx.entity().downgrade();
+                                                h_flex()
+                                                    .id("plus-opt-enhance-improve")
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(px(6.0))
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_imp.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = ent_enh_imp.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.enhance_composer_prompt(
+                                                                    explain::PromptEnhanceMode::Improve,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Sparkles)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.accent),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child("Enhance prompt: Improve"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child("Local"),
+                                                    )
+                                            })
+                                            .child({
+                                                let pop_rep = cx.entity().downgrade();
+                                                h_flex()
+                                                    .id("plus-opt-enhance-rephrase")
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(px(6.0))
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_rep.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = ent_enh_rep.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.enhance_composer_prompt(
+                                                                    explain::PromptEnhanceMode::Rephrase,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Pencil)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child("Enhance prompt: Rephrase"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child("Concise"),
+                                                    )
+                                            })
+                                            .child({
+                                                let pop_cus = cx.entity().downgrade();
+                                                h_flex()
+                                                    .id("plus-opt-enhance-custom")
+                                                    .w_full()
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py_1p5()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(px(6.0))
+                                                    .hover(move |d| d.bg(p.chip))
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_cus.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = ent_enh_cus.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.show_custom_enhance_editor = true;
+                                                                this.custom_enhance_input
+                                                                    .update(cx, |s, cx| s.focus(window, cx));
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Settings2)
+                                                                    .size(px(13.0))
+                                                                    .text_color(p.muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child("Enhance with custom rule…"),
+                                                            ),
                                                     )
                                             })
                                     }),
@@ -8020,6 +8230,7 @@ impl Render for ChatWindow {
                                             },
                                         )
                                     })
+                                    .child(self.render_thread_groups_sidebar_section(p, cx))
                                     .when(!rendered_pinned_sessions.is_empty(), |col| {
                                         col.child(
                                             v_flex()
@@ -8727,6 +8938,41 @@ impl Render for ChatWindow {
                                     .when_some(toolbar_controls, |row, controls| {
                                         row.child(controls)
                                     })
+                                    .when(
+                                        self.selected_project.is_some()
+                                            && self.active_session.is_some(),
+                                        |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .id("header-popout-thread")
+                                                    .size(px(26.0))
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(crate::design::radius::SM)
+                                                    .cursor_pointer()
+                                                    .hover(move |d| d.bg(p.hover))
+                                                    .tooltip(|w, cx| {
+                                                        Tooltip::new("Pop out thread in new window")
+                                                            .build(w, cx)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, _| {
+                                                            window.prevent_default();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pop_out_current_thread(cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ExternalLink)
+                                                            .size(px(13.5))
+                                                            .text_color(p.muted),
+                                                    ),
+                                            )
+                                        },
+                                    )
                                     .when(info_panel_fits, |row| {
                                         let open = self.show_info_panel;
                                         row.child(
@@ -9340,6 +9586,8 @@ impl Render for ChatWindow {
                                                 this.pending_referenced_threads.clear();
                                                 this.pending_pasted_texts.clear();
                                                 this.pending_quotes.clear();
+                                                this.clear_voice_drafts_on_send();
+                                                this.pre_enhance_draft = None;
                                                 this.active_skill = None;
                                                 this.attach_notice = None;
                                             }
