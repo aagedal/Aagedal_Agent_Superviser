@@ -26,7 +26,7 @@ ort = "=2.0.0-rc.12"
 [target.'cfg(target_os = "macos")'.dependencies]
 transcribe-cpp = { version = "0.6", features = ["metal"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSUUID", "NSValue", "NSObject"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSDictionary", "NSError", "NSURL", "NSUUID", "NSValue", "NSObject"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFString", "CFArray", "CFNumber"] }
 objc2-core-audio = { version = "0.3", features = ["AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
 objc2-core-audio-types = { version = "0.3", features = ["CoreAudioBaseTypes"] }

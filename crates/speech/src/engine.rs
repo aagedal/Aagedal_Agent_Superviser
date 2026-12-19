@@ -528,6 +528,9 @@ impl LoadedSpeechModel {
                     .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;
                 Box::new(engine)
             }
+            SpeechBackend::ParakeetCoreMl => Box::new(
+                crate::coreml_parakeet::ParakeetCoreMlModel::load(&target.load_path, &target.name)?,
+            ),
             SpeechBackend::SenseVoice => {
                 let engine = SenseVoiceModel::load(&target.load_path, &quant)
                     .map_err(|e| anyhow::anyhow!("failed to load {}: {e}", target.name))?;

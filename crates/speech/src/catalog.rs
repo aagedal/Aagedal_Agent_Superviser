@@ -78,6 +78,9 @@ pub enum SpeechBackend {
     TranscribeCpp,
     /// NVIDIA Parakeet TDT via ONNX Runtime (very fast on CPU; leaves GPU/VRAM free for LLMs).
     Parakeet,
+    /// NVIDIA Parakeet TDT via native Apple Core ML targeting the Neural Engine
+    /// (`MLComputeUnitsCPUAndNeuralEngine`, 0% GPU on Apple Silicon Macs).
+    ParakeetCoreMl,
     /// FunAudioLLM SenseVoice via ONNX Runtime (fast CJK + English).
     SenseVoice,
     /// NVIDIA Canary via ONNX Runtime (multilingual European).
@@ -98,6 +101,7 @@ impl SpeechBackend {
             Self::Whisper => "Whisper",
             Self::TranscribeCpp => "GGUF",
             Self::Parakeet => "Parakeet",
+            Self::ParakeetCoreMl => "Parakeet ANE",
             Self::SenseVoice => "SenseVoice",
             Self::Canary => "Canary",
             Self::Moonshine => "Moonshine",
@@ -119,6 +123,7 @@ impl SpeechBackend {
             Self::Parakeet | Self::SenseVoice | Self::Canary | Self::Moonshine | Self::Cohere => {
                 "Fast CPU (ONNX)"
             }
+            Self::ParakeetCoreMl => "Neural Engine (0% GPU)",
             Self::Miskal => "Ultra-light CPU",
             Self::SileroVad => "Built-in (ONNX)",
         }
@@ -252,6 +257,7 @@ impl SpeechModelSpec {
     pub fn managed_load_path(&self, speech_models_dir: &Path) -> PathBuf {
         match self.backend {
             SpeechBackend::Parakeet
+            | SpeechBackend::ParakeetCoreMl
             | SpeechBackend::SenseVoice
             | SpeechBackend::Canary
             | SpeechBackend::Moonshine
@@ -346,6 +352,7 @@ impl SpeechModelSpec {
     fn find_in_external_dir(&self, root: &Path, app_name: &str) -> Option<ResolvedSpeechModel> {
         match self.backend {
             SpeechBackend::Parakeet
+            | SpeechBackend::ParakeetCoreMl
             | SpeechBackend::SenseVoice
             | SpeechBackend::Canary
             | SpeechBackend::Moonshine
@@ -893,6 +900,25 @@ fn inspect_onnx_model_dir(app_name: &str, dir: &Path) -> Option<DiscoveredSpeech
             .unwrap_or(false)
     };
 
+    // 0. Parakeet TDT v3 Core ML (FluidInference .mlmodelc bundles for Apple Neural Engine)
+    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && crate::coreml_parakeet::ParakeetCoreMlLayout::is_valid_dir(dir)
+    {
+        return Some(DiscoveredSpeechModel {
+            id: PARAKEET_V3_COREML_ID.to_string(),
+            name: "Parakeet TDT 0.6B v3 (Core ML · ANE)".to_string(),
+            backend: SpeechBackend::ParakeetCoreMl,
+            app: app_name.to_string(),
+            load_path: dir.to_path_buf(),
+            size_bytes: dir_size_bytes(dir),
+            is_fp32: false,
+            is_int4: false,
+            supports_language_hint: false,
+            languages: PARAKEET_V3_LANGUAGES.iter().map(|s| (*s).to_string()).collect(),
+            curated_id: Some(PARAKEET_V3_COREML_ID.to_string()),
+        });
+    }
+
     // 1. Parakeet TDT (V2 or V3, Int8 or FP32)
     let parakeet_int8 = has("encoder-model.int8.onnx")
         && has("decoder_joint-model.int8.onnx")
@@ -1153,6 +1179,7 @@ pub const LANGUAGES: &[LanguageOption] = &[
 ];
 
 pub const SILERO_VAD_ID: &str = "silero-vad-v4";
+pub const PARAKEET_V3_COREML_ID: &str = "parakeet-tdt-0.6b-v3-coreml";
 pub const PARAKEET_V3_ID: &str = "parakeet-tdt-0.6b-v3-int8";
 pub const WHISPER_TURBO_Q5_ID: &str = "whisper-large-v3-turbo-q5_0";
 pub const COHERE_TRANSCRIBE_2_ID: &str = "cohere-transcribe-2.0-q5_k_m";
@@ -1182,6 +1209,125 @@ pub const SILERO_VAD_SPEC: SpeechModelSpec = SpeechModelSpec {
 
 /// Curated speech-to-text models offered in Settings -> Speech.
 pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
+    SpeechModelSpec {
+        id: PARAKEET_V3_COREML_ID,
+        name: "Parakeet TDT 0.6B v3 (Neural Engine)",
+        backend: SpeechBackend::ParakeetCoreMl,
+        summary: "Native Apple Core ML bundle running strictly on Apple Silicon Neural Engine + CPU (0% GPU usage, ~3–5 W) for 25 European languages. Leaves Metal GPU 100% free for your local LLM.",
+        approx_bytes: 482_681_821,
+        approx_ram_bytes: 700_000_000,
+        languages: PARAKEET_V3_LANGUAGES,
+        supports_language_hint: false,
+        recommended: true,
+        files: &[
+            ModelArtifact {
+                filename: "Preprocessor.mlmodelc/analytics/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Preprocessor.mlmodelc/analytics/coremldata.bin"],
+                approx_bytes: 243,
+            },
+            ModelArtifact {
+                filename: "Preprocessor.mlmodelc/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Preprocessor.mlmodelc/coremldata.bin"],
+                approx_bytes: 486,
+            },
+            ModelArtifact {
+                filename: "Preprocessor.mlmodelc/metadata.json",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Preprocessor.mlmodelc/metadata.json"],
+                approx_bytes: 2_841,
+            },
+            ModelArtifact {
+                filename: "Preprocessor.mlmodelc/model.mil",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Preprocessor.mlmodelc/model.mil"],
+                approx_bytes: 28_181,
+            },
+            ModelArtifact {
+                filename: "Preprocessor.mlmodelc/weights/weight.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Preprocessor.mlmodelc/weights/weight.bin"],
+                approx_bytes: 491_072,
+            },
+            ModelArtifact {
+                filename: "Encoder.mlmodelc/analytics/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Encoder.mlmodelc/analytics/coremldata.bin"],
+                approx_bytes: 243,
+            },
+            ModelArtifact {
+                filename: "Encoder.mlmodelc/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Encoder.mlmodelc/coremldata.bin"],
+                approx_bytes: 485,
+            },
+            ModelArtifact {
+                filename: "Encoder.mlmodelc/metadata.json",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Encoder.mlmodelc/metadata.json"],
+                approx_bytes: 2_921,
+            },
+            ModelArtifact {
+                filename: "Encoder.mlmodelc/model.mil",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Encoder.mlmodelc/model.mil"],
+                approx_bytes: 959_769,
+            },
+            ModelArtifact {
+                filename: "Encoder.mlmodelc/weights/weight.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Encoder.mlmodelc/weights/weight.bin"],
+                approx_bytes: 445_187_200,
+            },
+            ModelArtifact {
+                filename: "Decoder.mlmodelc/analytics/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Decoder.mlmodelc/analytics/coremldata.bin"],
+                approx_bytes: 243,
+            },
+            ModelArtifact {
+                filename: "Decoder.mlmodelc/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Decoder.mlmodelc/coremldata.bin"],
+                approx_bytes: 554,
+            },
+            ModelArtifact {
+                filename: "Decoder.mlmodelc/metadata.json",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Decoder.mlmodelc/metadata.json"],
+                approx_bytes: 3_427,
+            },
+            ModelArtifact {
+                filename: "Decoder.mlmodelc/model.mil",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Decoder.mlmodelc/model.mil"],
+                approx_bytes: 13_110,
+            },
+            ModelArtifact {
+                filename: "Decoder.mlmodelc/weights/weight.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/Decoder.mlmodelc/weights/weight.bin"],
+                approx_bytes: 23_604_992,
+            },
+            ModelArtifact {
+                filename: "JointDecision.mlmodelc/analytics/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/JointDecision.mlmodelc/analytics/coremldata.bin"],
+                approx_bytes: 243,
+            },
+            ModelArtifact {
+                filename: "JointDecision.mlmodelc/coremldata.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/JointDecision.mlmodelc/coremldata.bin"],
+                approx_bytes: 534,
+            },
+            ModelArtifact {
+                filename: "JointDecision.mlmodelc/metadata.json",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/JointDecision.mlmodelc/metadata.json"],
+                approx_bytes: 2_936,
+            },
+            ModelArtifact {
+                filename: "JointDecision.mlmodelc/model.mil",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/JointDecision.mlmodelc/model.mil"],
+                approx_bytes: 9_723,
+            },
+            ModelArtifact {
+                filename: "JointDecision.mlmodelc/weights/weight.bin",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/JointDecision.mlmodelc/weights/weight.bin"],
+                approx_bytes: 12_642_764,
+            },
+            ModelArtifact {
+                filename: "parakeet_vocab.json",
+                urls: &["https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/main/parakeet_vocab.json"],
+                approx_bytes: 151_122,
+            },
+        ],
+        external_aliases: &["parakeet-tdt-0.6b-v3-coreml"],
+    },
     SpeechModelSpec {
         id: PARAKEET_V3_ID,
         name: "Parakeet TDT 0.6B v3 (Int8)",
@@ -1401,12 +1547,17 @@ pub fn language_label(code: &str) -> String {
 
 /// Returns all STT models supporting `lang_code`, ordered with recommended models first.
 pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
+    let apple_silicon = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     let mut matching: Vec<&'static SpeechModelSpec> = SPEECH_MODELS
         .iter()
-        .filter(|m| m.supports_language(lang_code))
+        .filter(|m| {
+            m.supports_language(lang_code)
+                && (m.backend != SpeechBackend::ParakeetCoreMl || apple_silicon)
+        })
         .collect();
-    // Prefer Cohere Transcribe 2.0 for Arabic (where it leads open ASR), Parakeet v3 for its
-    // 25-language European set / Auto, and Whisper Turbo otherwise, keeping recommended picks on top.
+    // Prefer Cohere Transcribe 2.0 for Arabic (where it leads open ASR), Parakeet v3 (Core ML
+    // ANE first on Apple Silicon, then ONNX CPU) for its 25-language European set / Auto, and
+    // Whisper Turbo otherwise, keeping recommended picks on top.
     let norm = lang_code.trim().to_ascii_lowercase();
     let parakeet_native = norm == "auto" || norm.is_empty() || PARAKEET_V3_LANGUAGES.contains(&norm.as_str());
     let arabic_preferred = norm == "ar";
@@ -1416,22 +1567,25 @@ pub fn models_for_language(lang_code: &str) -> Vec<&'static SpeechModelSpec> {
             match m.backend {
                 SpeechBackend::TranscribeCpp => 0,
                 SpeechBackend::Whisper => 1,
-                SpeechBackend::Parakeet => 2,
-                SpeechBackend::Miskal => 3,
-                SpeechBackend::SileroVad => 4,
-                _ => 3,
+                SpeechBackend::ParakeetCoreMl => 2,
+                SpeechBackend::Parakeet => 3,
+                SpeechBackend::Miskal => 4,
+                SpeechBackend::SileroVad => 5,
+                _ => 4,
             }
         } else {
             match (parakeet_native, m.backend) {
-                (true, SpeechBackend::Parakeet) => 0,
-                (true, SpeechBackend::TranscribeCpp) => 1,
-                (true, SpeechBackend::Whisper) => 2,
+                (true, SpeechBackend::ParakeetCoreMl) => 0,
+                (true, SpeechBackend::Parakeet) => 1,
+                (true, SpeechBackend::TranscribeCpp) => 2,
+                (true, SpeechBackend::Whisper) => 3,
                 (false, SpeechBackend::Whisper) => 0,
                 (false, SpeechBackend::TranscribeCpp) => 1,
-                (false, SpeechBackend::Parakeet) => 2,
-                (_, SpeechBackend::Miskal) => 3,
-                (_, SpeechBackend::SileroVad) => 4,
-                _ => 3,
+                (false, SpeechBackend::ParakeetCoreMl) => 2,
+                (false, SpeechBackend::Parakeet) => 3,
+                (_, SpeechBackend::Miskal) => 4,
+                (_, SpeechBackend::SileroVad) => 5,
+                _ => 4,
             }
         };
         (rec_rank, engine_rank)
@@ -1476,6 +1630,11 @@ pub async fn download_model(
             bail!("Download cancelled");
         }
         let dest = dir.join(artifact.filename);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
         if let Ok(meta) = tokio::fs::metadata(&dest).await
             && meta.is_file()
             && meta.len() > 0
