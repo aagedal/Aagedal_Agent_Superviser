@@ -1,7 +1,111 @@
 //! Whole-turn folding (`Worked · N steps` / `Cut off by a steer`), tool-call visibility modes
-//! (`Show all` / `Hide successful` / `Hide all` / `Zen`), and auto-folding for tall user prompts.
+//! (`Show all` / `Hide successful` / `Hide all` / `Zen`), long-thread turn windowing, and
+//! auto-folding for tall user prompts.
 
 use super::*;
+
+/// Default number of most-recent user turns mounted eagerly in the GPUI transcript.
+/// Older turns stay collapsed behind a one-click `"Show earlier N turns"` bar (and auto-reveal
+/// on Minimap or Transcript Find jumps) so opening 100–200+ turn threads stays fast.
+pub(super) const DEFAULT_VISIBLE_TURNS: usize = 24;
+
+/// Computes `(start_block_idx, hidden_turn_count)` for trailing turn windowing.
+/// Returns `(0, 0)` when `visible_turns` is `None` or the thread has `<= limit` user turns.
+pub(super) fn compute_visible_window_start(
+    blocks: &[ChatBlock],
+    visible_turns: Option<usize>,
+) -> (usize, usize) {
+    let Some(limit) = visible_turns else {
+        return (0, 0);
+    };
+    if limit == 0 || blocks.is_empty() {
+        return (0, 0);
+    }
+    let user_positions: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, ChatBlock::User { .. }).then_some(i))
+        .collect();
+    if user_positions.len() <= limit {
+        return (0, 0);
+    }
+    let hidden = user_positions.len() - limit;
+    (user_positions[hidden], hidden)
+}
+
+/// Returns the updated `visible_turn_window` needed to ensure `block_idx` is mounted
+/// (with a small leading buffer of 4 turns, or `None` when reaching the start of the thread).
+pub(super) fn window_for_block_idx(
+    blocks: &[ChatBlock],
+    current_window: Option<usize>,
+    block_idx: usize,
+) -> Option<usize> {
+    let (start_idx, _) = compute_visible_window_start(blocks, current_window);
+    if block_idx >= start_idx {
+        return current_window;
+    }
+    let user_positions: Vec<usize> = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| matches!(b, ChatBlock::User { .. }).then_some(i))
+        .collect();
+    let total_turns = user_positions.len();
+    let target_turn = user_positions
+        .iter()
+        .rposition(|&pos| pos <= block_idx)
+        .unwrap_or(0);
+    let desired_start_turn = target_turn.saturating_sub(4);
+    if desired_start_turn == 0 {
+        None
+    } else {
+        Some(total_turns - desired_start_turn)
+    }
+}
+
+/// Structural fingerprint of `blocks` that intentionally ignores streaming text length/content
+/// once an assistant block is non-empty, so `derive_turn_folds` and `compute_turn_edit_summaries`
+/// stay cached across every 33ms streaming repaint.
+pub(super) fn blocks_structure_fingerprint(blocks: &[ChatBlock]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    blocks.len().hash(&mut h);
+    for b in blocks {
+        std::mem::discriminant(b).hash(&mut h);
+        match b {
+            ChatBlock::User { steered, .. } => {
+                steered.hash(&mut h);
+            }
+            ChatBlock::Assistant {
+                id,
+                text,
+                guard_notes,
+                ..
+            } => {
+                id.hash(&mut h);
+                (!text.trim().is_empty()).hash(&mut h);
+                (!guard_notes.is_empty()).hash(&mut h);
+            }
+            ChatBlock::Thinking { id, .. } => {
+                id.hash(&mut h);
+            }
+            ChatBlock::ToolCall(tc) => {
+                tc.id.hash(&mut h);
+                tc.kind.hash(&mut h);
+                tc.status.hash(&mut h);
+                tc.approval.is_some().hash(&mut h);
+                tc.subject.hash(&mut h);
+                tc.diff.len().hash(&mut h);
+            }
+            ChatBlock::Compaction { id, .. } | ChatBlock::SessionDivider { id, .. } => {
+                id.hash(&mut h);
+            }
+            ChatBlock::StatusNote { is_error, .. } => {
+                is_error.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
 
 /// Controls how much intermediate tool and narration activity is shown in the chat timeline.
 /// Approvals, guard blocks, and errors are always shown regardless of mode.
@@ -475,5 +579,49 @@ mod tests {
         ];
         let folds = derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll);
         assert!(folds.is_empty());
+    }
+
+    #[test]
+    fn visible_turn_window_slices_trailing_turns_and_reveals_target_block() {
+        let mut blocks = Vec::new();
+        for i in 0..30 {
+            blocks.push(user(&format!("Turn {i}"), false));
+            blocks.push(assistant(i * 2 + 1, &format!("Reply {i}")));
+        }
+        // 30 turns, default window 24 -> 6 hidden turns, starting at turn 6 (block index 12).
+        assert_eq!(compute_visible_window_start(&blocks, Some(24)), (12, 6));
+        assert_eq!(compute_visible_window_start(&blocks, None), (0, 0));
+        assert_eq!(compute_visible_window_start(&blocks, Some(40)), (0, 0));
+
+        // Jumping inside the visible window keeps the current window unchanged.
+        assert_eq!(window_for_block_idx(&blocks, Some(24), 20), Some(24));
+        // Jumping near the beginning reveals all turns cleanly.
+        assert_eq!(window_for_block_idx(&blocks, Some(24), 2), None);
+        // Jumping to turn 5 in a 40-turn thread expands enough to include turn 5 + 4 margin.
+        let mut long_blocks = Vec::new();
+        for i in 0..40 {
+            long_blocks.push(user(&format!("Turn {i}"), false));
+            long_blocks.push(assistant(i * 2 + 1, &format!("Reply {i}")));
+        }
+        let expanded = window_for_block_idx(&long_blocks, Some(24), 20);
+        assert_eq!(expanded, Some(34)); // turn 10 - 4 margin = turn 6 -> 40 - 6 = 34 turns
+        let (new_start, _) = compute_visible_window_start(&long_blocks, expanded);
+        assert!(new_start <= 20);
+    }
+
+    #[test]
+    fn structure_fingerprint_stays_stable_while_streaming_text_grows() {
+        let mut blocks = vec![user("Hi", false), assistant(1, "Hello")];
+        let fp1 = blocks_structure_fingerprint(&blocks);
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            text.push_str(" world, streaming many more tokens...");
+        }
+        let fp2 = blocks_structure_fingerprint(&blocks);
+        assert_eq!(fp1, fp2, "streaming text appends must not invalidate structural caches");
+
+        // Adding a new tool call must invalidate the structural fingerprint.
+        blocks.push(tool(2, "running…"));
+        let fp3 = blocks_structure_fingerprint(&blocks);
+        assert_ne!(fp2, fp3);
     }
 }

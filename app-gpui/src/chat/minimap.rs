@@ -445,20 +445,33 @@ impl ChatWindow {
         built
     }
 
-    /// Scrolls the chat timeline directly to `block_idx`, using measured block coordinates when
-    /// available and falling back to a proportional offset otherwise.
+    /// Scrolls the chat timeline directly to `block_idx`, auto-expanding the trailing turn window
+    /// when `block_idx` lies in earlier hidden turns, and using measured block coordinates when
+    /// available (falling back to a proportional offset otherwise).
     pub(super) fn jump_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        let expanded_window =
+            turn_folding::window_for_block_idx(&self.blocks, self.visible_turn_window, block_idx);
+        if expanded_window != self.visible_turn_window {
+            self.visible_turn_window = expanded_window;
+            self.block_content_tops.borrow_mut().clear();
+        }
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if max_y <= 0.0 || self.blocks.is_empty() {
             cx.notify();
             return;
         }
+        let (window_start, _) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
+        let visible_span = self.blocks.len().saturating_sub(window_start).max(1);
         let target_content_y = self
             .block_content_tops
             .borrow()
             .get(&block_idx)
             .copied()
-            .unwrap_or_else(|| (block_idx as f32 / self.blocks.len().max(1) as f32) * max_y);
+            .unwrap_or_else(|| {
+                let rel = block_idx.saturating_sub(window_start);
+                (rel as f32 / visible_span as f32) * max_y
+            });
         let clamped_y = (target_content_y - MINIMAP_TARGET_OFFSET_PX).clamp(0.0, max_y);
         let target_offset = px(-clamped_y);
         self.auto_scroll = (max_y - clamped_y) <= 16.0;

@@ -2387,36 +2387,42 @@ impl ChatWindow {
     }
 
     pub(super) fn transcript_find_matches(&self, query: &str) -> Vec<usize> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim();
         if q.is_empty() {
             return Vec::new();
         }
+        let q_lower = q.to_ascii_lowercase();
+        let needle = q_lower.as_bytes();
+        // Zero-allocation ASCII case-insensitive substring check (falls back to UTF-8
+        // lowercasing only when the query contains non-ASCII characters).
+        let is_ascii = q.is_ascii();
+        let contains_ci = |haystack: &str| -> bool {
+            if !is_ascii {
+                return haystack.to_lowercase().contains(&q_lower);
+            }
+            let hay = haystack.as_bytes();
+            if needle.len() > hay.len() {
+                return false;
+            }
+            hay.windows(needle.len())
+                .any(|w| w.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+        };
         self.blocks
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
                 let matched = match b {
-                    ChatBlock::User { text, .. } => text.to_ascii_lowercase().contains(&q),
-                    ChatBlock::Assistant { text, .. } => text.to_ascii_lowercase().contains(&q),
-                    ChatBlock::Thinking { text, .. } => text.to_ascii_lowercase().contains(&q),
+                    ChatBlock::User { text, .. } => contains_ci(text),
+                    ChatBlock::Assistant { text, .. } => contains_ci(text),
+                    ChatBlock::Thinking { text, .. } => contains_ci(text),
                     ChatBlock::ToolCall(tc) => {
-                        tc.subject.to_ascii_lowercase().contains(&q)
-                            || tc
-                                .output
-                                .as_deref()
-                                .is_some_and(|o| o.to_ascii_lowercase().contains(&q))
-                            || tc
-                                .diff
-                                .iter()
-                                .any(|l| l.text.to_ascii_lowercase().contains(&q))
+                        contains_ci(&tc.subject)
+                            || tc.output.as_deref().is_some_and(contains_ci)
+                            || tc.diff.iter().any(|l| contains_ci(&l.text))
                     }
-                    ChatBlock::Compaction { summary, .. } => {
-                        summary.to_ascii_lowercase().contains(&q)
-                    }
-                    ChatBlock::StatusNote { text, .. } => text.to_ascii_lowercase().contains(&q),
-                    ChatBlock::SessionDivider { label, .. } => {
-                        label.to_ascii_lowercase().contains(&q)
-                    }
+                    ChatBlock::Compaction { summary, .. } => contains_ci(summary),
+                    ChatBlock::StatusNote { text, .. } => contains_ci(text),
+                    ChatBlock::SessionDivider { label, .. } => contains_ci(label),
                 };
                 matched.then_some(i)
             })
@@ -2438,6 +2444,13 @@ impl ChatWindow {
         self.transcript_find_idx = idx;
         let block_idx = matches[idx];
         let mut expanded = false;
+        let expanded_window =
+            turn_folding::window_for_block_idx(&self.blocks, self.visible_turn_window, block_idx);
+        if expanded_window != self.visible_turn_window {
+            self.visible_turn_window = expanded_window;
+            self.block_content_tops.borrow_mut().clear();
+            expanded = true;
+        }
         // Expand standalone Compaction blocks directly (they are outside `work_group_ranges`).
         if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx)
             && !*open
@@ -2449,7 +2462,8 @@ impl ChatWindow {
         if self.expanded_user_prompts.insert(block_idx) {
             expanded = true;
         }
-        for fold in turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility) {
+        let folds = self.turn_folds_cached();
+        for fold in folds.iter() {
             if block_idx >= fold.start
                 && block_idx < fold.end
                 && self.expanded_turn_folds.insert(fold.turn_key)

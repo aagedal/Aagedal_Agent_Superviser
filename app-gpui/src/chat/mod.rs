@@ -103,6 +103,14 @@ type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 type ImageRelCache = HashMap<(String, std::path::PathBuf), Option<String>>;
 type ExplainedCmdCache = HashMap<String, std::sync::Arc<Vec<explain::ExplainedToken>>>;
+type TurnFoldsCache = (
+    (u64, u64, bool, turn_folding::ToolCallVisibility),
+    std::sync::Arc<Vec<turn_folding::TurnFoldSpan>>,
+);
+type TurnEditSummariesCache = (
+    (u64, u64),
+    std::sync::Arc<HashMap<usize, (usize, usize, usize, bool)>>,
+);
 
 pub struct ChatWindow {
     backend: Arc<Backend>,
@@ -468,10 +476,11 @@ pub struct ChatWindow {
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
-    // Whole-turn folding, tool-call visibility mode, and long user-prompt folding
+    // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
+    visible_turn_window: Option<usize>,
     show_shortcuts_help: bool,
     show_command_palette: bool,
     command_palette_search: Entity<InputState>,
@@ -502,6 +511,8 @@ pub struct ChatWindow {
     image_rel_cache: std::cell::RefCell<ImageRelCache>,
     visual_parts_cache: std::cell::RefCell<VisualPartsCache>,
     explained_cmd_cache: std::cell::RefCell<ExplainedCmdCache>,
+    turn_folds_cache: std::cell::RefCell<Option<TurnFoldsCache>>,
+    turn_edit_summaries_cache: std::cell::RefCell<Option<TurnEditSummariesCache>>,
     context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
     _keystroke_sub: Subscription,
@@ -1515,6 +1526,7 @@ impl ChatWindow {
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
+            visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
             show_shortcuts_help: false,
             show_command_palette: false,
             command_palette_search,
@@ -1542,6 +1554,8 @@ impl ChatWindow {
             image_rel_cache: std::cell::RefCell::new(HashMap::new()),
             visual_parts_cache: std::cell::RefCell::new(HashMap::new()),
             explained_cmd_cache: std::cell::RefCell::new(HashMap::new()),
+            turn_folds_cache: std::cell::RefCell::new(None),
+            turn_edit_summaries_cache: std::cell::RefCell::new(None),
             context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
@@ -7324,8 +7338,8 @@ impl Render for ChatWindow {
         let centered_empty =
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
-        let turn_folds = turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
-        let turn_edit_summaries = Self::compute_turn_edit_summaries(&self.blocks);
+        let turn_folds = self.turn_folds_cached();
+        let turn_edit_summaries = self.turn_edit_summaries_cached();
         let loaded_explain_ref = loaded_explain_model_name.as_deref();
         let active_find_matches: Vec<usize> = if self.show_transcript_find {
             let q = self.transcript_find_input.read(cx).value().to_string();
@@ -7333,7 +7347,67 @@ impl Render for ChatWindow {
         } else {
             Vec::new()
         };
-        let mut bi = 0;
+        let (render_start_idx, hidden_earlier_turns) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
+        if hidden_earlier_turns > 0 {
+            let step = turn_folding::DEFAULT_VISIBLE_TURNS;
+            let show_more_count = hidden_earlier_turns.min(step);
+            let plural = if hidden_earlier_turns == 1 { "" } else { "s" };
+            rendered_blocks.push(
+                h_flex()
+                    .id("earlier-turns-window-bar")
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line.opacity(0.75))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!(
+                                "{hidden_earlier_turns} earlier turn{plural} collapsed for fast scrolling"
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("show-earlier-turns-step")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("Show {show_more_count} earlier"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this
+                                            .visible_turn_window
+                                            .map(|n| n.saturating_add(step));
+                                        this.visible_turn_window = next;
+                                        this.block_content_tops.borrow_mut().clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("show-all-turns")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Show all")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visible_turn_window = None;
+                                        this.block_content_tops.borrow_mut().clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let mut bi = render_start_idx;
         let mut expanded_fold_end: usize = 0;
         while bi < self.blocks.len() {
             if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {

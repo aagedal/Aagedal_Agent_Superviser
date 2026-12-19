@@ -1010,7 +1010,16 @@ impl ChatWindow {
                         self.errored_sessions.insert(chat.clone());
                     }
                     if !is_active {
-                        self.refresh_sessions(cx);
+                        if let Some(proj_id) = self
+                            .sessions
+                            .iter()
+                            .find(|s| s.engine == ChatEngine::Builtin && s.id == chat)
+                            .map(|s| s.project_id.clone())
+                        {
+                            self.refresh_builtin_project_sessions(proj_id, cx);
+                        } else {
+                            self.refresh_sessions(cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -1045,7 +1054,51 @@ impl ChatWindow {
         self.project_file_cache.borrow_mut().clear();
         self.image_rel_cache.borrow_mut().clear();
         self.visual_parts_cache.borrow_mut().clear();
+        *self.turn_folds_cache.borrow_mut() = None;
+        *self.turn_edit_summaries_cache.borrow_mut() = None;
         *self.context_breakdown_cache.borrow_mut() = None;
+    }
+
+    /// Returns cached whole-turn fold spans keyed by structural block topology (ignoring
+    /// streaming token length so 30fps stream frames don't re-derive folds across the transcript).
+    pub(super) fn turn_folds_cached(&self) -> std::sync::Arc<Vec<turn_folding::TurnFoldSpan>> {
+        let key = (
+            self.chat_gen,
+            turn_folding::blocks_structure_fingerprint(&self.blocks),
+            self.busy,
+            self.tool_visibility,
+        );
+        if let Some((cached_key, hit)) = self.turn_folds_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return hit.clone();
+        }
+        let built = std::sync::Arc::new(turn_folding::derive_turn_folds(
+            &self.blocks,
+            self.busy,
+            self.tool_visibility,
+        ));
+        *self.turn_folds_cache.borrow_mut() = Some((key, built.clone()));
+        built
+    }
+
+    /// Returns cached per-turn edit summaries keyed by structural block topology so streaming
+    /// text deltas don't re-scan every block on every frame.
+    pub(super) fn turn_edit_summaries_cached(
+        &self,
+    ) -> std::sync::Arc<HashMap<usize, (usize, usize, usize, bool)>> {
+        let key = (
+            self.chat_gen,
+            turn_folding::blocks_structure_fingerprint(&self.blocks),
+        );
+        if let Some((cached_key, hit)) = self.turn_edit_summaries_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return hit.clone();
+        }
+        let built = std::sync::Arc::new(Self::compute_turn_edit_summaries(&self.blocks));
+        *self.turn_edit_summaries_cache.borrow_mut() = Some((key, built.clone()));
+        built
     }
 
     pub(super) fn cached_explained_command(
@@ -1199,7 +1252,13 @@ impl ChatWindow {
                 is_error: true,
             });
         }
-        self.refresh_sessions(cx);
+        if self.engine == ChatEngine::Builtin
+            && let Some(pid) = self.selected_project.clone()
+        {
+            self.refresh_builtin_project_sessions(pid, cx);
+        } else {
+            self.refresh_sessions(cx);
+        }
         self.refresh_git(false, cx);
         if self.show_diff_drawer {
             self.refresh_diff_drawer(cx);
