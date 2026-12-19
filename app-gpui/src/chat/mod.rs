@@ -6754,7 +6754,7 @@ impl Drop for RenderPerfGuard {
                 "slow ChatWindow::render frame"
             );
         }
-        if frame_no % 60 == 0 {
+        if frame_no.is_multiple_of(60) {
             let max_us = MAX_US.swap(0, Ordering::Relaxed);
             TOTAL_US.store(0, Ordering::Relaxed);
             tracing::info!(
