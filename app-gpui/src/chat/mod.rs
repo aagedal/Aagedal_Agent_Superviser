@@ -6907,6 +6907,7 @@ impl Render for ChatWindow {
         }
         let active_subagents = self.backend.app.subagents.active_count_by_session();
         let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
+        let chat_titles = self.backend.app.chat_titles_snapshot();
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
         let working_count = working_sessions.len();
         let working_expanded = self.show_working_shelf
@@ -6924,7 +6925,28 @@ impl Render for ChatWindow {
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        // Only snapshot lightweight project header metadata when grouped sidebar view is active
+        // (avoids cloning every full `Project` struct + rules + custom prompts on each 33ms frame).
+        let sidebar_projects: Vec<(String, String, Isolation, std::path::PathBuf)> =
+            if group_by_project {
+                self.backend
+                    .app
+                    .settings
+                    .lock_or_recover()
+                    .projects
+                    .iter()
+                    .map(|pr| {
+                        (
+                            pr.id.clone(),
+                            pr.name.clone(),
+                            pr.isolation,
+                            pr.main().to_path_buf(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let draft_model = if self.engine.is_subscription() {
             self.selected_model_name()
         } else {
@@ -6945,6 +6967,7 @@ impl Render for ChatWindow {
                     any_subscription_session,
                     &active_subagents,
                     &active_pr_watches,
+                    &chat_titles,
                     p,
                     window,
                     cx,
@@ -6961,9 +6984,9 @@ impl Render for ChatWindow {
                     project_order.push((s.project_id.clone(), s.project_name.clone(), s.isolation));
                 }
             }
-            for pr in &all_projects {
-                if !project_order.iter().any(|(pid, _, _)| pid == &pr.id) {
-                    project_order.push((pr.id.clone(), pr.name.clone(), pr.isolation));
+            for (pr_id, pr_name, pr_iso, _) in &sidebar_projects {
+                if !project_order.iter().any(|(pid, _, _)| pid == pr_id) {
+                    project_order.push((pr_id.clone(), pr_name.clone(), *pr_iso));
                 }
             }
 
@@ -6991,10 +7014,10 @@ impl Render for ChatWindow {
                 let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
                 let pid_toggle = pid.clone();
                 let pid_new = pid.clone();
-                let proj_folder = all_projects
+                let proj_folder = sidebar_projects
                     .iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| p.main().to_path_buf());
+                    .find(|(id, _, _, _)| id == &pid)
+                    .map(|(_, _, _, folder)| folder.clone());
                 let new_tip = format!("New chat in {pname}");
                 let count = group_items.len();
 
@@ -7062,6 +7085,7 @@ impl Render for ChatWindow {
                                 any_subscription_session,
                                 &active_subagents,
                                 &active_pr_watches,
+                                &chat_titles,
                                 p,
                                 window,
                                 cx,
@@ -7233,6 +7257,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7255,6 +7280,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7279,6 +7305,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7303,6 +7330,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,

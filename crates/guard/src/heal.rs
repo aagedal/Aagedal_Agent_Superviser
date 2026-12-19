@@ -461,6 +461,16 @@ impl CodeTracker {
     fn is_ignored(&self) -> bool {
         self.is_in_code() || self.think_close.is_some()
     }
+
+    /// True when the tracker is mid-line outside code/think blocks with no pending fence,
+    /// inline-backtick run, or partial `<think>` tag—so a plain single-line prose chunk
+    /// containing none of `\n`, `<`, `[`, `` ` ``, `~` cannot alter tracker state.
+    fn is_plain_midline(&self) -> bool {
+        !self.is_ignored()
+            && matches!(self.line_state, LineState::Other)
+            && self.inline_run == 0
+            && self.tag_buf.is_empty()
+    }
 }
 
 /// Heals one reply's text as it streams in. Text flows on at once, except from where an
@@ -480,6 +490,19 @@ pub(crate) struct TextHealer {
 impl TextHealer {
     /// Takes the next piece of text; returns the text to pass on now and the calls it completed.
     pub fn feed(&mut self, piece: &str, tools: &Tools) -> (String, Vec<Healed>) {
+        // Fast path for normal mid-line prose tokens when nothing is buffered: if `piece`
+        // contains no newline, tag opener (`<`, `[`), or Markdown code delimiter (`` ` ``, `~`),
+        // neither healing nor `CodeTracker` state can change—pass through without buffering/draining.
+        if self.done == self.text.len()
+            && self.code_pos == self.done
+            && self.code.is_plain_midline()
+            && !piece
+                .as_bytes()
+                .iter()
+                .any(|&b| matches!(b, b'\n' | b'<' | b'[' | b'`' | b'~'))
+        {
+            return (piece.to_string(), Vec::new());
+        }
         self.text.push_str(piece);
         self.drain(tools, false)
     }
@@ -500,13 +523,23 @@ impl TextHealer {
 
     /// The first opening tag at or after `from` that isn't in Markdown code or a `<think>` block.
     fn next_opener(&mut self, mut from: usize) -> Option<usize> {
-        loop {
-            let start = from + OPENERS.iter().filter_map(|tag| self.text[from..].find(tag)).min()?;
-            if !self.in_ignored_at(start) {
+        // Every opener in `OPENERS` begins with `<` or `[`: scan once for those trigger bytes
+        // instead of running 4 separate linear substring searches per chunk.
+        while from < self.text.len() {
+            let rel = self.text.as_bytes()[from..]
+                .iter()
+                .position(|&b| b == b'<' || b == b'[')?;
+            let start = from + rel;
+            let matches_opener = {
+                let rest = &self.text[start..];
+                OPENERS.iter().any(|tag| rest.starts_with(tag))
+            };
+            if matches_opener && !self.in_ignored_at(start) {
                 return Some(start);
             }
             from = start + 1;
         }
+        None
     }
 
     fn compact(&mut self) {
@@ -611,6 +644,9 @@ impl TextHealer {
 
 /// Heals a whole reply: the text left over and the calls found.
 pub(crate) fn heal_text(text: &str, tools: &Tools) -> (String, Vec<Healed>) {
+    if !text.as_bytes().iter().any(|&b| b == b'<' || b == b'[') {
+        return (text.to_string(), Vec::new());
+    }
     let mut healer = TextHealer::default();
     let (mut out, mut calls) = healer.feed(text, tools);
     let (rest, more) = healer.finish(tools);

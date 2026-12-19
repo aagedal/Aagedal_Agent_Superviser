@@ -3279,6 +3279,7 @@ impl ChatWindow {
         any_subscription_session: bool,
         active_subagents: &HashMap<(String, String), usize>,
         active_pr_watches: &HashMap<String, PrWatchRecord>,
+        chat_titles: &HashMap<String, String>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3292,7 +3293,15 @@ impl ChatWindow {
         let sid_key = s.id.clone();
         let sid_arch = s.id.clone();
         let sid_del = s.id.clone();
-        let title_del = self.display_session_title(s);
+        let display_title = if chat_titles.is_empty() {
+            s.title.clone()
+        } else {
+            chat_titles
+                .get(&format!("{}/{}", s.project_id, s.id))
+                .cloned()
+                .unwrap_or_else(|| s.title.clone())
+        };
+        let title_del = display_title.clone();
         let engine_open = s.engine;
         let engine_key = s.engine;
         let engine_del = s.engine;
@@ -3397,7 +3406,6 @@ impl ChatWindow {
         let sid_drop = s.id.clone();
         let eng_drop = s.engine;
         let harness_key_for_drag = s.engine.harness_key().to_string();
-        let display_title = self.display_session_title(s);
         let is_renaming = self.renaming_session.as_ref()
             == Some(&(s.project_id.clone(), s.id.clone()));
         let hover_card_title: SharedString = display_title.clone().into();

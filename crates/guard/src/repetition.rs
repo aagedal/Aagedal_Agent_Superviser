@@ -70,6 +70,8 @@ pub struct RepetitionDetector {
     /// Active Markdown code fence delimiter (`b'\`'` or `b'~'`) and opening length (`>= 3`).
     code_fence: Option<(u8, usize)>,
     chars_since_tail_check: usize,
+    /// Reusable char scratch buffer for `check_tail_period` (avoids 8 KiB heap allocations every 32 chars).
+    scratch_chars: Vec<char>,
     triggered: Option<RepetitionHit>,
 }
 
@@ -221,16 +223,18 @@ impl RepetitionDetector {
         None
     }
 
-    fn check_tail_period(&self) -> Option<RepetitionHit> {
+    fn check_tail_period(&mut self) -> Option<RepetitionHit> {
         let in_code_fence = self.in_code_fence();
-        // Fast byte lower bound before allocating char buffer.
+        // Fast byte lower bound before populating char buffer.
         let min_bytes = if in_code_fence { 480 } else { 180 };
         if self.tail.len() < min_bytes {
             return None;
         }
 
         let start = tail_start_for_chars(&self.tail, TAIL_SCAN_CHARS);
-        let chars: Vec<char> = self.tail[start..].chars().collect();
+        self.scratch_chars.clear();
+        self.scratch_chars.extend(self.tail[start..].chars());
+        let chars = &self.scratch_chars;
         let n = chars.len();
         let min_chars_floor = if in_code_fence { 480 } else { 140 };
         if n < min_chars_floor {
