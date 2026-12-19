@@ -102,6 +102,15 @@ type MentionedFilesCache =
 type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::MarkdownPart>>)>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 type ImageRelCache = HashMap<(String, std::path::PathBuf), Option<String>>;
+type ExplainedCmdCache = HashMap<String, std::sync::Arc<Vec<explain::ExplainedToken>>>;
+type TurnFoldsCache = (
+    (u64, u64, bool, turn_folding::ToolCallVisibility),
+    std::sync::Arc<Vec<turn_folding::TurnFoldSpan>>,
+);
+type TurnEditSummariesCache = (
+    (u64, u64),
+    std::sync::Arc<HashMap<usize, (usize, usize, usize, bool)>>,
+);
 
 pub struct ChatWindow {
     backend: Arc<Backend>,
@@ -404,6 +413,7 @@ pub struct ChatWindow {
     // @file workspace autocomplete
     workspace_files: Vec<String>,
     workspace_files_project: Option<String>,
+    workspace_files_root: Option<std::path::PathBuf>,
     workspace_files_loaded: bool,
     workspace_files_gen: u64,
     at_file_selected: usize,
@@ -466,10 +476,11 @@ pub struct ChatWindow {
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
-    // Whole-turn folding, tool-call visibility mode, and long user-prompt folding
+    // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
+    visible_turn_window: Option<usize>,
     show_shortcuts_help: bool,
     show_command_palette: bool,
     command_palette_search: Entity<InputState>,
@@ -499,6 +510,9 @@ pub struct ChatWindow {
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
     image_rel_cache: std::cell::RefCell<ImageRelCache>,
     visual_parts_cache: std::cell::RefCell<VisualPartsCache>,
+    explained_cmd_cache: std::cell::RefCell<ExplainedCmdCache>,
+    turn_folds_cache: std::cell::RefCell<Option<TurnFoldsCache>>,
+    turn_edit_summaries_cache: std::cell::RefCell<Option<TurnEditSummariesCache>>,
     context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
     _keystroke_sub: Subscription,
@@ -1042,11 +1056,46 @@ impl ChatWindow {
                 | superviser_backend::events::EventMask::THREAD,
         );
         cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = rx.recv().await {
+            const MAX_DRAIN_BATCH: usize = 256;
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first);
+                while batch.len() < MAX_DRAIN_BATCH {
+                    match rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
                 if this
                     .update_in(cx, |this, window, cx| {
-                        let owned = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
-                        this.handle_app_event(owned, window, cx);
+                        // Coalesce consecutive full-snapshot `ChatEvent::Delta` events for the same
+                        // chat within this burst so only the newest snapshot runs `upsert_assistant`.
+                        let mut i = 0;
+                        while i < batch.len() {
+                            if let AppEvent::Chat(ChatEvent::Delta { chat, content, reasoning }) =
+                                batch[i].as_ref()
+                                && (!content.is_empty() || !reasoning.is_empty())
+                                && i + 1 < batch.len()
+                                && matches!(
+                                    batch[i + 1].as_ref(),
+                                    AppEvent::Chat(ChatEvent::Delta {
+                                        chat: next_chat,
+                                        content: next_content,
+                                        reasoning: next_reasoning,
+                                    }) if next_chat == chat
+                                        && (!next_content.is_empty() || !next_reasoning.is_empty())
+                                )
+                            {
+                                i += 1;
+                                continue;
+                            }
+                            let event = std::sync::Arc::try_unwrap(
+                                std::mem::replace(&mut batch[i], std::sync::Arc::new(AppEvent::ProxyStats)),
+                            )
+                            .unwrap_or_else(|arc| (*arc).clone());
+                            this.handle_app_event(event, window, cx);
+                            i += 1;
+                        }
                     })
                     .is_err()
                 {
@@ -1065,9 +1114,10 @@ impl ChatWindow {
                     .update(cx, |this, cx| {
                         let any_subagent_running =
                             this.subagents.iter().any(|s| s.state.is_active());
-                        let mut should_notify = this.busy
-                            || !this.working_since_by_session.is_empty()
-                            || any_subagent_running;
+                        let visible_bg_working =
+                            !this.sidebar_collapsed && !this.working_since_by_session.is_empty();
+                        let mut should_notify =
+                            this.busy || visible_bg_working || any_subagent_running;
                         let idle_empty_chat = this.blocks.is_empty()
                             && this.active_session.is_none()
                             && !this.busy
@@ -1420,6 +1470,7 @@ impl ChatWindow {
             expanded_full_diffs: HashSet::new(),
             workspace_files: Vec::new(),
             workspace_files_project: None,
+            workspace_files_root: None,
             workspace_files_loaded: false,
             workspace_files_gen: 0,
             at_file_selected: 0,
@@ -1475,6 +1526,7 @@ impl ChatWindow {
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
+            visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
             show_shortcuts_help: false,
             show_command_palette: false,
             command_palette_search,
@@ -1501,6 +1553,9 @@ impl ChatWindow {
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
             image_rel_cache: std::cell::RefCell::new(HashMap::new()),
             visual_parts_cache: std::cell::RefCell::new(HashMap::new()),
+            explained_cmd_cache: std::cell::RefCell::new(HashMap::new()),
+            turn_folds_cache: std::cell::RefCell::new(None),
+            turn_edit_summaries_cache: std::cell::RefCell::new(None),
             context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
@@ -6628,8 +6683,98 @@ impl ChatWindow {
     }
 }
 
+/// Opt-in GPUI frame render telemetry enabled via `SUPERVISER_PERF_LOG=1`.
+/// Costs a single relaxed `OnceLock` check (~0 ns) when unset.
+struct RenderPerfGuard {
+    started: Option<Instant>,
+    total_blocks: usize,
+    rendered_blocks: usize,
+    sidebar_rows: usize,
+    busy: bool,
+}
+
+impl RenderPerfGuard {
+    #[inline]
+    fn start(total_blocks: usize, busy: bool) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("SUPERVISER_PERF_LOG")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false)
+        });
+        Self {
+            started: enabled.then(Instant::now),
+            total_blocks,
+            rendered_blocks: 0,
+            sidebar_rows: 0,
+            busy,
+        }
+    }
+
+    #[inline]
+    fn set_counts(&mut self, rendered_blocks: usize, sidebar_rows: usize) {
+        self.rendered_blocks = rendered_blocks;
+        self.sidebar_rows = sidebar_rows;
+    }
+}
+
+impl Drop for RenderPerfGuard {
+    fn drop(&mut self) {
+        let Some(started) = self.started else {
+            return;
+        };
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FRAMES: AtomicU64 = AtomicU64::new(0);
+        static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+        static MAX_US: AtomicU64 = AtomicU64::new(0);
+
+        let frame_no = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let sum_us = TOTAL_US.fetch_add(elapsed_us, Ordering::Relaxed) + elapsed_us;
+        let mut prev_max = MAX_US.load(Ordering::Relaxed);
+        while elapsed_us > prev_max {
+            match MAX_US.compare_exchange_weak(
+                prev_max,
+                elapsed_us,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(cur) => prev_max = cur,
+            }
+        }
+        if elapsed_us >= 8_000 {
+            tracing::info!(
+                target: "superviser_perf",
+                elapsed_ms = elapsed_us as f64 / 1_000.0,
+                total_blocks = self.total_blocks,
+                rendered_blocks = self.rendered_blocks,
+                sidebar_rows = self.sidebar_rows,
+                busy = self.busy,
+                "slow ChatWindow::render frame"
+            );
+        }
+        if frame_no.is_multiple_of(60) {
+            let max_us = MAX_US.swap(0, Ordering::Relaxed);
+            TOTAL_US.store(0, Ordering::Relaxed);
+            tracing::info!(
+                target: "superviser_perf",
+                frames = frame_no,
+                avg_ms = (sum_us as f64 / 60.0) / 1_000.0,
+                max_ms = max_us as f64 / 1_000.0,
+                total_blocks = self.total_blocks,
+                rendered_blocks = self.rendered_blocks,
+                sidebar_rows = self.sidebar_rows,
+                busy = self.busy,
+                "ChatWindow::render 60-frame summary"
+            );
+        }
+    }
+}
+
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
@@ -6703,6 +6848,21 @@ impl Render for ChatWindow {
                 .iter()
                 .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
         });
+        let loaded_explain_model_name: Option<String> = self
+            .selected_model
+            .as_deref()
+            .and_then(|sel| {
+                loaded
+                    .iter()
+                    .find(|m| m.id == sel && matches!(m.state, LoadState::Running { .. }))
+                    .map(|m| m.name.clone())
+            })
+            .or_else(|| {
+                loaded
+                    .iter()
+                    .find(|m| matches!(m.state, LoadState::Running { .. }))
+                    .map(|m| m.name.clone())
+            });
         let selected_loading = self.selected_model.as_deref().and_then(|id| {
             loading_models.iter().find(|(mid, _, _, _)| mid == id).cloned()
         });
@@ -6837,6 +6997,7 @@ impl Render for ChatWindow {
         }
         let active_subagents = self.backend.app.subagents.active_count_by_session();
         let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
+        let chat_titles = self.backend.app.chat_titles_snapshot();
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
         let working_count = working_sessions.len();
         let working_expanded = self.show_working_shelf
@@ -6854,7 +7015,28 @@ impl Render for ChatWindow {
             || archived_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        let all_projects = self.backend.app.settings.lock_or_recover().projects.clone();
+        // Only snapshot lightweight project header metadata when grouped sidebar view is active
+        // (avoids cloning every full `Project` struct + rules + custom prompts on each 33ms frame).
+        let sidebar_projects: Vec<(String, String, Isolation, std::path::PathBuf)> =
+            if group_by_project {
+                self.backend
+                    .app
+                    .settings
+                    .lock_or_recover()
+                    .projects
+                    .iter()
+                    .map(|pr| {
+                        (
+                            pr.id.clone(),
+                            pr.name.clone(),
+                            pr.isolation,
+                            pr.main().to_path_buf(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let draft_model = if self.engine.is_subscription() {
             self.selected_model_name()
         } else {
@@ -6875,6 +7057,7 @@ impl Render for ChatWindow {
                     any_subscription_session,
                     &active_subagents,
                     &active_pr_watches,
+                    &chat_titles,
                     p,
                     window,
                     cx,
@@ -6891,9 +7074,9 @@ impl Render for ChatWindow {
                     project_order.push((s.project_id.clone(), s.project_name.clone(), s.isolation));
                 }
             }
-            for pr in &all_projects {
-                if !project_order.iter().any(|(pid, _, _)| pid == &pr.id) {
-                    project_order.push((pr.id.clone(), pr.name.clone(), pr.isolation));
+            for (pr_id, pr_name, pr_iso, _) in &sidebar_projects {
+                if !project_order.iter().any(|(pid, _, _)| pid == pr_id) {
+                    project_order.push((pr_id.clone(), pr_name.clone(), *pr_iso));
                 }
             }
 
@@ -6921,10 +7104,10 @@ impl Render for ChatWindow {
                 let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
                 let pid_toggle = pid.clone();
                 let pid_new = pid.clone();
-                let proj_folder = all_projects
+                let proj_folder = sidebar_projects
                     .iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| p.main().to_path_buf());
+                    .find(|(id, _, _, _)| id == &pid)
+                    .map(|(_, _, _, folder)| folder.clone());
                 let new_tip = format!("New chat in {pname}");
                 let count = group_items.len();
 
@@ -6992,6 +7175,7 @@ impl Render for ChatWindow {
                                 any_subscription_session,
                                 &active_subagents,
                                 &active_pr_watches,
+                                &chat_titles,
                                 p,
                                 window,
                                 cx,
@@ -7163,6 +7347,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7185,6 +7370,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7209,6 +7395,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7233,6 +7420,7 @@ impl Render for ChatWindow {
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
+                        &chat_titles,
                         p,
                         window,
                         cx,
@@ -7268,14 +7456,76 @@ impl Render for ChatWindow {
         let centered_empty =
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
-        let turn_folds = turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
+        let turn_folds = self.turn_folds_cached();
+        let turn_edit_summaries = self.turn_edit_summaries_cached();
+        let loaded_explain_ref = loaded_explain_model_name.as_deref();
         let active_find_matches: Vec<usize> = if self.show_transcript_find {
             let q = self.transcript_find_input.read(cx).value().to_string();
             self.transcript_find_matches(&q)
         } else {
             Vec::new()
         };
-        let mut bi = 0;
+        let (render_start_idx, hidden_earlier_turns) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
+        if hidden_earlier_turns > 0 {
+            let step = turn_folding::DEFAULT_VISIBLE_TURNS;
+            let show_more_count = hidden_earlier_turns.min(step);
+            let plural = if hidden_earlier_turns == 1 { "" } else { "s" };
+            rendered_blocks.push(
+                h_flex()
+                    .id("earlier-turns-window-bar")
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded(crate::design::radius::SM)
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line.opacity(0.75))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!(
+                                "{hidden_earlier_turns} earlier turn{plural} collapsed for fast scrolling"
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("show-earlier-turns-step")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(format!("Show {show_more_count} earlier"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = this
+                                            .visible_turn_window
+                                            .map(|n| n.saturating_add(step));
+                                        this.visible_turn_window = next;
+                                        this.block_content_tops.borrow_mut().clear();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("show-all-turns")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Show all")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visible_turn_window = None;
+                                        this.block_content_tops.borrow_mut().clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let mut bi = render_start_idx;
         let mut expanded_fold_end: usize = 0;
         while bi < self.blocks.len() {
             if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
@@ -7312,8 +7562,16 @@ impl Render for ChatWindow {
                 {
                     let indices: Vec<usize> = (start..bi).collect();
                     rendered_blocks.push(
-                        self.render_work_group(group_id, &indices, slice, is_live, window, cx)
-                            .into_any_element(),
+                        self.render_work_group(
+                            group_id,
+                            &indices,
+                            slice,
+                            is_live,
+                            loaded_explain_ref,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 } else {
                     let mut filtered_indices = Vec::new();
@@ -7331,6 +7589,7 @@ impl Render for ChatWindow {
                                 &filtered_indices,
                                 &filtered_blocks,
                                 is_live,
+                                loaded_explain_ref,
                                 window,
                                 cx,
                             )
@@ -7349,13 +7608,29 @@ impl Render for ChatWindow {
                 );
                 if !empty_assistant {
                     rendered_blocks.push(
-                        self.render_block(bi, &self.blocks[bi], &active_find_matches, window, cx)
-                            .into_any_element(),
+                        self.render_block(
+                            bi,
+                            &self.blocks[bi],
+                            &active_find_matches,
+                            &turn_edit_summaries,
+                            loaded_explain_ref,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 }
                 bi += 1;
             }
         }
+        _perf_guard.set_counts(
+            rendered_blocks.len(),
+            rendered_pinned_sessions.len()
+                + rendered_active_sessions.len()
+                + rendered_working_sessions.len()
+                + rendered_settled_sessions.len()
+                + rendered_archived_sessions.len(),
+        );
 
         let archived_toggle_focus = window
             .use_keyed_state("toggle-archived-focus", cx, |_, cx| cx.focus_handle())

@@ -19,6 +19,48 @@ pub(super) struct MinimapCacheEntry {
     pub(super) items: Arc<Vec<MinimapItem>>,
 }
 
+/// Attempts an $O(1)$ incremental update of `cached_items` when only the trailing
+/// `ChatBlock::Assistant` grew during live streaming (`chat_gen` and `blocks.len()` unchanged),
+/// avoiding re-stripping Markdown previews across every historical turn 30×/sec.
+pub(super) fn try_update_trailing_minimap_item(
+    cached_items: &[MinimapItem],
+    blocks: &[ChatBlock],
+) -> Option<Vec<MinimapItem>> {
+    let last_item = cached_items.last()?;
+    if last_item.next_block_idx.is_some() {
+        return None;
+    }
+    let ChatBlock::Assistant { text, .. } = blocks.last()? else {
+        return None;
+    };
+    let last_idx = blocks.len() - 1;
+    if last_idx <= last_item.block_idx {
+        return None;
+    }
+    // Once the live reply already has a saturated 240-char preview (`…`-terminated) and the
+    // streaming text is still at least 240 bytes, further appended tokens cannot change the
+    // leading 240-char preview; skip re-stripping.
+    if text.len() >= 240
+        && let Some(prev) = last_item.assistant_preview.as_deref()
+        && prev.ends_with('…')
+        && prev.chars().count() >= 240
+    {
+        return Some(cached_items.to_vec());
+    }
+    let trimmed = text.trim();
+    let next_preview = if !trimmed.is_empty() {
+        Some(strip_markdown_preview(text, 240)).filter(|s| !s.is_empty())
+    } else {
+        // Rare case: trailing block is whitespace-only; fall back to full rebuild.
+        return None;
+    };
+    let mut updated = cached_items.to_vec();
+    if let Some(last) = updated.last_mut() {
+        last.assistant_preview = next_preview;
+    }
+    Some(updated)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MinimapItem {
     pub(super) turn_idx: usize,
@@ -369,39 +411,67 @@ pub(super) fn minimap_layout_widths(side_gutter: f32, is_hovered: bool) -> (f32,
 impl ChatWindow {
     /// Returns cached minimap items keyed by `(chat_gen, blocks.len(), tail_fingerprint)` so
     /// frames and scroll handlers don't rebuild previews over the whole transcript.
+    /// During active streaming, updates only the trailing turn's preview in $O(1)$.
     pub(super) fn minimap_items_cached(&self) -> Arc<Vec<MinimapItem>> {
         let key = (
             self.chat_gen,
             self.blocks.len(),
             minimap_blocks_fingerprint(&self.blocks),
         );
-        if let Some(cached) = self.minimap_items_cache.borrow().as_ref()
-            && cached.key == key
-        {
-            return cached.items.clone();
+        let mut cache = self.minimap_items_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref() {
+            if cached.key == key {
+                return cached.items.clone();
+            }
+            // Same thread and block count, only trailing assistant text mutated during streaming.
+            if cached.key.0 == key.0
+                && cached.key.1 == key.1
+                && let Some(updated) =
+                    try_update_trailing_minimap_item(&cached.items, &self.blocks)
+            {
+                let arc = Arc::new(updated);
+                *cache = Some(MinimapCacheEntry {
+                    key,
+                    items: arc.clone(),
+                });
+                return arc;
+            }
         }
         let built = Arc::new(derive_minimap_items(&self.blocks));
-        *self.minimap_items_cache.borrow_mut() = Some(MinimapCacheEntry {
+        *cache = Some(MinimapCacheEntry {
             key,
             items: built.clone(),
         });
         built
     }
 
-    /// Scrolls the chat timeline directly to `block_idx`, using measured block coordinates when
-    /// available and falling back to a proportional offset otherwise.
+    /// Scrolls the chat timeline directly to `block_idx`, auto-expanding the trailing turn window
+    /// when `block_idx` lies in earlier hidden turns, and using measured block coordinates when
+    /// available (falling back to a proportional offset otherwise).
     pub(super) fn jump_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
+        let expanded_window =
+            turn_folding::window_for_block_idx(&self.blocks, self.visible_turn_window, block_idx);
+        if expanded_window != self.visible_turn_window {
+            self.visible_turn_window = expanded_window;
+            self.block_content_tops.borrow_mut().clear();
+        }
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if max_y <= 0.0 || self.blocks.is_empty() {
             cx.notify();
             return;
         }
+        let (window_start, _) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
+        let visible_span = self.blocks.len().saturating_sub(window_start).max(1);
         let target_content_y = self
             .block_content_tops
             .borrow()
             .get(&block_idx)
             .copied()
-            .unwrap_or_else(|| (block_idx as f32 / self.blocks.len().max(1) as f32) * max_y);
+            .unwrap_or_else(|| {
+                let rel = block_idx.saturating_sub(window_start);
+                (rel as f32 / visible_span as f32) * max_y
+            });
         let clamped_y = (target_content_y - MINIMAP_TARGET_OFFSET_PX).clamp(0.0, max_y);
         let target_offset = px(-clamped_y);
         self.auto_scroll = (max_y - clamped_y) <= 16.0;
@@ -875,5 +945,43 @@ mod tests {
         }
         let fp2 = minimap_blocks_fingerprint(&blocks);
         assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn trailing_minimap_incremental_update_matches_full_derivation() {
+        let mut blocks = vec![
+            user_block("Turn 1"),
+            assistant_block(1, "Reply 1"),
+            user_block("Turn 2"),
+            assistant_block(2, "Streaming "),
+        ];
+        let initial = derive_minimap_items(&blocks);
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            text.push_str("**bold** output");
+        }
+        let updated = try_update_trailing_minimap_item(&initial, &blocks)
+            .expect("incremental trailing update should succeed");
+        assert_eq!(updated, derive_minimap_items(&blocks));
+
+        // Saturated preview (>240 chars) stays identical on further appends, and resets cleanly if truncated.
+        let long_prefix = "word ".repeat(60);
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            *text = long_prefix.clone();
+        }
+        let saturated = try_update_trailing_minimap_item(&updated, &blocks).unwrap();
+        assert_eq!(saturated, derive_minimap_items(&blocks));
+
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            text.push_str("trailing extra tokens");
+        }
+        let saturated_again = try_update_trailing_minimap_item(&saturated, &blocks).unwrap();
+        assert_eq!(saturated_again, derive_minimap_items(&blocks));
+
+        // Mid-stream reset to short text must not keep stale saturated preview.
+        if let Some(ChatBlock::Assistant { text, .. }) = blocks.last_mut() {
+            *text = "fresh retry".into();
+        }
+        let after_reset = try_update_trailing_minimap_item(&saturated_again, &blocks).unwrap();
+        assert_eq!(after_reset, derive_minimap_items(&blocks));
     }
 }

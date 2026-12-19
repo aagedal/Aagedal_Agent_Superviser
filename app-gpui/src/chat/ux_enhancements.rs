@@ -7,7 +7,9 @@
 //! - Dock attention badge syncing for threads awaiting user approval
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(target_os = "macos")]
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use superviser_backend::explain::{

@@ -1194,7 +1194,7 @@ pub struct App {
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
     /// Custom user-assigned chat thread titles, keyed by `project/chat`.
-    chat_titles: Mutex<HashMap<String, String>>,
+    chat_titles: Mutex<Arc<HashMap<String, String>>>,
     /// Persisted per-model decode speed & tokens-per-task stats, keyed by model ID (or `sub:<provider>:<family>`).
     model_stats: Mutex<HashMap<String, ModelPerfStats>>,
     /// Shared thermal pacer throttling consecutive upstream inference calls in Auto / Quiet / Cool mode.
@@ -1600,7 +1600,10 @@ impl App {
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
             settled_chats: Mutex::new(load_json_or_backup(&paths.settled_chats(), "settled_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
-            chat_titles: Mutex::new(load_json_or_backup(&paths.chat_titles(), "chat_titles.json")),
+            chat_titles: Mutex::new(Arc::new(load_json_or_backup(
+                &paths.chat_titles(),
+                "chat_titles.json",
+            ))),
             model_stats: Mutex::new(load_json_or_backup(&paths.model_stats(), "model-stats.json")),
             thermal_pacer: Arc::new(ThermalPacer::new(initial_thermal_mode)),
             paths,
@@ -7210,6 +7213,15 @@ impl App {
         Ok(())
     }
 
+    /// Returns an $O(1)$ shared snapshot of all custom user-assigned chat titles (`"{project}/{chat}" -> title`)
+    /// so UI render loops can look up every sidebar row without per-row mutex locking.
+    pub fn chat_titles_snapshot(&self) -> Arc<HashMap<String, String>> {
+        self.chat_titles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Returns the custom user-assigned title for a chat thread, if any.
     pub fn chat_title(&self, project: &str, chat: &str) -> Option<String> {
         self.chat_titles
@@ -7226,11 +7238,12 @@ impl App {
             .filter(|t| !t.is_empty());
         let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{project}/{chat}");
+        let map = Arc::make_mut(&mut *titles);
         match cleaned {
-            Some(t) => titles.insert(key, t),
-            None => titles.remove(&key),
+            Some(t) => map.insert(key, t),
+            None => map.remove(&key),
         };
-        let payload = serde_json::to_string(&*titles)?;
+        let payload = serde_json::to_string(map)?;
         superviser_core::paths::write_private(&self.paths.chat_titles(), payload.as_bytes())?;
         Ok(())
     }
@@ -7640,16 +7653,19 @@ impl App {
         }
         {
             let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
-            let before = titles.len();
-            titles.retain(|key, _| !key.starts_with(&format!("{id}/")));
-            if titles.len() != before
-                && let Ok(payload) = serde_json::to_string(&*titles)
-                && let Err(e) = superviser_core::paths::write_private(
-                    &self.paths.chat_titles(),
-                    payload.as_bytes(),
-                )
-            {
-                tracing::warn!("failed cleaning chat_titles during project delete: {e}");
+            let prefix = format!("{id}/");
+            let has_match = titles.keys().any(|k| k.starts_with(&prefix));
+            if has_match {
+                let map = Arc::make_mut(&mut *titles);
+                map.retain(|key, _| !key.starts_with(&prefix));
+                if let Ok(payload) = serde_json::to_string(map)
+                    && let Err(e) = superviser_core::paths::write_private(
+                        &self.paths.chat_titles(),
+                        payload.as_bytes(),
+                    )
+                {
+                    tracing::warn!("failed cleaning chat_titles during project delete: {e}");
+                }
             }
         }
         let removed_worktrees: Vec<std::path::PathBuf> = {

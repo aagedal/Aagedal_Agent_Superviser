@@ -378,7 +378,9 @@ impl ChatWindow {
                 update,
             } => {
                 if let Some(phase) = acp_update_phase(&update) {
-                    self.working_phase_by_session.insert(session.clone(), phase);
+                    if self.working_phase_by_session.get(&session).copied() != Some(phase) {
+                        self.working_phase_by_session.insert(session.clone(), phase);
+                    }
                     if self.active_session.as_deref() == Some(session.as_str()) {
                         self.working_phase = phase;
                     }
@@ -646,20 +648,38 @@ impl ChatWindow {
     ) {
         match event {
             ChatEvent::Message { chat, message } => {
+                let mut bg_visible_change = false;
                 if message["role"].as_str() == Some("assistant")
                     && message["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
                 {
-                    self.working_phase_by_session
-                        .insert(chat.clone(), WorkingPhase::RunningTool);
+                    if self.working_phase_by_session.get(&chat).copied()
+                        != Some(WorkingPhase::RunningTool)
+                    {
+                        self.working_phase_by_session
+                            .insert(chat.clone(), WorkingPhase::RunningTool);
+                        bg_visible_change = true;
+                    }
                     if self.active_session.as_deref() == Some(chat.as_str()) {
                         self.working_phase = WorkingPhase::RunningTool;
                     }
                 } else if message["role"].as_str() == Some("tool") {
                     if let Some(cid) = message["tool_call_id"].as_str() {
+                        let had_approval = self
+                            .pending_approvals_by_session
+                            .get(&chat)
+                            .is_some_and(|list| list.iter().any(|(id, _)| id == cid));
+                        if had_approval {
+                            bg_visible_change = true;
+                        }
                         self.clear_pending_approval(&chat, cid);
                     }
-                    self.working_phase_by_session
-                        .insert(chat.clone(), WorkingPhase::ReadingPrompt);
+                    if self.working_phase_by_session.get(&chat).copied()
+                        != Some(WorkingPhase::ReadingPrompt)
+                    {
+                        self.working_phase_by_session
+                            .insert(chat.clone(), WorkingPhase::ReadingPrompt);
+                        bg_visible_change = true;
+                    }
                     if self.active_session.as_deref() == Some(chat.as_str()) {
                         self.working_phase = WorkingPhase::ReadingPrompt;
                     }
@@ -667,7 +687,9 @@ impl ChatWindow {
                 if self.engine != ChatEngine::Builtin
                     || self.active_session.as_deref() != Some(chat.as_str())
                 {
-                    cx.notify();
+                    if bg_visible_change && !self.sidebar_collapsed {
+                        cx.notify();
+                    }
                     return;
                 }
                 let msg_idx = self.builtin_msg_count;
@@ -717,17 +739,19 @@ impl ChatWindow {
                 content,
                 reasoning,
             } => {
-                if !content.is_empty() {
-                    self.working_phase_by_session
-                        .insert(chat.clone(), WorkingPhase::Writing);
-                    if self.active_session.as_deref() == Some(chat.as_str()) {
-                        self.working_phase = WorkingPhase::Writing;
-                    }
+                let next_phase = if !content.is_empty() {
+                    Some(WorkingPhase::Writing)
                 } else if !reasoning.is_empty() {
-                    self.working_phase_by_session
-                        .insert(chat.clone(), WorkingPhase::Thinking);
+                    Some(WorkingPhase::Thinking)
+                } else {
+                    None
+                };
+                if let Some(phase) = next_phase {
+                    if self.working_phase_by_session.get(&chat).copied() != Some(phase) {
+                        self.working_phase_by_session.insert(chat.clone(), phase);
+                    }
                     if self.active_session.as_deref() == Some(chat.as_str()) {
-                        self.working_phase = WorkingPhase::Thinking;
+                        self.working_phase = phase;
                     }
                 }
                 if self.engine != ChatEngine::Builtin
@@ -986,7 +1010,16 @@ impl ChatWindow {
                         self.errored_sessions.insert(chat.clone());
                     }
                     if !is_active {
-                        self.refresh_sessions(cx);
+                        if let Some(proj_id) = self
+                            .sessions
+                            .iter()
+                            .find(|s| s.engine == ChatEngine::Builtin && s.id == chat)
+                            .map(|s| s.project_id.clone())
+                        {
+                            self.refresh_builtin_project_sessions(proj_id, cx);
+                        } else {
+                            self.refresh_sessions(cx);
+                        }
                         cx.notify();
                         return;
                     }
@@ -1021,7 +1054,67 @@ impl ChatWindow {
         self.project_file_cache.borrow_mut().clear();
         self.image_rel_cache.borrow_mut().clear();
         self.visual_parts_cache.borrow_mut().clear();
+        *self.turn_folds_cache.borrow_mut() = None;
+        *self.turn_edit_summaries_cache.borrow_mut() = None;
         *self.context_breakdown_cache.borrow_mut() = None;
+    }
+
+    /// Returns cached whole-turn fold spans keyed by structural block topology (ignoring
+    /// streaming token length so 30fps stream frames don't re-derive folds across the transcript).
+    pub(super) fn turn_folds_cached(&self) -> std::sync::Arc<Vec<turn_folding::TurnFoldSpan>> {
+        let key = (
+            self.chat_gen,
+            turn_folding::blocks_structure_fingerprint(&self.blocks),
+            self.busy,
+            self.tool_visibility,
+        );
+        if let Some((cached_key, hit)) = self.turn_folds_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return hit.clone();
+        }
+        let built = std::sync::Arc::new(turn_folding::derive_turn_folds(
+            &self.blocks,
+            self.busy,
+            self.tool_visibility,
+        ));
+        *self.turn_folds_cache.borrow_mut() = Some((key, built.clone()));
+        built
+    }
+
+    /// Returns cached per-turn edit summaries keyed by structural block topology so streaming
+    /// text deltas don't re-scan every block on every frame.
+    pub(super) fn turn_edit_summaries_cached(
+        &self,
+    ) -> std::sync::Arc<HashMap<usize, (usize, usize, usize, bool)>> {
+        let key = (
+            self.chat_gen,
+            turn_folding::blocks_structure_fingerprint(&self.blocks),
+        );
+        if let Some((cached_key, hit)) = self.turn_edit_summaries_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return hit.clone();
+        }
+        let built = std::sync::Arc::new(Self::compute_turn_edit_summaries(&self.blocks));
+        *self.turn_edit_summaries_cache.borrow_mut() = Some((key, built.clone()));
+        built
+    }
+
+    pub(super) fn cached_explained_command(
+        &self,
+        command: &str,
+    ) -> std::sync::Arc<Vec<explain::ExplainedToken>> {
+        if let Some(hit) = self.explained_cmd_cache.borrow().get(command) {
+            return hit.clone();
+        }
+        let parsed = std::sync::Arc::new(explain::parse_command(command));
+        let mut cache = self.explained_cmd_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(command.to_string(), parsed.clone());
+        parsed
     }
 
     pub(super) fn cached_project_relative_image_path(
@@ -1159,7 +1252,13 @@ impl ChatWindow {
                 is_error: true,
             });
         }
-        self.refresh_sessions(cx);
+        if self.engine == ChatEngine::Builtin
+            && let Some(pid) = self.selected_project.clone()
+        {
+            self.refresh_builtin_project_sessions(pid, cx);
+        } else {
+            self.refresh_sessions(cx);
+        }
         self.refresh_git(false, cx);
         if self.show_diff_drawer {
             self.refresh_diff_drawer(cx);
@@ -1633,11 +1732,25 @@ impl ChatWindow {
         let Some((call_id, tool_name, raw_input)) = preview_req else {
             return;
         };
+        let path_rules = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
+            .map(|proj| {
+                entropy::PathBoundaryRules::new(proj.hidden_paths, proj.write_protected_paths)
+            })
+            .filter(|r| !r.is_empty());
         let mine = self.chat_gen;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let lines = tokio::task::spawn_blocking(move || {
-                compute_tool_diff_preview(Some(&host_root), &tool_name, &raw_input, true)
+                compute_tool_diff_preview_with_rules(
+                    Some(&host_root),
+                    &tool_name,
+                    &raw_input,
+                    true,
+                    path_rules.as_ref(),
+                )
             })
             .await
             .unwrap_or_default();

@@ -216,6 +216,93 @@ impl ChatWindow {
         self.show_chat_after_save(Some(session_id), false, window, cx);
     }
 
+    /// Incrementally refreshes only `ChatEngine::Builtin` threads for a single `project_id`,
+    /// avoiding cross-project disk rescans and external ACP provider polls after a built-in turn
+    /// completes.
+    pub(super) fn refresh_builtin_project_sessions(
+        &mut self,
+        project_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(proj) = self.backend.app.project(&project_id) else {
+            self.refresh_sessions(cx);
+            return;
+        };
+        let app = self.backend.app.clone();
+        let baseline_gen = self.list_gen;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let installed_names: HashMap<String, String> = app
+                .installed()
+                .into_iter()
+                .map(|m| (m.id, m.model.name))
+                .collect();
+            let app_disk = app.clone();
+            let pid_disk = project_id.clone();
+            let (archived_for_proj, updated_builtin) = tokio::task::spawn_blocking(move || {
+                let archived_ids: HashSet<String> =
+                    app_disk.archived_chats(&pid_disk).into_iter().collect();
+                let mut rows: Vec<SessionMeta> = Vec::new();
+                for c in Chat::list_in(&app_disk.paths.data, &pid_disk) {
+                    let model_name = app_disk
+                        .chat_model(&pid_disk, &c.id)
+                        .and_then(|mid| installed_names.get(&mid).cloned());
+                    let worktree_branch = app_disk
+                        .chat_worktree(&pid_disk, &c.id)
+                        .map(|wt| wt.branch);
+                    rows.push(SessionMeta {
+                        id: c.id,
+                        engine: ChatEngine::Builtin,
+                        project_id: proj.id.clone(),
+                        project_name: proj.name.clone(),
+                        isolation: proj.isolation,
+                        title: c.title,
+                        updated_at: (c.updated > 0).then_some(c.updated),
+                        model_name,
+                        worktree_branch,
+                        parent_id: c.parent_id,
+                        forked_at: c.forked_at,
+                        message_count: c.message_count,
+                    });
+                }
+                (archived_ids, rows)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send((project_id, archived_for_proj, updated_builtin));
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((pid, archived_ids, updated_builtin)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                // If a full `refresh_sessions` superseded this incremental update, drop it.
+                if this.list_gen != baseline_gen {
+                    return;
+                }
+                this.sessions
+                    .retain(|s| !(s.engine == ChatEngine::Builtin && s.project_id == pid));
+                this.sessions.extend(updated_builtin);
+                let working = &this.working_since_by_session;
+                this.sessions.sort_by(|a, b| {
+                    let a_busy = working.contains_key(&a.id);
+                    let b_busy = working.contains_key(&b.id);
+                    b_busy
+                        .cmp(&a_busy)
+                        .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
+                });
+                this.archived.retain(|(p, _)| p != &pid);
+                for cid in archived_ids {
+                    this.archived.insert((pid.clone(), cid));
+                }
+                this.sync_session_focus_handles(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         let projects = self.backend.app.settings.lock_or_recover().projects.clone();
         if projects.is_empty() {
@@ -743,7 +830,7 @@ impl ChatWindow {
         self.active_parent_id = None;
         if self.selected_project.is_some() {
             self.refresh_git(true, cx);
-            self.refresh_workspace_files(cx);
+            self.refresh_workspace_files_if_needed(cx);
             if self.show_diff_drawer {
                 self.refresh_diff_drawer(cx);
             } else {
@@ -762,6 +849,7 @@ impl ChatWindow {
         self.minimap_rail_bounds.set(None);
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
+        self.visible_turn_window = Some(turn_folding::DEFAULT_VISIBLE_TURNS);
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
@@ -1231,6 +1319,7 @@ impl ChatWindow {
         self.minimap_rail_bounds.set(None);
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
+        self.visible_turn_window = Some(turn_folding::DEFAULT_VISIBLE_TURNS);
         self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
