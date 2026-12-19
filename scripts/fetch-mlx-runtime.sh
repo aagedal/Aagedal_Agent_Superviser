@@ -173,10 +173,12 @@ if [ -z "$MLX_VERSION" ]; then
   exit 1
 fi
 printf '%s\n' "$MLX_VERSION" > "$STAGE/VERSION"
-MLX_CORE_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx"))' 2>/dev/null || true)"
-if [ -n "$MLX_CORE_VERSION" ]; then
-  printf '%s\n' "$MLX_CORE_VERSION" > "$STAGE/MLX_VERSION"
+MLX_CORE_VERSION="$(PYTHONNOUSERSITE=1 "$STAGE/python/bin/python3" -c 'import importlib.metadata as m; print(m.version("mlx"))')"
+if [ -z "$MLX_CORE_VERSION" ]; then
+  echo "Could not determine installed core mlx version." >&2
+  exit 1
 fi
+printf '%s\n' "$MLX_CORE_VERSION" > "$STAGE/MLX_VERSION"
 
 # Prune build-only files, caches, GUI toolkits, and static archives to keep the bundle lean
 # and cleanly signable/notarizable on macOS.

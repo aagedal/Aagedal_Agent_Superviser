@@ -174,35 +174,48 @@ fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(path: &std::pat
 struct ActiveCallGuard {
     app: Weak<App>,
     model_id: Option<String>,
-    started_at: Instant,
     _awake: AwakeAfter,
 }
 
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
-        if let Some(app) = self.app.upgrade() {
-            app.thermal_pacer
-                .record_inference_duration(self.started_at.elapsed());
-            if let Some(id) = self.model_id.as_deref() {
-                // Update `last_activity` BEFORE decrementing `active_calls` (in separate scopes matching
-                // `check_health_and_idle`'s `last_activity` -> `active_calls` lock order) so a long
-                // request can never briefly observe `active_calls == 0` alongside a stale timestamp.
-                {
-                    app.last_activity
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id.to_string(), Instant::now());
-                }
-                {
-                    let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(count) = active.get_mut(id) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            active.remove(id);
-                        }
+        if let Some(app) = self.app.upgrade()
+            && let Some(id) = self.model_id.as_deref()
+        {
+            // Update `last_activity` BEFORE decrementing `active_calls` (in separate scopes matching
+            // `check_health_and_idle`'s `last_activity` -> `active_calls` lock order) so a long
+            // request can never briefly observe `active_calls == 0` alongside a stale timestamp.
+            {
+                app.last_activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string(), Instant::now());
+            }
+            {
+                let mut active = app.active_calls.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(count) = active.get_mut(id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        active.remove(id);
                     }
                 }
             }
+        }
+    }
+}
+
+/// Held from right after `thermal_pacer.wait_if_cooling()` finishes until the upstream response
+/// completes, so cooldown sleep time is never fed back into `record_inference_duration()`.
+struct ThermalInferenceGuard {
+    app: Weak<App>,
+    started_at: Instant,
+}
+
+impl Drop for ThermalInferenceGuard {
+    fn drop(&mut self) {
+        if let Some(app) = self.app.upgrade() {
+            app.thermal_pacer
+                .record_inference_duration(self.started_at.elapsed());
         }
     }
 }
@@ -2685,7 +2698,6 @@ impl App {
                 Box::new(ActiveCallGuard {
                     app: call_app.clone(),
                     model_id,
-                    started_at: Instant::now(),
                     _awake: AwakeAfter(Some(Awake::hold())),
                 })
             })),
@@ -2695,6 +2707,10 @@ impl App {
                     if let Some(app) = pace_app.upgrade() {
                         app.thermal_pacer.wait_if_cooling().await;
                     }
+                    Some(Box::new(ThermalInferenceGuard {
+                        app: pace_app,
+                        started_at: Instant::now(),
+                    }) as Box<dyn Send>)
                 })
             })),
             // Load any compatible installed model on demand when a harness requests it.
@@ -3315,6 +3331,14 @@ impl App {
         if !moeshift::is_supported_platform() {
             bail!("{}", moeshift::unsupported_reason());
         }
+        let target_id = installed::model_id(&target);
+        if self
+            .models()
+            .iter()
+            .any(|m| m.id == target_id && !matches!(m.state, LoadState::Failed { .. }))
+        {
+            bail!("Unload the MoEShift model before updating its linked GGUF weights.");
+        }
         let source = self
             .find_installed(source_id)
             .with_context(|| format!("{source_id} is not installed"))?;
@@ -3341,6 +3365,9 @@ impl App {
     /// Starts downloading `model` on the current Tokio runtime and emits `AppEvent::Download` updates.
     pub fn start_download_model(self: &Arc<Self>, model: CatalogModel) -> anyhow::Result<String> {
         installed::validate_model(&model)?;
+        if model.format.is_basalt() && !basalt::is_supported_platform() {
+            bail!("{}", basalt::unsupported_reason());
+        }
         if self.fit(&model).is_none() {
             bail!("This model is too large for this machine's memory.");
         }
@@ -4004,6 +4031,10 @@ impl App {
             bail!("{} belongs to {}; remove it there.", model.model.name, model.source.label());
         }
         self.conversations.forget(id);
+        let basalt_cache = self.paths.basalt_cache_dir().join(Self::model_file_key(id));
+        if basalt_cache.exists() {
+            let _ = std::fs::remove_dir_all(&basalt_cache);
+        }
         installed::remove(&self.paths, id)?;
         self.invalidate_installed_cache();
         self.sync_available_models();
@@ -5630,11 +5661,21 @@ impl App {
                             clear_pid_if_owned();
                             server.stop().await;
                             if let Some(safer_kv) = current_fit.kv.safer_fallback() {
-                                let hw_now = self.model_hardware();
-                                let fit_opts = self.fit_options();
+                                let mut models = self.models.lock().unwrap();
                                 if let Some(next_fit) =
-                                    model.model.fit_for_hardware_with_kv(&hw_now, safer_kv, fit_opts)
+                                    self.fit_beside_with(&models, &model.model, id, safer_kv)
                                 {
+                                    let hw_now = self.model_hardware();
+                                    let next_ram = hw_now
+                                        .host_ram_for(next_fit.required, next_fit.ram_only_bytes());
+                                    if let Some(m) =
+                                        models.iter_mut().find(|m| m.id == id && m.load_id == load_id)
+                                    {
+                                        m.memory = next_fit.required;
+                                        m.ram_offload_bytes = next_fit.ram_offload_bytes;
+                                        m.ram = next_ram;
+                                    }
+                                    drop(models);
                                     tracing::warn!(
                                         "{}: Basalt load failed with {} KV ({e:#}); retrying with {} KV at {}",
                                         model.alias,
@@ -5949,6 +5990,15 @@ impl App {
                                         );
                                     }
                                     drop(models);
+                                    config.moe_offload = if fit.ram_offload_bytes > 0 {
+                                        if config.moe_offload == runtime::MoeOffload::None {
+                                            runtime::MoeOffload::AutoFit
+                                        } else {
+                                            config.moe_offload
+                                        }
+                                    } else {
+                                        runtime::MoeOffload::None
+                                    };
                                     (config.kv, config.kv_in_ram, config.context, config.prompt_cache, config.speculative) =
                                         (fit.kv, fit.kv_in_ram, fit.context, prompt_cache, speculative);
                                     config.port = runtime::free_port()?;
@@ -6004,10 +6054,11 @@ impl App {
                                         hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                     );
                                     if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram) = (
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram) = (
                                             model_memory,
                                             true,
                                             fit.kv_ram_bytes,
+                                            fit.ram_offload_bytes,
                                             model_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache),
@@ -6015,6 +6066,7 @@ impl App {
                                     }
                                     drop(models);
                                     config.kv_in_ram = true;
+                                    config.moe_offload = runtime::MoeOffload::None;
                                     config.context = fit.context;
                                     config.prompt_cache = prompt_cache;
                                     if config.ubatch_size.is_none() {
@@ -6032,7 +6084,7 @@ impl App {
                                         let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
                                         let base_mem = fit.required.saturating_add(draft_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
                                             m.ram = base_host_ram
@@ -6060,7 +6112,7 @@ impl App {
                                                 .required
                                                 .saturating_add(mmproj_reserve)
                                                 .saturating_add(draft_reserve);
-                                            let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                            let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                             let extra_ram = hw.host_ram_for(
                                                 mmproj_reserve.saturating_add(draft_reserve),
                                                 0,
@@ -6096,7 +6148,7 @@ impl App {
                                             .required
                                             .saturating_add(mmproj_reserve)
                                             .saturating_add(draft_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
                                             m.ram = base_host_ram.saturating_add(prompt_cache);
@@ -6126,7 +6178,7 @@ impl App {
                                         let ram_used = ram_used.saturating_add(unloading_ram);
                                         let hw = self.model_hardware();
                                         let base_mem = fit.required.saturating_add(mmproj_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.kv_ram_bytes);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                         let extra_ram = hw.host_ram_for(mmproj_reserve, engram_ram_reserve);
                                         prompt_cache = model.model.prompt_cache_for_hardware(
                                             &fit,
@@ -6384,6 +6436,10 @@ impl App {
         self.save_settings()?;
         if !enabled {
             self.conversations.clear();
+            let basalt_cache = self.paths.basalt_cache_dir();
+            if basalt_cache.exists() {
+                let _ = std::fs::remove_dir_all(&basalt_cache);
+            }
         }
         Ok(())
     }
@@ -7651,8 +7707,10 @@ impl App {
         self.pr_watcher.stop();
         self.automations.stop();
         self.speech.cancel_dictation();
+        self.speech.cancel_transcription();
         self.speech.stop_audio();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.speech.stop_meeting()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.speech.unload_model()).await;
         self.chats.stop_all();
         self.engines.stop_all_async().await;
         // Clear `models` before killing mid-load servers so in-flight `load_model` loops

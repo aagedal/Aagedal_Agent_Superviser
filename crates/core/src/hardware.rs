@@ -1014,26 +1014,28 @@ pub fn parse_nvidia_temp_c(stdout: &str) -> Option<(u32, ThermalLevel)> {
     Some((max_c, level))
 }
 
-/// Probes current host thermal status (macOS thermal level via `sysctl`, or NVIDIA GPU temp via
-/// `nvidia-smi`). Fast, non-fatal, and safe to call periodically.
+/// Probes current host thermal status (in-process `NSProcessInfo.thermalState` on macOS for both
+/// Apple Silicon and Intel, or NVIDIA GPU temp via `nvidia-smi` on Linux/Windows).
 pub fn probe_thermal_status() -> ThermalStatus {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "machdep.xcpm.cpu_thermal_level"])
-            .output()
-            && out.status.success()
-            && let Some(level) = parse_macos_thermal_level(&String::from_utf8_lossy(&out.stdout))
-        {
-            let detail = match level {
-                ThermalLevel::Nominal => None,
-                other => Some(format!("macOS thermal pressure: {}", other.label())),
-            };
-            return ThermalStatus {
-                level,
-                gpu_temp_c: None,
-                detail,
-            };
+        use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+        let state = NSProcessInfo::processInfo().thermalState();
+        let level = match state {
+            NSProcessInfoThermalState::Nominal => ThermalLevel::Nominal,
+            NSProcessInfoThermalState::Fair => ThermalLevel::Warm,
+            NSProcessInfoThermalState::Serious => ThermalLevel::Hot,
+            NSProcessInfoThermalState::Critical => ThermalLevel::Critical,
+            _ => ThermalLevel::Nominal,
+        };
+        let detail = match level {
+            ThermalLevel::Nominal => None,
+            other => Some(format!("macOS thermal pressure: {}", other.label())),
+        };
+        ThermalStatus {
+            level,
+            gpu_temp_c: None,
+            detail,
         }
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1050,8 +1052,12 @@ pub fn probe_thermal_status() -> ThermalStatus {
                 detail: Some(format!("GPU {temp_c} °C")),
             };
         }
+        ThermalStatus::default()
     }
-    ThermalStatus::default()
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        ThermalStatus::default()
+    }
 }
 
 /// Shared runtime thermal pacer used by the local guard proxy to insert 0%-GPU cooling pauses
@@ -1059,7 +1065,9 @@ pub fn probe_thermal_status() -> ThermalStatus {
 pub struct ThermalPacer {
     mode: std::sync::atomic::AtomicU8,
     cooldown_until: std::sync::Mutex<Option<std::time::Instant>>,
-    cached_thermal: std::sync::Mutex<(Option<std::time::Instant>, ThermalStatus)>,
+    cached_thermal: std::sync::Arc<std::sync::Mutex<(Option<std::time::Instant>, ThermalStatus)>>,
+    #[cfg(not(target_os = "macos"))]
+    refresh_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     total_cooldown_ms: std::sync::atomic::AtomicU64,
 }
 
@@ -1070,7 +1078,12 @@ impl ThermalPacer {
         Self {
             mode: std::sync::atomic::AtomicU8::new(mode.as_u8()),
             cooldown_until: std::sync::Mutex::new(None),
-            cached_thermal: std::sync::Mutex::new((None, ThermalStatus::default())),
+            cached_thermal: std::sync::Arc::new(std::sync::Mutex::new((
+                None,
+                ThermalStatus::default(),
+            ))),
+            #[cfg(not(target_os = "macos"))]
+            refresh_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             total_cooldown_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1092,18 +1105,56 @@ impl ThermalPacer {
 
     pub fn thermal_status(&self) -> ThermalStatus {
         let now = std::time::Instant::now();
-        {
+        let cached = {
             let guard = self.cached_thermal.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ts) = guard.0
                 && now.saturating_duration_since(ts) < Self::THERMAL_CACHE_TTL
             {
                 return guard.1.clone();
             }
+            guard.1.clone()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cached;
+            // In-process NSProcessInfo query (microseconds, no subprocess).
+            let fresh = probe_thermal_status();
+            let mut guard = self.cached_thermal.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = (Some(now), fresh.clone());
+            fresh
         }
-        let fresh = probe_thermal_status();
-        let mut guard = self.cached_thermal.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = (Some(now), fresh.clone());
-        fresh
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Never block GPUI render or Tokio worker threads on `nvidia-smi`: return the cached
+            // reading immediately and refresh asynchronously at most once in flight.
+            if self
+                .refresh_in_flight
+                .compare_exchange(
+                    false,
+                    true,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let cache = std::sync::Arc::clone(&self.cached_thermal);
+                let flag = std::sync::Arc::clone(&self.refresh_in_flight);
+                let run = move || {
+                    let fresh = probe_thermal_status();
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = (Some(std::time::Instant::now()), fresh);
+                    flag.store(false, std::sync::atomic::Ordering::Release);
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(run);
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("thermal-probe".into())
+                        .spawn(run);
+                }
+            }
+            cached
+        }
     }
 
     /// Remaining cooling pause right now (zero when FullSpeed or no active cooldown window).

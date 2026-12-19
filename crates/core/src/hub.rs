@@ -49,16 +49,13 @@ pub struct QuantGroup {
 impl QuantGroup {
     /// The file to load: the only one, or the first shard / Part 1 `.basalt` file.
     pub fn entry_file(&self) -> Option<&RemoteFile> {
-        self.files
-            .iter()
-            .find(|f| {
-                if basalt::is_basalt_file(&f.path) {
-                    basalt::is_basalt_entry_file(&f.path)
-                } else {
-                    quant::is_entry_file(&f.path)
-                }
-            })
-            .or_else(|| self.files.first())
+        self.files.iter().find(|f| {
+            if basalt::is_basalt_file(&f.path) {
+                basalt::is_basalt_entry_file(&f.path)
+            } else {
+                quant::is_entry_file(&f.path)
+            }
+        })
     }
 }
 
@@ -389,6 +386,12 @@ impl Hub {
             .send()
             .await?
             .error_for_status()?;
+        if offset > 0 && response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            anyhow::bail!(
+                "expected 206 Partial Content for range bytes={offset}-{end}, got {}",
+                response.status()
+            );
+        }
         let cap = usize::try_from(len).context("range length overflow")?;
         let mut bytes = Vec::with_capacity(cap.min(1 << 20));
         let mut stream = response.bytes_stream();
@@ -402,6 +405,12 @@ impl Hub {
             if bytes.len() >= cap {
                 break;
             }
+        }
+        if offset > 0 && bytes.len() < cap {
+            anyhow::bail!(
+                "truncated range response for bytes={offset}-{end}: got {} of {cap} bytes",
+                bytes.len()
+            );
         }
         Ok(bytes)
     }
@@ -941,10 +950,14 @@ pub fn resolve_hf_cli_login_command(paths: &crate::paths::Paths) -> Option<HfCli
         });
     }
     if let Some(brew) = crate::paths::find_program("brew") {
+        let path_prefix = brew
+            .parent()
+            .map(|dir| format!("PATH={}:\"$PATH\" ", shell_quote(&dir.display().to_string())))
+            .unwrap_or_default();
         return Some(HfCliLoginCommand {
             display: "brew install huggingface-cli && hf auth login".into(),
             shell_cmd: format!(
-                "{} install huggingface-cli && if command -v hf >/dev/null 2>&1; then hf auth login; else huggingface-cli login; fi",
+                "{} install huggingface-cli && {path_prefix}sh -c 'if command -v hf >/dev/null 2>&1; then exec hf auth login; else exec huggingface-cli login; fi'",
                 shell_quote(&brew.display().to_string())
             ),
         });
@@ -1175,5 +1188,50 @@ mod tests {
         assert!(script.starts_with("#!/bin/zsh -l\n"));
         assert!(script.contains("'/opt/homebrew/bin/hf' auth login"));
         assert!(script.contains("higher rate limits"));
+    }
+
+    #[test]
+    fn quant_group_entry_file_returns_none_without_first_shard_or_gguf() {
+        let shard2_gguf = QuantGroup {
+            label: "Q4_K_M".into(),
+            files: vec![RemoteFile {
+                path: "Model-Q4_K_M-00002-of-00002.gguf".into(),
+                size: 100,
+                sha256: None,
+            }],
+            size: 100,
+        };
+        assert!(shard2_gguf.entry_file().is_none());
+
+        let part2_basalt = QuantGroup {
+            label: "NVFP4".into(),
+            files: vec![RemoteFile {
+                path: "Model-NVFP4-02.basalt".into(),
+                size: 100,
+                sha256: None,
+            }],
+            size: 100,
+        };
+        assert!(part2_basalt.entry_file().is_none());
+
+        let empty = QuantGroup {
+            label: "Q4_K_M".into(),
+            files: vec![],
+            size: 0,
+        };
+        assert!(empty.entry_file().is_none());
+
+        let part1_basalt = QuantGroup {
+            label: "NVFP4".into(),
+            files: vec![
+                RemoteFile { path: "Model-NVFP4-02.basalt".into(), size: 100, sha256: None },
+                RemoteFile { path: "Model-NVFP4-01.basalt".into(), size: 100, sha256: None },
+            ],
+            size: 200,
+        };
+        assert_eq!(
+            part1_basalt.entry_file().map(|f| f.path.as_str()),
+            Some("Model-NVFP4-01.basalt")
+        );
     }
 }

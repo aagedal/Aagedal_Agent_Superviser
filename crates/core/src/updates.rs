@@ -761,6 +761,31 @@ pub async fn update_mlx_runtime_with(
         );
         return Ok(MlxUpdateStatus::DeferredInUse(target_label));
     };
+    // Verify the upgraded runtime actually improved over `active` and did not downgrade `mlx-lm`
+    // (for example, if a git install fell back to an older PyPI release).
+    let lm_downgraded = match (active.version.as_deref(), upgraded.version.as_deref()) {
+        (Some(old), Some(new)) => mlx::is_newer_version(old, new),
+        _ => false,
+    };
+    let lm_improved = match (upgraded.version.as_deref(), active.version.as_deref()) {
+        (Some(new), Some(old)) => mlx::is_newer_version(new, old),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let core_improved = match (upgraded.mlx_version.as_deref(), active.mlx_version.as_deref()) {
+        (Some(new), Some(old)) => mlx::is_newer_version(new, old),
+        _ => false,
+    };
+    if lm_downgraded || (!lm_improved && !core_improved) {
+        tracing::info!(
+            "MLX upgrade did not supersede active runtime (active mlx-lm {:?} / mlx {:?}, upgraded mlx-lm {:?} / mlx {:?}); keeping current runtime",
+            active.version,
+            active.mlx_version,
+            upgraded.version,
+            upgraded.mlx_version,
+        );
+        return Ok(MlxUpdateStatus::UpToDate);
+    }
     let installed = format_mlx_update_label(
         upgraded.version.as_deref().or((!target_lm_version.is_empty()).then_some(target_lm_version.as_str())),
         upgraded.mlx_version.as_deref().or(latest_mlx_core.as_deref()),
@@ -799,9 +824,19 @@ fn mlx_update_needed(
         (Some(target), None) if !target.is_empty() => true,
         _ => false,
     };
-    let core_needs = match (latest_mlx, local_mlx) {
-        (Some(latest), Some(local)) if !latest.is_empty() => mlx::is_newer_version(latest, local),
+    // Do not trigger a core-`mlx`-only upgrade if installing `target_lm` would downgrade
+    // `mlx-lm` (e.g. active dev build `0.32.3.dev0` when `git` is unavailable and PyPI is `0.32.2`).
+    let lm_would_downgrade = match (target_lm, local_lm) {
+        (Some(target), Some(local)) if !target.is_empty() => mlx::is_newer_version(local, target),
         _ => false,
+    };
+    let core_needs = if lm_would_downgrade {
+        false
+    } else {
+        match (latest_mlx, local_mlx) {
+            (Some(latest), Some(local)) if !latest.is_empty() => mlx::is_newer_version(latest, local),
+            _ => false,
+        }
     };
     (lm_needs, core_needs)
 }
@@ -1176,6 +1211,12 @@ mod tests {
         // Unknown local core mlx does not spuriously loop upgrades when mlx-lm is current.
         assert_eq!(
             mlx_update_needed(Some("0.32.3"), Some("0.32.3"), None, Some("0.33.0")),
+            (false, false)
+        );
+        // Do not trigger a core-mlx upgrade if installing target_lm would downgrade mlx-lm
+        // (e.g. dev build 0.32.3.dev0 when git is missing and PyPI is 0.32.2).
+        assert_eq!(
+            mlx_update_needed(Some("0.32.3.dev0"), Some("0.32.2"), Some("0.32.5"), Some("0.33.0")),
             (false, false)
         );
     }

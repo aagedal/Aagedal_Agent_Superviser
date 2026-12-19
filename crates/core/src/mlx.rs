@@ -726,6 +726,8 @@ fn read_dist_info_version_in_site_packages(py_root: &Path, prefix: &str) -> Opti
             let Some(name_str) = name.to_str() else { continue };
             if let Some(rest) = name_str.strip_prefix(prefix).and_then(|s| s.strip_suffix(".dist-info"))
                 && !rest.is_empty()
+                && rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && parse_version_parts(rest).is_some()
                 && best.as_deref().is_none_or(|cur| is_newer_version(rest, cur))
             {
                 best = Some(rest.to_string());
@@ -1122,9 +1124,14 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
         std::fs::create_dir_all(&extract_dir)?;
         if archive_name.ends_with(".zip") {
             let out = tokio::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force"])
-                .arg(&archive)
-                .arg(&extract_dir)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $env:SUPERVISER_ARCHIVE -DestinationPath $env:SUPERVISER_DEST -Force",
+                ])
+                .env("SUPERVISER_ARCHIVE", &archive)
+                .env("SUPERVISER_DEST", &extract_dir)
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1471,7 +1478,18 @@ where
     if !venv_has_server_entrypoint(&staging) {
         bail!("mlx-lm installed into staging venv, but no mlx_lm.server executable was found");
     }
-    let _ = write_version_marker(&staging);
+    let staged_version = write_version_marker(&staging);
+    // Do not overwrite an existing working venv if a PyPI fallback produced an older `mlx-lm`
+    // than what is already installed.
+    if venv.is_dir()
+        && let (Some(existing_lm), Some(staged_lm)) =
+            (read_mlx_lm_version(&venv), staged_version.as_deref())
+        && is_newer_version(&existing_lm, staged_lm)
+    {
+        bail!(
+            "refusing to downgrade managed mlx-lm from {existing_lm} to {staged_lm}"
+        );
+    }
     // Re-check immediately before swapping so an MLX server started during the download/install
     // window never has its active venv deleted out from under it.
     if is_mlx_in_use() {
@@ -2768,5 +2786,20 @@ mod tests {
         // Layers 0, 1 use sliding_window_size=1024 (+ 512 batch = 1536 cells), layers 2, 3 full attention.
         assert!(kv.fixed > 0, "sliding_window: 0 must not shadow sliding_window_size");
         assert!(kv.per_token > 0);
+    }
+
+    #[test]
+    fn dist_info_version_reader_ignores_non_numeric_sibling_packages() {
+        let root = std::env::temp_dir().join(format!("superviser-mlx-distinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let site = root.join("lib/python3.12/site-packages");
+        std::fs::create_dir_all(site.join("mlx-foo-1.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("mlx-0.33.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("mlx-metal-0.33.0.dist-info")).unwrap();
+        assert_eq!(
+            read_mlx_core_version_in_site_packages(&root).as_deref(),
+            Some("0.33.0")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

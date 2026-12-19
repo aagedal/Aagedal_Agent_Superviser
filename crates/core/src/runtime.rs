@@ -1559,8 +1559,10 @@ pub fn stop_leftovers(dir: &Path, marker: &str) {
                     let is_basalt = command.contains("basalt")
                         && command.contains("serve")
                         && (command.contains(marker)
-                            || command.contains("--config")
-                            || expected_port.is_some_and(|p| has_exact_port_flag(&command, p)));
+                            || expected_port.is_some_and(|p| {
+                                command.contains(&format!("basalt-{p}-"))
+                                    || has_exact_port_flag(&command, p)
+                            }));
                     is_llama || is_mlx || is_kiwix || is_splash || is_moeshift || is_basalt
                 })
         };

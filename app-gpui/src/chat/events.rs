@@ -565,10 +565,12 @@ impl ChatWindow {
                         let force = !self.provider_usage_last_failed.contains_key(&provider);
                         self.refresh_provider_usage(provider, force, cx);
                         if stop_reason.as_deref() != Some("cancelled")
+                            && self.acp_usage_updated_this_turn
                             && let Some(usage) = self.usage
                             && usage.last_real_prompt > 0
                             && let Some(res) = self.resolved_cloud_model(provider)
                         {
+                            self.acp_usage_updated_this_turn = false;
                             let key = format!("sub:{}:{}", provider.id(), res.family_id);
                             self.backend
                                 .app
@@ -577,6 +579,11 @@ impl ChatWindow {
                     }
                 }
                 if busy {
+                    if self.selected_project.as_deref() == Some(project.as_str())
+                        && self.active_session.as_deref() == Some(session.as_str())
+                    {
+                        self.acp_usage_updated_this_turn = false;
+                    }
                     self.done_sessions.remove(&session);
                     let since = *self
                         .working_since_by_session
@@ -859,11 +866,12 @@ impl ChatWindow {
                 }
             }
             ChatEvent::Metrics { chat, metrics } => {
+                let is_active_chat = self.active_session.as_deref() == Some(chat.as_str());
                 let model_id = self
                     .selected_project
                     .as_deref()
                     .and_then(|proj| self.backend.app.chat_model(proj, &chat))
-                    .or_else(|| self.selected_model.clone());
+                    .or_else(|| is_active_chat.then(|| self.selected_model.clone()).flatten());
                 if let Some(model_id) = model_id {
                     let proxy_tps = self
                         .backend
@@ -1354,6 +1362,9 @@ impl ChatWindow {
                     prev.session_turns,
                 )
             };
+        if has_prompt_stats {
+            self.acp_usage_updated_this_turn = true;
+        }
         self.usage = Some(UsageTelemetry {
             used: next_used,
             size: next_size,

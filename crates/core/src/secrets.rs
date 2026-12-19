@@ -252,10 +252,26 @@ pub fn hf_cli_token_path() -> Option<PathBuf> {
     Some(xdg_cache.join("huggingface").join("token"))
 }
 
+const MAX_HF_TOKEN_FILE_BYTES: u64 = 8 * 1024;
+
+fn is_valid_hf_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 4096
+        && token
+            .chars()
+            .all(|c| c.is_ascii() && !c.is_control() && !c.is_whitespace())
+}
+
 fn read_hf_token_file(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_HF_TOKEN_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(file, MAX_HF_TOKEN_FILE_BYTES), &mut raw).ok()?;
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    is_valid_hf_token(trimmed).then(|| trimmed.to_string())
 }
 
 /// Returns whether a Hugging Face token is explicitly saved in Agent Superviser's Keychain entry.
@@ -263,7 +279,7 @@ pub fn hf_keychain_token_set() -> bool {
     hf_entry()
         .ok()
         .and_then(|e| e.get_password().ok())
-        .is_some_and(|t| !t.trim().is_empty())
+        .is_some_and(|t| is_valid_hf_token(t.trim()))
 }
 
 /// Returns the active Hugging Face access token and where it came from, checking:
@@ -275,13 +291,13 @@ pub fn hf_token_with_source() -> Option<(String, HfTokenSource)> {
         .ok()
         .and_then(|e| e.get_password().ok())
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+        .filter(|t| is_valid_hf_token(t))
     {
         return Some((tok, HfTokenSource::Keychain));
     }
     if let Ok(tok) = std::env::var("HF_TOKEN") {
         let trimmed = tok.trim();
-        if !trimmed.is_empty() {
+        if is_valid_hf_token(trimmed) {
             return Some((trimmed.to_string(), HfTokenSource::Env));
         }
     }
@@ -304,7 +320,13 @@ pub fn hf_token_source() -> Option<HfTokenSource> {
 pub fn set_hf_token(token: Option<&str>) -> anyhow::Result<()> {
     let entry = hf_entry()?;
     match token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(token) => entry.set_password(token)?,
+        Some(token) => {
+            anyhow::ensure!(
+                is_valid_hf_token(token),
+                "Hugging Face token contains invalid whitespace, control, or non-ASCII characters"
+            );
+            entry.set_password(token)?;
+        }
         None => match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => {}
             Err(e) => return Err(e.into()),
@@ -326,6 +348,13 @@ mod tests {
         std::fs::write(&token_path, "  hf_test_token_123 \n").unwrap();
         assert_eq!(read_hf_token_file(&token_path).as_deref(), Some("hf_test_token_123"));
         std::fs::write(&token_path, "   \n").unwrap();
+        assert_eq!(read_hf_token_file(&token_path), None);
+        // Reject tokens with embedded newlines/control chars or oversized files.
+        std::fs::write(&token_path, "hf_part1\nhf_part2\n").unwrap();
+        assert_eq!(read_hf_token_file(&token_path), None);
+        std::fs::write(&token_path, "hf_bad\x00token").unwrap();
+        assert_eq!(read_hf_token_file(&token_path), None);
+        std::fs::write(&token_path, "a".repeat(16 * 1024)).unwrap();
         assert_eq!(read_hf_token_file(&token_path), None);
         let _ = std::fs::remove_dir_all(&tmp);
     }

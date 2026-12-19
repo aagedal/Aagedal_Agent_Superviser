@@ -114,13 +114,19 @@ pub enum BasaltRuntimeStatus {
 // `.basalt` (`BASALTMF`) pack naming & binary header inspection
 // ---------------------------------------------------------------------------
 
+fn strip_basalt_suffix(file: &str) -> Option<&str> {
+    if file.len() >= 7 && file[file.len() - 7..].eq_ignore_ascii_case(".basalt") {
+        Some(&file[..file.len() - 7])
+    } else {
+        None
+    }
+}
+
 /// Splits a multi-part `.basalt` filename such as `"Model-NVFP4-01.basalt"` into
 /// `(stem_without_part, part_number_1_based)` (e.g. `("Model-NVFP4", 1)`).
 pub fn basalt_part_number(path: &str) -> Option<(&str, u32)> {
-    let file = path.rsplit('/').next().unwrap_or(path);
-    let stem = file
-        .strip_suffix(".basalt")
-        .or_else(|| file.strip_suffix(".BASALT"))?;
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = strip_basalt_suffix(file)?;
     let (prefix, tail) = stem.rsplit_once('-')?;
     if !prefix.is_empty() && tail.len() == 2 && tail.bytes().all(|b| b.is_ascii_digit()) {
         let num = tail.parse::<u32>().ok()?;
@@ -133,9 +139,8 @@ pub fn basalt_part_number(path: &str) -> Option<(&str, u32)> {
 
 /// Whether `path` is a `.basalt` model pack file.
 pub fn is_basalt_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let file = lower.rsplit('/').next().unwrap_or(&lower);
-    !file.starts_with('.') && file.ends_with(".basalt")
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    !file.starts_with('.') && strip_basalt_suffix(file).is_some()
 }
 
 /// Whether `path` is the entry file Basalt accepts for `--model` / config `"model"`:
@@ -157,13 +162,11 @@ pub fn basalt_pack_stem(path: &str) -> Option<String> {
     if !is_basalt_file(path) {
         return None;
     }
-    let file = path.rsplit('/').next().unwrap_or(path);
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
     if let Some((prefix, _)) = basalt_part_number(file) {
         return Some(prefix.to_string());
     }
-    let stem = file
-        .strip_suffix(".basalt")
-        .or_else(|| file.strip_suffix(".BASALT"))?;
+    let stem = strip_basalt_suffix(file)?;
     (!stem.is_empty()).then(|| stem.to_string())
 }
 
@@ -214,15 +217,38 @@ pub fn basalt_quant_label(path: &str) -> String {
     "BASALT".into()
 }
 
+fn contains_low_quant_token(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !b.is_ascii_alphanumeric() && b != b'.'
+        };
+        let right_ok = needle.ends_with('_')
+            || end == bytes.len()
+            || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Whether a `.basalt` pack's quantization meets Agent Superviser's 4-bit quality policy.
 /// Sub-4-bit STQ-Trellis / IQ1–IQ3 packs are excluded from automatic offers.
 pub fn is_basalt_quant_allowed(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = strip_basalt_suffix(file).unwrap_or(file);
+    let lower = stem.to_ascii_lowercase();
     for low in [
         "iq1", "iq2", "iq3", "q1_", "q2_", "q3_", "tq1", "tq2", "trellis", "stq", "1.5bpw",
         "2bpw", "2.5bpw", "3bpw", "3.5bpw",
     ] {
-        if lower.contains(low) {
+        if contains_low_quant_token(&lower, low) {
             return false;
         }
     }
@@ -391,6 +417,7 @@ impl BasaltHeader {
     /// lookup tables, dynamic vision sidecars, tokenizer files, and JSON metadata.
     pub fn vram_core_bytes(&self, ple_lazy_bytes: u64) -> u64 {
         let mut core = 0u64;
+        let mut remaining_ple = ple_lazy_bytes;
         for s in &self.sections {
             if s.name == "meta"
                 || s.name == "experts"
@@ -401,8 +428,10 @@ impl BasaltHeader {
             {
                 continue;
             }
-            if s.name == "gguf" {
-                core = core.saturating_add(s.bytes.saturating_sub(ple_lazy_bytes));
+            if s.name == "gguf" && remaining_ple > 0 {
+                let deduct = remaining_ple.min(s.bytes);
+                core = core.saturating_add(s.bytes - deduct);
+                remaining_ple -= deduct;
             } else {
                 core = core.saturating_add(s.bytes);
             }
@@ -545,7 +574,7 @@ fn sampling_from_meta(meta: &Value) -> Option<Sampling> {
     })
 }
 
-fn ple_lazy_bytes_from_meta(meta: &Value, gguf: &GgufInfo) -> u64 {
+fn ple_lazy_bytes_from_meta(meta: &Value, gguf: &GgufInfo, has_engram_section: bool) -> u64 {
     if !gguf.has_lazy_ple_arch() {
         return 0;
     }
@@ -558,6 +587,9 @@ fn ple_lazy_bytes_from_meta(meta: &Value, gguf: &GgufInfo) -> u64 {
     else {
         return 0;
     };
+    if has_engram_section && entry.get("section").and_then(Value::as_str) != Some("gguf") {
+        return 0;
+    }
     let bytes = entry
         .get("size")
         .or_else(|| entry.get("bytes"))
@@ -575,8 +607,8 @@ pub fn parse_file_info(header: BasaltHeader, meta_bytes: &[u8]) -> anyhow::Resul
     let meta: Value =
         serde_json::from_slice(meta_bytes).context("parsing .basalt `meta` JSON section")?;
     let gguf = gguf_info_from_meta(&meta)?;
-    let ple_in_gguf = ple_lazy_bytes_from_meta(&meta, &gguf);
     let engram_sec = header.engram_section_bytes();
+    let ple_in_gguf = ple_lazy_bytes_from_meta(&meta, &gguf, engram_sec > 0);
     let lazy_bytes = ple_in_gguf.saturating_add(engram_sec);
     let experts_bytes = header.experts_bytes();
     let vram_core_bytes = header.vram_core_bytes(ple_in_gguf);
@@ -607,9 +639,10 @@ pub fn parse_file_info(header: BasaltHeader, meta_bytes: &[u8]) -> anyhow::Resul
 pub fn read_local_file(path: &Path) -> anyhow::Result<BasaltFileInfo> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut hdr_buf = vec![0u8; BASALT_HEADER_BYTES];
-    let n = file.read(&mut hdr_buf)?;
-    hdr_buf.truncate(n);
+    let mut hdr_buf = Vec::with_capacity(BASALT_HEADER_BYTES);
+    (&mut file)
+        .take(BASALT_HEADER_BYTES as u64)
+        .read_to_end(&mut hdr_buf)?;
     let header = BasaltHeader::parse(&hdr_buf)?;
     let meta_sec = header
         .section("meta")
@@ -654,14 +687,15 @@ fn is_safe_basalt_tag(tag: &str) -> bool {
     if tag != tag.trim() {
         return false;
     }
-    let trimmed = tag.trim_start_matches(['v', 'V']);
+    let trimmed = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
     !trimmed.is_empty()
         && !tag.contains('/')
         && !tag.contains('\\')
         && !tag.contains("..")
         && !tag.contains('\0')
-        && trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_safe_asset_name(name: &str) -> bool {
@@ -878,6 +912,14 @@ fn verify_no_escaping_symlinks(root: &Path, dir: &Path) -> anyhow::Result<()> {
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.file_type().is_symlink() {
+            let raw_target = std::fs::read_link(&path).with_context(|| {
+                format!("reading symlink {} in Basalt archive", path.display())
+            })?;
+            anyhow::ensure!(
+                !raw_target.is_absolute(),
+                "Basalt archive symlink {} uses an absolute target",
+                path.display()
+            );
             let target = std::fs::canonicalize(&path).with_context(|| {
                 format!("resolving symlink {} in Basalt archive", path.display())
             })?;
@@ -931,18 +973,25 @@ fn prune_old_basalt_versions(managed_root: &Path, keep_tag: &str) {
     let Ok(entries) = std::fs::read_dir(managed_root) else {
         return;
     };
+    let mut others = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == "current" || name_str == keep_tag || name_str.starts_with(".staging-") {
+        if name_str == "current" || name_str == keep_tag || name_str.starts_with('.') {
             continue;
         }
         let path = entry.path();
         if path.is_dir() {
-            let _ = std::fs::remove_dir_all(&path);
+            others.push((parse_basalt_version(name_str), name_str.to_string(), path));
         }
+    }
+    // Keep one previous version alongside the active version so an in-flight Basalt server
+    // using dynamic vision or `.venv` imports isn't broken by a background auto-update.
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, _, path) in others.into_iter().skip(1) {
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -1088,11 +1137,12 @@ async fn download_and_activate_basalt(
             let out = tokio::process::Command::new("powershell")
                 .args([
                     "-NoProfile",
+                    "-NonInteractive",
                     "-Command",
-                    "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+                    "Expand-Archive -LiteralPath $env:SUPERVISER_ARCHIVE -DestinationPath $env:SUPERVISER_DEST -Force",
                 ])
-                .arg(&archive_path)
-                .arg(&extract_dir)
+                .env("SUPERVISER_ARCHIVE", &archive_path)
+                .env("SUPERVISER_DEST", &extract_dir)
                 .kill_on_drop(true)
                 .output()
                 .await
@@ -1181,13 +1231,16 @@ async fn download_and_activate_basalt(
             if verify_dir.join("uv.lock").is_file() {
                 sync_args.extend(["--locked", "--inexact"]);
             }
-            let sync_out = tokio::process::Command::new(&uv)
+            let sync_fut = tokio::process::Command::new(&uv)
                 .args(&sync_args)
                 .current_dir(&verify_dir)
                 .kill_on_drop(true)
-                .output()
-                .await
-                .context("running `uv sync` for Basalt")?;
+                .output();
+            let sync_out = match tokio::time::timeout(Duration::from_secs(600), sync_fut).await {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(e).context("running `uv sync` for Basalt"),
+                Err(_) => bail!("timed out after 10m running `uv sync` for Basalt"),
+            };
             if !sync_out.status.success() {
                 bail!(
                     "`uv sync` failed preparing Basalt's Python environment ({}): {}",
@@ -1198,11 +1251,18 @@ async fn download_and_activate_basalt(
         }
 
         on_progress(0.90, "Verifying Basalt binary…");
-        let check = tokio::process::Command::new(&staged_bin)
+        let mut check_cmd = tokio::process::Command::new(&staged_bin);
+        check_cmd
             .arg("--version")
             .current_dir(&verify_dir)
-            .kill_on_drop(true)
-            .output();
+            .env_clear()
+            .kill_on_drop(true);
+        for key in ["PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"] {
+            if let Some(val) = std::env::var_os(key) {
+                check_cmd.env(key, val);
+            }
+        }
+        let check = check_cmd.output();
         let out = match tokio::time::timeout(Duration::from_secs(15), check).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(e).context("failed executing downloaded basalt --version"),
@@ -1284,8 +1344,12 @@ pub async fn install_managed_runtime_with_progress(
 }
 
 /// Updates the app-managed Basalt build when a newer release exists on GitHub.
-/// Never downloads Basalt if the user has not already installed the managed Basalt runtime.
+/// Never downloads Basalt if the user has not already installed the managed Basalt runtime
+/// or if `SUPERVISER_BASALT_SERVER` overrides it.
 pub async fn update_basalt_if_installed(paths: &Paths) -> anyhow::Result<Option<String>> {
+    if std::env::var_os(BINARY_ENV).is_some_and(|v| !v.is_empty()) {
+        return Ok(None);
+    }
     if !is_supported_platform() || managed_basalt(paths).is_none() {
         return Ok(None);
     }
@@ -1692,28 +1756,31 @@ impl BasaltServer {
                 bail!("Basalt exited while loading ({status})");
             }
             let mut got_http_progress = false;
-            if port_owned_by_child(self.port, self.child.id(), self.pgid).await
-                && let Ok(resp) = self
-                    .client
-                    .get(&health_url)
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-            {
-                if resp.status().is_success() {
-                    return Ok(());
+            if port_owned_by_child(self.port, self.child.id(), self.pgid).await {
+                let mut req = self.client.get(&health_url).timeout(Duration::from_secs(2));
+                if let Some(key) = self.api_key.as_deref() {
+                    req = req.bearer_auth(key);
                 }
-                if let Ok(body) = resp.text().await
-                    && let Some(mut progress) = parse_health_progress(&body)
-                {
-                    got_http_progress = true;
-                    if progress.fraction < last_frac {
-                        progress.fraction = last_frac;
+                if let Ok(resp) = req.send().await {
+                    let is_ok = resp.status().is_success();
+                    let body = resp.text().await.unwrap_or_default();
+                    let still_loading = serde_json::from_str::<Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("loaded").and_then(Value::as_bool))
+                        == Some(false);
+                    if is_ok && !still_loading {
+                        return Ok(());
                     }
-                    if (progress.fraction - last_frac) >= 0.01 || progress.stage != last_stage {
-                        last_frac = progress.fraction;
-                        last_stage = progress.stage.clone();
-                        on_progress(progress);
+                    if let Some(mut progress) = parse_health_progress(&body) {
+                        got_http_progress = true;
+                        if progress.fraction < last_frac {
+                            progress.fraction = last_frac;
+                        }
+                        if (progress.fraction - last_frac) >= 0.01 || progress.stage != last_stage {
+                            last_frac = progress.fraction;
+                            last_stage = progress.stage.clone();
+                            on_progress(progress);
+                        }
                     }
                 }
             }
@@ -1959,5 +2026,48 @@ mod tests {
         .unwrap();
         assert!((p.fraction - 0.42).abs() < 0.01);
         assert!(p.stage.contains("14.5 GiB"));
+    }
+
+    #[test]
+    fn basalt_path_quant_tag_and_prune_edge_cases() {
+        // Windows path separators & mixed-case `.Basalt` suffix.
+        assert!(is_basalt_file(r"C:\models\Model-NVFP4-01.Basalt"));
+        assert!(!is_basalt_file(r"C:\models\.hidden.basalt"));
+        assert_eq!(
+            basalt_part_number(r"C:\models\Model-NVFP4-01.Basalt"),
+            Some(("Model-NVFP4", 1))
+        );
+        assert_eq!(
+            basalt_pack_stem(r"C:\models\Model-NVFP4-02.Basalt").as_deref(),
+            Some("Model-NVFP4")
+        );
+
+        // 4.2bpw / 4.3bpw and parent directory names must NOT trigger sub-4-bit rejection.
+        assert!(is_basalt_quant_allowed("Model-4.2bpw.basalt"));
+        assert!(is_basalt_quant_allowed("Model-4.3bpw.basalt"));
+        assert!(is_basalt_quant_allowed("/fastquant/2026_q2_models/Model-NVFP4.basalt"));
+        assert!(!is_basalt_quant_allowed("Model-STQ-2.5bpw.basalt"));
+        assert!(!is_basalt_quant_allowed("Model-IQ3_XXS.basalt"));
+        assert!(!is_basalt_quant_allowed("Model-2bpw.basalt"));
+
+        // Safe tag validation rejects malformed tags like `.1.0` or `vvv1.0.0`.
+        assert!(is_safe_basalt_tag("v0.9.0"));
+        assert!(is_safe_basalt_tag("1.2.3"));
+        assert!(!is_safe_basalt_tag(".1.0"));
+        assert!(!is_safe_basalt_tag("1.0."));
+        assert!(!is_safe_basalt_tag("vvv1.0.0"));
+
+        // Pruning retains active version + 1 previous version and ignores dot-prefixed dirs.
+        let root = std::env::temp_dir().join(format!("superviser-basalt-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["v0.7.0", "v0.8.0", "v0.9.0", ".backup-123"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        prune_old_basalt_versions(&root, "v0.9.0");
+        assert!(root.join("v0.9.0").is_dir());
+        assert!(root.join("v0.8.0").is_dir(), "should keep 1 previous version");
+        assert!(!root.join("v0.7.0").exists(), "should prune older versions");
+        assert!(root.join(".backup-123").is_dir(), "should skip dot-prefixed entries");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

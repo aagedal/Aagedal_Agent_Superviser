@@ -696,12 +696,16 @@ impl Catalog {
 
         let Some(top) = best(&mut primary_pool.iter().copied()) else { return picks };
         // Measure each model's base 64k footprint when classifying Light/Basic roles so a small
-        // model that expanded its KV cache to 256k/1M under Auto (Max) still counts as light.
+        // model that expanded its KV cache to 256k/1M under Auto (Max) still counts as light,
+        // while hybrid RAM-offloaded MoEs include their host-RAM footprint (so a 95B model
+        // consuming 59 GiB across VRAM+RAM is never classified as Light/Basic).
         let base_footprint = |o: &Offer| {
-            o.model
+            let gpu_base = o
+                .model
                 .fit_with_policy(o.fit.required, KvCachePolicy::Auto)
                 .map_or(o.fit.required, |f| f.required)
-                .min(o.fit.required)
+                .min(o.fit.required);
+            gpu_base.saturating_add(o.fit.ram_only_bytes())
         };
         let top_fast = top.fast;
         let top_footprint = base_footprint(&top);
@@ -817,7 +821,9 @@ impl CatalogModel {
         let (vram_core, experts) = self.gguf_moe_core_and_experts()?;
         let kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
         let kv_fixed = kv.bytes(self.kv_fixed_bytes);
-        let overhead = compute_overhead(vram_core.saturating_add(experts / 4));
+        // Use the same compute overhead as full-GPU `fit_tiers` so there is no non-monotonic VRAM
+        // dead zone between full-GPU and hybrid MoE offload.
+        let overhead = compute_overhead(vram_core.saturating_add(experts));
         let min_vram_base = vram_core.checked_add(overhead)?.checked_add(kv_fixed)?;
         if min_vram_base > hardware.model_budget {
             return None;
@@ -1027,6 +1033,9 @@ impl CatalogModel {
         kv: KvType,
         tiers: &[u64],
     ) -> Option<Fit> {
+        if !hardware.basalt_supported {
+            return None;
+        }
         let max_context = self.context_length.unwrap_or(MIN_CONTEXT);
         if max_context < MIN_CONTEXT {
             return None;
@@ -1223,20 +1232,24 @@ impl CatalogModel {
         };
 
         let kv_budget_bytes = if self.format.is_basalt() && hardware.has_discrete_gpu() {
-            let vram_core = if self.basalt_vram_core_bytes > 0 || self.basalt_experts_bytes > 0 {
-                self.basalt_vram_core_bytes
+            let (vram_core, experts) = if self.basalt_vram_core_bytes > 0 || self.basalt_experts_bytes > 0 {
+                (self.basalt_vram_core_bytes, self.basalt_experts_bytes)
             } else {
-                self.quant.size.saturating_sub(self.lazy_bytes)
+                (self.quant.size.saturating_sub(self.lazy_bytes), 0)
             };
+            let min_experts_in_vram = experts.saturating_sub(hardware.ram_budget);
             let base_req = vram_core
+                .saturating_add(min_experts_in_vram)
                 .saturating_add(compute_overhead(vram_core))
                 .saturating_add(kv_fixed);
             hardware.model_budget.saturating_sub(base_req)
         } else if capacity_fit.is_some_and(|f| f.ram_offload_bytes > 0)
             && let Some((vram_core, experts)) = self.gguf_moe_core_and_experts()
         {
+            let min_experts_in_vram = experts.saturating_sub(hardware.ram_budget);
             let base_req = vram_core
-                .saturating_add(compute_overhead(vram_core.saturating_add(experts / 4)))
+                .saturating_add(min_experts_in_vram)
+                .saturating_add(compute_overhead(vram_core.saturating_add(experts)))
                 .saturating_add(kv_fixed);
             hardware.model_budget.saturating_sub(base_req)
         } else if use_ram_kv {
@@ -2232,5 +2245,37 @@ mod tests {
         assert!(nemo_offer.fit.ram_offload_bytes > 0);
         let rec = offers.iter().find(|o| o.recommended).expect("recommended offer");
         assert_eq!(rec.fit.ram_offload_bytes, 0, "recommended should prefer all-VRAM over RAM offload");
+
+        // Monotonicity check: NemoChonk must not hit a non-monotonic VRAM dead zone between
+        // hybrid RAM offload and full-GPU fit.
+        for vram_gb in [48u64, 50, 51, 52, 53, 54, 56] {
+            let hw = Hardware::discrete_pc(vram_gb * GIB, 64 * GIB);
+            assert!(
+                nemochonk.fit_for_hardware(&hw, FitOptions::default()).is_some(),
+                "NemoChonk GGUF should fit monotonically at {vram_gb} GiB VRAM"
+            );
+        }
+
+        // Basalt models must NOT fit on non-Blackwell hardware.
+        let basalt_model = catalog
+            .models
+            .iter()
+            .find(|m| m.format == ModelFormat::Basalt)
+            .expect("Basalt model in catalog");
+        assert!(basalt_model.fit_for_hardware(&rtx4090, FitOptions::default()).is_none());
+
+        // Hybrid RAM-offloaded models (e.g. 59 GiB VRAM+RAM) must never be picked as Light/Basic.
+        let bw16 = Hardware::blackwell_pc(16 * GIB, 64 * GIB);
+        let bw_offers = catalog.offers(&bw16);
+        let picks = Catalog::picks(&bw_offers, bw16.total_memory);
+        for pick in &picks {
+            if matches!(pick.role, Role::Light | Role::Basic) {
+                assert_eq!(
+                    pick.offer.fit.ram_offload_bytes, 0,
+                    "{:?} pick {} should not be a large RAM-offloaded MoE",
+                    pick.role, pick.offer.model.name
+                );
+            }
+        }
     }
 }

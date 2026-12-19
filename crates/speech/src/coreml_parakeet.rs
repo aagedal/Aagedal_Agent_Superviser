@@ -130,15 +130,22 @@ impl ParakeetVocab {
             return Ok(Self { tokens });
         }
         if let Some(map) = val.as_object() {
+            const MAX_VOCAB_ID: usize = 1_000_000;
             let mut by_id: HashMap<usize, String> = HashMap::with_capacity(map.len());
             let mut max_id = 0usize;
             for (k, v) in map {
                 if let Ok(id) = k.parse::<usize>() {
+                    if id > MAX_VOCAB_ID {
+                        bail!("parakeet_vocab.json token id {id} exceeds safety limit ({MAX_VOCAB_ID})");
+                    }
                     max_id = max_id.max(id);
                     by_id.insert(id, v.as_str().unwrap_or_default().to_string());
                 }
             }
-            let mut tokens = vec![String::new(); max_id + 1];
+            let len = max_id
+                .checked_add(1)
+                .context("parakeet_vocab.json token id overflow")?;
+            let mut tokens = vec![String::new(); len];
             for (id, tok) in by_id {
                 tokens[id] = tok;
             }
@@ -158,6 +165,7 @@ impl ParakeetVocab {
     /// word-level segments (SentencePiece `▁` starts a new word).
     pub fn decode_tokens(&self, emitted: &[(i32, f32)]) -> (String, Vec<TranscriptionSegment>) {
         let mut words: Vec<(String, f32, f32)> = Vec::new();
+        let mut pending_space = false;
         for &(id, t_secs) in emitted {
             let Some(piece) = self.token(id) else {
                 continue;
@@ -169,9 +177,12 @@ impl ParakeetVocab {
             let cleaned = piece.replace('\u{2581}', " ");
             let trimmed = cleaned.trim();
             if trimmed.is_empty() {
+                if piece.contains('\u{2581}') {
+                    pending_space = true;
+                }
                 continue;
             }
-            if starts_word || words.is_empty() {
+            if starts_word || pending_space || words.is_empty() {
                 words.push((
                     trimmed.to_string(),
                     t_secs,
@@ -181,6 +192,7 @@ impl ParakeetVocab {
                 last.0.push_str(trimmed);
                 last.2 = (t_secs + FRAME_DURATION_SECS).max(last.2);
             }
+            pending_space = false;
         }
         let text = words
             .iter()
@@ -626,23 +638,42 @@ mod macos_coreml {
         }
     }
 
+    struct MultiArrayInfo {
+        ptr: *mut c_void,
+        span: usize,
+        shape: Vec<usize>,
+        strides: Vec<usize>,
+        data_type: isize,
+    }
+
     fn make_multi_array_f32(shape: &[usize], data: &[f32]) -> anyhow::Result<Retained<AnyObject>> {
         let arr = alloc_multi_array(shape, ML_DATA_TYPE_FLOAT32)?;
-        let (ptr, count, strides) = inspect_multi_array(&arr)?;
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<f32>(), count) };
+        let info = inspect_multi_array(&arr)?;
+        anyhow::ensure!(
+            info.data_type == ML_DATA_TYPE_FLOAT32,
+            "allocated MLMultiArray had unexpected dataType {} (expected Float32)",
+            info.data_type
+        );
+        anyhow::ensure!(
+            info.shape == shape && info.strides.len() == shape.len(),
+            "allocated MLMultiArray shape/strides mismatch: expected {shape:?}, got shape {:?} strides {:?}",
+            info.shape,
+            info.strides
+        );
+        let dst = unsafe { std::slice::from_raw_parts_mut(info.ptr.cast::<f32>(), info.span) };
         match shape.len() {
             1 => {
-                write_strided_3d(dst, data, [1, 1, shape[0]], [0, 0, strides[0]])?;
+                write_strided_3d(dst, data, [1, 1, shape[0]], [0, 0, info.strides[0]])?;
             }
             2 => {
-                write_strided_3d(dst, data, [1, shape[0], shape[1]], [0, strides[0], strides[1]])?;
+                write_strided_3d(dst, data, [1, shape[0], shape[1]], [0, info.strides[0], info.strides[1]])?;
             }
             3 => {
                 write_strided_3d(
                     dst,
                     data,
                     [shape[0], shape[1], shape[2]],
-                    [strides[0], strides[1], strides[2]],
+                    [info.strides[0], info.strides[1], info.strides[2]],
                 )?;
             }
             n => bail!("unsupported f32 MLMultiArray rank {n}"),
@@ -652,21 +683,32 @@ mod macos_coreml {
 
     fn make_multi_array_i32(shape: &[usize], data: &[i32]) -> anyhow::Result<Retained<AnyObject>> {
         let arr = alloc_multi_array(shape, ML_DATA_TYPE_INT32)?;
-        let (ptr, count, strides) = inspect_multi_array(&arr)?;
-        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<i32>(), count) };
+        let info = inspect_multi_array(&arr)?;
+        anyhow::ensure!(
+            info.data_type == ML_DATA_TYPE_INT32,
+            "allocated MLMultiArray had unexpected dataType {} (expected Int32)",
+            info.data_type
+        );
+        anyhow::ensure!(
+            info.shape == shape && info.strides.len() == shape.len(),
+            "allocated MLMultiArray shape/strides mismatch: expected {shape:?}, got shape {:?} strides {:?}",
+            info.shape,
+            info.strides
+        );
+        let dst = unsafe { std::slice::from_raw_parts_mut(info.ptr.cast::<i32>(), info.span) };
         match shape.len() {
             1 => {
-                write_strided_3d(dst, data, [1, 1, shape[0]], [0, 0, strides[0]])?;
+                write_strided_3d(dst, data, [1, 1, shape[0]], [0, 0, info.strides[0]])?;
             }
             2 => {
-                write_strided_3d(dst, data, [1, shape[0], shape[1]], [0, strides[0], strides[1]])?;
+                write_strided_3d(dst, data, [1, shape[0], shape[1]], [0, info.strides[0], info.strides[1]])?;
             }
             3 => {
                 write_strided_3d(
                     dst,
                     data,
                     [shape[0], shape[1], shape[2]],
-                    [strides[0], strides[1], strides[2]],
+                    [info.strides[0], info.strides[1], info.strides[2]],
                 )?;
             }
             n => bail!("unsupported i32 MLMultiArray rank {n}"),
@@ -701,11 +743,12 @@ mod macos_coreml {
         })
     }
 
-    fn inspect_multi_array(arr: &AnyObject) -> anyhow::Result<(*mut c_void, usize, Vec<usize>)> {
+    fn inspect_multi_array(arr: &AnyObject) -> anyhow::Result<MultiArrayInfo> {
         let ptr: *mut c_void = unsafe { msg_send![arr, dataPointer] };
         if ptr.is_null() {
             bail!("MLMultiArray returned null dataPointer");
         }
+        let data_type: isize = unsafe { msg_send![arr, dataType] };
         let ns_strides: Retained<NSArray<NSNumber>> = unsafe { msg_send![arr, strides] };
         let ns_shape: Retained<NSArray<NSNumber>> = unsafe { msg_send![arr, shape] };
         let strides: Vec<usize> = (0..ns_strides.count())
@@ -726,7 +769,13 @@ mod macos_coreml {
             }
             span = span.max(max_off.saturating_add(1));
         }
-        Ok((ptr, span, strides))
+        Ok(MultiArrayInfo {
+            ptr,
+            span,
+            shape,
+            strides,
+            data_type,
+        })
     }
 
     fn feature_multi_array(
@@ -749,33 +798,49 @@ mod macos_coreml {
         shape: [usize; 3],
     ) -> anyhow::Result<Vec<f32>> {
         let arr = feature_multi_array(output, name)?;
-        let (ptr, span, strides) = inspect_multi_array(&arr)?;
-        if strides.len() != 3 {
+        let info = inspect_multi_array(&arr)?;
+        anyhow::ensure!(
+            info.data_type == ML_DATA_TYPE_FLOAT32,
+            "Core ML feature `{name}` has unexpected dataType {} (expected Float32)",
+            info.data_type
+        );
+        if info.shape != shape.as_slice() || info.strides.len() != 3 {
             bail!(
-                "Core ML feature `{name}` expected rank 3, got strides {:?}",
-                strides
+                "Core ML feature `{name}` expected shape {shape:?}, got shape {:?} strides {:?}",
+                info.shape,
+                info.strides
             );
         }
-        let src = unsafe { std::slice::from_raw_parts(ptr.cast::<f32>(), span) };
-        copy_strided_3d(src, shape, [strides[0], strides[1], strides[2]])
+        let src = unsafe { std::slice::from_raw_parts(info.ptr.cast::<f32>(), info.span) };
+        copy_strided_3d(src, shape, [info.strides[0], info.strides[1], info.strides[2]])
     }
 
     fn read_output_scalar_i32(output: &AnyObject, name: &str) -> anyhow::Result<i32> {
         let arr = feature_multi_array(output, name)?;
-        let (ptr, span, _) = inspect_multi_array(&arr)?;
-        if span == 0 {
+        let info = inspect_multi_array(&arr)?;
+        anyhow::ensure!(
+            info.data_type == ML_DATA_TYPE_INT32,
+            "Core ML feature `{name}` has unexpected dataType {} (expected Int32)",
+            info.data_type
+        );
+        if info.span == 0 {
             bail!("Core ML feature `{name}` is empty");
         }
-        Ok(unsafe { *ptr.cast::<i32>() })
+        Ok(unsafe { *info.ptr.cast::<i32>() })
     }
 
     fn read_output_scalar_f32(output: &AnyObject, name: &str) -> anyhow::Result<f32> {
         let arr = feature_multi_array(output, name)?;
-        let (ptr, span, _) = inspect_multi_array(&arr)?;
-        if span == 0 {
+        let info = inspect_multi_array(&arr)?;
+        anyhow::ensure!(
+            info.data_type == ML_DATA_TYPE_FLOAT32,
+            "Core ML feature `{name}` has unexpected dataType {} (expected Float32)",
+            info.data_type
+        );
+        if info.span == 0 {
             bail!("Core ML feature `{name}` is empty");
         }
-        Ok(unsafe { *ptr.cast::<f32>() })
+        Ok(unsafe { *info.ptr.cast::<f32>() })
     }
 
     pub struct MacOsCoreMlOps {
@@ -1041,5 +1106,18 @@ mod tests {
         assert!(layout_v2.encoder.ends_with("Encoder_v2.mlmodelc"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vocab_rejects_oversized_ids_and_preserves_standalone_space_token() {
+        assert!(ParakeetVocab::parse_json(r#"{"999999999": "boom"}"#).is_err());
+
+        let vocab = ParakeetVocab::parse_json(
+            r#"{"0": "<unk>", "1": "\u2581hello", "2": "\u2581", "3": "world"}"#,
+        )
+        .unwrap();
+        let (text, segs) = vocab.decode_tokens(&[(1, 0.0), (2, 0.08), (3, 0.16)]);
+        assert_eq!(text, "hello world");
+        assert_eq!(segs.len(), 2);
     }
 }
