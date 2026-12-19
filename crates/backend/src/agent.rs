@@ -606,6 +606,9 @@ pub fn estimate_prompt_context_breakdown(
         .filter(|m| !m.is_empty())
         .map(str::to_string);
     prompt_cfg.minimal_context = minimal_context;
+    // Superviser manages its own `<data_dir>/MEMORY.md` per project; prevent Entropy v0.15's
+    // default `~/.config/entropy/MEMORY.md` loader from double-injecting global memory.
+    prompt_cfg.include_global_memory = false;
 
     let pb = entropy::prompt::build_breakdown(&prompt_cfg);
     let est_str = |s: &str| -> u64 {
@@ -616,12 +619,24 @@ pub fn estimate_prompt_context_breakdown(
         }
     };
     let mut system_prompt = pb.system_prompt;
+    let mut approval_rules = entropy_cfg.permissions.clone();
+    for rule in &project.hidden_paths {
+        if !approval_rules.hidden_paths.contains(rule) {
+            approval_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !approval_rules.write_protected_paths.contains(rule) {
+            approval_rules.write_protected_paths.push(rule.clone());
+        }
+    }
     let dummy_runner: Option<Arc<dyn CommandRunner>> = commands
         .then(|| Arc::new(entropy::LocalShellRunner::new(&main)) as Arc<dyn CommandRunner>);
     let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), edits)
         .ok()?
         .with_bash_only(minimal_context)
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
+        .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode);
     if !minimal_context
         && project.isolation == Isolation::MacosSandbox
@@ -832,9 +847,10 @@ pub fn estimate_prompt_context_breakdown(
                 sandbox: SandboxMode::Off,
                 sandbox_writable_paths: Vec::new(),
                 allow_worktree: false,
-                rules: entropy_cfg.permissions.clone(),
+                rules: approval_rules.clone(),
                 secret_env_vars: Vec::new(),
                 direct_secrets: Vec::new(),
+                max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
             },
             lsp: None,
         }) as Arc<dyn SubagentHandler>
@@ -847,7 +863,7 @@ pub fn estimate_prompt_context_breakdown(
         system_prompt: String::new(),
         workspace: ws,
         approvals: ApprovalPolicy::Commands,
-        approval_rules: entropy_cfg.permissions,
+        approval_rules,
         non_interactive: false,
         subagents,
         extra_tools,
@@ -3141,6 +3157,9 @@ async fn run_project_turn(
     prompt_cfg.goal = chat.goal.clone();
     prompt_cfg.model = Some(model_alias.to_string());
     prompt_cfg.minimal_context = minimal_context;
+    // Superviser injects `<data_dir>/MEMORY.md` directly below when `project.include_global_memory`
+    // is enabled; disable Entropy v0.15's default `~/.config/entropy/MEMORY.md` read to avoid double injection.
+    prompt_cfg.include_global_memory = false;
 
     if *stopped.borrow() || session.is_deleted(&chat.id) {
         return Ok(());
@@ -3174,12 +3193,32 @@ async fn run_project_turn(
         .unwrap_or(EditMode::Replace);
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
+    let mut approval_rules = entropy_cfg.permissions.clone();
+    for cmd in &project.allowed_commands {
+        if !approval_rules.allow_commands.contains(cmd) {
+            approval_rules.allow_commands.push(cmd.clone());
+        }
+    }
+    for rule in &project.hidden_paths {
+        if !approval_rules.hidden_paths.contains(rule) {
+            approval_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !approval_rules.write_protected_paths.contains(rule) {
+            approval_rules.write_protected_paths.push(rule.clone());
+        }
+    }
+
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_bash_only(minimal_context)
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
+        .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode)
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
+        .with_idle_background_timeout(entropy_cfg.effective_idle_background_timeout())
+        .with_foreground_background_timeout(entropy_cfg.effective_foreground_background_timeout())
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
         .with_secret_env_vars(extra_secret_vars.clone())
         .with_direct_secrets(extra_direct_secrets.clone())
@@ -3232,13 +3271,6 @@ async fn run_project_turn(
         workspace = workspace.with_post_edit_check(check_cmd, Duration::from_secs(timeout_secs));
     }
 
-    let mut approval_rules = entropy_cfg.permissions.clone();
-    for cmd in &project.allowed_commands {
-        if !approval_rules.allow_commands.contains(cmd) {
-            approval_rules.allow_commands.push(cmd.clone());
-        }
-    }
-
     // Fail closed for worktree shell execution: Entropy's generic `SandboxedShellRunner` uses a
     // weaker Seatbelt profile that omits Superviser's app-secret, Keychain, browser, and
     // LaunchServices/Docker protections. Worktree file edits still work safely inside the
@@ -3251,6 +3283,7 @@ async fn run_project_turn(
         rules: approval_rules.clone(),
         secret_env_vars: extra_secret_vars,
         direct_secrets: extra_direct_secrets,
+        max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
     };
 
     let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
@@ -5019,14 +5052,26 @@ pub async fn run_fresh_review(
     let mut budget = SubagentBudget::for_profile(&profile, SubagentMode::ReadOnly);
     budget.max_steps = budget.max_steps.clamp(4, 12);
 
+    let mut review_rules = entropy_cfg.permissions.clone();
+    for rule in &project.hidden_paths {
+        if !review_rules.hidden_paths.contains(rule) {
+            review_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !review_rules.write_protected_paths.contains(rule) {
+            review_rules.write_protected_paths.push(rule.clone());
+        }
+    }
     let caps = SubagentCapabilities {
         runner: None,
         sandbox: SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
         allow_worktree: false,
-        rules: entropy_cfg.permissions.clone(),
+        rules: review_rules,
         secret_env_vars: collect_config_secret_env_vars(&entropy_cfg),
         direct_secrets: collect_config_direct_secrets(&entropy_cfg),
+        max_depth: 1,
     };
 
     let report = run_subagent_loop_with_capabilities(

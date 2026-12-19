@@ -49,6 +49,11 @@ pub(super) fn escape_markdown_literal(text: &str) -> String {
 }
 
 pub(super) fn split_guard_notes(text: &str) -> (String, Vec<String>) {
+    // Fast path for the 99.9% case (especially during streaming deltas): avoid scanning/splitting
+    // every line and allocating a temporary `Vec<&str>` when no `[guard]` marker is present.
+    if !text.contains("[guard]") {
+        return (text.to_string(), Vec::new());
+    }
     let mut clean = Vec::new();
     let mut notes = Vec::new();
     for line in text.split('\n') {
@@ -381,13 +386,51 @@ fn read_contained_preview_file(workspace_root: &std::path::Path, rel_or_abs: &st
 ///
 /// When `allow_disk_read` is `false` (replay / UI-thread fast path), never reads the workspace
 /// from disk so historical replays stay fast and never diff against stale post-write disk state.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn compute_tool_diff_preview(
     workspace_root: Option<&std::path::Path>,
     tool_name: &str,
     raw_input: &Value,
     allow_disk_read: bool,
 ) -> Vec<DiffLine> {
+    compute_tool_diff_preview_with_rules(workspace_root, tool_name, raw_input, allow_disk_read, None)
+}
+
+/// Like [`compute_tool_diff_preview`], enforcing optional workspace [`entropy::PathBoundaryRules`]
+/// so pre-approval previews fail closed on hidden paths and never leak secret file contents.
+pub(super) fn compute_tool_diff_preview_with_rules(
+    workspace_root: Option<&std::path::Path>,
+    tool_name: &str,
+    raw_input: &Value,
+    allow_disk_read: bool,
+    path_rules: Option<&entropy::PathBoundaryRules>,
+) -> Vec<DiffLine> {
     const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+    let rel_path_raw = raw_input["path"]
+        .as_str()
+        .or_else(|| raw_input["filePath"].as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if allow_disk_read
+        && let (Some(root), Some(rules)) = (workspace_root, path_rules)
+        && !rules.is_empty()
+        && !rel_path_raw.is_empty()
+    {
+        let candidate = if std::path::Path::new(rel_path_raw).is_absolute() {
+            std::path::PathBuf::from(rel_path_raw)
+        } else {
+            root.join(rel_path_raw)
+        };
+        let roots = [root.to_path_buf()];
+        if rules.is_hidden(&candidate, &roots)
+            || candidate
+                .canonicalize()
+                .ok()
+                .is_some_and(|canon| rules.is_hidden(&canon, &roots))
+        {
+            return Vec::new();
+        }
+    }
     if allow_disk_read
         && let Some(root) = workspace_root
         && matches!(tool_name, "edit" | "write")
@@ -396,9 +439,14 @@ pub(super) fn compute_tool_diff_preview(
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty())
     {
-        if let Some(preview) =
-            entropy::preview_edit_or_write(root, tool_name, raw_input, MAX_PREVIEW_BYTES, None)
-        {
+        if let Some(preview) = entropy::preview_edit_or_write_with_rules(
+            root,
+            tool_name,
+            raw_input,
+            MAX_PREVIEW_BYTES,
+            None,
+            path_rules,
+        ) {
             if let Some(diff) = preview.applied_diff {
                 return parse_unified_diff_lines(&diff);
             }
@@ -419,8 +467,8 @@ pub(super) fn compute_tool_diff_preview(
                 );
             }
         } else if tool_name == "write" {
-            // Fail closed when `preview_edit_or_write` rejects an escaping/symlinked or oversized
-            // existing target so we never misrepresent it as a brand-new file.
+            // Fail closed when `preview_edit_or_write_with_rules` rejects an escaping/symlinked,
+            // hidden, or oversized existing target so we never misrepresent it as a brand-new file.
             return Vec::new();
         }
     }
@@ -1717,5 +1765,56 @@ mod work_group_tests {
         });
         let lines = compute_tool_diff_preview(None, "unknown", &write_null_edits, false);
         assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "hello"));
+    }
+
+    #[test]
+    fn preview_with_rules_fails_closed_for_hidden_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-hidden-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET_TOKEN=super-secret-value\n").unwrap();
+        std::fs::write(dir.join("public.txt"), "hello\n").unwrap();
+
+        let rules = entropy::PathBoundaryRules::new(vec![".env".into()], Vec::new());
+        let hidden_edit = serde_json::json!({
+            "path": ".env",
+            "old_string": "SECRET_TOKEN=super-secret-value",
+            "new_string": "SECRET_TOKEN=redacted"
+        });
+        assert!(
+            compute_tool_diff_preview_with_rules(Some(&dir), "edit", &hidden_edit, true, Some(&rules))
+                .is_empty(),
+            "hidden path edit preview must fail closed without leaking file contents"
+        );
+        let hidden_write = serde_json::json!({
+            "path": ".env",
+            "content": "OVERRIDE=1\n"
+        });
+        assert!(
+            compute_tool_diff_preview_with_rules(Some(&dir), "write", &hidden_write, true, Some(&rules))
+                .is_empty(),
+            "hidden path write preview must fail closed"
+        );
+        let allowed_edit = serde_json::json!({
+            "path": "public.txt",
+            "old_string": "hello",
+            "new_string": "world"
+        });
+        let ok_lines =
+            compute_tool_diff_preview_with_rules(Some(&dir), "edit", &allowed_edit, true, Some(&rules));
+        assert!(ok_lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "world"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_guard_notes_fast_path_matches_full_scan() {
+        assert_eq!(split_guard_notes("plain reply\nline 2"), ("plain reply\nline 2".into(), vec![]));
+        let (clean, notes) = split_guard_notes("ok\n[guard] blocked call to bash\ndone");
+        assert_eq!(clean, "ok\ndone");
+        assert_eq!(notes, vec!["[guard] blocked call to bash"]);
     }
 }

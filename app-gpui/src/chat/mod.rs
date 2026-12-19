@@ -102,6 +102,7 @@ type MentionedFilesCache =
 type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::MarkdownPart>>)>;
 type ProjectFileCache = HashMap<(String, String), Option<files::FileInfo>>;
 type ImageRelCache = HashMap<(String, std::path::PathBuf), Option<String>>;
+type ExplainedCmdCache = HashMap<String, std::sync::Arc<Vec<explain::ExplainedToken>>>;
 
 pub struct ChatWindow {
     backend: Arc<Backend>,
@@ -404,6 +405,7 @@ pub struct ChatWindow {
     // @file workspace autocomplete
     workspace_files: Vec<String>,
     workspace_files_project: Option<String>,
+    workspace_files_root: Option<std::path::PathBuf>,
     workspace_files_loaded: bool,
     workspace_files_gen: u64,
     at_file_selected: usize,
@@ -499,6 +501,7 @@ pub struct ChatWindow {
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
     image_rel_cache: std::cell::RefCell<ImageRelCache>,
     visual_parts_cache: std::cell::RefCell<VisualPartsCache>,
+    explained_cmd_cache: std::cell::RefCell<ExplainedCmdCache>,
     context_breakdown_cache: std::cell::RefCell<Option<(ContextBreakdownKey, ContextBreakdown)>>,
     _composer_sub: Subscription,
     _keystroke_sub: Subscription,
@@ -1042,11 +1045,46 @@ impl ChatWindow {
                 | superviser_backend::events::EventMask::THREAD,
         );
         cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = rx.recv().await {
+            const MAX_DRAIN_BATCH: usize = 256;
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first);
+                while batch.len() < MAX_DRAIN_BATCH {
+                    match rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
                 if this
                     .update_in(cx, |this, window, cx| {
-                        let owned = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
-                        this.handle_app_event(owned, window, cx);
+                        // Coalesce consecutive full-snapshot `ChatEvent::Delta` events for the same
+                        // chat within this burst so only the newest snapshot runs `upsert_assistant`.
+                        let mut i = 0;
+                        while i < batch.len() {
+                            if let AppEvent::Chat(ChatEvent::Delta { chat, content, reasoning }) =
+                                batch[i].as_ref()
+                                && (!content.is_empty() || !reasoning.is_empty())
+                                && i + 1 < batch.len()
+                                && matches!(
+                                    batch[i + 1].as_ref(),
+                                    AppEvent::Chat(ChatEvent::Delta {
+                                        chat: next_chat,
+                                        content: next_content,
+                                        reasoning: next_reasoning,
+                                    }) if next_chat == chat
+                                        && (!next_content.is_empty() || !next_reasoning.is_empty())
+                                )
+                            {
+                                i += 1;
+                                continue;
+                            }
+                            let event = std::sync::Arc::try_unwrap(
+                                std::mem::replace(&mut batch[i], std::sync::Arc::new(AppEvent::ProxyStats)),
+                            )
+                            .unwrap_or_else(|arc| (*arc).clone());
+                            this.handle_app_event(event, window, cx);
+                            i += 1;
+                        }
                     })
                     .is_err()
                 {
@@ -1065,9 +1103,10 @@ impl ChatWindow {
                     .update(cx, |this, cx| {
                         let any_subagent_running =
                             this.subagents.iter().any(|s| s.state.is_active());
-                        let mut should_notify = this.busy
-                            || !this.working_since_by_session.is_empty()
-                            || any_subagent_running;
+                        let visible_bg_working =
+                            !this.sidebar_collapsed && !this.working_since_by_session.is_empty();
+                        let mut should_notify =
+                            this.busy || visible_bg_working || any_subagent_running;
                         let idle_empty_chat = this.blocks.is_empty()
                             && this.active_session.is_none()
                             && !this.busy
@@ -1420,6 +1459,7 @@ impl ChatWindow {
             expanded_full_diffs: HashSet::new(),
             workspace_files: Vec::new(),
             workspace_files_project: None,
+            workspace_files_root: None,
             workspace_files_loaded: false,
             workspace_files_gen: 0,
             at_file_selected: 0,
@@ -1501,6 +1541,7 @@ impl ChatWindow {
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
             image_rel_cache: std::cell::RefCell::new(HashMap::new()),
             visual_parts_cache: std::cell::RefCell::new(HashMap::new()),
+            explained_cmd_cache: std::cell::RefCell::new(HashMap::new()),
             context_breakdown_cache: std::cell::RefCell::new(None),
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
@@ -6703,6 +6744,21 @@ impl Render for ChatWindow {
                 .iter()
                 .any(|m| m.id == id && matches!(m.state, LoadState::Running { .. }))
         });
+        let loaded_explain_model_name: Option<String> = self
+            .selected_model
+            .as_deref()
+            .and_then(|sel| {
+                loaded
+                    .iter()
+                    .find(|m| m.id == sel && matches!(m.state, LoadState::Running { .. }))
+                    .map(|m| m.name.clone())
+            })
+            .or_else(|| {
+                loaded
+                    .iter()
+                    .find(|m| matches!(m.state, LoadState::Running { .. }))
+                    .map(|m| m.name.clone())
+            });
         let selected_loading = self.selected_model.as_deref().and_then(|id| {
             loading_models.iter().find(|(mid, _, _, _)| mid == id).cloned()
         });
@@ -7269,6 +7325,8 @@ impl Render for ChatWindow {
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
         let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
         let turn_folds = turn_folding::derive_turn_folds(&self.blocks, self.busy, self.tool_visibility);
+        let turn_edit_summaries = Self::compute_turn_edit_summaries(&self.blocks);
+        let loaded_explain_ref = loaded_explain_model_name.as_deref();
         let active_find_matches: Vec<usize> = if self.show_transcript_find {
             let q = self.transcript_find_input.read(cx).value().to_string();
             self.transcript_find_matches(&q)
@@ -7312,8 +7370,16 @@ impl Render for ChatWindow {
                 {
                     let indices: Vec<usize> = (start..bi).collect();
                     rendered_blocks.push(
-                        self.render_work_group(group_id, &indices, slice, is_live, window, cx)
-                            .into_any_element(),
+                        self.render_work_group(
+                            group_id,
+                            &indices,
+                            slice,
+                            is_live,
+                            loaded_explain_ref,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 } else {
                     let mut filtered_indices = Vec::new();
@@ -7331,6 +7397,7 @@ impl Render for ChatWindow {
                                 &filtered_indices,
                                 &filtered_blocks,
                                 is_live,
+                                loaded_explain_ref,
                                 window,
                                 cx,
                             )
@@ -7349,8 +7416,16 @@ impl Render for ChatWindow {
                 );
                 if !empty_assistant {
                     rendered_blocks.push(
-                        self.render_block(bi, &self.blocks[bi], &active_find_matches, window, cx)
-                            .into_any_element(),
+                        self.render_block(
+                            bi,
+                            &self.blocks[bi],
+                            &active_find_matches,
+                            &turn_edit_summaries,
+                            loaded_explain_ref,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
                     );
                 }
                 bi += 1;

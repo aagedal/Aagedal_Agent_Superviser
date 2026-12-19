@@ -16,23 +16,48 @@ pub(super) enum AtMentionItem {
 impl ChatWindow {
     // --- @file / @context / @thread fuzzy workspace autocomplete ---
 
+    /// Refreshes the `@file` workspace index only when the selected project or effective worktree
+    /// root actually changed (avoiding redundant full-tree walks when switching threads within the
+    /// same project/worktree).
+    pub(super) fn refresh_workspace_files_if_needed(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.selected_project.as_deref() else {
+            self.refresh_workspace_files(cx);
+            return;
+        };
+        let Some(main_root) = self.project_root() else {
+            return;
+        };
+        if self.workspace_files_loaded
+            && self.workspace_files_project.as_deref() == Some(pid)
+            && self.workspace_files_root.as_deref() == Some(main_root.as_path())
+        {
+            return;
+        }
+        self.refresh_workspace_files(cx);
+    }
+
     pub(super) fn refresh_workspace_files(&mut self, cx: &mut Context<Self>) {
         self.workspace_files_gen += 1;
         let mine = self.workspace_files_gen;
         let Some(pid) = self.selected_project.clone() else {
             self.workspace_files.clear();
             self.workspace_files_project = None;
+            self.workspace_files_root = None;
             self.workspace_files_loaded = false;
             return;
         };
         let Some(main_root) = self.project_root() else {
             return;
         };
-        if self.workspace_files_project.as_deref() != Some(pid.as_str()) {
+        if self.workspace_files_project.as_deref() != Some(pid.as_str())
+            || self.workspace_files_root.as_deref() != Some(main_root.as_path())
+        {
             self.workspace_files.clear();
             self.workspace_files_loaded = false;
         }
         self.workspace_files_project = Some(pid.clone());
+        self.workspace_files_root = Some(main_root.clone());
+        let expected_root = main_root.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let indexed = tokio::task::spawn_blocking(move || {
@@ -47,6 +72,7 @@ impl ChatWindow {
             let _ = this.update(cx, |this, cx| {
                 if this.workspace_files_gen == mine
                     && this.workspace_files_project.as_deref() == Some(pid.as_str())
+                    && this.workspace_files_root.as_deref() == Some(expected_root.as_path())
                 {
                     this.workspace_files = files;
                     this.workspace_files_loaded = true;

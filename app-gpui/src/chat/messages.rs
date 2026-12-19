@@ -89,13 +89,14 @@ impl ChatWindow {
         &self,
         block_id: usize,
         command: &str,
+        loaded_model_name: Option<&str>,
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tokens = explain::parse_command(command);
+        let tokens = self.cached_explained_command(command);
         let full_command = command.to_string();
         let chat_entity = cx.entity().clone();
-        let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
+        let loaded_model_name = loaded_model_name.map(str::to_string);
 
         h_flex()
             .flex_1()
@@ -103,7 +104,7 @@ impl ChatWindow {
             .flex_wrap()
             .items_center()
             .gap_y(px(2.0))
-            .children(tokens.into_iter().enumerate().map(move |(tok_idx, tok)| {
+            .children(tokens.iter().enumerate().map(move |(tok_idx, tok)| {
                 let space_left = if tok.space_before { px(5.0) } else { px(0.0) };
                 let is_interactive =
                     tok.explanation.is_some() || tok.kind == TokenKind::Command;
@@ -113,7 +114,7 @@ impl ChatWindow {
                         .ml(space_left)
                         .text_xs()
                         .text_color(p.accent)
-                        .child(tok.text)
+                        .child(tok.text.clone())
                         .into_any_element();
                 }
 
@@ -515,12 +516,14 @@ impl ChatWindow {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_work_group(
         &self,
         group_id: usize,
         block_indices: &[usize],
         blocks: &[ChatBlock],
         is_live: bool,
+        loaded_model_name: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -725,7 +728,7 @@ impl ChatWindow {
             if pure_cli.is_some() {
                 for (i, block) in blocks.iter().enumerate() {
                     let bidx = block_indices.get(i).copied();
-                    let el = self.render_work_item(block, p, window, cx);
+                    let el = self.render_work_item(block, loaded_model_name, p, window, cx);
                     if let Some(orig_idx) = bidx {
                         items.push(
                             div()
@@ -761,6 +764,7 @@ impl ChatWindow {
                             &cli_name,
                             &blocks[cstart..cend],
                             is_live && cend == blocks.len(),
+                            loaded_model_name,
                             window,
                             cx,
                         );
@@ -777,7 +781,7 @@ impl ChatWindow {
                         idx = cend;
                     } else {
                         let bidx = block_indices.get(idx).copied();
-                        let el = self.render_work_item(&blocks[idx], p, window, cx);
+                        let el = self.render_work_item(&blocks[idx], loaded_model_name, p, window, cx);
                         if let Some(orig_idx) = bidx {
                             items.push(
                                 div()
@@ -821,12 +825,14 @@ impl ChatWindow {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_cli_sub_group(
         &self,
         cli_group_id: usize,
         cli: &str,
         blocks: &[ChatBlock],
         is_live: bool,
+        loaded_model_name: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -966,7 +972,7 @@ impl ChatWindow {
                         .children(
                             blocks
                                 .iter()
-                                .map(|b| self.render_work_item(b, p, window, cx).into_any_element()),
+                                .map(|b| self.render_work_item(b, loaded_model_name, p, window, cx).into_any_element()),
                         ),
                 )
             })
@@ -975,6 +981,7 @@ impl ChatWindow {
     pub(super) fn render_work_item(
         &self,
         block: &ChatBlock,
+        loaded_model_name: Option<&str>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -983,7 +990,7 @@ impl ChatWindow {
             ChatBlock::Thinking { id, text, open, .. } => {
                 self.render_work_thinking(*id, text, *open, p, window, cx)
             }
-            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, loaded_model_name, p, window, cx),
             _ => div(),
         }
     }
@@ -1265,6 +1272,7 @@ impl ChatWindow {
     pub(super) fn render_work_tool_call(
         &self,
         tc: &ToolCallBlock,
+        loaded_model_name: Option<&str>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1608,7 +1616,13 @@ impl ChatWindow {
                                     .border_1()
                                     .border_color(p.line)
                                     .font_family(crate::design::font::MONO)
-                                    .child(self.render_explained_command(block_id, subject, p, cx)),
+                                    .child(self.render_explained_command(
+                                        block_id,
+                                        subject,
+                                        loaded_model_name,
+                                        p,
+                                        cx,
+                                    )),
                             )
                         })
                         .when(!diff.is_empty(), |body| {
@@ -1877,75 +1891,75 @@ impl ChatWindow {
             })
     }
 
-    /// Summarizes file edits performed in the turn immediately preceding `assistant_block_id`.
-    /// Returns `(unique_files, added_lines, deleted_lines, is_latest_edit_turn)` when at least
-    /// one edit/write/delete/move tool succeeded in this turn.
-    fn turn_edit_summary(&self, assistant_block_id: usize) -> Option<(usize, usize, usize, bool)> {
-        let pos = self.blocks.iter().position(|b| match b {
-            ChatBlock::Assistant { id, .. } => *id == assistant_block_id,
-            _ => false,
-        })?;
-        let mut files = HashSet::new();
+    /// Precomputes per-assistant-block edit summaries `(unique_files, added_lines, deleted_lines,
+    /// is_latest_edit_turn)` across `blocks` in a single $O(N)$ pass instead of rescanning the
+    /// transcript per rendered assistant block.
+    pub(super) fn compute_turn_edit_summaries(
+        blocks: &[ChatBlock],
+    ) -> HashMap<usize, (usize, usize, usize, bool)> {
+        let is_successful_edit = |tc: &ToolCallBlock| -> bool {
+            (matches!(tc.kind.as_str(), "edit" | "delete" | "move") || !tc.diff.is_empty())
+                && !matches!(
+                    tc.status.as_str(),
+                    "declined"
+                        | "failed"
+                        | "blocked"
+                        | "blocked by guard"
+                        | "running…"
+                        | "waiting for you"
+                )
+        };
+        let last_edit_idx = blocks
+            .iter()
+            .rposition(|b| matches!(b, ChatBlock::ToolCall(tc) if is_successful_edit(tc)));
+        let Some(last_edit_idx) = last_edit_idx else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        let mut files: HashSet<&str> = HashSet::new();
         let mut adds = 0usize;
         let mut dels = 0usize;
         let mut count = 0usize;
-        for b in self.blocks[..pos].iter().rev() {
+        for (pos, b) in blocks.iter().enumerate() {
             match b {
-                ChatBlock::User { .. } => break,
-                ChatBlock::ToolCall(tc) => {
-                    let is_edit_kind = matches!(tc.kind.as_str(), "edit" | "delete" | "move")
-                        || !tc.diff.is_empty();
-                    let failed_or_declined = matches!(
-                        tc.status.as_str(),
-                        "declined"
-                            | "failed"
-                            | "blocked"
-                            | "blocked by guard"
-                            | "running…"
-                            | "waiting for you"
-                    );
-                    if is_edit_kind && !failed_or_declined {
-                        count += 1;
-                        if !tc.subject.trim().is_empty() {
-                            files.insert(tc.subject.trim().to_string());
-                        }
-                        for line in &tc.diff {
-                            match line.kind {
-                                DiffKind::Add => adds += 1,
-                                DiffKind::Del => dels += 1,
-                                _ => {}
-                            }
+                ChatBlock::User { .. } => {
+                    files.clear();
+                    adds = 0;
+                    dels = 0;
+                    count = 0;
+                }
+                ChatBlock::ToolCall(tc) if is_successful_edit(tc) => {
+                    count += 1;
+                    let subj = tc.subject.trim();
+                    if !subj.is_empty() {
+                        files.insert(subj);
+                    }
+                    for line in &tc.diff {
+                        match line.kind {
+                            DiffKind::Add => adds += 1,
+                            DiffKind::Del => dels += 1,
+                            _ => {}
                         }
                     }
+                }
+                ChatBlock::Assistant { id, .. } if count > 0 => {
+                    let is_latest = last_edit_idx <= pos;
+                    out.insert(*id, (files.len().max(1), adds, dels, is_latest));
                 }
                 _ => {}
             }
         }
-        if count == 0 {
-            return None;
-        }
-        // Check if any later block in the transcript also edited files.
-        let has_later_edits = self.blocks[pos + 1..].iter().any(|b| {
-            matches!(b, ChatBlock::ToolCall(tc)
-                if (matches!(tc.kind.as_str(), "edit" | "delete" | "move") || !tc.diff.is_empty())
-                    && !matches!(
-                        tc.status.as_str(),
-                        "declined"
-                            | "failed"
-                            | "blocked"
-                            | "blocked by guard"
-                            | "running…"
-                            | "waiting for you"
-                    ))
-        });
-        Some((files.len().max(1), adds, dels, !has_later_edits))
+        out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
         &self,
         block_idx: usize,
         block: &ChatBlock,
         active_find_matches: &[usize],
+        turn_edit_summaries: &HashMap<usize, (usize, usize, usize, bool)>,
+        loaded_model_name: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2297,7 +2311,7 @@ impl ChatWindow {
                     .and_then(|idx| self.citations_by_msg.get(&idx))
                     .cloned();
                 let turn_edits = show_actions
-                    .then(|| self.turn_edit_summary(block_id))
+                    .then(|| turn_edit_summaries.get(&block_id).copied())
                     .flatten();
                 let can_undo_latest = turn_edits.is_some_and(|(_, _, _, is_latest)| is_latest)
                     && self.engine == ChatEngine::Builtin
@@ -2318,7 +2332,7 @@ impl ChatWindow {
                     .gap_2()
                     .when(has_text, |col| {
                         let chat_entity = cx.entity().clone();
-                        let loaded_model_name = self.loaded_explain_model().map(|(_, name)| name);
+                        let loaded_model_name = loaded_model_name.map(str::to_string);
                         // Fast-path during live streaming: skip hashing/splitting visual fences
                         // when the partial reply contains no chart/dashboard visual fences yet.
                         let may_have_visual = visuals::may_contain_visuals(text);
@@ -2968,7 +2982,9 @@ impl ChatWindow {
                         )
                     })
             }
-            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, p, window, cx),
+            ChatBlock::ToolCall(tc) => {
+                self.render_work_tool_call(tc, loaded_model_name, p, window, cx)
+            }
             ChatBlock::Compaction {
                 id,
                 before_index,
@@ -5198,5 +5214,93 @@ echo foo \\
         assert_ne!(k1, k1_dup);
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn compute_turn_edit_summaries_tracks_files_lines_and_latest_turn() {
+        let make_edit = |id: usize, subject: &str, status: &str, adds: usize, dels: usize| {
+            let mut diff = Vec::new();
+            for _ in 0..adds {
+                diff.push(DiffLine {
+                    kind: DiffKind::Add,
+                    text: "a".into(),
+                });
+            }
+            for _ in 0..dels {
+                diff.push(DiffLine {
+                    kind: DiffKind::Del,
+                    text: "d".into(),
+                });
+            }
+            ChatBlock::ToolCall(Box::new(ToolCallBlock {
+                id,
+                call_id: format!("c{id}"),
+                kind: "edit".into(),
+                verb: "Edit".into(),
+                subject: subject.into(),
+                status: status.into(),
+                open: false,
+                diff,
+                output: None,
+                approval: None,
+                raw: Value::Null,
+            }))
+        };
+        let blocks = vec![
+            ChatBlock::User {
+                key: None,
+                text: "Turn 1".into(),
+                images: Vec::new(),
+                msg_index: Some(0),
+                steered: false,
+            },
+            make_edit(1, "src/a.rs", "", 3, 1),
+            make_edit(2, "src/a.rs", "failed", 99, 99),
+            make_edit(3, "src/b.rs", "", 2, 0),
+            ChatBlock::Assistant {
+                id: 10,
+                key: "m1".into(),
+                raw_text: "done 1".into(),
+                text: "done 1".into(),
+                guard_notes: Vec::new(),
+                msg_index: Some(1),
+            },
+            ChatBlock::User {
+                key: None,
+                text: "Turn 2".into(),
+                images: Vec::new(),
+                msg_index: Some(2),
+                steered: false,
+            },
+            make_edit(4, "src/c.rs", "", 4, 2),
+            ChatBlock::Assistant {
+                id: 20,
+                key: "m2".into(),
+                raw_text: "done 2".into(),
+                text: "done 2".into(),
+                guard_notes: Vec::new(),
+                msg_index: Some(3),
+            },
+            ChatBlock::User {
+                key: None,
+                text: "Turn 3 (read-only)".into(),
+                images: Vec::new(),
+                msg_index: Some(4),
+                steered: false,
+            },
+            ChatBlock::Assistant {
+                id: 30,
+                key: "m3".into(),
+                raw_text: "read only".into(),
+                text: "read only".into(),
+                guard_notes: Vec::new(),
+                msg_index: Some(5),
+            },
+        ];
+
+        let summaries = ChatWindow::compute_turn_edit_summaries(&blocks);
+        assert_eq!(summaries.get(&10), Some(&(2, 5, 1, false)));
+        assert_eq!(summaries.get(&20), Some(&(1, 4, 2, true)));
+        assert_eq!(summaries.get(&30), None);
     }
 }

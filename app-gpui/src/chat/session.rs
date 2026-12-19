@@ -743,7 +743,7 @@ impl ChatWindow {
         self.active_parent_id = None;
         if self.selected_project.is_some() {
             self.refresh_git(true, cx);
-            self.refresh_workspace_files(cx);
+            self.refresh_workspace_files_if_needed(cx);
             if self.show_diff_drawer {
                 self.refresh_diff_drawer(cx);
             } else {
