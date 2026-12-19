@@ -1116,6 +1116,7 @@ impl ChatWindow {
     }
 
     pub(super) fn toggle_info_panel_drawer(&mut self, cx: &mut Context<Self>) {
+        self.info_panel_before_desk = None;
         self.show_info_panel = !self.show_info_panel;
         if self.show_info_panel {
             // Avoid right-side drawer collision on standard widths.
@@ -2201,6 +2202,8 @@ impl ChatWindow {
                     self.pending_referenced_threads.clear();
                     self.pending_pasted_texts.clear();
                     self.pending_quotes.clear();
+                    self.clear_voice_drafts_on_send();
+                    self.pre_enhance_draft = None;
                     self.active_skill = None;
                     self.attach_notice = None;
                 }

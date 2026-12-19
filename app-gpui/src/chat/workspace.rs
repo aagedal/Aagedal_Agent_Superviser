@@ -8,6 +8,7 @@ pub(super) enum AtMentionItem {
         token: &'static str,
         desc: &'static str,
     },
+    Skill(Skill),
     Thread(ReferencedThread),
     File(String),
 }
@@ -92,6 +93,24 @@ impl ChatWindow {
             }
         }
 
+        // Skills via `@<skill>` or `@skill:<name>`
+        let skill_q = q_lower
+            .strip_prefix("skill:")
+            .or_else(|| q_lower.strip_prefix("skill"))
+            .map(str::trim)
+            .unwrap_or(q_lower.as_str());
+        let mut added_skills = 0usize;
+        for skill in &self.skills {
+            if added_skills >= 3 {
+                break;
+            }
+            let hay = format!("{} {}", skill.name, skill.description).to_ascii_lowercase();
+            if q_lower.is_empty() || q_lower.starts_with("skill") || hay.contains(skill_q) {
+                out.push(AtMentionItem::Skill(skill.clone()));
+                added_skills += 1;
+            }
+        }
+
         // Workspace files (fuzzy match via entropy)
         if !self.workspace_files.is_empty() {
             let file_limit = if q_lower.is_empty() { 5 } else { 7 };
@@ -167,6 +186,14 @@ impl ChatWindow {
                         .update(cx, |s, cx| s.set_value(replaced, window, cx));
                 }
             }
+            AtMentionItem::Skill(skill) => {
+                if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+                    let trimmed_prefix = current[..start_byte].to_string();
+                    self.composer
+                        .update(cx, |s, cx| s.set_value(trimmed_prefix, window, cx));
+                }
+                self.active_skill = Some(skill);
+            }
             AtMentionItem::Thread(thread) => {
                 if start_byte <= current.len() && current.is_char_boundary(start_byte) {
                     let trimmed_prefix = current[..start_byte].to_string();
@@ -215,7 +242,7 @@ impl ChatWindow {
                                 .text_xs()
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(p.muted)
-                                .child("Reference context, file, or thread"),
+                                .child("Reference context, skill, file, or thread"),
                         )
                         .child(
                             div()
@@ -232,6 +259,12 @@ impl ChatWindow {
                             "Context",
                             format!("@{token}"),
                             Some((*desc).to_string()),
+                            true,
+                        ),
+                        AtMentionItem::Skill(skill) => (
+                            "Skill",
+                            format!("@{}", skill.name),
+                            (!skill.description.is_empty()).then(|| skill.description.clone()),
                             true,
                         ),
                         AtMentionItem::File(path) => (

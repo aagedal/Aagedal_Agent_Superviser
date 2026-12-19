@@ -279,6 +279,7 @@ fn main() {
     app.run(move |cx| {
             set_app_display_name();
             gpui_kit::init(cx);
+            crate::theme::load_theme_from_dir(&backend.app.paths.data);
             set_app_icon();
             apply_theme(None, cx);
 
@@ -352,6 +353,7 @@ fn main() {
                 backend: backend.clone(),
                 tray,
                 main_window: None,
+                popout_windows: Vec::new(),
                 setup: None,
                 about: None,
                 icon_refresh_gen: 0,
@@ -401,7 +403,26 @@ fn main() {
                         .unwrap_or_else(std::time::Instant::now),
                     false,
                 )));
+                let mut active_downloads: std::collections::HashMap<String, (u64, u64)> =
+                    std::collections::HashMap::new();
                 while let Some(event) = event_rx.recv().await {
+                    if let AppEvent::Download(dl) = event.as_ref() {
+                        if dl.finished || dl.error.is_some() {
+                            active_downloads.remove(&dl.id);
+                        } else if dl.total > 0 {
+                            active_downloads.insert(dl.id.clone(), (dl.done, dl.total));
+                        }
+                        let dock_frac = if active_downloads.is_empty() {
+                            None
+                        } else {
+                            let done_sum: u64 = active_downloads.values().map(|(d, _)| *d).sum();
+                            let total_sum: u64 = active_downloads.values().map(|(_, t)| *t).sum();
+                            (total_sum > 0).then(|| (done_sum as f64 / total_sum as f64).clamp(0.0, 1.0))
+                        };
+                        cx.update(|_| {
+                            crate::windows::set_dock_progress(dock_frac);
+                        });
+                    }
                     if let AppEvent::Mode(mode) = *event {
                         cx.update(|cx| {
                             apply_app_menus(mode, cx);

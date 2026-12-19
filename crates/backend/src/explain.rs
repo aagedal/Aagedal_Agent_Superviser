@@ -362,6 +362,136 @@ pub async fn ask_side_chat(
     Ok(content)
 }
 
+/// Prompt enhancement mode for the inline composer enhancer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptEnhanceMode {
+    /// Make the prompt clearer, more specific, and better structured for a coding/desk agent.
+    Improve,
+    /// Rephrase to be concise, crisp, and direct while preserving every technical detail.
+    Rephrase,
+    /// Apply the user's custom rewrite instruction.
+    Custom,
+}
+
+impl PromptEnhanceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improve => "Improve",
+            Self::Rephrase => "Rephrase",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Loads the user's saved custom prompt-enhancer instruction from `<data_dir>/prompt-enhancer.txt`.
+pub fn load_custom_enhance_instruction(data_dir: &std::path::Path) -> String {
+    std::fs::read_to_string(data_dir.join("prompt-enhancer.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "Rewrite as a clear, actionable engineering task with acceptance criteria and edge cases."
+                .to_string()
+        })
+}
+
+/// Persists the user's custom prompt-enhancer instruction to `<data_dir>/prompt-enhancer.txt`.
+pub fn save_custom_enhance_instruction(
+    data_dir: &std::path::Path,
+    instruction: &str,
+) -> anyhow::Result<()> {
+    let trimmed = instruction.trim();
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("prompt-enhancer.txt");
+    let tmp = path.with_extension("txt.tmp");
+    std::fs::write(&tmp, trimmed)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Rewrites a composer draft using the loaded local model (tool-free) according to `mode`,
+/// returning ONLY the enhanced prompt text ready to drop back into the composer.
+pub async fn enhance_prompt(
+    app: &App,
+    draft: &str,
+    mode: PromptEnhanceMode,
+    custom_instruction: Option<&str>,
+    preferred_model_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let trimmed_draft = draft.trim();
+    if trimmed_draft.is_empty() {
+        anyhow::bail!("Type or dictate a draft prompt first.");
+    }
+    let guard_url = app
+        .guard_url()
+        .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
+    let (model, _) = preferred_model_id
+        .and_then(|id| app.loaded(id))
+        .or_else(|| app.latest_model())
+        .ok_or_else(|| anyhow::anyhow!("Load a local model first to enhance prompts."))?;
+    let api_key = secrets::local_api_key(&app.paths)?;
+    let url = format!("{}/chat/completions", guard_url.trim_end_matches('/'));
+
+    let instruction = match mode {
+        PromptEnhanceMode::Improve => {
+            "Rewrite the user's draft prompt to be clearer, well-structured, and specific for an AI assistant. Preserve all file paths, `@mentions`, slash commands, code identifiers, and constraints verbatim. Return ONLY the improved prompt text with no preamble, quotes, or commentary."
+        }
+        PromptEnhanceMode::Rephrase => {
+            "Rephrase the user's draft prompt so it is concise, natural, and direct (fixing dictation/grammar errors if present) while keeping every technical detail, file path, `@mention`, and constraint intact. Return ONLY the rephrased prompt text with no preamble, quotes, or commentary."
+        }
+        PromptEnhanceMode::Custom => {
+            "Rewrite the user's draft prompt following the custom instruction below. Preserve file paths, `@mentions`, and code identifiers. Return ONLY the rewritten prompt text with no preamble, quotes, or commentary."
+        }
+    };
+
+    let user_content = if mode == PromptEnhanceMode::Custom {
+        let custom = custom_instruction
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Make this prompt clearer and more actionable.");
+        format!("Custom instruction: {custom}\n\nDraft prompt:\n{trimmed_draft}")
+    } else {
+        trimmed_draft.to_string()
+    };
+
+    let body = json!({
+        "model": model.alias,
+        "messages": [
+            { "role": "system", "content": instruction },
+            { "role": "user", "content": user_content }
+        ],
+        "stream": false,
+        "temperature": 0.25,
+        "max_tokens": 1024,
+        "reasoning_effort": "none",
+        "chat_template_kwargs": { "enable_thinking": false }
+    });
+
+    let response = app
+        .local_http_client()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(60))
+        .bearer_auth(&api_key)
+        .json(&body)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        anyhow::bail!("Model returned {status}: {text}");
+    }
+    let payload: Value = response.json().await?;
+    let content = payload["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if content.is_empty() {
+        anyhow::bail!("The model returned an empty enhanced prompt.");
+    }
+    Ok(content)
+}
+
 /// Normalizes side-chat history into strictly alternating `("user", ...)` / `("assistant", ...)`
 /// pairs ending on `"assistant"` (up to `max_messages` messages, rounded down to an even pair
 /// count), so appending the next `"user"` question never violates strict Jinja chat templates.

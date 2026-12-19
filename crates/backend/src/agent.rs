@@ -2849,6 +2849,68 @@ pub fn fork(app: &App, project_id: &str, chat_id: &str, keep_messages: usize) ->
     Ok(forked)
 }
 
+/// Promotes a `/btw` side-chat conversation into a full persistent thread in `project_id`,
+/// optionally branching from `parent_chat_id` so the parent thread's conversation history and
+/// workspace checkpoints are preserved.
+pub fn fork_from_side_chat(
+    app: &App,
+    project_id: &str,
+    parent_chat_id: Option<&str>,
+    side_messages: &[(bool, String)],
+    focus_excerpt: Option<&str>,
+) -> anyhow::Result<Chat> {
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let mut chat = if let Some(pid) = parent_chat_id
+        && let Ok(parent) = store.load(project_id, pid)
+    {
+        let keep = parent.messages.len();
+        fork(app, project_id, pid, keep)?
+    } else {
+        Chat::new(project_id)
+    };
+
+    if let Some(first_q) = side_messages
+        .iter()
+        .find(|(is_user, text)| *is_user && !text.trim().is_empty())
+        .map(|(_, t)| t.trim())
+    {
+        let short: String = first_q.chars().take(60).collect();
+        chat.title = if first_q.chars().count() > 60 {
+            format!("Side chat: {}…", short.trim_end())
+        } else {
+            format!("Side chat: {short}")
+        };
+    }
+
+    let mut first_user = true;
+    for (is_user, text) in side_messages {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if *is_user {
+            let content = if first_user {
+                first_user = false;
+                if let Some(ex) = focus_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
+                    format!("> {ex}\n\n{trimmed}")
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                trimmed.to_string()
+            };
+            chat.messages
+                .push(json!({ "role": "user", "content": content }));
+        } else {
+            chat.messages
+                .push(json!({ "role": "assistant", "content": trimmed }));
+        }
+    }
+
+    store.save(&mut chat)?;
+    Ok(chat)
+}
+
 struct IsolationRuntime {
     /// Runner used for interactive `bash` tool calls (may be wrapped in `PersistentShellRunner`).
     runner: Option<Arc<dyn CommandRunner>>,
@@ -6275,5 +6337,56 @@ background = false
         assert!(prompt.contains("Check regex escaping"));
         assert!(prompt.contains("User Request (author prose stripped)"));
         assert!(prompt.contains("+pub hidden_paths: Vec<String>,"));
+    }
+
+    #[test]
+    fn fork_from_side_chat_preserves_parent_history_and_appends_side_exchange() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-sidechat-fork-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap();
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut parent = Chat::new("proj1");
+        parent
+            .messages
+            .push(json!({ "role": "user", "content": "Original question" }));
+        parent
+            .messages
+            .push(json!({ "role": "assistant", "content": "Original answer" }));
+        store.save(&mut parent).unwrap();
+
+        let forked = fork_from_side_chat(
+            &app,
+            "proj1",
+            Some(&parent.id),
+            &[
+                (true, "Wait, how does caching work here?".into()),
+                (false, "It stores snapshots per project.".into()),
+            ],
+            Some("Original answer"),
+        )
+        .unwrap();
+
+        assert_ne!(forked.id, parent.id);
+        assert_eq!(forked.messages.len(), 4);
+        assert!(forked.title.starts_with("Side chat:"));
+        assert!(
+            forked.messages[2]["content"]
+                .as_str()
+                .unwrap()
+                .contains("> Original answer")
+        );
+        assert_eq!(
+            forked.messages[3]["content"].as_str(),
+            Some("It stores snapshots per project.")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

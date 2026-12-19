@@ -30,6 +30,7 @@ pub(super) struct DeskInspectedDocument {
     pub path: PathBuf,
     pub rel_path: String,
     pub summary: DocumentSummary,
+    pub search_query: String,
     pub hits: Vec<DocumentSearchHit>,
     pub searching: bool,
 }
@@ -428,7 +429,11 @@ impl ChatWindow {
             self.import_and_reference_documents(docs, window, cx);
         }
         if let Some(first_audio) = audio.into_iter().next() {
+            if !self.chat_mode.is_desk() {
+                self.info_panel_before_desk = Some(self.show_info_panel);
+            }
             self.chat_mode = ChatMode::Desk;
+            self.show_info_panel = false;
             self.show_desk_drawer = true;
             self.show_diff_drawer = false;
             self.desk_tab = DeskDrawerTab::Meetings;
@@ -633,7 +638,8 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Opens the inline zero-token Document Outline & Search Inspector inside the Desk Docs tab.
+    /// Opens the inline zero-token Document Outline & Search Inspector inside the Desk Docs tab,
+    /// restoring any cached inspection & search hits for `(project_id, rel_path)` immediately.
     pub(super) fn inspect_desk_document(
         &mut self,
         path: PathBuf,
@@ -644,6 +650,18 @@ impl ChatWindow {
         let Some(proj) = self.active_project() else {
             return;
         };
+        let cache_key = (proj.id.clone(), rel_path.clone());
+        if let Some(cached) = self.desk_inspected_cache.get(&cache_key).cloned()
+            && cached.path == path
+        {
+            self.desk_doc_search_input
+                .update(cx, |s, cx| s.set_value(cached.search_query.clone(), window, cx));
+            self.desk_inspected_doc = Some(cached);
+            self.desk_inspecting_doc = None;
+            self.desk_error = None;
+            cx.notify();
+            return;
+        }
         let origin_project = Some(proj.id.clone());
         self.desk_doc_inspect_gen = self.desk_doc_inspect_gen.wrapping_add(1);
         let req_gen = self.desk_doc_inspect_gen;
@@ -670,13 +688,17 @@ impl ChatWindow {
                     Ok(summary) => {
                         this.desk_doc_search_input
                             .update(cx, |s, cx| s.set_value("", window, cx));
-                        this.desk_inspected_doc = Some(DeskInspectedDocument {
+                        let inspected = DeskInspectedDocument {
                             path,
-                            rel_path,
+                            rel_path: rel_path.clone(),
                             summary,
+                            search_query: String::new(),
                             hits: Vec::new(),
                             searching: false,
-                        });
+                        };
+                        this.desk_inspected_cache
+                            .insert(cache_key, inspected.clone());
+                        this.desk_inspected_doc = Some(inspected);
                     }
                     Err(e) => {
                         this.desk_error = Some(format!("Could not inspect document: {e}"));
@@ -691,12 +713,18 @@ impl ChatWindow {
     /// Runs a pure-Rust full-text search across the currently inspected document off the UI thread.
     pub(super) fn search_inspected_desk_document(&mut self, cx: &mut Context<Self>) {
         let query = self.desk_doc_search_input.read(cx).value().trim().to_string();
+        let pid_opt = self.selected_project.clone();
         let Some(doc) = self.desk_inspected_doc.as_mut() else {
             return;
         };
+        doc.search_query = query.clone();
         if query.is_empty() {
             doc.hits.clear();
             doc.searching = false;
+            if let Some(pid) = pid_opt {
+                self.desk_inspected_cache
+                    .insert((pid, doc.rel_path.clone()), doc.clone());
+            }
             cx.notify();
             return;
         }
@@ -726,6 +754,10 @@ impl ChatWindow {
                     match res {
                         Ok(hits) => doc.hits = hits,
                         Err(_) => doc.hits.clear(),
+                    }
+                    if let Some(pid) = this.selected_project.clone() {
+                        this.desk_inspected_cache
+                            .insert((pid, doc.rel_path.clone()), doc.clone());
                     }
                 }
                 cx.notify();
@@ -2186,80 +2218,88 @@ impl ChatWindow {
             let origin_chat_gen = self.chat_gen;
             let origin_key = (self.selected_project.clone(), self.active_session.clone());
             let vocab_scope = self.active_vocab_scope();
-            let rx = self.backend.stop_dictation(Some(vocab_scope));
+            let rx = self.backend.stop_dictation_preserving_draft(Some(vocab_scope));
             let win_handle = window.window_handle();
             cx.notify();
             cx.spawn(async move |this, cx| {
-                let res = rx
-                    .await
-                    .unwrap_or_else(|_| Err("Dictation cancelled.".into()));
+                let outcome = rx.await.unwrap_or(superviser_backend::DictationDraftOutcome {
+                    text: String::new(),
+                    wav_path: None,
+                    duration_secs: 0.0,
+                    error: Some("Dictation cancelled.".into()),
+                });
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.dictating_busy = false;
-                        match res {
-                            Ok(text) => {
-                                let clean = text.trim();
-                                if !clean.is_empty() {
-                                    if this.chat_gen == origin_chat_gen {
-                                        this.composer.update(cx, |s, cx| {
-                                            let existing = s.value().to_string();
-                                            let sel = s.selected_range();
-                                            let start = sel.start.min(existing.len());
-                                            let end = sel.end.min(existing.len());
-                                            let needs_leading_space = start > 0
-                                                && existing.is_char_boundary(start)
-                                                && existing[..start]
-                                                    .chars()
-                                                    .next_back()
-                                                    .is_some_and(|c| !c.is_whitespace());
-                                            let needs_trailing_space = end < existing.len()
-                                                && existing.is_char_boundary(end)
-                                                && existing[end..].chars().next().is_some_and(|c| {
-                                                    !c.is_whitespace()
-                                                        && !matches!(
-                                                            c,
-                                                            '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
-                                                        )
-                                                });
-                                            let mut to_insert = String::with_capacity(clean.len() + 2);
-                                            if needs_leading_space {
-                                                to_insert.push(' ');
-                                            }
-                                            to_insert.push_str(clean);
-                                            if needs_trailing_space {
-                                                to_insert.push(' ');
-                                            }
-                                            s.focus(window, cx);
-                                            s.replace(to_insert, window, cx);
-                                        });
-                                    } else {
-                                        let entry = this.thread_ui_states.entry(origin_key).or_default();
-                                        if !entry.draft_text.is_empty()
-                                            && !entry.draft_text.ends_with(char::is_whitespace)
-                                        {
-                                            entry.draft_text.push(' ');
-                                        }
-                                        entry.draft_text.push_str(clean);
-                                        this.attach_notice = Some(
-                                            "Saved voice dictation to your previous thread's draft."
-                                                .into(),
-                                        );
-                                    }
-                                } else {
-                                    this.focus_composer(window, cx);
-                                }
+                        if let Some(wav_path) = outcome.wav_path {
+                            let id = this.alloc_image_id();
+                            this.pending_voice_drafts.push(super::ux_enhancements::VoiceDraft {
+                                id,
+                                wav_path,
+                                duration_secs: outcome.duration_secs,
+                                transcript: outcome.text.trim().to_string(),
+                                error: outcome.error.clone(),
+                                retranscribing: false,
+                            });
+                        }
+                        if let Some(e) = outcome.error {
+                            if this.chat_gen == origin_chat_gen {
+                                this.attach_notice = Some(format!(
+                                    "Voice recording saved as a draft chip (transcription error: {e})"
+                                ));
+                            } else {
+                                this.attach_notice = Some(format!("Voice dictation failed: {e}"));
                             }
-                            Err(e) => {
+                        } else {
+                            let clean = outcome.text.trim();
+                            if !clean.is_empty() {
                                 if this.chat_gen == origin_chat_gen {
-                                    this.blocks.push(ChatBlock::StatusNote {
-                                        text: format!("Voice dictation failed: {e}"),
-                                        is_error: true,
+                                    this.composer.update(cx, |s, cx| {
+                                        let existing = s.value().to_string();
+                                        let sel = s.selected_range();
+                                        let start = sel.start.min(existing.len());
+                                        let end = sel.end.min(existing.len());
+                                        let needs_leading_space = start > 0
+                                            && existing.is_char_boundary(start)
+                                            && existing[..start]
+                                                .chars()
+                                                .next_back()
+                                                .is_some_and(|c| !c.is_whitespace());
+                                        let needs_trailing_space = end < existing.len()
+                                            && existing.is_char_boundary(end)
+                                            && existing[end..].chars().next().is_some_and(|c| {
+                                                !c.is_whitespace()
+                                                    && !matches!(
+                                                        c,
+                                                        '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']'
+                                                    )
+                                            });
+                                        let mut to_insert = String::with_capacity(clean.len() + 2);
+                                        if needs_leading_space {
+                                            to_insert.push(' ');
+                                        }
+                                        to_insert.push_str(clean);
+                                        if needs_trailing_space {
+                                            to_insert.push(' ');
+                                        }
+                                        s.focus(window, cx);
+                                        s.replace(to_insert, window, cx);
                                     });
-                                    this.scroll_if_following();
                                 } else {
-                                    this.attach_notice =
-                                        Some(format!("Voice dictation failed: {e}"));
+                                    let entry = this.thread_ui_states.entry(origin_key).or_default();
+                                    if !entry.draft_text.is_empty()
+                                        && !entry.draft_text.ends_with(char::is_whitespace)
+                                    {
+                                        entry.draft_text.push(' ');
+                                    }
+                                    entry.draft_text.push_str(clean);
+                                    this.attach_notice = Some(
+                                        "Saved voice dictation to your previous thread's draft."
+                                            .into(),
+                                    );
                                 }
+                            } else {
+                                this.focus_composer(window, cx);
                             }
                         }
                         cx.notify();
@@ -4522,7 +4562,10 @@ impl ChatWindow {
                     let mut hit_list = v_flex().gap_1p5();
                     for (hi, hit) in inspected.hits.iter().enumerate() {
                         let rel_ask = inspected.rel_path.clone();
+                        let rel_quote = inspected.rel_path.clone();
                         let cite_lbl = hit.short_cite.clone();
+                        let cite_quote = hit.short_cite.clone();
+                        let snippet_quote = hit.snippet.clone();
                         let open_doc = inspected.path.clone();
                         let open_page = (inspected.summary.kind == DocumentKind::Pdf)
                             .then_some(hit.index);
@@ -4554,6 +4597,30 @@ impl ChatWindow {
                                         .child(
                                             h_flex()
                                                 .gap_1()
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "desk-doc-hit-quote-{hi}"
+                                                    )))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Quote")
+                                                    .tooltip("Quote this exact excerpt into the composer")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            let clean = snippet_quote
+                                                                .replace('\n', " ")
+                                                                .trim()
+                                                                .to_string();
+                                                            this.insert_composer_text_non_destructive(
+                                                                format!(
+                                                                    "> \"{clean}\" (`{rel_quote}`, {cite_quote})\n\n"
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
                                                 .child(
                                                     Button::new(SharedString::from(format!(
                                                         "desk-doc-hit-ask-{hi}"

@@ -2755,6 +2755,47 @@ impl ChatWindow {
                                         }))
                                         .child(Icon::new(IconName::MessagesSquare).size(px(13.0)))
                                 })
+                                .child({
+                                    let speak_text = side_src_text.clone();
+                                    let speaking = self
+                                        .tts_child
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| *id == block_id);
+                                    div()
+                                        .id(("speak-msg", block_id))
+                                        .size(px(24.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .cursor_pointer()
+                                        .text_color(if speaking {
+                                            p.accent
+                                        } else {
+                                            p.muted.opacity(0.78)
+                                        })
+                                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                        .active(move |s| s.bg(p.selected))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(if speaking {
+                                                "Stop reading aloud"
+                                            } else {
+                                                "Read reply aloud (macOS speech)"
+                                            })
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_read_aloud(block_id, &speak_text, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(if speaking {
+                                                IconName::Square
+                                            } else {
+                                                IconName::AudioLines
+                                            })
+                                            .size(px(13.0)),
+                                        )
+                                })
                                 .when(has_project, |row| {
                                     row.child(
                                         div()

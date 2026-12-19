@@ -110,8 +110,22 @@ pub(super) fn build_side_chat_context(blocks: &[ChatBlock], focus_excerpt: Optio
     sections.join("\n\n")
 }
 
+/// If the user recently copied a passage from `reply_text` (e.g. highlighted text + `⌘C`),
+/// prefers that exact excerpt over quoting the entire reply.
+fn preferred_passage_from_clipboard(reply_text: &str, cx: &App) -> Option<String> {
+    let clip = cx.read_from_clipboard()?.text()?;
+    let trimmed = clip.trim();
+    if trimmed.len() < 4 || trimmed.len() > 2000 {
+        return None;
+    }
+    let norm_clip: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_reply: String = reply_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (norm_clip.len() < norm_reply.len() && norm_reply.contains(&norm_clip)).then_some(trimmed.to_string())
+}
+
 impl ChatWindow {
-    /// Attaches an assistant reply as a clickable quote chip in the composer.
+    /// Attaches an assistant reply (or its copied highlighted selection) as a clickable quote chip
+    /// in the composer.
     pub(super) fn quote_assistant_block(
         &mut self,
         block_idx: usize,
@@ -119,11 +133,15 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_quotes.iter().any(|q| {
-            q.source_block_idx == block_idx
-                && q.source_project_id == self.selected_project
-                && q.source_session_id == self.active_session
-        }) {
+        let passage = preferred_passage_from_clipboard(reply_text, cx);
+        let effective = passage.as_deref().unwrap_or(reply_text);
+        if passage.is_none()
+            && self.pending_quotes.iter().any(|q| {
+                q.source_block_idx == block_idx
+                    && q.source_project_id == self.selected_project
+                    && q.source_session_id == self.active_session
+            })
+        {
             self.focus_composer(window, cx);
             return;
         }
@@ -133,7 +151,7 @@ impl ChatWindow {
             block_idx,
             self.selected_project.clone(),
             self.active_session.clone(),
-            reply_text,
+            effective,
         ));
         self.focus_composer(window, cx);
         cx.notify();
@@ -150,7 +168,8 @@ impl ChatWindow {
     ) {
         self.show_side_chat = true;
         if let Some(ex) = focus_excerpt {
-            self.side_chat_focus = Some(minimap::strip_markdown_preview(&ex, 480));
+            let narrowed = preferred_passage_from_clipboard(&ex, cx).unwrap_or(ex);
+            self.side_chat_focus = Some(minimap::strip_markdown_preview(&narrowed, 480));
         }
         if let Some(q) = initial_question.filter(|s| !s.trim().is_empty()) {
             if self.side_chat_busy {
@@ -279,6 +298,56 @@ impl ChatWindow {
         });
         self.show_toast("Added side-chat takeaway to main composer.".into(), None, cx);
         cx.notify();
+    }
+
+    /// Promotes the active `/btw` side-chat conversation into a full forked thread in the same
+    /// project (preserving parent thread context + checkpoints when applicable) and opens it.
+    pub(super) fn fork_side_chat_to_thread(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.selected_project.clone() else {
+            self.show_toast("Select a project first to fork side chat.".into(), None, cx);
+            return;
+        };
+        let side_messages: Vec<(bool, String)> = self
+            .side_chat_messages
+            .iter()
+            .filter(|m| !m.is_error && !m.text.trim().is_empty())
+            .map(|m| (m.is_user, m.text.clone()))
+            .collect();
+        if side_messages.is_empty() {
+            return;
+        }
+        let parent_sid = if self.engine == ChatEngine::Builtin {
+            self.active_session.clone()
+        } else {
+            None
+        };
+        let focus = self.side_chat_focus.clone();
+        match superviser_backend::agent::fork_from_side_chat(
+            &self.backend.app,
+            &pid,
+            parent_sid.as_deref(),
+            &side_messages,
+            focus.as_deref(),
+        ) {
+            Ok(forked) => {
+                self.side_chat_gen = self.side_chat_gen.wrapping_add(1);
+                self.side_chat_messages.clear();
+                self.side_chat_focus = None;
+                self.side_chat_busy = false;
+                self.show_side_chat = false;
+                let new_id = forked.id.clone();
+                self.refresh_sessions(cx);
+                self.open_session(pid, new_id, ChatEngine::Builtin, window, cx);
+                self.show_toast("Forked side chat into a new thread.".into(), None, cx);
+            }
+            Err(e) => {
+                self.show_toast(format!("Could not fork side chat: {e:#}"), None, cx);
+            }
+        }
     }
 
     /// Handles `/clear`: inserts a visual "New session" divider while keeping earlier messages
@@ -428,7 +497,20 @@ impl ChatWindow {
                             .gap_1()
                             .items_center()
                             .when(!self.side_chat_messages.is_empty(), |row| {
-                                row.child(
+                                row.when(self.selected_project.is_some(), |r| {
+                                    r.child(
+                                        Button::new("side-chat-fork")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::GitBranch)
+                                            .label("Fork")
+                                            .tooltip("Fork this side chat into a full thread with parent context")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.fork_side_chat_to_thread(window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
                                     Button::new("side-chat-clear")
                                         .ghost()
                                         .xsmall()
