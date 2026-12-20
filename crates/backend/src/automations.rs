@@ -1326,30 +1326,63 @@ async fn run_pre_check_command(
             buf
         });
 
-        let status = match tokio::time::timeout(
+        // Ensures the entire process group is terminated and stdout reader aborted on timeout
+        // or if the outer future is cancelled mid-wait (preventing hung/orphaned grandchildren).
+        struct PreCheckProcessGroupGuard {
+            pgid: Option<u32>,
+            read_handle: Option<tokio::task::AbortHandle>,
+            disarmed: bool,
+        }
+        impl Drop for PreCheckProcessGroupGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    if let Some(pid) = self.pgid {
+                        unsafe extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        if let Ok(p) = i32::try_from(pid)
+                            && p > 0
+                        {
+                            unsafe { kill(-p, 9) };
+                        }
+                    }
+                    if let Some(h) = self.read_handle.take() {
+                        h.abort();
+                    }
+                }
+            }
+        }
+        let mut pg_guard = PreCheckProcessGroupGuard {
+            pgid,
+            read_handle: Some(read_task.abort_handle()),
+            disarmed: false,
+        };
+
+        // Bound BOTH `child.wait()` and `read_task` inside the timeout so a command that spawns
+        // a background grandchild inheriting stdout and exits early cannot hang forever.
+        let (status, stdout_bytes) = match tokio::time::timeout(
             Duration::from_secs(PRE_CHECK_TIMEOUT_SECS),
-            child.wait(),
+            async {
+                let status = child
+                    .wait()
+                    .await
+                    .context("waiting on automation pre-check command")?;
+                let stdout_bytes = read_task.await.unwrap_or_default();
+                Ok::<_, anyhow::Error>((status, stdout_bytes))
+            },
         )
         .await
         {
-            Ok(res) => res.context("waiting on automation pre-check command")?,
+            Ok(res) => {
+                pg_guard.disarmed = true;
+                res?
+            }
             Err(_) => {
-                if let Some(pid) = pgid {
-                    unsafe extern "C" {
-                        fn kill(pid: i32, sig: i32) -> i32;
-                    }
-                    if let Ok(p) = i32::try_from(pid)
-                        && p > 0
-                    {
-                        unsafe { kill(-p, 9) };
-                    }
-                }
+                drop(pg_guard);
                 let _ = child.kill().await;
-                read_task.abort();
                 bail!("Pre-check command timed out after {PRE_CHECK_TIMEOUT_SECS}s.");
             }
         };
-        let stdout_bytes = read_task.await.unwrap_or_default();
 
         if status.success() {
             let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -2332,6 +2365,7 @@ fn enforce_automation_mutation_approval(
     ctx: &AutomationToolContext,
     tool_name: &str,
     target_project: &str,
+    requires_explicit_user: bool,
 ) -> anyhow::Result<()> {
     let caller_approvals_never = app
         .project(&ctx.project_id)
@@ -2350,6 +2384,18 @@ fn enforce_automation_mutation_approval(
             ) {
                 bail!(
                     "Refusing unapproved cross-project `{tool_name}` for `{target_project}` over MCP; explicit host user approval is required."
+                );
+            }
+        } else if requires_explicit_user {
+            if !app.mcp_caps.consume_approval(
+                &ctx.project_id,
+                &ctx.session_id,
+                tool_name,
+                Some(target_project),
+                true,
+            ) {
+                bail!(
+                    "Refusing unapproved `{tool_name}` with `pre_check_command` over MCP; explicit host user approval is required."
                 );
             }
         } else if (!caller_approvals_never || !ctx.trusted_host_client)
@@ -2380,6 +2426,18 @@ fn enforce_automation_mutation_approval(
                 "Refusing unapproved cross-project `{tool_name}` for `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
             );
         }
+    } else if requires_explicit_user
+        && !app.mcp_caps.consume_approval(
+            &ctx.project_id,
+            &ctx.session_id,
+            tool_name,
+            Some(target_project),
+            true,
+        )
+    {
+        bail!(
+            "Refusing unapproved `{tool_name}` with `pre_check_command`; explicit host user approval is required."
+        );
     }
     Ok(())
 }
@@ -2448,7 +2506,17 @@ pub async fn execute_automation_tool(
             if app.project(target_project).is_none() {
                 bail!("Project `{target_project}` does not exist.");
             }
-            enforce_automation_mutation_approval(app, ctx, TOOL_AUTOMATION_CREATE, target_project)?;
+            let has_pre_check = args
+                .get("pre_check_command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            enforce_automation_mutation_approval(
+                app,
+                ctx,
+                TOOL_AUTOMATION_CREATE,
+                target_project,
+                has_pre_check,
+            )?;
             let thread_mode = args
                 .get("thread_mode")
                 .and_then(Value::as_str)
@@ -2521,11 +2589,16 @@ pub async fn execute_automation_tool(
             if existing.project_id != ctx.project_id && !ctx.trusted_host_client {
                 bail!("Cannot modify an automation belonging to another project.");
             }
+            let has_pre_check = args
+                .get("pre_check_command")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             enforce_automation_mutation_approval(
                 app,
                 ctx,
                 TOOL_AUTOMATION_UPDATE,
                 &existing.project_id,
+                has_pre_check,
             )?;
             let schedule = if args.get("schedule_type").is_some() {
                 Some(parse_schedule_from_args(args)?)
@@ -2581,6 +2654,7 @@ pub async fn execute_automation_tool(
                 ctx,
                 TOOL_AUTOMATION_DELETE,
                 &existing.project_id,
+                false,
             )?;
             app.automations.delete(id);
             Ok(serde_json::to_string_pretty(&json!({
@@ -2608,6 +2682,7 @@ pub async fn execute_automation_tool(
                 ctx,
                 TOOL_AUTOMATION_RUN_NOW,
                 &existing.project_id,
+                false,
             )?;
             let run = AutomationManager::run_now(app, id).await?;
             Ok(serde_json::to_string_pretty(&json!({
@@ -3221,5 +3296,73 @@ mod tests {
             sanitize_pre_check_command(Some("  git fetch \n  git status --porcelain  ")),
             Some("git fetch && git status --porcelain".into())
         );
+    }
+
+    #[tokio::test]
+    async fn pre_check_command_requires_explicit_approval_even_under_approvals_never() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-auto-precheck-approval-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_a = dir.join("proj-a");
+        std::fs::create_dir_all(&root_a).unwrap();
+
+        let paths = superviser_core::paths::Paths::at(dir.join("data"));
+        let app = Arc::new(App::new_with_paths(paths, false).unwrap());
+        let mut proj_a = superviser_core::project::Project::new(root_a);
+        proj_a.approvals = superviser_core::project::Approvals::Never;
+        app.settings.lock().unwrap().projects.push(proj_a.clone());
+
+        let mcp_ctx = AutomationToolContext {
+            project_id: proj_a.id.clone(),
+            session_id: "sess-mcp".into(),
+            harness: "claude".into(),
+            model_id: None,
+            from_mcp: true,
+            trusted_host_client: true,
+            read_only: false,
+        };
+        let create_with_precheck = json!({
+            "name": "Shell precheck",
+            "prompt": "Run task",
+            "schedule_type": "daily",
+            "time": "09:00",
+            "pre_check_command": "echo hi"
+        });
+        assert!(
+            execute_automation_tool(&app, &mcp_ctx, TOOL_AUTOMATION_CREATE, &create_with_precheck)
+                .await
+                .is_err(),
+            "same-project MCP automation_create with pre_check_command must require explicit approval under Approvals::Never"
+        );
+
+        let builtin_ctx = AutomationToolContext {
+            from_mcp: false,
+            session_id: "sess-builtin".into(),
+            ..mcp_ctx.clone()
+        };
+        assert!(
+            execute_automation_tool(&app, &builtin_ctx, TOOL_AUTOMATION_CREATE, &create_with_precheck)
+                .await
+                .is_err(),
+            "built-in automation_create with pre_check_command must require explicit approval"
+        );
+
+        // Recording explicit user approval allows creation.
+        app.mcp_caps.record_approval(
+            &proj_a.id,
+            &mcp_ctx.session_id,
+            TOOL_AUTOMATION_CREATE,
+            Some(&proj_a.id),
+            true,
+        );
+        execute_automation_tool(&app, &mcp_ctx, TOOL_AUTOMATION_CREATE, &create_with_precheck)
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

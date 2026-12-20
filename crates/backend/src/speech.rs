@@ -414,6 +414,9 @@ pub struct SpeechManager {
     dictation_starting: AtomicBool,
     dictation: Mutex<Option<DictationRuntime>>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
+    /// Serializes post-meeting markdown finalization against concurrent `delete_meeting` calls so
+    /// a deleted meeting is never resurrected on disk or in `last_completed`.
+    meeting_io_lock: Arc<Mutex<()>>,
     transcribing: Arc<Mutex<Option<TranscribingJob>>>,
     player: Arc<AudioPlayer>,
 }
@@ -439,6 +442,7 @@ impl SpeechManager {
             dictation_starting: AtomicBool::new(false),
             dictation: Mutex::new(None),
             last_completed: Mutex::new(None),
+            meeting_io_lock: Arc::new(Mutex::new(())),
             transcribing: Arc::new(Mutex::new(None)),
             player: Arc::new(AudioPlayer::new()),
         }
@@ -2060,7 +2064,9 @@ impl SpeechManager {
                 let model_w = model_name.clone();
                 let notes_w = notes.clone();
                 let segs_w = segments.clone();
+                let io_lock = Arc::clone(&self.meeting_io_lock);
                 let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
                     // Only overwrite if the meeting transcript still exists (don't resurrect a
                     // meeting the user deleted while diarization was running).
                     if !tp.is_file() {
@@ -2079,6 +2085,10 @@ impl SpeechManager {
                 })
                 .await;
             }
+        }
+        let _io_guard = self.meeting_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !transcript_path.is_file() {
+            return Ok(None);
         }
         let snap = ActiveMeetingSnapshot {
             id,
@@ -2102,6 +2112,7 @@ impl SpeechManager {
             finalizing: false,
         };
         *self.last_completed.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
+        drop(_io_guard);
         self.bus.emit(AppEvent::Speech);
         Ok(Some(snap))
     }
@@ -2256,6 +2267,7 @@ impl SpeechManager {
                 self.player.stop();
             }
         }
+        let _io_guard = self.meeting_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let deleted_audio = delete_project_meeting(project_root, transcript_path)?;
         {
             let mut last = self.last_completed.lock().unwrap_or_else(|e| e.into_inner());
@@ -2266,6 +2278,7 @@ impl SpeechManager {
                 *last = None;
             }
         }
+        drop(_io_guard);
         self.bus.emit(AppEvent::Speech);
         Ok(deleted_audio)
     }

@@ -421,9 +421,12 @@ impl ThreadCoordinator {
     /// Removes stored state for a deleted thread.
     pub fn forget_thread(&self, project_id: &str, session_id: &str) {
         let key = (project_id.to_string(), session_id.to_string());
+        let create_key = (format!("create:{project_id}"), session_id.to_string());
         self.referenced.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         self.acp_mirror.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-        self.hop_history.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let mut hops = self.hop_history.lock().unwrap_or_else(|e| e.into_inner());
+        hops.remove(&key);
+        hops.remove(&create_key);
     }
 
     /// Removes all stored state referencing or belonging to a deleted project.
@@ -442,10 +445,11 @@ impl ThreadCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(p, _), _| p != project_id);
+        let create_key_prefix = format!("create:{project_id}");
         self.hop_history
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(p, _), _| p != project_id);
+            .retain(|(p, _), _| p != project_id && p != &create_key_prefix);
     }
 }
 
@@ -1125,8 +1129,6 @@ async fn exec_thread_create(
     if ctx.read_only {
         bail!("`thread_create` is not available in read-only Plan mode.");
     }
-    app.threads
-        .check_and_record_spawn(&ctx.project_id, &ctx.session_id)?;
     let proj = app
         .project(target_project)
         .with_context(|| format!("Target project `{target_project}` does not exist."))?;
@@ -1174,6 +1176,8 @@ async fn exec_thread_create(
             "Refusing unapproved cross-project thread creation in `{target_project}` without explicit host approval; ask the user to confirm or switch to that project."
         );
     }
+    app.threads
+        .check_and_record_spawn(&ctx.project_id, &ctx.session_id)?;
 
     // Resolve target harness & model from role defaults (if configured) or caller inheritance.
     let role_target = role.map(|r| app.agent_roles().get(r).clone());

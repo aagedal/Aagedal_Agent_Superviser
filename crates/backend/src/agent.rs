@@ -1131,32 +1131,27 @@ pub async fn apply_worktree_patch_with_options(
         .filter(|s| !s.trim().is_empty())
         .context("this sub-agent has no saved worktree patch")?;
     let patch_path = validate_worktree_patch_path(Path::new(patch_raw))?;
+    let target_root = app
+        .effective_chat_root(project_id, Some(parent_session))
+        .unwrap_or_else(|| project.main().to_path_buf());
     if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
-        let patch_bytes = std::fs::read(&patch_path)
-            .with_context(|| format!("reading worktree patch {}", patch_path.display()))?;
-        let patch_text = String::from_utf8_lossy(&patch_bytes);
-        let parsed = crate::git::parse_unified_diff(&patch_text);
-        let mut touched_paths: Vec<String> = parsed.files.into_iter().map(|f| f.path).collect();
-        for line in patch_text.lines() {
-            for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
-                if let Some(rest) = line.strip_prefix(prefix) {
-                    let clean = rest.trim().trim_matches('"');
-                    if !clean.is_empty() {
-                        touched_paths.push(clean.to_string());
-                    }
-                }
-            }
-        }
+        let touched_paths =
+            crate::git::patch_touched_paths_hardened(&target_root, &patch_path).await?;
+        let roots = [target_root.clone()];
         for touched in &touched_paths {
-            if let Some(rule) =
-                superviser_core::project::matching_path_rule(touched, &project.hidden_paths)
-            {
+            let full = target_root.join(touched);
+            if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+                &full,
+                &roots,
+                &project.hidden_paths,
+            ) {
                 bail!(
                     "Refusing to apply worktree patch: `{touched}` matches hidden path rule `{rule}`."
                 );
             }
-            if let Some(rule) = superviser_core::project::matching_path_rule(
-                touched,
+            if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+                &full,
+                &roots,
                 &project.write_protected_paths,
             ) {
                 bail!(
@@ -1165,9 +1160,6 @@ pub async fn apply_worktree_patch_with_options(
             }
         }
     }
-    let target_root = app
-        .effective_chat_root(project_id, Some(parent_session))
-        .unwrap_or_else(|| project.main().to_path_buf());
     let summary = crate::git::apply_patch_file_hardened_with_options(
         &target_root,
         &patch_path,
@@ -4878,28 +4870,149 @@ fn build_fresh_review_prompt(
     prompt
 }
 
+fn diff_section_touches_hidden(section: &str, hidden_paths: &[String]) -> bool {
+    let matches_hidden = |raw_path: &str| {
+        let unescaped = crate::git::unescape_git_c_path(raw_path);
+        let clean = unescaped
+            .strip_prefix("a/")
+            .or_else(|| unescaped.strip_prefix("b/"))
+            .unwrap_or(&unescaped);
+        !clean.is_empty()
+            && clean != "/dev/null"
+            && superviser_core::project::matching_path_rule(clean, hidden_paths).is_some()
+    };
+
+    for line in section.lines() {
+        if line.starts_with("@@ ") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            // Handle identical unquoted paths with spaces (`diff --git a/my dir/f b/my dir/f`),
+            // as well as C-quoted tokens and standard space-separated `a/foo b/bar`.
+            let trimmed = rest.trim();
+            if let Some(after_a) = trimmed.strip_prefix("a/")
+                && let Some((left, right)) = after_a.split_once(" b/")
+                && (matches_hidden(left) || matches_hidden(right))
+            {
+                return true;
+            }
+            // Fallback for quoted or non-standard `diff --git` tokens (e.g. `"a/caf\303\251" "b/..."`).
+            let mut rest_scan = trimmed;
+            while !rest_scan.is_empty() {
+                rest_scan = rest_scan.trim_start();
+                if rest_scan.is_empty() {
+                    break;
+                }
+                let tok = if rest_scan.starts_with('"') {
+                    let bytes = rest_scan.as_bytes();
+                    let mut end = 1;
+                    while end < bytes.len() {
+                        if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                            end += 2;
+                        } else if bytes[end] == b'"' {
+                            end += 1;
+                            break;
+                        } else {
+                            end += 1;
+                        }
+                    }
+                    let t = &rest_scan[..end];
+                    rest_scan = &rest_scan[end..];
+                    t
+                } else {
+                    let end = rest_scan
+                        .find(char::is_whitespace)
+                        .unwrap_or(rest_scan.len());
+                    let t = &rest_scan[..end];
+                    rest_scan = &rest_scan[end..];
+                    t
+                };
+                if matches_hidden(tok) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
+            if let Some(rest) = line.strip_prefix(prefix)
+                && matches_hidden(rest)
+            {
+                return true;
+            }
+        }
+        for prefix in ["--- ", "+++ "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                if matches_hidden(raw) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
     if hidden_paths.is_empty() || diff.is_empty() {
         return diff.to_string();
     }
     let mut out = String::with_capacity(diff.len());
-    let mut skip_section = false;
+    let mut section_start = 0usize;
+    let mut pos = 0usize;
     for line in diff.split_inclusive('\n') {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            skip_section = rest.split_whitespace().any(|tok| {
-                let p = tok
-                    .trim_matches('"')
-                    .strip_prefix("a/")
-                    .or_else(|| tok.trim_matches('"').strip_prefix("b/"))
-                    .unwrap_or(tok.trim_matches('"'));
-                superviser_core::project::matching_path_rule(p, hidden_paths).is_some()
-            });
+        if pos > section_start && line.starts_with("diff --git ") {
+            let section = &diff[section_start..pos];
+            if !diff_section_touches_hidden(section, hidden_paths) {
+                out.push_str(section);
+            }
+            section_start = pos;
         }
-        if !skip_section {
-            out.push_str(line);
+        pos += line.len();
+    }
+    if section_start < diff.len() {
+        let section = &diff[section_start..];
+        if !diff_section_touches_hidden(section, hidden_paths) {
+            out.push_str(section);
         }
     }
     out
+}
+
+fn format_filtered_numstat(numstat_z: &[u8], hidden_paths: &[String]) -> String {
+    let mut lines = Vec::new();
+    let mut recs = numstat_z.split(|&b| b == 0);
+    while let Some(rec) = recs.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        let mut parts = s.splitn(3, '\t');
+        let Some(added) = parts.next() else { continue };
+        let Some(deleted) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        if path.is_empty() {
+            let old_p = recs
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            let new_p = recs
+                .next()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if superviser_core::project::matching_path_rule(&old_p, hidden_paths).is_some()
+                || superviser_core::project::matching_path_rule(&new_p, hidden_paths).is_some()
+            {
+                continue;
+            }
+            lines.push(format!(" {old_p} => {new_p} | +{added} -{deleted}"));
+        } else {
+            if superviser_core::project::matching_path_rule(path, hidden_paths).is_some() {
+                continue;
+            }
+            lines.push(format!(" {path} | +{added} -{deleted}"));
+        }
+    }
+    lines.join("\n")
 }
 
 fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String]) -> String {
@@ -4911,8 +5024,8 @@ fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String]) -> Stri
         .filter(|line| {
             let path_part = line.get(3..).unwrap_or(line).trim();
             !path_part.split(" -> ").any(|p| {
-                let clean = p.trim().trim_matches('"');
-                superviser_core::project::matching_path_rule(clean, hidden_paths).is_some()
+                let clean = crate::git::unescape_git_c_path(p);
+                superviser_core::project::matching_path_rule(&clean, hidden_paths).is_some()
             })
         })
         .collect::<Vec<_>>()
@@ -4966,12 +5079,30 @@ fn collect_git_review_snapshot(
         hidden_paths,
     );
 
+    let run_filtered_stat = |diff_target: Option<&str>| -> anyhow::Result<String> {
+        if hidden_paths.is_empty() {
+            let stat_out = match diff_target {
+                Some(t) => run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", t])?,
+                None => run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat"])?,
+            };
+            Ok(String::from_utf8_lossy(&stat_out.stdout).into_owned())
+        } else {
+            let numstat_out = match diff_target {
+                Some(t) => {
+                    run_git(&["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", t])?
+                }
+                None => run_git(&["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"])?,
+            };
+            Ok(format_filtered_numstat(&numstat_out.stdout, hidden_paths))
+        }
+    };
+
     let (target_label, diff_stat, diff_body) = if let Some(ref base) = git_ref {
-        let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", base])?;
+        let diff_stat = run_filtered_stat(Some(base))?;
         let diff_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3", base])?;
         (
             format!("Diff against `{base}`"),
-            String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+            diff_stat,
             filter_diff_excluding_hidden(&String::from_utf8_lossy(&diff_out.stdout), hidden_paths),
         )
     } else {
@@ -4979,23 +5110,23 @@ fn collect_git_review_snapshot(
             .map(|o| o.status.success())
             .unwrap_or(false);
         if has_head {
-            let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"])?;
+            let diff_stat = run_filtered_stat(Some("HEAD"))?;
             let diff_out =
                 run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3", "HEAD"])?;
             (
                 "Working tree + staged changes vs `HEAD`".to_string(),
-                String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+                diff_stat,
                 filter_diff_excluding_hidden(
                     &String::from_utf8_lossy(&diff_out.stdout),
                     hidden_paths,
                 ),
             )
         } else {
-            let stat_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--stat"])?;
+            let diff_stat = run_filtered_stat(None)?;
             let diff_out = run_git(&["diff", "--no-ext-diff", "--no-textconv", "--unified=3"])?;
             (
                 "Uncommitted working tree changes".to_string(),
-                String::from_utf8_lossy(&stat_out.stdout).into_owned(),
+                diff_stat,
                 filter_diff_excluding_hidden(
                     &String::from_utf8_lossy(&diff_out.stdout),
                     hidden_paths,
@@ -6536,5 +6667,40 @@ background = false
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn review_diff_and_numstat_filters_exclude_hidden_paths_with_spaces_and_quotes() {
+        let hidden = vec!["my secrets/".to_string(), ".env".to_string(), "café/".to_string()];
+        let diff = "\
+diff --git a/my secrets/token.txt b/my secrets/token.txt
+index 111..222 100644
+--- a/my secrets/token.txt
++++ b/my secrets/token.txt
+@@ -1 +1 @@
+-old
++TOP_SECRET
+diff --git \"a/caf\\303\\251/key.pem\" \"b/caf\\303\\251/key.pem\"
+--- \"a/caf\\303\\251/key.pem\"
++++ \"b/caf\\303\\251/key.pem\"
+@@ -1 +1 @@
+-a
++b
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn a() {}
++fn b() {}
+";
+        let filtered = filter_diff_excluding_hidden(diff, &hidden);
+        assert!(!filtered.contains("TOP_SECRET"));
+        assert!(!filtered.contains("key.pem"));
+        assert!(filtered.contains("fn b() {}"));
+
+        let numstat_z = b"1\t1\tmy secrets/token.txt\x002\t0\tsrc/lib.rs\x00";
+        let stat = format_filtered_numstat(numstat_z, &hidden);
+        assert!(!stat.contains("my secrets"));
+        assert!(stat.contains("src/lib.rs"));
     }
 }
