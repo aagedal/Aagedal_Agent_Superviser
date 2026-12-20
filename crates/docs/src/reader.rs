@@ -2138,9 +2138,16 @@ fn extract_xlsx_image(
         .unwrap_or(&[]);
 
     let mut valid_entries = Vec::new();
+    let mut remaining_budget = MAX_ARCHIVE_TOTAL_BYTES;
     for (media_path, alt) in entries {
-        if let Some(info) = probe_zip_image_ref(&mut archive, valid_entries.len() + 1, media_path, alt.clone())
-        {
+        if remaining_budget == 0 {
+            break;
+        }
+        let cap = (remaining_budget as u64).min(MAX_IMAGE_ENTRY_BYTES);
+        let (probed, consumed) =
+            probe_zip_image_ref(&mut archive, valid_entries.len() + 1, media_path, alt.clone(), cap);
+        remaining_budget = remaining_budget.saturating_sub(consumed);
+        if let Some(info) = probed {
             valid_entries.push((media_path.clone(), info));
         }
     }
@@ -2497,11 +2504,23 @@ fn probe_zip_image_ref(
     index: usize,
     media_path: &str,
     alt: Option<String>,
-) -> Option<DocumentImageRef> {
-    let bytes = read_zip_entry_bytes(archive, media_path, MAX_IMAGE_ENTRY_BYTES)
-        .ok()
-        .flatten()?;
-    let mime = detect_image_mime(&bytes)?;
+    max_bytes: u64,
+) -> (Option<DocumentImageRef>, usize) {
+    let Ok(entry) = archive.by_name(media_path) else {
+        return (None, 0);
+    };
+    let mut limited = entry.take(max_bytes.saturating_add(1));
+    let mut bytes = Vec::new();
+    if limited.read_to_end(&mut bytes).is_err() {
+        return (None, bytes.len());
+    }
+    let consumed = bytes.len();
+    if consumed as u64 > max_bytes {
+        return (None, consumed);
+    }
+    let Some(mime) = detect_image_mime(&bytes) else {
+        return (None, consumed);
+    };
     let (width, height) = inspect_image_bytes(&bytes)
         .ok()
         .map(|m| {
@@ -2516,15 +2535,18 @@ fn probe_zip_image_ref(
         .next()
         .unwrap_or(media_path)
         .to_string();
-    Some(DocumentImageRef {
-        index,
-        name,
-        mime_type: mime.to_string(),
-        width,
-        height,
-        size_bytes: Some(bytes.len()),
-        alt,
-    })
+    (
+        Some(DocumentImageRef {
+            index,
+            name,
+            mime_type: mime.to_string(),
+            width,
+            height,
+            size_bytes: Some(bytes.len()),
+            alt,
+        }),
+        consumed,
+    )
 }
 
 fn probe_zip_image_ref_cached(
@@ -2541,12 +2563,9 @@ fn probe_zip_image_ref_cached(
         if *remaining_budget == 0 {
             return None;
         }
-        let probed = probe_zip_image_ref(archive, 0, media_path, None);
-        if let Some(ref info) = probed
-            && let Some(sz) = info.size_bytes
-        {
-            *remaining_budget = remaining_budget.saturating_sub(sz);
-        }
+        let cap = (*remaining_budget as u64).min(MAX_IMAGE_ENTRY_BYTES);
+        let (probed, consumed) = probe_zip_image_ref(archive, 0, media_path, None, cap);
+        *remaining_budget = remaining_budget.saturating_sub(consumed);
         cache.insert(media_path.to_string(), probed.clone());
         probed
     };
@@ -2566,7 +2585,7 @@ fn resolve_zip_image_refs(
 ) -> Vec<DocumentImageRef> {
     let mut out = Vec::new();
     for (rid, alt) in blips {
-        if out.len() >= 32 || *remaining_budget == 0 {
+        if out.len() >= 32 {
             break;
         }
         let Some(media_path) = rels_map.get(rid) else {
@@ -2596,15 +2615,19 @@ fn extract_zip_image_at(
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
     let mut resolved: Vec<(String, DocumentImageRef)> = Vec::new();
+    let mut remaining_budget = MAX_ARCHIVE_TOTAL_BYTES;
     for (rid, alt) in blips {
-        if resolved.len() >= 32 {
+        if resolved.len() >= 32 || remaining_budget == 0 {
             break;
         }
         let Some(media_path) = rels_map.get(rid) else {
             continue;
         };
-        if let Some(info) = probe_zip_image_ref(archive, resolved.len() + 1, media_path, alt.clone())
-        {
+        let cap = (remaining_budget as u64).min(MAX_IMAGE_ENTRY_BYTES);
+        let (probed, consumed) =
+            probe_zip_image_ref(archive, resolved.len() + 1, media_path, alt.clone(), cap);
+        remaining_budget = remaining_budget.saturating_sub(consumed);
+        if let Some(info) = probed {
             resolved.push((media_path.clone(), info));
         }
     }
@@ -3748,6 +3771,63 @@ Line B</w:t></w:r></w:p></w:tc>
             budget_err.to_string().contains("exceeds safety decompression limit"),
             "{budget_err:#}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_image_budget_accounts_for_non_images_and_serves_cache_at_zero() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-docs-img-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+        let png = encode_rgba_png(&img).unwrap();
+        let zip_path = dir.join("imgs.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+            let opts = SimpleFileOptions::default();
+            zw.start_file("media/logo.png", opts).unwrap();
+            zw.write_all(&png).unwrap();
+            zw.start_file("media/junk.bin", opts).unwrap();
+            zw.write_all(&vec![0x42u8; 512]).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let mut archive = zip::ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut cache = HashMap::new();
+        let mut rels = HashMap::new();
+        rels.insert("rLogo".to_string(), "media/logo.png".to_string());
+        rels.insert("rJunk".to_string(), "media/junk.bin".to_string());
+
+        // Enough budget for the 1x1 PNG + partial junk read; junk must exhaust remaining budget.
+        let mut budget = png.len() + 100;
+        let first = resolve_zip_image_refs(
+            &mut archive,
+            &rels,
+            &[("rLogo".into(), None), ("rJunk".into(), None)],
+            &mut cache,
+            &mut budget,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(budget, 0, "non-image/oversized entry must consume budget");
+
+        // Subsequent page referencing the cached logo must still return it at budget == 0.
+        let second = resolve_zip_image_refs(
+            &mut archive,
+            &rels,
+            &[("rLogo".into(), Some("alt".into()))],
+            &mut cache,
+            &mut budget,
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].alt.as_deref(), Some("alt"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

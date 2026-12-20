@@ -1668,7 +1668,22 @@ impl BasaltServer {
             opts.open(&config.log_file)?
         };
 
-        let mut cmd = tokio::process::Command::new(&config.binary);
+        // Resolve relative binary paths containing a directory (e.g. `bin/basalt`) before
+        // changing `current_dir` so exec does not look for `bin/bin/basalt`.
+        let binary = if config.binary.is_absolute()
+            || config
+                .binary
+                .parent()
+                .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            config.binary.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&config.binary))
+                .unwrap_or_else(|_| config.binary.clone())
+        };
+
+        let mut cmd = tokio::process::Command::new(&binary);
         cmd.args(args(&cfg_path, &config.api_key_file))
             .env("HF_HUB_OFFLINE", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -1679,8 +1694,7 @@ impl BasaltServer {
         // Set working directory to the Basalt installation root (`<root>/bin/basalt` → `<root>`)
         // so Basalt locates its sibling `.venv` automatically. Ignore empty parent paths when
         // `SUPERVISER_BASALT_SERVER` is a bare binary name resolved via `PATH`.
-        if let Some(bin_dir) = config
-            .binary
+        if let Some(bin_dir) = binary
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
         {
