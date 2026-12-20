@@ -168,19 +168,20 @@ impl SettingsWindow {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((files, chosen, view)) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.logs_refresh_gen != req_gen {
-                        return;
-                    }
-                    this.logs_loading = false;
+            let result = rx.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                if this.logs_refresh_gen != req_gen {
+                    return;
+                }
+                this.logs_loading = false;
+                if let Some((files, chosen, view)) = result {
                     this.logs_loaded = true;
                     this.logs_files = files;
                     this.logs_selected = chosen;
                     this.logs_view = view;
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -203,26 +204,33 @@ impl SettingsWindow {
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(view) = rx.await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.logs_refresh_gen != req_gen {
-                        return;
-                    }
-                    this.logs_loading = false;
+            let result = rx.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                if this.logs_refresh_gen != req_gen {
+                    return;
+                }
+                this.logs_loading = false;
+                if let Some(view) = result {
                     this.logs_view = Some(view);
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    pub(super) fn open_logs_tab_for(
+    pub(crate) fn open_logs_tab_for(
         &mut self,
         log_path: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.surface == SettingsSurface::Server {
+            // Route through `windows::open_settings_logs` so `MainWindow.secondary_nav`
+            // transitions to `Settings` and `Escape`/`Cmd+,` stay synchronized.
+            crate::windows::open_settings_logs(log_path, cx);
+            return;
+        }
         if let Some(name) = log_path
             .as_deref()
             .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
@@ -417,7 +425,7 @@ impl SettingsWindow {
                 .filter(|v| v.path == entry.path);
             let copied = self.copied_field.as_deref() == Some("log-content");
 
-            let (matching_lines, total_matching, truncated_bytes, view_total_bytes, read_error, copy_payload) =
+            let (matching_lines, total_matching, truncated_bytes, view_total_bytes, read_error, has_copyable) =
                 if let Some(v) = view {
                     let filtered: Vec<&str> = if filter_lower.is_empty() {
                         v.lines.iter().map(String::as_str).collect()
@@ -432,10 +440,10 @@ impl SettingsWindow {
                     let start = total_matching.saturating_sub(MAX_RENDERED_LINES);
                     let visible: Vec<String> =
                         filtered[start..].iter().map(|s| (*s).to_string()).collect();
-                    let payload = if filter_lower.is_empty() {
-                        v.content.clone()
+                    let has_copy = if filter_lower.is_empty() {
+                        !v.content.is_empty()
                     } else {
-                        filtered.join("\n")
+                        !filtered.is_empty()
                     };
                     (
                         visible,
@@ -443,13 +451,12 @@ impl SettingsWindow {
                         v.truncated,
                         v.total_bytes,
                         v.error.clone(),
-                        payload,
+                        has_copy,
                     )
                 } else {
-                    (Vec::new(), 0, false, entry.size, None, String::new())
+                    (Vec::new(), 0, false, entry.size, None, false)
                 };
             let hidden_line_count = total_matching.saturating_sub(matching_lines.len());
-            let has_copyable = !copy_payload.is_empty();
 
             v_flex()
                 .flex_1()
@@ -513,12 +520,29 @@ impl SettingsWindow {
                                             IconName::Copy
                                         })
                                         .label(if copied { "Copied" } else { "Copy" })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.copy_text(
-                                                "log-content",
-                                                copy_payload.clone(),
-                                                cx,
-                                            );
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let Some(view) = this.logs_view.as_ref() else {
+                                                return;
+                                            };
+                                            let q = this
+                                                .logs_search_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_ascii_lowercase();
+                                            let payload = if q.is_empty() {
+                                                view.content.clone()
+                                            } else {
+                                                view.lines
+                                                    .iter()
+                                                    .filter(|l| l.to_ascii_lowercase().contains(&q))
+                                                    .map(String::as_str)
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                            };
+                                            if !payload.is_empty() {
+                                                this.copy_text("log-content", payload, cx);
+                                            }
                                         })),
                                 )
                                 .child(

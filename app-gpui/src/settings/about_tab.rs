@@ -204,11 +204,17 @@ impl SettingsWindow {
     fn apply_staged_app_update(&mut self, staged: StagedAppUpdate, cx: &mut Context<Self>) {
         match staged {
             StagedAppUpdate::MacosAppBundle { .. } => {
+                if self.about_applying_update {
+                    return;
+                }
+                self.about_applying_update = true;
+                cx.notify();
                 match app_update::launch_staged_update_and_relaunch(&staged) {
                     Ok(()) => {
                         cx.quit();
                     }
                     Err(e) => {
+                        self.about_applying_update = false;
                         self.set_notice(format!("Could not install update: {e:#}"), true, cx);
                     }
                 }
@@ -316,7 +322,8 @@ impl SettingsWindow {
 
         let error_text = match &update_status {
             AppUpdateStatus::Error(err) => Some(err.clone()),
-            _ => update_state.last_error.clone(),
+            AppUpdateStatus::Idle => update_state.last_error.clone(),
+            _ => None,
         };
 
         let can_self_replace = self.about_runtimes.can_self_replace;
@@ -563,13 +570,18 @@ impl SettingsWindow {
                                         Button::new("about-apply-update")
                                             .primary()
                                             .small()
+                                            .disabled(in_place && self.about_applying_update)
                                             .icon(if in_place {
                                                 IconName::RefreshCw
                                             } else {
                                                 IconName::FolderOpen
                                             })
                                             .label(if in_place {
-                                                "Restart & Update Now"
+                                                if self.about_applying_update {
+                                                    "Restarting…"
+                                                } else {
+                                                    "Restart & Update Now"
+                                                }
                                             } else {
                                                 "Open Installer"
                                             })
@@ -591,6 +603,7 @@ impl SettingsWindow {
                                     Button::new("about-download-update")
                                         .primary()
                                         .small()
+                                        .disabled(is_busy)
                                         .icon(IconName::Download)
                                         .label(if can_self_replace {
                                             "Download & Install"
@@ -644,6 +657,7 @@ impl SettingsWindow {
                         Checkbox::new("about-include-prereleases")
                             .label("Include pre-releases")
                             .checked(include_prereleases)
+                            .disabled(is_busy)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 if let Err(e) = this
                                     .backend

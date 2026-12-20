@@ -421,6 +421,18 @@ impl MainWindow {
         });
     }
 
+    pub fn open_settings_logs_for(
+        &mut self,
+        log_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_view(Some(SettingsTab::Logs), window, cx);
+        self.settings.update(cx, |view, cx| {
+            view.open_logs_tab_for(log_path, window, cx);
+        });
+    }
+
     pub fn open_automations_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.secondary_nav = Some(SecondaryNav::Automations);
         self.show_server_model_popover = false;

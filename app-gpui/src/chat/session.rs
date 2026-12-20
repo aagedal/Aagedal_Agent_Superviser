@@ -906,9 +906,8 @@ impl ChatWindow {
         self.pre_enhance_draft = None;
         self.prompt_history_idx = None;
         self.prompt_history_draft = None;
-        self.pending_voice_drafts.clear();
+        self.clear_voice_drafts_on_send();
         ux_enhancements::stop_child_process(&mut self.tts_child);
-        ux_enhancements::stop_child_process(&mut self.voice_play_child);
         self.model_explanations
             .retain(|_, v| matches!(v, ModelExplainState::Loading { .. }));
         // Switching chats detaches from any pending draft session creation so buffered events
@@ -3751,9 +3750,8 @@ impl ChatWindow {
         self.pre_enhance_draft = None;
         self.prompt_history_idx = None;
         self.prompt_history_draft = None;
-        self.pending_voice_drafts.clear();
+        self.clear_voice_drafts_on_send();
         ux_enhancements::stop_child_process(&mut self.tts_child);
-        ux_enhancements::stop_child_process(&mut self.voice_play_child);
         self.queued_followups.clear();
         self.queue_paused = false;
         self.blocks.push(ChatBlock::StatusNote {
