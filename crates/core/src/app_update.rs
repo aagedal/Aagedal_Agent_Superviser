@@ -7,7 +7,6 @@
 //! atomic sibling-directory swap and relaunch.
 
 use std::cmp::Ordering;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -16,6 +15,7 @@ use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 use crate::paths::{self, Paths};
 use crate::updates::now_unix_secs;
@@ -94,9 +94,27 @@ impl PartialOrd for SemVer {
 
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
-        // Strip optional `+build` metadata.
-        let without_build = trimmed.split('+').next()?;
+        let trimmed = raw.trim();
+        let trimmed = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        // Validate and strip optional `+build` metadata per SemVer 2.0 ([0-9A-Za-z-]+ segments).
+        let (without_build, build_meta) = match trimmed.split_once('+') {
+            Some((v, b)) => (v, Some(b)),
+            None => (trimmed, None),
+        };
+        if let Some(build) = build_meta
+            && (build.is_empty()
+                || build.split('.').any(|seg| {
+                    seg.is_empty()
+                        || !seg
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }))
+        {
+            return None;
+        }
         let (core, pre_str) = match without_build.split_once('-') {
             Some((c, p)) => (c, Some(p)),
             None => (without_build, None),
@@ -114,7 +132,11 @@ impl SemVer {
                 return None;
             }
             for seg in p.split('.') {
-                if seg.is_empty() {
+                if seg.is_empty()
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
                     return None;
                 }
                 if seg.bytes().all(|b| b.is_ascii_digit()) {
@@ -175,11 +197,13 @@ pub struct AppReleaseInfo {
 impl AppReleaseInfo {
     /// True when this release has both a matching platform installer asset and a verified SHA-256.
     pub fn has_verified_installer(&self) -> bool {
-        self.asset_name.is_some()
+        self.asset_name
+            .as_deref()
+            .is_some_and(is_safe_asset_name)
             && self
                 .asset_url
                 .as_deref()
-                .is_some_and(|u| u.starts_with(APP_DOWNLOAD_PREFIX))
+                .is_some_and(|u| is_trusted_url(u, APP_DOWNLOAD_PREFIX))
             && self
                 .asset_sha256
                 .as_deref()
@@ -317,10 +341,34 @@ fn is_valid_sha256_hex(s: &str) -> bool {
 
 fn is_safe_asset_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
         && !name.contains('\0')
+}
+
+fn is_trusted_url(raw: &str, prefix: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.as_str().starts_with(prefix)
+}
+
+fn is_trusted_redirect_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    ) || (lower.ends_with(".githubusercontent.com")
+        && lower.len() > ".githubusercontent.com".len())
 }
 
 fn parse_digest_sha256(digest: Option<&str>) -> Option<String> {
@@ -336,8 +384,10 @@ pub fn parse_sha256sums_for(contents: &str, asset_name: &str) -> Option<String> 
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let file = parts.next()?.trim_start_matches('*');
+        let (Some(hash), Some(raw_file)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let file = raw_file.trim_start_matches('*');
         if file == asset_name && is_valid_sha256_hex(hash) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -414,7 +464,7 @@ fn select_newest_release<'a>(
         rel.assets.iter().find(|a| {
             a.name == wanted
                 && is_safe_asset_name(&a.name)
-                && a.browser_download_url.starts_with(APP_DOWNLOAD_PREFIX)
+                && is_trusted_url(&a.browser_download_url, APP_DOWNLOAD_PREFIX)
         })
     });
 
@@ -424,7 +474,7 @@ fn select_newest_release<'a>(
             .iter()
             .find(|a| {
                 a.name == "SHA256SUMS.txt"
-                    && a.browser_download_url.starts_with(APP_DOWNLOAD_PREFIX)
+                    && is_trusted_url(&a.browser_download_url, APP_DOWNLOAD_PREFIX)
             })
             .map(|a| a.browser_download_url.clone())
     } else {
@@ -434,7 +484,7 @@ fn select_newest_release<'a>(
     let html_url = rel
         .html_url
         .as_deref()
-        .filter(|u| u.starts_with(APP_RELEASE_PAGE_PREFIX))
+        .filter(|u| is_trusted_url(u, APP_RELEASE_PAGE_PREFIX))
         .map(str::to_string)
         .unwrap_or_else(|| format!("{APP_RELEASE_PAGE_PREFIX}{}", rel.tag_name.trim()));
 
@@ -465,12 +515,45 @@ fn select_newest_release<'a>(
 }
 
 fn build_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("refusing non-HTTPS redirect");
+        }
+        if !attempt
+            .url()
+            .host_str()
+            .is_some_and(is_trusted_redirect_host)
+        {
+            return attempt.error("refusing redirect to untrusted host");
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .user_agent(format!("AgentSuperviser/{CURRENT_VERSION}"))
+        .https_only(true)
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(redirect_policy)
         .build()
         .context("building HTTP client for app updates")
+}
+
+async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Checks GitHub Releases for a newer version of Agent Superviser and persists `app-update.json`.
@@ -510,11 +593,9 @@ pub async fn check_for_app_update(
             && let (Some(url), Some(asset_name)) = (checksums_url, info.asset_name.as_deref())
             && let Ok(sum_resp) = client.get(&url).send().await
             && sum_resp.status().is_success()
-            && let Ok(bytes) = sum_resp.bytes().await
-            && bytes.len() <= MAX_CHECKSUMS_BYTES
-            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Some(text) = read_bounded_utf8(sum_resp, MAX_CHECKSUMS_BYTES).await
         {
-            info.asset_sha256 = parse_sha256sums_for(text, asset_name);
+            info.asset_sha256 = parse_sha256sums_for(&text, asset_name);
         }
         available = Some(info);
     }
@@ -574,8 +655,11 @@ fn is_parent_dir_writable(app_bundle: &Path) -> bool {
     let Some(parent) = app_bundle.parent() else {
         return false;
     };
+    let Ok(nonce) = random_nonce_hex() else {
+        return false;
+    };
     let probe = parent.join(format!(
-        ".agent-superviser-write-probe-{}",
+        ".agent-superviser-write-probe-{}-{nonce}",
         std::process::id()
     ));
     match std::fs::OpenOptions::new()
@@ -613,7 +697,7 @@ where
     let asset_url = release
         .asset_url
         .as_deref()
-        .filter(|u| u.starts_with(APP_DOWNLOAD_PREFIX))
+        .filter(|u| is_trusted_url(u, APP_DOWNLOAD_PREFIX))
         .context("release installer URL is missing or untrusted")?;
     let expected_sha = release
         .asset_sha256
@@ -627,7 +711,11 @@ where
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if safe_ver.is_empty() {
+    if safe_ver.is_empty()
+        || safe_ver == "."
+        || safe_ver == ".."
+        || safe_ver.contains("..")
+    {
         bail!("invalid release version");
     }
 
@@ -635,15 +723,42 @@ where
     paths::private_dir(&stage_dir).context("creating app update cache directory")?;
     let dmg_path = stage_dir.join(asset_name);
 
-    // Reuse an already-downloaded file if its SHA-256 already matches.
-    let already_verified = dmg_path.is_file()
-        && sha256_file(&dmg_path)
-            .map(|h| h == expected_sha)
-            .unwrap_or(false);
+    // Reuse an already-downloaded file if its SHA-256 already matches (offloaded off async worker).
+    let already_verified = if dmg_path.is_file() {
+        let p = dmg_path.clone();
+        let expected = expected_sha.clone();
+        tokio::task::spawn_blocking(move || {
+            sha256_file(&p).map(|h| h == expected).unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
 
     if !already_verified {
+        if cancel.load(AtomicOrdering::Acquire) {
+            bail!("Update download cancelled.");
+        }
+
+        struct PartFileGuard {
+            path: PathBuf,
+            armed: bool,
+        }
+        impl Drop for PartFileGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+
         let part_path = stage_dir.join(format!("{asset_name}.part"));
-        let _ = std::fs::remove_file(&part_path);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        let mut part_guard = PartFileGuard {
+            path: part_path.clone(),
+            armed: true,
+        };
 
         let client = build_http_client(Duration::from_secs(600))?;
         let resp = client
@@ -663,11 +778,12 @@ where
         }
 
         let mut file = {
-            let mut opts = std::fs::OpenOptions::new();
+            let mut opts = tokio::fs::OpenOptions::new();
             opts.create(true).write(true).truncate(true);
             #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            opts.mode(0o600);
             opts.open(&part_path)
+                .await
                 .with_context(|| format!("creating {}", part_path.display()))?
         };
         let mut hasher = Sha256::new();
@@ -676,33 +792,33 @@ where
         while let Some(chunk) = stream.next().await {
             if cancel.load(AtomicOrdering::Acquire) {
                 drop(file);
-                let _ = std::fs::remove_file(&part_path);
                 bail!("Update download cancelled.");
             }
             let chunk = chunk.context("reading update download stream")?;
             done = done.saturating_add(chunk.len() as u64);
             if done > MAX_DMG_DOWNLOAD_BYTES {
                 drop(file);
-                let _ = std::fs::remove_file(&part_path);
                 bail!("installer exceeded maximum allowed download size");
             }
             hasher.update(&chunk);
             file.write_all(&chunk)
+                .await
                 .context("writing update installer to disk")?;
             on_progress(done, total);
         }
-        file.flush()?;
+        file.flush().await?;
         drop(file);
 
         let actual_sha = hex::encode(hasher.finalize());
         if actual_sha != expected_sha {
-            let _ = std::fs::remove_file(&part_path);
             bail!(
                 "SHA-256 mismatch for {asset_name} (expected {expected_sha}, got {actual_sha})"
             );
         }
-        std::fs::rename(&part_path, &dmg_path)
+        tokio::fs::rename(&part_path, &dmg_path)
+            .await
             .with_context(|| format!("finalizing {}", dmg_path.display()))?;
+        part_guard.armed = false;
     }
 
     if cancel.load(AtomicOrdering::Acquire) {
@@ -724,6 +840,10 @@ where
             })
             .await
             .context("macOS update staging task failed")??;
+            if cancel.load(AtomicOrdering::Acquire) {
+                let _ = std::fs::remove_dir_all(&staged_app);
+                bail!("Update cancelled.");
+            }
             return Ok(StagedAppUpdate::MacosAppBundle {
                 version: release.version.clone(),
                 current_app,
@@ -794,17 +914,22 @@ fn stage_macos_bundle_from_dmg(
     }
     impl Drop for MountGuard {
         fn drop(&mut self) {
-            if self.attached {
-                let _ = Command::new("/usr/bin/hdiutil")
+            let detached = if self.attached {
+                Command::new("/usr/bin/hdiutil")
                     .args(["detach", "-force", "-quiet"])
                     .arg(&self.mount_point)
-                    .status();
+                    .status()
+                    .is_ok_and(|s| s.success())
+            } else {
+                true
+            };
+            if detached {
+                let _ = std::fs::remove_dir(&self.mount_point);
             }
-            let _ = std::fs::remove_dir_all(&self.mount_point);
         }
     }
 
-    let nonce = random_nonce_hex();
+    let nonce = random_nonce_hex()?;
     let mount_point = dmg_path
         .parent()
         .unwrap_or_else(|| Path::new("/tmp"))
@@ -817,7 +942,14 @@ fn stage_macos_bundle_from_dmg(
     };
 
     let attach = Command::new("/usr/bin/hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint"])
+        .args([
+            "attach",
+            "-nobrowse",
+            "-noautoopen",
+            "-readonly",
+            "-quiet",
+            "-mountpoint",
+        ])
         .arg(&mount_point)
         .arg(dmg_path)
         .output()
@@ -852,6 +984,10 @@ fn stage_macos_bundle_from_dmg(
         .arg(&new_app)
         .output()
         .context("inspecting update bundle signature")?;
+    if !new_info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&new_info_out.stderr);
+        bail!("inspecting update bundle signature failed: {}", stderr.trim());
+    }
     let new_info = String::from_utf8_lossy(&new_info_out.stderr);
     let new_bundle_id = parse_codesign_bundle_id(&new_info)
         .context("update bundle is missing a signed bundle identifier")?;
@@ -866,13 +1002,40 @@ fn stage_macos_bundle_from_dmg(
         .arg(current_app)
         .output()
         .context("inspecting current bundle signature")?;
+    if !cur_info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&cur_info_out.stderr);
+        bail!(
+            "inspecting current bundle signature failed: {}",
+            stderr.trim()
+        );
+    }
     let cur_info = String::from_utf8_lossy(&cur_info_out.stderr);
     if let Some(expected_team) = parse_codesign_team_id(&cur_info) {
+        if !expected_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            bail!("current bundle has an invalid TeamIdentifier");
+        }
         let new_team = parse_codesign_team_id(&new_info)
             .context("update bundle is missing a Developer ID TeamIdentifier")?;
         if new_team != expected_team {
             bail!(
                 "update signing TeamIdentifier mismatch (expected {expected_team}, got {new_team})"
+            );
+        }
+        // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
+        let designated_req = format!(
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{expected_team}\""
+        );
+        let req_verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-R"])
+            .arg(&designated_req)
+            .arg(&new_app)
+            .output()
+            .context("verifying Developer ID trust chain on update bundle")?;
+        if !req_verify.status.success() {
+            let stderr = String::from_utf8_lossy(&req_verify.stderr);
+            bail!(
+                "update bundle failed Apple Developer ID trust verification: {}",
+                stderr.trim()
             );
         }
     }
@@ -904,11 +1067,11 @@ fn stage_macos_bundle_from_dmg(
     Ok(staged_app)
 }
 
-#[cfg(target_os = "macos")]
-fn random_nonce_hex() -> String {
+fn random_nonce_hex() -> anyhow::Result<String> {
     let mut bytes = [0u8; 8];
-    let _ = getrandom::fill(&mut bytes);
-    hex::encode(bytes)
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("generating random update nonce failed: {e}"))?;
+    Ok(hex::encode(bytes))
 }
 
 /// Spawns a detached helper process to swap the staged `.app` bundle into place once the current
@@ -927,15 +1090,21 @@ pub fn launch_staged_update_and_relaunch(staged: &StagedAppUpdate) -> anyhow::Re
                 use std::os::unix::process::CommandExt;
                 use std::process::{Command, Stdio};
 
-                if !staged_app.is_dir() {
-                    bail!("staged update bundle is missing at {}", staged_app.display());
+                let meta = std::fs::symlink_metadata(staged_app).with_context(|| {
+                    format!("staged update bundle is missing at {}", staged_app.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    bail!(
+                        "staged update bundle is not a regular directory at {}",
+                        staged_app.display()
+                    );
                 }
                 let parent = current_app
                     .parent()
                     .context("current app bundle has no parent directory")?;
                 let backup_app = parent.join(format!(
                     ".Agent Superviser.app.backup-{}",
-                    random_nonce_hex()
+                    random_nonce_hex()?
                 ));
                 let pid = std::process::id().to_string();
 
@@ -1174,6 +1343,119 @@ TeamIdentifier=ABC1234567
         };
         stale.save(&paths).unwrap();
         assert!(AppUpdateState::load(&paths).available.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn semver_rejects_invalid_and_traversal_inputs() {
+        assert!(SemVer::parse("1.2").is_none());
+        assert!(SemVer::parse("..").is_none());
+        assert!(SemVer::parse(".").is_none());
+        assert!(SemVer::parse("1.2.3-").is_none());
+        assert!(SemVer::parse("1.2.3-a/../../evil").is_none());
+        assert!(SemVer::parse("1.2.3+../../evil").is_none());
+        assert!(SemVer::parse("1.2.3+").is_none());
+        assert!(SemVer::parse("1.2.3+build..1").is_none());
+        // Valid build metadata parses and compares equal to bare version.
+        let with_meta = SemVer::parse("1.2.3+build.123").unwrap();
+        let bare = SemVer::parse("1.2.3").unwrap();
+        assert_eq!(with_meta, bare);
+    }
+
+    #[test]
+    fn sha256sums_handles_malformed_lines_and_binary_star_prefix() {
+        let sum = "933d0ac3a2725b55c5a672f616f2169a35ef071d559323f1de818e7eaeb99b3e";
+        let body = format!(
+            "single_token_divider\n\n# comment\nnot_a_hash  Agent-Superviser_0.9.0_aarch64.dmg\n{sum} *Agent-Superviser_0.9.0_aarch64.dmg\n"
+        );
+        assert_eq!(
+            parse_sha256sums_for(&body, "Agent-Superviser_0.9.0_aarch64.dmg").as_deref(),
+            Some(sum)
+        );
+        assert_eq!(
+            parse_digest_sha256(Some(&format!("sha256:{}", sum.to_uppercase()))).as_deref(),
+            Some(sum)
+        );
+        assert!(parse_digest_sha256(Some("md5:abc")).is_none());
+        assert!(parse_digest_sha256(Some("sha256:short")).is_none());
+    }
+
+    #[test]
+    fn trusted_url_and_asset_name_reject_traversal_and_untrusted_hosts() {
+        assert!(!is_safe_asset_name(""));
+        assert!(!is_safe_asset_name("."));
+        assert!(!is_safe_asset_name(".."));
+        assert!(!is_safe_asset_name("a/b.dmg"));
+        assert!(!is_safe_asset_name("a\\b.dmg"));
+        assert!(is_safe_asset_name("Agent-Superviser_0.9.0_aarch64.dmg"));
+
+        assert!(is_trusted_url(
+            &format!("{APP_DOWNLOAD_PREFIX}v0.9.0/Agent-Superviser_0.9.0_aarch64.dmg"),
+            APP_DOWNLOAD_PREFIX
+        ));
+        // Dot-segment and backslash path traversal must be rejected after URL normalization.
+        assert!(!is_trusted_url(
+            &format!("{APP_DOWNLOAD_PREFIX}../../../../attacker/repo/releases/download/v1/x.dmg"),
+            APP_DOWNLOAD_PREFIX
+        ));
+        assert!(!is_trusted_url(
+            &format!("{APP_DOWNLOAD_PREFIX}..\\..\\..\\..\\attacker\\repo\\x.dmg"),
+            APP_DOWNLOAD_PREFIX
+        ));
+        assert!(!is_trusted_url(
+            "http://github.com/aagedal/Aagedal_Agent_Superviser/releases/download/v1/x.dmg",
+            APP_DOWNLOAD_PREFIX
+        ));
+        assert!(is_trusted_redirect_host("objects.githubusercontent.com"));
+        assert!(is_trusted_redirect_host("github.com"));
+        assert!(!is_trusted_redirect_host("evil.example.com"));
+        assert!(!is_trusted_redirect_host("notgithubusercontent.com"));
+    }
+
+    #[tokio::test]
+    async fn download_and_stage_rejects_traversal_version_and_untrusted_urls() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-app-update-reject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        let cancel = AtomicBool::new(false);
+        let valid_sha = "a".repeat(64);
+
+        let traversal_release = AppReleaseInfo {
+            version: "..".into(),
+            tag: "v..".into(),
+            name: "Bad".into(),
+            notes: String::new(),
+            published_at: None,
+            html_url: format!("{APP_RELEASE_PAGE_PREFIX}v1.0.0"),
+            prerelease: false,
+            asset_name: Some("Agent-Superviser_0.9.0_aarch64.dmg".into()),
+            asset_url: Some(format!(
+                "{APP_DOWNLOAD_PREFIX}v0.9.0/Agent-Superviser_0.9.0_aarch64.dmg"
+            )),
+            asset_sha256: Some(valid_sha.clone()),
+            asset_size: None,
+        };
+        let err = download_and_stage_update(&paths, &traversal_release, &cancel, |_, _| {}, || {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid release version"));
+
+        let dot_seg_url_release = AppReleaseInfo {
+            version: "0.9.0".into(),
+            asset_url: Some(format!(
+                "{APP_DOWNLOAD_PREFIX}../../../../attacker/repo/releases/download/v1/x.dmg"
+            )),
+            ..traversal_release.clone()
+        };
+        assert!(!dot_seg_url_release.has_verified_installer());
+        let err = download_and_stage_update(&paths, &dot_seg_url_release, &cancel, |_, _| {}, || {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("untrusted"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
