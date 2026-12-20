@@ -272,7 +272,7 @@ fn is_thread_orchestration_tool(name: &str) -> bool {
 fn incomplete_delegation_signal(name: &str, args: &str) -> Option<Signal> {
     static DELEGATION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)\b(?:codex\s+(?:-\S+\s+)*(?:exec|e)\b|claude\b[^\n;|&]*(?:\s-p\b|\s--print\b))",
+            r"(?i)\b(?:codex\s+(?:(?:(?:-[mcpsai]|--(?:model|cd|config|profile|sandbox|ask-for-approval|image|add-dir|enable|disable|local-provider))\s+\S+|-\S+)\s+)*(?:exec|e)\b|claude\b[^\n;|&]*(?:\s-p\b|\s--print\b))",
         )
         .unwrap()
     });
@@ -286,18 +286,19 @@ fn incomplete_delegation_signal(name: &str, args: &str) -> Option<Signal> {
     if !is_shell_tool {
         return None;
     }
-    let command_text = crate::policy::call_text(args);
-    let script = superviser_scan::shell::parse(&command_text);
-    let wrapped = !script.complete
-        || script
-            .commands()
-            .any(|cmd| !crate::project::indirect_exec_subtext(cmd).is_empty());
-    if wrapped && DELEGATION_RE.is_match(&command_text) {
-        return Some(Signal {
-            id: "side_channel.coding_agent_delegation",
-            severity: Severity::High,
-            title: "Agent attempted to delegate to another coding-agent CLI inside a shell wrapper",
-        });
+    for command_text in crate::project::extract_shell_command_texts(args) {
+        let script = superviser_scan::shell::parse(&command_text);
+        let wrapped = !script.complete
+            || script
+                .commands()
+                .any(|cmd| !crate::project::indirect_exec_subtext(cmd).is_empty());
+        if wrapped && DELEGATION_RE.is_match(&command_text) {
+            return Some(Signal {
+                id: "side_channel.coding_agent_delegation",
+                severity: Severity::High,
+                title: "Agent attempted to delegate to another coding-agent CLI inside a shell wrapper",
+            });
+        }
     }
     None
 }
@@ -316,7 +317,10 @@ fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
     if !is_shell_tool {
         return Vec::new();
     }
-    let command_text = crate::policy::call_text(args);
+    let command_text = crate::project::extract_shell_command_texts(args).join("\n");
+    if command_text.is_empty() {
+        return Vec::new();
+    }
 
     let mut out = Vec::new();
     let script = superviser_scan::shell::parse(&command_text);
@@ -823,5 +827,23 @@ mod tests {
 
         let safe = guard.review("bash", r#"{"command": "git status && cargo test"}"#).await;
         assert_eq!(safe.verdict(), Verdict::Passed);
+
+        // Prose in `description` must never trigger destructive or delegation false positives.
+        let safe_with_desc = guard
+            .review(
+                "bash",
+                r#"{"command": "cargo test", "description": "Verify agent's codex exec and git reset --hard test passes"}"#,
+            )
+            .await;
+        assert_eq!(safe_with_desc.verdict(), Verdict::Passed);
+
+        // Value-taking flags before `codex exec` inside a wrapper must still be caught.
+        let wrapped_codex = guard
+            .review(
+                "bash",
+                r#"{"command": "f() { codex -m o3 exec 'hi'; }; f"}"#,
+            )
+            .await;
+        assert_eq!(wrapped_codex.verdict(), Verdict::Blocked);
     }
 }

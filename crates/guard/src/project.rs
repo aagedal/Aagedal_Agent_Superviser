@@ -466,9 +466,10 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
         "script" => {
             let mut take_cmd = false;
             let mut take_flag_val = false;
-            let mut positionals: Vec<&str> = Vec::new();
+            let mut saw_logfile = false;
+            let mut cmd_start = None;
             let mut after_ddash = false;
-            for arg in argv.iter().skip(1) {
+            for (idx, arg) in argv.iter().enumerate().skip(1) {
                 if take_cmd {
                     out.push((*arg).to_string());
                     take_cmd = false;
@@ -482,30 +483,55 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                     after_ddash = true;
                     continue;
                 }
-                if !after_ddash {
+                if !after_ddash && arg.starts_with('-') && *arg != "-" {
                     if matches!(*arg, "-c" | "--command") {
                         take_cmd = true;
                         continue;
-                    } else if let Some(val) = arg.strip_prefix("--command=") {
+                    }
+                    if let Some(val) = arg.strip_prefix("--command=") {
                         out.push(val.to_string());
-                        continue;
-                    } else if let Some(val) = arg.strip_prefix("-c")
-                        && !val.is_empty()
-                    {
-                        out.push(val.to_string());
-                        continue;
-                    } else if matches!(*arg, "-t" | "-F" | "-I" | "-O" | "-B" | "-T" | "--log-in" | "--log-out" | "--log-io" | "--log-timing") {
-                        take_flag_val = true;
-                        continue;
-                    } else if arg.starts_with('-') {
                         continue;
                     }
+                    if matches!(
+                        *arg,
+                        "--log-in" | "--log-out" | "--log-io" | "--log-timing" | "--logging-format"
+                    ) {
+                        take_flag_val = true;
+                        continue;
+                    }
+                    if !arg.starts_with("--") {
+                        let cluster = &arg[1..];
+                        for (cidx, ch) in cluster.char_indices() {
+                            let tail = &cluster[cidx + ch.len_utf8()..];
+                            if ch == 'c' {
+                                if tail.is_empty() {
+                                    take_cmd = true;
+                                } else {
+                                    out.push(tail.to_string());
+                                }
+                                break;
+                            }
+                            if matches!(ch, 't' | 'F' | 'I' | 'O' | 'B' | 'T') {
+                                if tail.is_empty() {
+                                    take_flag_val = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    continue;
                 }
-                positionals.push(*arg);
+                // BSD/macOS positional form: `script [opts] logfile command [args...]`.
+                // Once the command starts, stop parsing `script` options so wrapped flags stay intact.
+                if !saw_logfile {
+                    saw_logfile = true;
+                    continue;
+                }
+                cmd_start = Some(idx);
+                break;
             }
-            // BSD/macOS positional form: `script [opts] [logfile [command [args...]]]`
-            if positionals.len() >= 2 {
-                let joined = positionals[1..]
+            if let Some(start) = cmd_start {
+                let joined = argv[start..]
                     .iter()
                     .map(|w| shell_quote_word(w))
                     .collect::<Vec<_>>()
@@ -514,22 +540,29 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
             }
         }
         "caffeinate" | "arch" | "ionice" | "taskset" | "doas" | "chrt" => {
-            let value_flags: &[&str] = match lower.as_str() {
-                "caffeinate" => &["-t", "-w"],
-                "arch" => &["-e"],
-                "ionice" => &["-c", "-n", "-p", "-P", "-u"],
-                "taskset" => &["-c", "-p"],
-                "doas" => &["-u", "-C"],
-                "chrt" => &["-p"],
+            let short_value_flags: &[char] = match lower.as_str() {
+                "caffeinate" => &['t', 'w'],
+                "arch" => &['a', 'd', 'e'],
+                "ionice" => &['c', 'n', 'p', 'P', 'u'],
+                "taskset" => &['c', 'p'],
+                "doas" => &['u', 'C'],
+                "chrt" => &['p'],
+                _ => &[],
+            };
+            let long_value_flags: &[&str] = match lower.as_str() {
+                "arch" => &["-arch"],
+                "ionice" => &["--class", "--classdata", "--pid", "--pgid", "--uid"],
+                "taskset" => &["--cpu-list", "--pid"],
+                "chrt" => &["--pid"],
                 _ => &[],
             };
             let mut skip_next = false;
             let mut after_ddash = false;
             let mut cmd_start = None;
             // `taskset` and `chrt` take one non-option positional (mask/priority) before the command
-            // unless `-p` (operate on existing PID) is given.
-            let mut leading_positional = matches!(lower.as_str(), "taskset" | "chrt")
-                && !argv.iter().skip(1).any(|a| *a == "-p" || a.starts_with("-p"));
+            // unless `-p`/`--pid` (operate on existing PID) or `taskset -c`/`--cpu-list` is passed
+            // among the wrapper's own flags (not the wrapped command's flags).
+            let mut leading_positional = matches!(lower.as_str(), "taskset" | "chrt");
             for (i, arg) in argv.iter().enumerate().skip(1) {
                 if skip_next {
                     skip_next = false;
@@ -540,8 +573,33 @@ pub(crate) fn indirect_exec_subtext(command: &shell::Command) -> Vec<String> {
                     continue;
                 }
                 if !after_ddash && arg.starts_with('-') && *arg != "-" {
-                    if value_flags.contains(arg) {
+                    if long_value_flags.contains(arg) {
                         skip_next = true;
+                        if matches!(*arg, "--pid" | "--cpu-list") {
+                            leading_positional = false;
+                        }
+                        continue;
+                    }
+                    if arg.starts_with("--") {
+                        if arg.starts_with("--pid=") || arg.starts_with("--cpu-list=") {
+                            leading_positional = false;
+                        }
+                        continue;
+                    }
+                    let cluster = &arg[1..];
+                    for (cidx, ch) in cluster.char_indices() {
+                        let tail = &cluster[cidx + ch.len_utf8()..];
+                        if (lower == "taskset" && matches!(ch, 'c' | 'p'))
+                            || (lower == "chrt" && ch == 'p')
+                        {
+                            leading_positional = false;
+                        }
+                        if short_value_flags.contains(&ch) {
+                            if tail.is_empty() {
+                                skip_next = true;
+                            }
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -592,6 +650,26 @@ pub(crate) fn combine_program_and_args(map: &serde_json::Map<String, Value>) -> 
         }
         Value::String(s) if !s.trim().is_empty() => Some(format!("{} {s}", shell_quote_word(prog))),
         _ => None,
+    }
+}
+
+/// Extracts only command-bearing string fields from tool-call JSON (ignoring prose fields
+/// such as `description`), falling back to the raw string when `args` is not a JSON object.
+pub(crate) fn extract_shell_command_texts(args: &str) -> Vec<String> {
+    match serde_json::from_str::<Value>(args) {
+        Ok(obj @ Value::Object(_)) => {
+            let mut out = Vec::new();
+            let _ = collect_command_texts(&obj, &mut out, &[], "");
+            out
+        }
+        _ => {
+            let trimmed = args.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![args.to_string()]
+            }
+        }
     }
 }
 
@@ -904,10 +982,26 @@ pub(crate) fn path_matches_rule(candidate: &str, rule: &str) -> bool {
     let core = rule.trim_end_matches('/');
     let has_internal_slash = core.contains('/');
     let raw_unquoted = candidate.trim().trim_matches(['"', '\'']);
-    let has_leading_prefix = raw_unquoted.starts_with('/')
-        || raw_unquoted.starts_with("~/")
-        || raw_unquoted.starts_with("../")
-        || raw_unquoted.starts_with('$');
+    let raw_slash = raw_unquoted.replace('\\', "/");
+    let mut escapes_upward = false;
+    let mut depth: isize = 0;
+    for seg in raw_slash.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    escapes_upward = true;
+                    break;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    let has_leading_prefix = raw_slash.starts_with('/')
+        || raw_slash.starts_with('~')
+        || raw_slash.starts_with('$')
+        || escapes_upward;
 
     let matches_exact_or_child = |pat: &str, text: &str| -> bool {
         if glob_match_ci(pat, text) {
@@ -1074,10 +1168,16 @@ fn is_shell_write_command(cmd: &shell::Command) -> bool {
                 || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
         }),
         "curl" => cmd.argv().into_iter().skip(1).any(|(arg, _)| {
-            arg == "-o" || arg == "-O" || arg == "--output" || arg.starts_with("--output=") || arg.starts_with("-o")
+            arg == "--output"
+                || arg.starts_with("--output=")
+                || (arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && (arg[1..].contains('o') || arg[1..].contains('O')))
         }),
         "wget" => cmd.argv().into_iter().skip(1).any(|(arg, _)| {
-            arg == "-O" || arg == "--output-document" || arg.starts_with("--output-document=") || arg.starts_with("-O")
+            arg == "--output-document"
+                || arg.starts_with("--output-document=")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('O'))
         }),
         "git" => cmd
             .argv()
@@ -1086,6 +1186,31 @@ fn is_shell_write_command(cmd: &shell::Command) -> bool {
             .any(|(arg, _)| matches!(arg, "rm" | "mv" | "checkout" | "restore" | "apply")),
         _ => false,
     }
+}
+
+/// Strips attached flag/key path prefixes such as `of=`, `if=`, `--output=`,
+/// `--output-document=`, `curl -o<path>` / `-sLo<path>`, and `wget -O<path>` / `-qO<path>`.
+fn strip_attached_path_prefix<'a>(prog_lower: Option<&str>, arg: &'a str) -> Option<&'a str> {
+    if let Some(rest) = arg
+        .strip_prefix("of=")
+        .or_else(|| arg.strip_prefix("if="))
+        .or_else(|| arg.strip_prefix("--output="))
+        .or_else(|| arg.strip_prefix("--output-document="))
+    {
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if arg.starts_with('-') && !arg.starts_with("--") {
+        let cluster = &arg[1..];
+        let want_curl = prog_lower.is_none() || prog_lower == Some("curl");
+        let want_wget = prog_lower.is_none() || prog_lower == Some("wget");
+        for (cidx, ch) in cluster.char_indices() {
+            let tail = &cluster[cidx + ch.len_utf8()..];
+            if ((want_curl && ch == 'o') || (want_wget && ch == 'O')) && !tail.is_empty() {
+                return Some(tail);
+            }
+        }
+    }
+    None
 }
 
 impl ProjectRules {
@@ -1113,11 +1238,33 @@ impl ProjectRules {
                 is_mut
             }
             _ => {
-                // Malformed or non-object JSON: fall back to word-boundary check so blocked programs don't fail open.
+                // Malformed JSON or raw string input (e.g. OpenAI Responses `custom_tool_call`
+                // `apply_patch`): enforce blocked programs AND path rules so nothing fails open.
                 if let Some(program) = self.blocked_programs.iter().find(|p| contains_word_ci(args, p)) {
                     return Some(format!("`{program}` is blocked for project {}", self.name));
                 }
-                return None;
+                if !has_path_rules {
+                    return None;
+                }
+                collect_patch_paths(args, &mut path_args);
+                if path_args.is_empty() && !args.trim().is_empty() {
+                    let lower_tool = name.trim().to_ascii_lowercase();
+                    let is_shell = matches!(
+                        lower_tool.as_str(),
+                        "bash"
+                            | "shell"
+                            | "sh"
+                            | "exec_command"
+                            | "run_command"
+                            | "shell_call"
+                            | "local_shell_call"
+                            | "run"
+                    ) || superviser_scan::tools::normalize_tool(name, None) == "shell";
+                    if is_shell {
+                        texts.push(args.to_string());
+                    }
+                }
+                is_mutating_file_tool(name, None)
             }
         };
         if has_path_rules {
@@ -1156,17 +1303,121 @@ impl ProjectRules {
         None
     }
 
+    fn check_shell_paths_raw_tokens(&self, text: &str) -> Option<String> {
+        if !self.hidden_paths.is_empty() {
+            for target in shell_redirection_targets(text) {
+                if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(&target, r)) {
+                    return Some(format!(
+                        "`{target}` matches hidden path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+            for tok in text.split(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+            }) {
+                let cleaned = tok.trim_matches(['"', '\'']);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let candidate = strip_attached_path_prefix(None, cleaned).unwrap_or(cleaned);
+                if let Some(rule) = self
+                    .hidden_paths
+                    .iter()
+                    .find(|r| path_matches_rule(candidate, r))
+                {
+                    return Some(format!(
+                        "`{candidate}` matches hidden path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+        }
+        if !self.write_protected_paths.is_empty() {
+            for target in shell_redirection_targets(text) {
+                if let Some(rule) = self
+                    .write_protected_paths
+                    .iter()
+                    .find(|r| path_matches_rule(&target, r))
+                {
+                    return Some(format!(
+                        "`{target}` matches write-protected path rule `{rule}` for project {}",
+                        self.name
+                    ));
+                }
+            }
+            let looks_mutating = text.contains('>')
+                || text
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                    .any(|w| {
+                        matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "rm" | "mv"
+                                | "cp"
+                                | "tee"
+                                | "touch"
+                                | "truncate"
+                                | "chmod"
+                                | "chown"
+                                | "ln"
+                                | "install"
+                                | "mkdir"
+                                | "rmdir"
+                                | "dd"
+                                | "sed"
+                                | "perl"
+                                | "ruby"
+                                | "curl"
+                                | "wget"
+                                | "git"
+                        )
+                    });
+            if looks_mutating {
+                for tok in text.split(|c: char| {
+                    c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+                }) {
+                    let cleaned = tok.trim_matches(['"', '\'']);
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    let candidate = strip_attached_path_prefix(None, cleaned).unwrap_or(cleaned);
+                    if candidate.starts_with('-') {
+                        continue;
+                    }
+                    if let Some(rule) = self
+                        .write_protected_paths
+                        .iter()
+                        .find(|r| path_matches_rule(candidate, r))
+                    {
+                        return Some(format!(
+                            "`{candidate}` matches write-protected path rule `{rule}` for project {}",
+                            self.name
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn check_shell_paths(&self, text: &str, depth: usize) -> Option<String> {
         if depth > 4 {
-            return None;
+            return self.check_shell_paths_raw_tokens(text);
         }
         let script = shell::parse(text);
         if !self.hidden_paths.is_empty() {
             for cmd in script.commands() {
+                let prog_lower = cmd.name().map(str::to_ascii_lowercase);
                 for (arg, _) in cmd.argv().into_iter().skip(1) {
-                    if let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(arg, r)) {
+                    let candidate =
+                        strip_attached_path_prefix(prog_lower.as_deref(), arg).unwrap_or(arg);
+                    if let Some(rule) = self
+                        .hidden_paths
+                        .iter()
+                        .find(|r| path_matches_rule(candidate, r))
+                    {
                         return Some(format!(
-                            "`{arg}` matches hidden path rule `{rule}` for project {}",
+                            "`{candidate}` matches hidden path rule `{rule}` for project {}",
                             self.name
                         ));
                     }
@@ -1189,19 +1440,6 @@ impl ProjectRules {
                         "`{target}` matches hidden path rule `{rule}` for project {}",
                         self.name
                     ));
-                }
-            }
-            if !script.complete {
-                for tok in text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')) {
-                    let cleaned = tok.trim_matches(['"', '\'']);
-                    if !cleaned.is_empty()
-                        && let Some(rule) = self.hidden_paths.iter().find(|r| path_matches_rule(cleaned, r))
-                    {
-                        return Some(format!(
-                            "`{cleaned}` matches hidden path rule `{rule}` for project {}",
-                            self.name
-                        ));
-                    }
                 }
             }
         }
@@ -1233,12 +1471,10 @@ impl ProjectRules {
                     }
                 }
                 if is_shell_write_command(cmd) {
+                    let prog_lower = cmd.name().map(str::to_ascii_lowercase);
                     for (arg, _) in cmd.argv().into_iter().skip(1) {
-                        let candidate = arg
-                            .strip_prefix("of=")
-                            .or_else(|| arg.strip_prefix("--output="))
-                            .or_else(|| arg.strip_prefix("--output-document="))
-                            .unwrap_or(arg);
+                        let candidate =
+                            strip_attached_path_prefix(prog_lower.as_deref(), arg).unwrap_or(arg);
                         if candidate.starts_with('-') {
                             continue;
                         }
@@ -1255,32 +1491,11 @@ impl ProjectRules {
                     }
                 }
             }
-            if !script.complete {
-                let looks_mutating = text.contains('>')
-                    || text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').any(|w| {
-                        matches!(
-                            w.to_ascii_lowercase().as_str(),
-                            "rm" | "mv" | "cp" | "tee" | "touch" | "truncate" | "chmod" | "chown"
-                                | "ln" | "install" | "mkdir" | "rmdir" | "dd" | "sed" | "perl" | "ruby"
-                        )
-                    });
-                if looks_mutating {
-                    for tok in text.split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')) {
-                        let cleaned = tok.trim_matches(['"', '\'']);
-                        if !cleaned.is_empty()
-                            && let Some(rule) = self
-                                .write_protected_paths
-                                .iter()
-                                .find(|r| path_matches_rule(cleaned, r))
-                        {
-                            return Some(format!(
-                                "`{cleaned}` matches write-protected path rule `{rule}` for project {}",
-                                self.name
-                            ));
-                        }
-                    }
-                }
-            }
+        }
+        if !script.complete
+            && let Some(reason) = self.check_shell_paths_raw_tokens(text)
+        {
+            return Some(reason);
         }
         // Recurse through indirect wrappers (`eval`, `bash -c`, `env -S`, `xargs`, `caffeinate`, `arch`, `script`, etc.).
         for cmd in script.commands() {
@@ -1615,5 +1830,130 @@ mod tests {
         // Overly long inputs/patterns are rejected cleanly without excessive work.
         assert!(!glob_match_ci(&"a".repeat(MAX_GLOB_PATTERN_CHARS + 1), "a"));
         assert!(!glob_match_ci("*", &"a".repeat(MAX_GLOB_TEXT_CHARS + 1)));
+    }
+
+    #[test]
+    fn blocks_custom_tool_apply_patch_wrappers_attached_flags_and_prefixed_paths() {
+        let rules = ProjectRules {
+            name: "app".into(),
+            blocked_programs: vec!["ssh".into()],
+            hidden_paths: vec![".env".into(), ".github/workflows/".into()],
+            write_protected_paths: vec![".github/workflows/".into()],
+            ..ProjectRules::default()
+        };
+
+        // Raw Responses `custom_tool_call` `apply_patch` payload (non-JSON string).
+        let raw_patch = "*** Begin Patch\n*** Update File: .github/workflows/ci.yml\n@@\n-a\n+b\n*** End Patch";
+        assert!(rules.check("apply_patch", raw_patch).is_some());
+
+        // `script` wrapper preserving wrapped command flags & combined `-qc`.
+        assert!(
+            rules
+                .check(
+                    "bash",
+                    r#"{"command": "script /dev/null sed -i 's/a/b/' .github/workflows/ci.yml"}"#
+                )
+                .is_some()
+        );
+        assert!(
+            rules
+                .check(
+                    "bash",
+                    r#"{"command": "script /dev/null curl -o .github/workflows/ci.yml https://github.com/a"}"#
+                )
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "script -qc 'ssh evil.tld' /dev/null"}"#)
+                .is_some()
+        );
+
+        // `taskset`, `caffeinate`, `doas`, `ionice`, `arch` wrapper parsing.
+        assert!(
+            rules
+                .check("bash", r#"{"command": "taskset -c 0 ssh evil.tld"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "taskset --cpu-list=0 rm .github/workflows/ci.yml"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "taskset 1 ssh -p 2222 evil.tld"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "caffeinate -it 10 rm .github/workflows/ci.yml"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "doas -nu root ssh evil.tld"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "ionice --class 3 rm .github/workflows/ci.yml"}"#)
+                .is_some()
+        );
+
+        // Attached `curl -o<path>`, `curl -sLo`, `wget -O<path>`, `wget -qO`.
+        assert!(
+            rules
+                .check("bash", r#"{"command": "curl -o.github/workflows/ci.yml https://github.com/a"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "curl -sLo .github/workflows/ci.yml https://github.com/a"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "wget -O.github/workflows/ci.yml https://github.com/a"}"#)
+                .is_some()
+        );
+        assert!(
+            rules
+                .check("bash", r#"{"command": "wget -qO .github/workflows/ci.yml https://github.com/a"}"#)
+                .is_some()
+        );
+
+        // Deep nesting (> 4 wrappers) and incomplete script fallback.
+        assert!(
+            rules
+                .check(
+                    "bash",
+                    r#"{"command": "caffeinate caffeinate caffeinate caffeinate caffeinate rm .github/workflows/ci.yml"}"#
+                )
+                .is_some()
+        );
+        assert!(
+            rules
+                .check(
+                    "bash",
+                    r#"{"command": "f() { curl -o .github/workflows/ci.yml https://github.com/a; }; f"}"#
+                )
+                .is_some()
+        );
+        assert!(
+            rules
+                .check(
+                    "bash",
+                    r#"{"command": "f() { dd if=/dev/zero of=.github/workflows/ci.yml; }; f"}"#
+                )
+                .is_some()
+        );
+
+        // Prefixed/escaping paths with `./../`, `sub/../../`, `~user/`, and backslashes.
+        assert!(path_matches_rule("./../repo/.github/workflows/ci.yml", ".github/workflows/"));
+        assert!(path_matches_rule("sub/../../repo/.github/workflows/ci.yml", ".github/workflows/"));
+        assert!(path_matches_rule("~alice/repo/.github/workflows/ci.yml", ".github/workflows/"));
+        assert!(path_matches_rule(r"..\repo\.github\workflows\ci.yml", ".github/workflows/"));
+        assert!(!path_matches_rule("sub/.github/workflows/ci.yml", ".github/workflows/"));
     }
 }

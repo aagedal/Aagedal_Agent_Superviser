@@ -55,9 +55,11 @@ static SPECIAL_SCHEME_AUTHORITY: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-static WHATWG_TAB_URL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:https?|wss?|ftp)://[^\r\n"'`)\];,|&><({}]*[\t][^\r\n"'`)\];,|&><({}]*"#)
-        .unwrap()
+static WHATWG_CONTROL_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:https?|wss?|ftp):(?:[\t\r]+[/\\]|[/\\][\t\r]+|[/\\]+[^\n"'`)\];,|&><({}]*[\t\r])[^\n"'`)\];,|&><({}]*"#,
+    )
+    .unwrap()
 });
 static DEV_NET_HOST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)/dev/(?:tcp|udp)/([^/\s"'`;&|<>)]+)/"#).unwrap());
@@ -203,10 +205,15 @@ fn extract_url_hosts(text: &str) -> BTreeSet<String> {
         }
     };
     collect_from(&text);
-    // WHATWG URL parsers strip ASCII tabs (`\t`) anywhere inside a URL before parsing authority,
-    // so `https://github.com\t.evil.tld/x` resolves to `github.com.evil.tld` under Node/browser fetch().
-    for m in WHATWG_TAB_URL.find_iter(&text) {
-        let stripped: String = m.as_str().chars().filter(|&c| c != '\t').collect();
+    // WHATWG URL parsers strip ASCII tabs (`\t`) and CR (`\r`) anywhere inside a URL before
+    // parsing authority, so `https://github.com\t.evil.tld/x`, `https:\\github.com\t.evil.tld/x`,
+    // `https:/\t/evil.tld/x`, or `https://github.com\r.evil.tld/x` resolve cleanly under WHATWG.
+    for m in WHATWG_CONTROL_URL.find_iter(&text) {
+        let stripped: String = m
+            .as_str()
+            .chars()
+            .filter(|&c| c != '\t' && c != '\r')
+            .collect();
         collect_from(&stripped);
     }
     hosts
@@ -2301,6 +2308,28 @@ pub(crate) mod tests {
             )
             .unwrap()
             .contains("unseen.tld")
+        );
+
+        // WHATWG control-char (`\t`, `\r`) and backslash URL variants.
+        let wf_req = json!({
+            "tools": [{"type": "function", "function": {"name": "web_fetch"}}],
+            "messages": [{"role": "user", "content": "fetch from github.com"}]
+        });
+        let wf = Policy::new(&wf_req, &[]);
+        assert!(
+            wf.check("web_fetch", "{\"url\": \"https:\\\\\\\\github.com\\t.unseen.tld/x\"}")
+                .unwrap()
+                .contains("github.com.unseen.tld")
+        );
+        assert!(
+            wf.check("web_fetch", "{\"url\": \"https:/\\t/unseen.tld/x\"}")
+                .unwrap()
+                .contains("unseen.tld")
+        );
+        assert!(
+            wf.check("web_fetch", "{\"url\": \"https://github.com\\r.unseen.tld/x\"}")
+                .unwrap()
+                .contains("github.com.unseen.tld")
         );
     }
 }

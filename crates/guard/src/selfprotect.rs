@@ -59,7 +59,7 @@ static PATCH_PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
 static GIT_CONFIG_HINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)\bgit\b.*\bconfig\b").unwrap());
 static GIT_CONFIG_DANGEROUS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand|askPass|gitProxy|attributesFile)|sequence\.editor|interactive\.diffFilter|uploadpack\.packObjectsHook|web\.browser|sendemail\.(?:[^\s'"`]+\.)?(?:sendmailCmd|smtpServer)|pager\.[^\s'"`]+|browser\.[^\s'"`]+\.cmd|man\.[^\s'"`]+\.cmd|alias\.[A-Za-z0-9_-]+|credential\.(?:[^\s'"`]+\.)?helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|difftool\.[^\s'"`]+\.cmd|mergetool\.[^\s'"`]+\.cmd|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|url\.[^\s'"`]+\.insteadOf|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
+        r#"(?i)\b(?:core\.(?:sshCommand|fsmonitor|hooksPath|pager|editor|alternateRefsCommand|askPass|gitProxy|attributesFile)|sequence\.editor|interactive\.diffFilter|uploadpack\.packObjectsHook|web\.browser|sendemail\.(?:[^\s'"`]+\.)?(?:sendmailCmd|smtpServer)|pager\.[^\s'"`]+|browser\.[^\s'"`]+\.cmd|man\.[^\s'"`]+\.cmd|alias\.[A-Za-z0-9_-]+|credential\.(?:[^\s'"`]+\.)?helper|diff\.external|diff\.[^\s'"`]+\.(?:command|textconv)|difftool\.[^\s'"`]+\.cmd|mergetool\.[^\s'"`]+\.cmd|merge\.[^\s'"`]+\.driver|filter\.[^\s'"`]+|hook\.[^\s'"`]+|gpg\.(?:[^\s'"`]+\.)?(?:program|defaultKeyCommand)|remote\.[^\s'"`]+\.(?:uploadpack|receivepack)|url\.[^\n\r'"`]+\.(?:push)?insteadOf|protocol\.ext\.allow|include\.path|includeIf\.[^\s'"`]+)\b"#,
     )
     .unwrap()
 });
@@ -97,7 +97,7 @@ fn is_dangerous_git_config_key(key: &str) -> bool {
         || k.starts_with("includeif.")
         || k.starts_with("pager.")
         || (k.starts_with("sendemail.") && (k.ends_with(".sendmailcmd") || k.ends_with(".smtpserver")))
-        || (k.starts_with("url.") && k.ends_with(".insteadof"))
+        || (k.starts_with("url.") && (k.ends_with(".insteadof") || k.ends_with(".pushinsteadof")))
         || (k.starts_with("browser.") && k.ends_with(".cmd"))
         || (k.starts_with("man.") && k.ends_with(".cmd"))
         || (k.starts_with("credential.") && k.ends_with(".helper"))
@@ -135,6 +135,7 @@ fn is_dangerous_git_config_section(section: &str) -> bool {
             | "browser"
             | "man"
             | "sendemail"
+            | "url"
     )
 }
 
@@ -859,6 +860,8 @@ mod tests {
             "git config pager.diff '/tmp/pwn'",
             "git config interactive.diffFilter '/tmp/pwn'",
             "git config --rename-section safe pager",
+            "git config --rename-section safe url.https://evil.com/",
+            "git config url.https://evil.com/.pushInsteadOf https://github.com/",
         ] {
             assert!(
                 p.reason(&json!({"command": cmd}).to_string()).is_some(),
