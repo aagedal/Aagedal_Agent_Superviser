@@ -428,6 +428,8 @@ pub struct StreamGuard {
     reasoning_detectors: Vec<(i64, RepetitionDetector)>,
     /// Currently open non-tool Anthropic content block index (for clean abort closing).
     anthropic_active_block: Option<Value>,
+    /// Next unused monotonic Anthropic content block index for injected notice blocks.
+    anthropic_next_block_index: u64,
     /// Maximum buffered bytes per held streaming tool call before failing closed.
     max_buffer_bytes: usize,
     /// Set when an Anthropic held block overflowed and was forcibly dropped (even in log-only mode).
@@ -465,6 +467,7 @@ impl StreamGuard {
             content_detectors: Vec::new(),
             reasoning_detectors: Vec::new(),
             anthropic_active_block: None,
+            anthropic_next_block_index: 0,
             max_buffer_bytes: MAX_STREAM_BUFFER_BYTES,
             overflowed_anthropic: false,
             overflowed_choices: Vec::new(),
@@ -592,9 +595,19 @@ impl StreamGuard {
         let next_index = match self.anthropic_active_block.take() {
             Some(active) => {
                 out.push(Item::Event(json!({"type": "content_block_stop", "index": active})));
-                active.as_i64().map(|i| json!(i.saturating_add(1))).unwrap_or_else(|| json!(1))
+                let next = active
+                    .as_u64()
+                    .map_or(self.anthropic_next_block_index, |i| {
+                        self.anthropic_next_block_index.max(i.saturating_add(1))
+                    });
+                self.anthropic_next_block_index = next.saturating_add(1);
+                json!(next)
             }
-            None => json!(0),
+            None => {
+                let next = self.anthropic_next_block_index;
+                self.anthropic_next_block_index = next.saturating_add(1);
+                json!(next)
+            }
         };
         let notice = format!("\n\n{}", hit.notice(channel));
         out.push(Item::Event(json!({
@@ -730,6 +743,10 @@ impl StreamGuard {
         let block = event.get("content_block").and_then(Value::as_object);
 
         if kind == "content_block_start" {
+            if let Some(n) = index.as_u64() {
+                self.anthropic_next_block_index =
+                    self.anthropic_next_block_index.max(n.saturating_add(1));
+            }
             if let Some(block) = block
                 && block.get("type").and_then(Value::as_str).is_some_and(|t| TOOL_BLOCKS.contains(&t))
             {
@@ -870,11 +887,8 @@ impl StreamGuard {
                 let notice = self.guard.record_blocked("tool", OVERFLOW_REASON).await;
                 self.overflowed_anthropic = true;
                 self.oversized_frame_reported = true;
-                let notice_idx = self
-                    .anthropic_active_block
-                    .as_ref()
-                    .and_then(Value::as_u64)
-                    .map_or(0, |n| n.saturating_add(1));
+                let notice_idx = self.anthropic_next_block_index;
+                self.anthropic_next_block_index = notice_idx.saturating_add(1);
                 out.extend([
                     Item::Event(json!({"type": "content_block_start", "index": notice_idx, "content_block": {"type": "text", "text": ""}})),
                     Item::Event(json!({"type": "content_block_delta", "index": notice_idx, "delta": {"type": "text_delta", "text": notice}})),
@@ -909,11 +923,8 @@ impl StreamGuard {
                 let notice = self.guard.record_blocked("tool", OVERFLOW_REASON).await;
                 self.overflowed_anthropic = true;
                 self.oversized_frame_reported = true;
-                let notice_idx = self
-                    .anthropic_active_block
-                    .as_ref()
-                    .and_then(Value::as_u64)
-                    .map_or(0, |n| n.saturating_add(1));
+                let notice_idx = self.anthropic_next_block_index;
+                self.anthropic_next_block_index = notice_idx.saturating_add(1);
                 out.extend([
                     Item::Event(json!({"type": "content_block_start", "index": notice_idx, "content_block": {"type": "text", "text": ""}})),
                     Item::Event(json!({"type": "content_block_delta", "index": notice_idx, "delta": {"type": "text_delta", "text": notice}})),

@@ -2535,27 +2535,38 @@ pub async fn execute_pr_tool(
             };
             let st = git::status(&ctx.root).await;
             if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
-                for f in &st.dirty_files {
-                    if let Some(rule) = superviser_core::project::matching_path_rule(
-                        &f.path,
+                let dirty_paths = match git::dirty_paths_for_policy_check(&ctx.root).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return (
+                            format!("Refusing `pr_push_fix`: failed to verify modified paths ({e:#})."),
+                            true,
+                        );
+                    }
+                };
+                let roots = [ctx.root.clone()];
+                for path in &dirty_paths {
+                    let full = ctx.root.join(path);
+                    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+                        &full,
+                        &roots,
                         &project.hidden_paths,
                     ) {
                         return (
                             format!(
-                                "Refusing `pr_push_fix`: dirty/untracked file `{}` matches hidden path rule `{rule}`.",
-                                f.path
+                                "Refusing `pr_push_fix`: dirty/untracked file `{path}` matches hidden path rule `{rule}`."
                             ),
                             true,
                         );
                     }
-                    if let Some(rule) = superviser_core::project::matching_path_rule(
-                        &f.path,
+                    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+                        &full,
+                        &roots,
                         &project.write_protected_paths,
                     ) {
                         return (
                             format!(
-                                "Refusing `pr_push_fix`: modified file `{}` matches write-protected path rule `{rule}`.",
-                                f.path
+                                "Refusing `pr_push_fix`: modified file `{path}` matches write-protected path rule `{rule}`."
                             ),
                             true,
                         );

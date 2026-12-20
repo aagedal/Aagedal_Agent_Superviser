@@ -666,6 +666,35 @@ pub fn open_settings_models_search(cx: &mut App) {
     });
 }
 
+/// Opens Settings on the Logs tab (optionally pre-selecting `log_path`), keeping
+/// `MainWindow.secondary_nav` synchronized so `Escape` and `Cmd+,` work cleanly from Server mode.
+pub fn open_settings_logs(log_path: Option<String>, cx: &mut App) {
+    cx.defer(move |cx| {
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let log_clone = log_path.clone();
+            let ok = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_settings_logs_for(log_clone, window, cx)
+                });
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                activate_regular(cx);
+                return;
+            }
+        }
+        open_settings_now(Some(SettingsTab::Logs), cx);
+        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+            let _ = handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| {
+                    view.open_settings_logs_for(log_path, window, cx)
+                });
+                window.activate_window();
+            });
+        }
+    });
+}
+
 pub fn open_automations(cx: &mut App) {
     cx.defer(move |cx| {
         if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {

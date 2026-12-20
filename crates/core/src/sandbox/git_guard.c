@@ -556,13 +556,28 @@ static bool rule_is_rename_ancestor(
         return false;
     }
     const char *core = rule->core;
-    if (strncmp(core, "**/", 3) == 0) {
-        // Any directory could contain a descendant matching a leading `**/` multi-segment rule.
-        return true;
-    }
     size_t clen = strlen(core);
     for (size_t k = 1; k < clen; k++) {
         if (core[k] == '/') {
+            // Find the start of the final segment in core[0..k].
+            size_t seg_start = k;
+            while (seg_start > 0 && core[seg_start - 1] != '/') {
+                seg_start--;
+            }
+            // Skip prefixes whose final segment contains `**` (e.g. `**`, `***`, `src/**`),
+            // which would otherwise match and block every file/directory rename across the
+            // entire workspace or subtree. Concrete prefixes after `**/` (e.g. `**/fixtures`
+            // from `**/fixtures/key.json`) are still checked via `c_glob_match_n`.
+            bool has_globstar = false;
+            for (size_t j = seg_start; j + 1 < k; j++) {
+                if (core[j] == '*' && core[j + 1] == '*') {
+                    has_globstar = true;
+                    break;
+                }
+            }
+            if (has_globstar) {
+                continue;
+            }
             if (k >= PATH_MAX) {
                 return true;
             }

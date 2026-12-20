@@ -150,26 +150,32 @@ pub(crate) fn load_json_or_backup<T: Default + serde::de::DeserializeOwned>(
     path: &std::path::Path,
     label: &str,
 ) -> T {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(e) => {
             tracing::warn!("failed to read {label} at {}: {e}", path.display());
             return T::default();
         }
     };
-    match serde_json::from_str::<T>(&text) {
+    match serde_json::from_slice::<T>(&bytes) {
         Ok(val) => val,
         Err(e) => {
             let mut backup = path.as_os_str().to_os_string();
             backup.push(".corrupt");
             let backup_path = std::path::PathBuf::from(backup);
-            let _ = std::fs::copy(path, &backup_path);
-            tracing::warn!(
-                "corrupt {label} at {} ({e}); backed up to {} and fell back to defaults",
-                path.display(),
-                backup_path.display()
-            );
+            match std::fs::copy(path, &backup_path) {
+                Ok(_) => tracing::warn!(
+                    "corrupt {label} at {} ({e}); backed up to {} and fell back to defaults",
+                    path.display(),
+                    backup_path.display()
+                ),
+                Err(copy_err) => tracing::warn!(
+                    "corrupt {label} at {} ({e}); failed to back up to {} ({copy_err}); fell back to defaults",
+                    path.display(),
+                    backup_path.display()
+                ),
+            }
             T::default()
         }
     }
@@ -1848,9 +1854,14 @@ impl App {
         if !force && !current_state.is_due(now) {
             return current_state;
         }
-        // Keep ReadyToInstall intact if an update is already staged and this is a passive check.
-        let was_ready = matches!(self.app_update_status(), AppUpdateStatus::ReadyToInstall(_));
-        if !force && was_ready {
+        // Keep ReadyToInstall intact if an update is already staged and this is a passive check,
+        // or preserve it across manual re-checks when the staged version is still the newest release
+        // (or if the manual check fails offline).
+        let prior_ready = match self.app_update_status() {
+            AppUpdateStatus::ReadyToInstall(staged) => Some(staged),
+            _ => None,
+        };
+        if !force && prior_ready.is_some() {
             return current_state;
         }
         let include_prereleases = self
@@ -1870,14 +1881,20 @@ impl App {
                     .app_update_state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = state.clone();
-                let mut status = self
+                let next_status = match prior_ready {
+                    Some(staged)
+                        if state
+                            .available_for_current()
+                            .is_some_and(|r| r.version == staged.version()) =>
+                    {
+                        AppUpdateStatus::ReadyToInstall(staged)
+                    }
+                    _ => AppUpdateStatus::Idle,
+                };
+                *self
                     .app_update_status
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !matches!(*status, AppUpdateStatus::ReadyToInstall(_)) {
-                    *status = AppUpdateStatus::Idle;
-                }
-                drop(status);
+                    .unwrap_or_else(|e| e.into_inner()) = next_status;
                 self.bus.emit(AppEvent::AppUpdate);
                 state
             }
@@ -1891,14 +1908,17 @@ impl App {
                     st.last_error = Some(err_msg.clone());
                     st.clone()
                 };
-                *self
-                    .app_update_status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = if force {
+                let next_status = if let Some(staged) = prior_ready {
+                    AppUpdateStatus::ReadyToInstall(staged)
+                } else if force {
                     AppUpdateStatus::Error(err_msg)
                 } else {
                     AppUpdateStatus::Idle
                 };
+                *self
+                    .app_update_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = next_status;
                 self.bus.emit(AppEvent::AppUpdate);
                 updated
             }

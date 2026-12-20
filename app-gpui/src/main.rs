@@ -406,6 +406,8 @@ fn main() {
                 )));
                 let mut active_downloads: std::collections::HashMap<String, (u64, u64)> =
                     std::collections::HashMap::new();
+                let mut last_tray_update_version: Option<String> =
+                    tray_app.available_app_update().map(|r| r.version);
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Download(dl) = event.as_ref() {
                         if dl.finished || dl.error.is_some() {
@@ -438,8 +440,18 @@ fn main() {
                         | AppEvent::Judge
                         | AppEvent::Knowledge
                         | AppEvent::Speech
-                        | AppEvent::AppUpdate
                         | AppEvent::Mode(_) => true,
+                        AppEvent::AppUpdate => {
+                            // Only rebuild the native tray menu when the tray-visible available
+                            // update version changes, not on every 120 ms download progress tick.
+                            let next = tray_app.available_app_update().map(|r| r.version);
+                            if next != last_tray_update_version {
+                                last_tray_update_version = next;
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         AppEvent::GuardCall(ev) => {
                             matches!(ev.verdict, Verdict::Blocked | Verdict::Flagged)
                         }

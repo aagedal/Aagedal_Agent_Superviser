@@ -546,6 +546,7 @@ pub struct SettingsWindow {
     about_probing: bool,
     about_probed: bool,
     about_probe_gen: u64,
+    about_applying_update: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1174,6 +1175,7 @@ impl SettingsWindow {
             about_probing: false,
             about_probed: false,
             about_probe_gen: 0,
+            about_applying_update: false,
             _subscriptions: vec![
                 sub,
                 hf_sub,
@@ -1255,7 +1257,7 @@ impl SettingsWindow {
         if self.active_tab == SettingsTab::Logs && !self.logs_loaded {
             self.refresh_logs_tab(None, cx);
         }
-        if self.active_tab == SettingsTab::About && !self.about_probed {
+        if self.active_tab == SettingsTab::About && !self.about_probed && !self.about_probing {
             self.refresh_about_probe(cx);
         }
         if !self.global_memory_loaded {
@@ -1806,7 +1808,7 @@ impl SettingsWindow {
         if next == SettingsTab::Logs {
             self.refresh_logs_tab(None, cx);
         }
-        if next == SettingsTab::About && !self.about_probed {
+        if next == SettingsTab::About && !self.about_probed && !self.about_probing {
             self.refresh_about_probe(cx);
         }
         if next == SettingsTab::Knowledge

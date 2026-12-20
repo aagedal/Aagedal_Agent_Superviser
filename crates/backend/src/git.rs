@@ -1431,6 +1431,247 @@ async fn run_output(
         .with_context(|| format!("waiting for `{program}`"))
 }
 
+/// Unescapes a Git C-quoted path (e.g. `"caf\303\251/.env"` -> `café/.env`), matching Git's
+/// `unquote_c_style`. Unquoted paths are returned verbatim.
+pub(crate) fn unescape_git_c_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let bytes = inner.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                match bytes[i] {
+                    b'a' => { out.push(0x07); i += 1; }
+                    b'b' => { out.push(0x08); i += 1; }
+                    b'f' => { out.push(0x0c); i += 1; }
+                    b'n' => { out.push(b'\n'); i += 1; }
+                    b'r' => { out.push(b'\r'); i += 1; }
+                    b't' => { out.push(b'\t'); i += 1; }
+                    b'v' => { out.push(0x0b); i += 1; }
+                    b'\\' => { out.push(b'\\'); i += 1; }
+                    b'"' => { out.push(b'"'); i += 1; }
+                    b'0'..=b'7' => {
+                        let mut val: u16 = 0;
+                        let mut count = 0;
+                        while i < bytes.len() && count < 3 && (b'0'..=b'7').contains(&bytes[i]) {
+                            val = (val << 3) | u16::from(bytes[i] - b'0');
+                            i += 1;
+                            count += 1;
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    other => { out.push(other); i += 1; }
+                }
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Returns all dirty, staged, renamed/copied (both old and new), and untracked file paths in
+/// `root` using NUL-delimited `--porcelain=v2 --untracked-files=all -z` so untracked directories
+/// are expanded and rename/copy source paths are preserved without C-quoting ambiguity.
+pub(crate) async fn dirty_paths_for_policy_check(root: &Path) -> anyhow::Result<Vec<String>> {
+    check_repo_git_config_safe(root)?;
+    let hardened_env = hardened_git_config_env(root, true);
+    let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let login_path = superviser_core::sandbox::seatbelt::login_path();
+
+    let mut cmd = tokio::process::Command::new(&git_bin);
+    cmd.current_dir(root)
+        .env("PATH", &login_path)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for var in [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (k, v) in &hardened_env {
+        cmd.env(k, v);
+    }
+    cmd.args([
+        "status",
+        "--porcelain=v2",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+        "-z",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .context("git status policy check timed out")?
+        .context("running git status for policy check")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git status failed during path policy check: {err}");
+    }
+
+    let mut paths = Vec::new();
+    let mut records = out.stdout.split(|&b| b == 0);
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        if let Some(rest) = s.strip_prefix("1 ") {
+            if let Some(path) = nth_space_tail(rest, 7) {
+                paths.push(path.to_string());
+            }
+        } else if let Some(rest) = s.strip_prefix("2 ") {
+            if let Some(path) = nth_space_tail(rest, 8) {
+                paths.push(path.to_string());
+            }
+            if let Some(orig) = records.next()
+                && !orig.is_empty()
+            {
+                paths.push(String::from_utf8_lossy(orig).into_owned());
+            }
+        } else if let Some(rest) = s.strip_prefix("u ") {
+            if let Some(path) = nth_space_tail(rest, 9) {
+                paths.push(path.to_string());
+            }
+        } else if let Some(rest) = s.strip_prefix("? ")
+            && !rest.is_empty()
+        {
+            paths.push(rest.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+fn nth_space_tail(s: &str, spaces_to_skip: usize) -> Option<&str> {
+    let mut idx = 0;
+    for _ in 0..spaces_to_skip {
+        let pos = s[idx..].find(' ')?;
+        idx += pos + 1;
+    }
+    let tail = &s[idx..];
+    (!tail.is_empty()).then_some(tail)
+}
+
+/// Uses Git's own hardened `git apply --numstat -z` parser plus header inspection with full
+/// C-unescaping to enumerate every path touched (modified, added, deleted, renamed, or copied)
+/// by `patch_path`.
+pub(crate) async fn patch_touched_paths_hardened(
+    root: &Path,
+    patch_path: &Path,
+) -> anyhow::Result<Vec<String>> {
+    check_repo_git_config_safe(root)?;
+    let patch_str = patch_path
+        .to_str()
+        .context("worktree patch path is not valid UTF-8")?;
+    let hardened_env = hardened_git_config_env(root, true);
+    let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let login_path = superviser_core::sandbox::seatbelt::login_path();
+
+    let mut cmd = tokio::process::Command::new(&git_bin);
+    cmd.current_dir(root)
+        .env("PATH", &login_path)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for var in [
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (k, v) in &hardened_env {
+        cmd.env(k, v);
+    }
+    cmd.args(["apply", "--numstat", "-z", "--", patch_str])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        .await
+        .context("git apply --numstat timed out")?
+        .context("running git apply --numstat")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("git apply --numstat failed: {err}");
+    }
+
+    let mut paths: Vec<String> = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && p != "/dev/null" && !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+
+    let mut recs = out.stdout.split(|&b| b == 0);
+    while let Some(rec) = recs.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(rec);
+        let mut tabs = s.splitn(3, '\t');
+        let _add = tabs.next();
+        let _del = tabs.next();
+        if let Some(p) = tabs.next() {
+            if p.is_empty() {
+                if let Some(old_p) = recs.next() {
+                    push_unique(String::from_utf8_lossy(old_p).into_owned());
+                }
+                if let Some(new_p) = recs.next() {
+                    push_unique(String::from_utf8_lossy(new_p).into_owned());
+                }
+            } else {
+                push_unique(p.to_string());
+            }
+        }
+    }
+
+    if let Ok(bytes) = std::fs::read(patch_path) {
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    push_unique(unescape_git_c_path(rest));
+                }
+            }
+            for prefix in ["--- ", "+++ "] {
+                if let Some(rest) = line.strip_prefix(prefix) {
+                    let raw = rest.split('\t').next().unwrap_or(rest).trim();
+                    let unescaped = unescape_git_c_path(raw);
+                    let stripped = unescaped
+                        .strip_prefix("a/")
+                        .or_else(|| unescaped.strip_prefix("b/"))
+                        .unwrap_or(&unescaped);
+                    if stripped != "/dev/null" {
+                        push_unique(stripped.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(paths)
+}
+
 /// Validates and applies `patch_path` to `root` with full host git hardening (filters, hooks,
 /// fsmonitor, attributes, and unsafe `.git/config` directives neutralized), optionally falling
 /// back to `git apply --3way` when combining parallel worktree patches that touch nearby lines.
@@ -4672,6 +4913,68 @@ enterprise.example.com:
             err.to_string().to_ascii_lowercase().contains("sshcommand"),
             "unexpected error: {err:#}"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unescape_git_c_path_decodes_octal_and_escapes() {
+        assert_eq!(unescape_git_c_path(r#""caf\303\251/.env""#), "café/.env");
+        assert_eq!(unescape_git_c_path(r#""a\\b\"c\td""#), "a\\b\"c\td");
+        assert_eq!(unescape_git_c_path("plain/path.rs"), "plain/path.rs");
+    }
+
+    #[tokio::test]
+    async fn dirty_paths_and_patch_touched_paths_cover_untracked_dirs_and_renames() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-git-policy-paths-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git_ok(&["init", "-q"]);
+        git_ok(&["config", "user.email", "t@example.com"]);
+        git_ok(&["config", "user.name", "Test"]);
+        std::fs::write(base.join(".env"), "SECRET=1\n").unwrap();
+        git_ok(&["add", ".env"]);
+        git_ok(&["commit", "-qm", "init"]);
+
+        // 1. Staged rename of `.env` -> `public.txt` + nested untracked file inside new dir.
+        git_ok(&["mv", ".env", "public.txt"]);
+        std::fs::create_dir_all(base.join("newdir/sub")).unwrap();
+        std::fs::write(base.join("newdir/sub/secrets.env"), "TOKEN=x\n").unwrap();
+
+        let dirty = dirty_paths_for_policy_check(&base).await.unwrap();
+        assert!(dirty.iter().any(|p| p == ".env"), "missing rename source in {dirty:?}");
+        assert!(dirty.iter().any(|p| p == "public.txt"), "missing rename dest in {dirty:?}");
+        assert!(
+            dirty.iter().any(|p| p == "newdir/sub/secrets.env"),
+            "missing expanded untracked file in {dirty:?}"
+        );
+
+        // 2. Patch touching rename + path containing ` b/`.
+        let patch_out = std::process::Command::new("git")
+            .args(["diff", "--cached", "-M"])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let patch_path = base.join("rename.patch");
+        std::fs::write(&patch_path, &patch_out.stdout).unwrap();
+        let touched = patch_touched_paths_hardened(&base, &patch_path)
+            .await
+            .unwrap();
+        assert!(touched.iter().any(|p| p == ".env"), "patch missing rename source: {touched:?}");
+        assert!(touched.iter().any(|p| p == "public.txt"), "patch missing rename dest: {touched:?}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

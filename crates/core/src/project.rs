@@ -639,25 +639,60 @@ pub fn matching_path_rule<'a>(rel_path: &str, rules: &'a [String]) -> Option<&'a
 }
 
 /// Canonicalizes `path`, or its nearest existing ancestor plus any non-existent tail components,
-/// so newly created files under symlinked roots (e.g. `/var` → `/private/var`) or symlinked
-/// directories still resolve to their true workspace-relative path.
+/// following intermediate and dangling symlinks (so `symlink/../target` and dangling symlinks into
+/// protected directories resolve to their true workspace-relative path).
 fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    canonicalize_best_effort_depth(path, 0)
+}
+
+fn canonicalize_best_effort_depth(path: &Path, depth: usize) -> Option<PathBuf> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    if depth > MAX_SYMLINK_DEPTH {
+        return None;
+    }
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
     }
-    let mut missing = Vec::new();
-    let mut cur = path;
-    loop {
-        let name = cur.file_name()?;
-        missing.push(name.to_os_string());
-        cur = cur.parent()?;
-        if let Ok(mut canon) = std::fs::canonicalize(cur) {
-            for comp in missing.into_iter().rev() {
-                canon.push(comp);
+    let mut cur = PathBuf::new();
+    let mut comps = path.components();
+    let mut any_resolved = false;
+    while let Some(comp) = comps.next() {
+        match comp {
+            std::path::Component::Prefix(p) => cur.push(p.as_os_str()),
+            std::path::Component::RootDir => cur.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                    any_resolved = true;
+                }
+                cur.pop();
             }
-            return Some(canon);
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        if let Ok(target) = std::fs::read_link(&cur) {
+                            let base = cur.parent().unwrap_or_else(|| Path::new(""));
+                            let mut redirected = if target.is_absolute() {
+                                target
+                            } else {
+                                base.join(target)
+                            };
+                            for rest in comps {
+                                redirected.push(rest.as_os_str());
+                            }
+                            return canonicalize_best_effort_depth(&redirected, depth + 1);
+                        }
+                    } else if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                        any_resolved = true;
+                    }
+                }
+            }
         }
     }
+    if any_resolved { Some(cur) } else { None }
 }
 
 /// Checks whether an absolute or relative filesystem `path` matches any rule under any of `roots`.
@@ -670,7 +705,9 @@ pub fn matching_path_rule_for_roots<'a>(
         return None;
     }
     let norm_path = normalize_lexical(path);
-    let canon_path = canonicalize_best_effort(&norm_path);
+    // Resolve symlinks on the raw path BEFORE lexical `..` collapsing so `symlink/../secret`
+    // follows the symlink target rather than collapsing `symlink/..` away.
+    let canon_path = canonicalize_best_effort(path);
     for root in roots {
         let norm_root = normalize_lexical(root);
         if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
@@ -728,12 +765,13 @@ pub fn path_rule_ancestor_seatbelt_regexes(root: &Path, rule: &str) -> Vec<Strin
     let segments: Vec<&str> = core.split('/').collect();
     // Emit one anchored exact-path regex per proper ancestor prefix (`segments[..k]`).
     for k in 1..segments.len() {
-        let prefix = segments[..k].join("/");
-        // Skip bare `**` prefix since matching all directories would lock the whole workspace;
-        // once a concrete/single-segment prefix exists after `**/`, anchor it under `^base/(.*/)?`.
-        if prefix.split('/').all(|s| s == "**") {
+        // Skip prefixes whose final segment contains `**` (e.g. `**`, `***`, `src/**`), because
+        // compiling a trailing globstar into Seatbelt `file-write*` denies all writes across the
+        // entire workspace or subtree.
+        if segments[k - 1].contains("**") {
             continue;
         }
+        let prefix = segments[..k].join("/");
         let mut re = String::with_capacity(escaped_base.len() + prefix.len() * 4 + 16);
         re.push('^');
         re.push_str(&escaped_base);
@@ -743,12 +781,14 @@ pub fn path_rule_ancestor_seatbelt_regexes(root: &Path, rule: &str) -> Vec<Strin
         while i < chars.len() {
             if chars[i] == '*' {
                 if i + 1 < chars.len() && chars[i + 1] == '*' {
-                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                    while i < chars.len() && chars[i] == '*' {
+                        i += 1;
+                    }
+                    if i < chars.len() && chars[i] == '/' {
                         re.push_str("(.*/)?");
-                        i += 3;
+                        i += 1;
                     } else {
                         re.push_str(".*");
-                        i += 2;
                     }
                 } else {
                     re.push_str("[^/]*");
@@ -1444,6 +1484,22 @@ mod tests {
         assert!(re.is_match("/Users/alice/app/.GITHUB"));
         assert!(!re.is_match("/Users/alice/app/.github/workflows"));
 
+        // Internal `**` or `***` must NOT emit a trailing-globstar regex that locks a subtree.
+        let internal_globstar = path_rule_ancestor_seatbelt_regexes(
+            Path::new("/Users/alice/app"),
+            "src/**/secrets.env",
+        );
+        assert_eq!(internal_globstar.len(), 1);
+        let src_re = regex::Regex::new(&internal_globstar[0]).unwrap();
+        assert!(src_re.is_match("/Users/alice/app/src"));
+        assert!(!src_re.is_match("/Users/alice/app/src/main.rs"));
+
+        let triple_star = path_rule_ancestor_seatbelt_regexes(
+            Path::new("/Users/alice/app"),
+            "***/secrets.env",
+        );
+        assert!(triple_star.is_empty());
+
         #[cfg(unix)]
         {
             let dir = std::env::temp_dir().join(format!(
@@ -1451,13 +1507,35 @@ mod tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(dir.join("tests")).unwrap();
+            std::fs::create_dir_all(dir.join("tests/deep")).unwrap();
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
             std::os::unix::fs::symlink(dir.join("tests"), dir.join("alias")).unwrap();
+            std::os::unix::fs::symlink(dir.join("tests/deep"), dir.join("sub/link")).unwrap();
+            std::os::unix::fs::symlink(dir.join("tests/new_secret.rs"), dir.join("dangling"))
+                .unwrap();
             let rules = vec!["tests/".to_string()];
             // Non-existent file under symlinked subdirectory must still match `tests/`.
             assert_eq!(
                 matching_path_rule_for_roots(
                     &dir.join("alias").join("new_test.rs"),
+                    std::slice::from_ref(&dir),
+                    &rules
+                ),
+                Some("tests/")
+            );
+            // `symlink/../target` must follow the symlink before collapsing `..`.
+            assert_eq!(
+                matching_path_rule_for_roots(
+                    &dir.join("sub/link/../secret.rs"),
+                    std::slice::from_ref(&dir),
+                    &rules
+                ),
+                Some("tests/")
+            );
+            // Dangling symlink pointing into `tests/` must still match `tests/`.
+            assert_eq!(
+                matching_path_rule_for_roots(
+                    &dir.join("dangling"),
                     std::slice::from_ref(&dir),
                     &rules
                 ),
