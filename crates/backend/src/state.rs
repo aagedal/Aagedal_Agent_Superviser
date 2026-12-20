@@ -1204,13 +1204,10 @@ pub struct App {
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
-    /// Archived chats, as `project/chat`: kept, but out of the chat list.
+    /// Archived chats, as `project/chat`: kept, but tucked into the collapsible Archived shelf.
     archived_chats: Mutex<BTreeSet<String>>,
     /// Pinned chats, as `project/chat`: kept at the top of the sidebar.
     pinned_chats: Mutex<BTreeSet<String>>,
-    /// Settled chats ("done for now"), as `project/chat`: tucked into the Settled shelf until
-    /// reopened or messaged again.
-    settled_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
     chat_worktrees: Mutex<HashMap<String, ChatWorktree>>,
     /// Custom user-assigned chat thread titles, keyed by `project/chat`.
@@ -1602,6 +1599,46 @@ impl App {
         let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
         let initial_thermal_mode = settings.thermal_mode;
         let initial_app_update_state = AppUpdateState::load(&paths);
+        let archived_chats_initial = {
+            let mut archived_set: BTreeSet<String> =
+                load_json_or_backup(&paths.archived_chats(), "archived_chats.json");
+            let legacy_settled_path = paths.settled_chats();
+            if legacy_settled_path.exists() {
+                let legacy_settled: BTreeSet<String> =
+                    load_json_or_backup(&legacy_settled_path, "settled_chats.json");
+                let mut migrated = false;
+                for key in legacy_settled {
+                    if archived_set.insert(key) {
+                        migrated = true;
+                    }
+                }
+                let persist_ok = if migrated {
+                    match serde_json::to_string(&archived_set)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|payload| {
+                            superviser_core::paths::write_private(
+                                &paths.archived_chats(),
+                                payload.as_bytes(),
+                            )
+                            .map_err(anyhow::Error::from)
+                        }) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!(
+                                "failed migrating legacy settled chats into archived_chats: {e}"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if persist_ok {
+                    let _ = std::fs::remove_file(&legacy_settled_path);
+                }
+            }
+            archived_set
+        };
         Ok(Self {
             conversations,
             local_http,
@@ -1651,9 +1688,8 @@ impl App {
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
             mcp_caps,
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
-            archived_chats: Mutex::new(load_json_or_backup(&paths.archived_chats(), "archived_chats.json")),
+            archived_chats: Mutex::new(archived_chats_initial),
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
-            settled_chats: Mutex::new(load_json_or_backup(&paths.settled_chats(), "settled_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             chat_titles: Mutex::new(Arc::new(load_json_or_backup(
                 &paths.chat_titles(),
@@ -4526,8 +4562,13 @@ impl App {
         let cleaned = cfg.sanitized();
         {
             let mut s = self.settings.lock().unwrap();
-            if let Some(level) = cleaned.reasoning {
-                s.model_reasoning.insert(model_id.to_string(), level);
+            match cleaned.reasoning {
+                Some(level) if level != ReasoningLevel::Default => {
+                    s.model_reasoning.insert(model_id.to_string(), level);
+                }
+                _ => {
+                    s.model_reasoning.remove(model_id);
+                }
             }
             if cleaned.is_empty() {
                 s.model_run_configs.remove(model_id);
@@ -4536,6 +4577,9 @@ impl App {
             }
         }
         self.save_settings()?;
+        self.sync_reasoning();
+        self.sync_available_models();
+        self.bus.emit(AppEvent::Reasoning);
         self.bus.emit(AppEvent::Discovery);
         Ok(())
     }
@@ -5073,10 +5117,10 @@ impl App {
                     pending.model.fit_with_tiers(
                         self.model_hardware().model_budget,
                         KvType::F16,
-                        self.context_target().tiers(),
+                        self.fit_options_for_model(&pending.id).context_target.tiers(),
                     )
                 } else {
-                    self.fit(&pending.model)
+                    self.fit_for_model_id(&pending.id, &pending.model)
                 };
                 if let Some(p_fit) = p_fit {
                     let p_ram = self
@@ -5123,11 +5167,11 @@ impl App {
                 .fit_with_tiers(
                     self.model_hardware().model_budget,
                     KvType::F16,
-                    self.context_target().tiers(),
+                    self.fit_options_for_model(id).context_target.tiers(),
                 )
                 .is_some()
         } else {
-            self.fit(&model.model).is_some()
+            self.fit_for_model_id(id, &model.model).is_some()
         };
         if !loading.is_empty() && fits_alone {
             bail!("{} is still loading; wait for it or unload it first", loading.join(" and "));
@@ -7413,17 +7457,28 @@ impl App {
             .collect()
     }
 
-    /// Archives a chat, or puts it back in the list.
+    /// Archives a chat, or restores it back to the active list.
     pub fn set_chat_archived(&self, project: &str, chat: &str, archived: bool) -> anyhow::Result<()> {
         let mut chats = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{project}/{chat}");
-        let changed = if archived { chats.insert(key) } else { chats.remove(&key) };
-        if changed {
-            let payload = serde_json::to_string(&*chats)?;
+        let would_change = if archived {
+            !chats.contains(&key)
+        } else {
+            chats.contains(&key)
+        };
+        if would_change {
+            let mut next = chats.clone();
+            if archived {
+                next.insert(key);
+            } else {
+                next.remove(&key);
+            }
+            let payload = serde_json::to_string(&next)?;
             superviser_core::paths::write_private(
                 &self.paths.archived_chats(),
                 payload.as_bytes(),
             )?;
+            *chats = next;
         }
         Ok(())
     }
@@ -7463,56 +7518,6 @@ impl App {
                 &self.paths.pinned_chats(),
                 payload.as_bytes(),
             )?;
-        }
-        Ok(())
-    }
-
-    /// A project's settled ("done for now") chats.
-    pub fn settled_chats(&self, project: &str) -> Vec<String> {
-        let prefix = format!("{project}/");
-        self.settled_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
-            .collect()
-    }
-
-    /// All settled `(project_id, chat_id)` pairs across projects.
-    pub fn all_settled_chats(&self) -> Vec<(String, String)> {
-        self.settled_chats
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter_map(|key| {
-                key.split_once('/')
-                    .map(|(p, c)| (p.to_string(), c.to_string()))
-            })
-            .collect()
-    }
-
-    /// Marks a chat thread as settled ("done for now") or reopens it back to Active.
-    pub fn set_chat_settled(&self, project: &str, chat: &str, settled: bool) -> anyhow::Result<()> {
-        let mut chats = self.settled_chats.lock().unwrap_or_else(|e| e.into_inner());
-        let key = format!("{project}/{chat}");
-        let would_change = if settled {
-            !chats.contains(&key)
-        } else {
-            chats.contains(&key)
-        };
-        if would_change {
-            let mut next = chats.clone();
-            if settled {
-                next.insert(key);
-            } else {
-                next.remove(&key);
-            }
-            let payload = serde_json::to_string(&next)?;
-            superviser_core::paths::write_private(
-                &self.paths.settled_chats(),
-                payload.as_bytes(),
-            )?;
-            *chats = next;
         }
         Ok(())
     }
@@ -7669,7 +7674,6 @@ impl App {
         self.set_chat_title(project, chat, None)?;
         self.set_chat_worktree(project, chat, None)?;
         self.set_chat_pinned(project, chat, false)?;
-        self.set_chat_settled(project, chat, false)?;
         self.set_chat_archived(project, chat, false)
     }
 
@@ -7771,7 +7775,7 @@ impl App {
         for id in loading_ids {
             if seen.insert(id.clone())
                 && let Some(m) = self.find_installed(&id)
-                && let Some(fit) = self.fit(&m.model)
+                && let Some(fit) = self.fit_for_model_id(&m.id, &m.model)
             {
                 out.push((m, fit.context));
             }
@@ -7781,14 +7785,14 @@ impl App {
         if let Some(id) = last_id
             && seen.insert(id.clone())
             && let Some(m) = self.find_installed(&id)
-            && let Some(fit) = self.fit(&m.model)
+            && let Some(fit) = self.fit_for_model_id(&m.id, &m.model)
         {
             out.push((m, fit.context));
         }
 
         for m in self.installed() {
             if seen.insert(m.id.clone())
-                && let Some(fit) = self.fit(&m.model)
+                && let Some(fit) = self.fit_for_model_id(&m.id, &m.model)
             {
                 out.push((m, fit.context));
             }
@@ -7939,20 +7943,6 @@ impl App {
                 )
             {
                 tracing::warn!("failed cleaning pinned_chats during project delete: {e}");
-            }
-        }
-        {
-            let mut settled = self.settled_chats.lock().unwrap_or_else(|e| e.into_inner());
-            let before = settled.len();
-            settled.retain(|key| !key.starts_with(&format!("{id}/")));
-            if settled.len() != before
-                && let Ok(payload) = serde_json::to_string(&*settled)
-                && let Err(e) = superviser_core::paths::write_private(
-                    &self.paths.settled_chats(),
-                    payload.as_bytes(),
-                )
-            {
-                tracing::warn!("failed cleaning settled_chats during project delete: {e}");
             }
         }
         {
@@ -9112,30 +9102,80 @@ mod tests {
     }
 
     #[test]
-    fn settled_chats_persist_and_clear_on_forget() {
+    fn legacy_settled_chats_migrate_into_archived_on_load() {
         let dir =
-            std::env::temp_dir().join(format!("superviser-settle-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("superviser-settle-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        std::fs::create_dir_all(&paths.data).unwrap();
+        std::fs::write(
+            paths.settled_chats(),
+            r#"["proj-a/chat-1","proj-b/chat-2"]"#,
+        )
+        .unwrap();
+
+        let app = App::new_with_paths(paths.clone(), false).unwrap();
+        assert_eq!(app.archived_chats("proj-a"), vec!["chat-1".to_string()]);
+        assert_eq!(app.archived_chats("proj-b"), vec!["chat-2".to_string()]);
+        assert!(!paths.settled_chats().exists());
+
+        let reloaded = App::new_with_paths(paths, false).unwrap();
+        assert_eq!(reloaded.archived_chats("proj-a"), vec!["chat-1".to_string()]);
+        reloaded.forget_chat("proj-a", "chat-1").unwrap();
+        assert!(reloaded.archived_chats("proj-a").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_model_run_config_clears_reasoning_override_on_default_or_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-run-config-reasoning-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
-        assert!(app.all_settled_chats().is_empty());
 
-        app.set_chat_settled("proj-a", "chat-1", true).unwrap();
-        app.set_chat_settled("proj-b", "chat-2", true).unwrap();
-        assert_eq!(app.settled_chats("proj-a"), vec!["chat-1".to_string()]);
+        let cfg = ModelRunConfig {
+            reasoning: Some(ReasoningLevel::High),
+            ..Default::default()
+        };
+        app.set_model_run_config("model-a", cfg).unwrap();
+        assert_eq!(app.model_reasoning("model-a"), ReasoningLevel::High);
 
-        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
-        assert_eq!(
-            reloaded.all_settled_chats(),
-            vec![
-                ("proj-a".to_string(), "chat-1".to_string()),
-                ("proj-b".to_string(), "chat-2".to_string()),
-            ]
+        // Resetting run config must also clear the mirrored `model_reasoning` entry.
+        app.set_model_run_config("model-a", ModelRunConfig::default())
+            .unwrap();
+        assert_eq!(app.model_reasoning("model-a"), ReasoningLevel::Default);
+        assert!(
+            !app.settings
+                .lock()
+                .unwrap()
+                .model_reasoning
+                .contains_key("model-a")
         );
 
-        reloaded.forget_chat("proj-a", "chat-1").unwrap();
-        assert!(reloaded.settled_chats("proj-a").is_empty());
-        reloaded.set_chat_settled("proj-b", "chat-2", false).unwrap();
-        assert!(reloaded.all_settled_chats().is_empty());
+        // Explicitly setting `Some(ReasoningLevel::Default)` must also remove the override.
+        let cfg2 = ModelRunConfig {
+            reasoning: Some(ReasoningLevel::Low),
+            ..Default::default()
+        };
+        app.set_model_run_config("model-a", cfg2).unwrap();
+        assert_eq!(app.model_reasoning("model-a"), ReasoningLevel::Low);
+
+        let cfg_default = ModelRunConfig {
+            reasoning: Some(ReasoningLevel::Default),
+            ..Default::default()
+        };
+        app.set_model_run_config("model-a", cfg_default).unwrap();
+        assert_eq!(app.model_reasoning("model-a"), ReasoningLevel::Default);
+        assert!(
+            !app.settings
+                .lock()
+                .unwrap()
+                .model_reasoning
+                .contains_key("model-a")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

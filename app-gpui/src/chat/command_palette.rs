@@ -29,7 +29,6 @@ pub(super) enum PaletteAction {
     ToggleMemory,
     CopyLastReply,
     PinCurrentChat,
-    SettleCurrentChat,
     ArchiveCurrentChat,
     RenameCurrentChat,
     UndoCheckpoint,
@@ -371,33 +370,28 @@ impl ChatWindow {
                 PaletteAction::RenameCurrentChat,
                 852,
             );
-            let settled_now = self.is_settled(pid, sid);
-            if !self.is_archived(pid, sid) {
-                push_action(
-                    if settled_now {
-                        "Reopen settled thread"
-                    } else {
-                        "Settle current thread (done for now)"
-                    },
-                    Some("Move to the Settled shelf — stays searchable and reopens on new messages"),
-                    None,
-                    if settled_now { IconName::Undo2 } else { IconName::Check },
-                    "settle done complete shelf inbox reopen",
-                    PaletteAction::SettleCurrentChat,
-                    851,
-                );
-            }
-            if !self.is_archived(pid, sid) {
-                push_action(
-                    "Archive current thread",
-                    Some("Move this thread to Archived (undoable)"),
-                    Some("⌘⇧A"),
-                    IconName::Archive,
-                    "archive hide thread",
-                    PaletteAction::ArchiveCurrentChat,
-                    850,
-                );
-            }
+            let archived_now = self.is_archived(pid, sid);
+            push_action(
+                if archived_now {
+                    "Restore archived thread"
+                } else {
+                    "Archive current thread"
+                },
+                Some(if archived_now {
+                    "Move this thread back to Active"
+                } else {
+                    "Move this thread to Archived (undoable, stays searchable, reopens on new messages)"
+                }),
+                Some("⌘⇧A"),
+                if archived_now {
+                    IconName::ArchiveRestore
+                } else {
+                    IconName::Archive
+                },
+                "archive settle done hide restore thread",
+                PaletteAction::ArchiveCurrentChat,
+                850,
+            );
         }
         if self.engine == ChatEngine::Builtin && self.selected_project.is_some() {
             push_action(
@@ -877,20 +871,12 @@ impl ChatWindow {
                     self.toggle_pin_chat(pid, sid, cx);
                 }
             }
-            PaletteAction::SettleCurrentChat => {
-                if let (Some(pid), Some(sid)) =
-                    (self.selected_project.clone(), self.active_session.clone())
-                {
-                    let settled_now = self.is_settled(&pid, &sid);
-                    self.settle_chat(pid, sid, !settled_now, window, cx);
-                }
-            }
             PaletteAction::ArchiveCurrentChat => {
                 if let (Some(pid), Some(sid)) =
                     (self.selected_project.clone(), self.active_session.clone())
-                    && !self.is_archived(&pid, &sid)
                 {
-                    self.archive_chat(pid, sid, true, window, cx);
+                    let archived_now = self.is_archived(&pid, &sid);
+                    self.archive_chat(pid, sid, !archived_now, window, cx);
                 }
             }
             PaletteAction::RenameCurrentChat => {

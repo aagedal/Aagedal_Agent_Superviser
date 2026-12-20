@@ -117,8 +117,8 @@ impl Paths {
         self.data.join("pinned-chats.json")
     }
 
-    /// Settled chats ("done for now"): tucked into the Settled shelf, searchable, and
-    /// automatically reopened on any new message.
+    /// Legacy settled-chats file (`settled-chats.json`), migrated automatically into
+    /// `archived-chats.json` on startup.
     pub fn settled_chats(&self) -> PathBuf {
         self.data.join("settled-chats.json")
     }

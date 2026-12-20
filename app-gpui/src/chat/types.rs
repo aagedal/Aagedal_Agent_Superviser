@@ -454,7 +454,6 @@ pub(super) struct ThreadUiState {
 #[derive(Clone)]
 pub(super) enum ToastUndo {
     Archive(String, String),
-    Settle(String, String),
 }
 
 /// Calm non-blocking toast shown at the bottom-right of the chat pane (with optional Undo action).

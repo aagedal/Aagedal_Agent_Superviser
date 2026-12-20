@@ -329,7 +329,7 @@ impl ChatWindow {
         }
         // Fill remaining slots with visible active threads so switcher is useful even early in a session.
         for s in self.visible_sessions(cx) {
-            if self.is_archived(&s.project_id, &s.id) || self.is_settled(&s.project_id, &s.id) {
+            if self.is_archived(&s.project_id, &s.id) {
                 continue;
             }
             if !out.iter().any(|x| x.project_id == s.project_id && x.id == s.id) {

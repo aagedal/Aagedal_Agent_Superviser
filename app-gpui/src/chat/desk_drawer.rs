@@ -2232,15 +2232,21 @@ impl ChatWindow {
                     let _ = this.update(cx, |this, cx| {
                         this.dictating_busy = false;
                         if let Some(wav_path) = outcome.wav_path {
-                            let id = this.alloc_image_id();
-                            this.pending_voice_drafts.push(super::ux_enhancements::VoiceDraft {
-                                id,
-                                wav_path,
-                                duration_secs: outcome.duration_secs,
-                                transcript: outcome.text.trim().to_string(),
-                                error: outcome.error.clone(),
-                                retranscribing: false,
-                            });
+                            if this.chat_gen == origin_chat_gen {
+                                let id = this.alloc_image_id();
+                                this.pending_voice_drafts.push(super::ux_enhancements::VoiceDraft {
+                                    id,
+                                    wav_path,
+                                    duration_secs: outcome.duration_secs,
+                                    transcript: outcome.text.trim().to_string(),
+                                    error: outcome.error.clone(),
+                                    retranscribing: false,
+                                });
+                            } else {
+                                // User switched threads while stopping dictation; avoid attaching
+                                // the previous thread's audio chip onto the newly active thread.
+                                let _ = std::fs::remove_file(&wav_path);
+                            }
                         }
                         if let Some(e) = outcome.error {
                             if this.chat_gen == origin_chat_gen {

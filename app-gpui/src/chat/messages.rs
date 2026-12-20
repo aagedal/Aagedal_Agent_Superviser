@@ -3396,12 +3396,9 @@ impl ChatWindow {
         let row_grp: SharedString = format!("session-row-{idx}").into();
         let show_row_actions = active || is_focused || confirming_del;
         let is_pinned = self.is_pinned(&s.project_id, &s.id);
-        let is_settled = self.is_settled(&s.project_id, &s.id);
         let has_unsent_draft = self.session_has_unsent_draft(&s.project_id, &s.id);
         let pid_pin = s.project_id.clone();
         let sid_pin = s.id.clone();
-        let pid_settle = s.project_id.clone();
-        let sid_settle = s.id.clone();
         let pid_drop = s.project_id.clone();
         let sid_drop = s.id.clone();
         let eng_drop = s.engine;
@@ -3441,12 +3438,10 @@ impl ChatWindow {
                 "This thread has an unsent prompt waiting in its composer.".into(),
             ));
         }
-        let hover_card_hint: SharedString = if is_settled {
-            "Settled · Click to open · s Reopen · Drop files to attach".into()
-        } else if is_archived {
-            "Archived · Click to view · a Restore".into()
+        let hover_card_hint: SharedString = if is_archived {
+            "Archived · Click to view · a Restore · Drop files to attach".into()
         } else {
-            "Click to open · s Settle · p Pin · r Rename · Drop files to attach".into()
+            "Click to open · a Archive · p Pin · r Rename · Drop files to attach".into()
         };
         let drop_accent = p.accent;
         let drag_ref = ReferencedThread {
@@ -3590,13 +3585,6 @@ impl ChatWindow {
                     "p" => {
                         cx.stop_propagation();
                         this.toggle_pin_chat(pid_key.clone(), sid_key.clone(), cx);
-                    }
-                    "s" => {
-                        cx.stop_propagation();
-                        if !this.is_archived(&pid_key, &sid_key) {
-                            let settled = this.is_settled(&pid_key, &sid_key);
-                            this.settle_chat(pid_key.clone(), sid_key.clone(), !settled, window, cx);
-                        }
                     }
                     "backspace" | "delete" => {
                         cx.stop_propagation();
@@ -3990,38 +3978,6 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.attach_referenced_thread(click_ref.clone(), cx);
-                                        })),
-                                )
-                            })
-                            .when(!is_archived, |row| {
-                                let pid_s = pid_settle.clone();
-                                let sid_s = sid_settle.clone();
-                                row.child(
-                                    Button::new(("session-settle", idx))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(if is_settled {
-                                            IconName::Undo2
-                                        } else {
-                                            IconName::CircleCheck
-                                        })
-                                        .tooltip(if is_settled {
-                                            "Reopen to Active (s)"
-                                        } else {
-                                            "Settle — done for now (s)"
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            if this.sidebar_click_guarded() {
-                                                return;
-                                            }
-                                            this.settle_chat(
-                                                pid_s.clone(),
-                                                sid_s.clone(),
-                                                !is_settled,
-                                                window,
-                                                cx,
-                                            );
                                         })),
                                 )
                             })

@@ -143,7 +143,9 @@ fn is_fence_close(line: &str, fence_char: u8, min_len: usize) -> bool {
 pub(super) fn may_contain_visuals(markdown: &str) -> bool {
     (markdown.contains("```") || markdown.contains("~~~"))
         && (contains_ascii_ignore_case(markdown, "chart")
-            || contains_ascii_ignore_case(markdown, "dashboard"))
+            || contains_ascii_ignore_case(markdown, "dashboard")
+            || contains_ascii_ignore_case(markdown, "\"kpis\"")
+            || contains_ascii_ignore_case(markdown, "\"items\""))
 }
 
 /// Splits `markdown` into alternating Markdown and parsed native visual segments.
@@ -176,7 +178,10 @@ pub(super) fn split_markdown_visuals(markdown: &str) -> Vec<MarkdownPart> {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(lang.as_str(), "chart" | "dashboard" | "json-chart") {
+            let is_explicit_visual_fence =
+                matches!(lang.as_str(), "chart" | "dashboard" | "json-chart");
+            let is_json_fallback_fence = matches!(lang.as_str(), "json" | "");
+            if is_explicit_visual_fence || is_json_fallback_fence {
                 // Scan ahead for a matching closing fence.
                 let mut body = String::new();
                 let mut closed_at = None;
@@ -189,9 +194,15 @@ pub(super) fn split_markdown_visuals(markdown: &str) -> Vec<MarkdownPart> {
                     body.push_str(lines[j]);
                     j += 1;
                 }
-                if let Some(end_idx) = closed_at
-                    && let Some(spec) = parse_visual_spec(&body)
-                {
+                let parsed = closed_at.and_then(|end_idx| {
+                    let spec = if is_explicit_visual_fence {
+                        parse_visual_spec(&body)
+                    } else {
+                        parse_strict_json_visual_spec(&body)
+                    }?;
+                    Some((end_idx, spec))
+                });
+                if let Some((end_idx, spec)) = parsed {
                     if !md_buf.trim().is_empty() {
                         parts.push(MarkdownPart::Markdown(std::mem::take(&mut md_buf)));
                     } else {
@@ -260,6 +271,69 @@ fn strip_trailing_commas(input: &str) -> String {
         i += ch_len;
     }
     out
+}
+
+/// Strictly parses a ` ```json ` or bare ` ``` ` fenced block as a native [`VisualSpec`] ONLY
+/// when the JSON object unambiguously conforms to Agent Superviser's dashboard or chart schema.
+/// This rescues smaller local models that emit valid dashboard/chart JSON under a `json` fence
+/// instead of `chart`/`dashboard`, while leaving arbitrary JSON snippets untouched as code blocks.
+fn parse_strict_json_visual_spec(raw: &str) -> Option<VisualSpec> {
+    let cleaned = raw.trim().trim_start_matches('\u{feff}');
+    if !cleaned.starts_with('{') || !cleaned.ends_with('}') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(cleaned)
+        .or_else(|_| serde_json::from_str(&strip_trailing_commas(cleaned)))
+        .ok()?;
+    let obj = val.as_object()?;
+
+    const DASHBOARD_KEYS: &[&str] = &[
+        "title",
+        "subtitle",
+        "description",
+        "kpis",
+        "charts",
+        "table",
+        "tables",
+    ];
+    const STANDALONE_CHART_KEYS: &[&str] = &[
+        "type",
+        "kind",
+        "title",
+        "subtitle",
+        "description",
+        "note",
+        "unit",
+        "items",
+    ];
+
+    let looks_like_dashboard = (obj.get("charts").is_some_and(Value::is_array)
+        || obj.get("kpis").is_some_and(Value::is_array))
+        && obj.keys().all(|k| DASHBOARD_KEYS.contains(&k.as_str()));
+
+    let looks_like_standalone_chart = obj
+        .get("type")
+        .or_else(|| obj.get("kind"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "hbar" | "horizontal_bar" | "bar" | "bars" | "line" | "area" | "pie" | "donut" | "doughnut"
+            )
+        })
+        && obj.get("items").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        && obj.keys().all(|k| STANDALONE_CHART_KEYS.contains(&k.as_str()));
+
+    if !looks_like_dashboard && !looks_like_standalone_chart {
+        return None;
+    }
+
+    let spec = parse_visual_spec(cleaned)?;
+    // Require at least one parsed chart or KPI card so empty/malformed arrays stay code blocks.
+    if spec.charts.is_empty() && spec.kpis.is_empty() {
+        return None;
+    }
+    Some(spec)
 }
 
 pub(super) fn parse_visual_spec(raw: &str) -> Option<VisualSpec> {
@@ -1628,5 +1702,73 @@ Summary done."#;
         let spec = parse_visual_spec(raw).expect("valid table");
         assert_eq!(spec.tables[0].rows[0][0].text.as_deref(), Some("a, }"));
         assert_eq!(spec.tables[0].rows[0][1].text.as_deref(), Some("—"));
+    }
+
+    #[test]
+    fn rescues_valid_dashboard_and_chart_emitted_in_json_fence_without_false_positives() {
+        let gemma_md = r#"```json
+{
+  "charts": [
+    {
+      "type": "bar",
+      "title": "File Distribution by Extension",
+      "subtitle": "Summary of files in the current repository",
+      "unit": "Count",
+      "items": [
+        { "label": ".md", "value": 4, "color": "blue" },
+        { "label": ".wav", "value": 3, "color": "green" }
+      ]
+    }
+  ],
+  "kpis": [
+    { "label": "Total Files", "value": "15", "tone": "accent" },
+    { "label": "Total Size", "value": "13.71 MB", "tone": "accent" }
+  ]
+}
+```
+Summary."#;
+        assert!(may_contain_visuals(gemma_md));
+        let parts = split_markdown_visuals(gemma_md);
+        assert_eq!(parts.len(), 2);
+        let MarkdownPart::Visual { spec, .. } = &parts[0] else {
+            panic!("expected Visual segment for json-fenced dashboard");
+        };
+        assert_eq!(spec.charts.len(), 1);
+        assert_eq!(spec.charts[0].kind, ChartKind::Bar);
+        assert_eq!(spec.charts[0].items.len(), 2);
+        assert_eq!(spec.kpis.len(), 2);
+
+        let standalone_json = r#"```json
+{
+  "type": "pie",
+  "title": "Languages",
+  "items": [
+    { "label": "Rust", "value": 80 },
+    { "label": "C", "value": 20 }
+  ]
+}
+```"#;
+        let parts_s = split_markdown_visuals(standalone_json);
+        assert!(matches!(&parts_s[0], MarkdownPart::Visual { .. }));
+
+        // Arbitrary JSON blocks must NOT be hijacked into visuals.
+        let ordinary_json = r#"```json
+{
+  "name": "my-app",
+  "type": "bar",
+  "items": [{ "label": "x", "value": 1 }],
+  "version": "1.0.0"
+}
+```"#;
+        let parts_ord = split_markdown_visuals(ordinary_json);
+        assert_eq!(parts_ord.len(), 1);
+        assert!(matches!(&parts_ord[0], MarkdownPart::Markdown(_)));
+
+        let api_json = r#"```json
+{ "status": "ok", "charts": [] }
+```"#;
+        let parts_api = split_markdown_visuals(api_json);
+        assert_eq!(parts_api.len(), 1);
+        assert!(matches!(&parts_api[0], MarkdownPart::Markdown(_)));
     }
 }
