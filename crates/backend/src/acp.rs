@@ -1240,7 +1240,7 @@ impl Launch {
                     .into_iter()
                     .filter_map(|m| {
                         Some(opencode::SetupModel {
-                            context: app.fit(&m.model)?.context,
+                            context: app.fit_for_model_id(&m.id, &m.model)?.context,
                             alias: m.alias,
                             name: m.model.name,
                         })

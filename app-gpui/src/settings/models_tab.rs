@@ -3778,6 +3778,8 @@ impl SettingsWindow {
                                         };
                                         if let Err(e) = crate::theme::set_theme_config(next, cx) {
                                             this.set_notice(format!("Could not save theme: {e:#}"), true, cx);
+                                        } else {
+                                            cx.notify();
                                         }
                                     }))
                                     .child(

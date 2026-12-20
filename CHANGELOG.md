@@ -2,6 +2,21 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [0.9.0] - 2026-12-20
+
+### Built-in Entropy (`v0.15.1`) Harness Upgrade
+- **Upgraded Entropy harness (`v0.14.1` → `v0.15.1`)**: Updates the embedded `entropy` crate and `EMBEDDED_VERSION` to `0.15.1`, bringing native `PathBoundaryRules` (`hidden_paths`/`write_protected_paths`) enforcement across workspace tools, LSP (`cached_diagnostics_summary_with_rules`), sub-agents, `preview_edit_or_write_with_rules` diff previews, `@diff`/`@staged`/`@problems`/`@git:<ref>` mentions (including rejecting raw blob/tree OIDs), `/review`, and worktree patch application; `compact_chat_with_config` manual compaction honoring `[compaction]` settings; opt-in 2-level sub-agent nesting (`subagent.max_depth`); configurable idle/foreground bash auto-backgrounding timeouts; and upstream sandbox, approval, wire-repair, and TUI/MCP hardening (#101).
+
+### Local Inference Runtimes, Speech ANE Offload & App Auto-Updater
+- **NVIDIA Blackwell Basalt runtime, hybrid MoE offload & thermal pacing**: Adds `crates/core/src/basalt.rs` for `.basalt` (`BASALTMF` v2/v3) packs on NVIDIA Blackwell GPUs, hybrid VRAM + host RAM MoE offloading, configurable thermal pacing (`Auto`/`Quiet`/`Cool`), MoEShift local GGUF shard reuse & unified-memory KV handling, Hugging Face CLI token reading & interactive login, core `mlx` release tracking, and Dense vs. MoE / Prefill vs. Decode Learn guides (#96, #97, #99).
+- **Apple Neural Engine (Core ML) Speech acceleration & redesigned Speech settings**: Adds native macOS Core ML ANE Parakeet TDT v3 and `whisper.cpp` Core ML ANE encoder offload (`scripts/convert-hf-whisper-coreml.py`), NB-Whisper & KB-Whisper ANE models, optimized speaker diarization, and redesigned Settings → Speech controls (#97, #98, #99, #100, #102).
+- **App auto-updater, tray refresh & Logs/About tabs**: Adds SHA-256- and `codesign`-verified macOS app auto-updates (`crates/core/src/app_update.rs`), simplified menu bar tray, and dedicated Settings → Logs and Settings → About tabs (#102, #103).
+
+### Chat, Settings, Performance & UX Polish
+- **Chat, Desk & Settings upgrades**: Adds pop-out chat windows, Dock status indicators, voice dictation draft chips, automation pre-check gates, per-model default run overrides (`ModelRunConfig`), shareable theme presets, long-thread turn windowing, fold/edit caches, incremental session refresh, `perf_bench`, and `SUPERVISER_PERF_LOG` frame telemetry (#100, #101).
+- **Thread drag-and-drop, unified Archive & local-model charts**: Fixes sidebar thread drag-and-drop onto both empty and active chat inputs; unifies redundant Settle and Archive flows into a single **Archive** shelf (auto-migrating legacy `settled-chats.json`, auto-unpinning on archive, auto-expanding during search, and auto-restoring on send or pin); and adds strict ```` ```json ```` chart/dashboard visual fallback + clearer prompt guidance so smaller local models render native charts reliably.
+- **Workspace hardening & bug fixes**: Hardened core sandbox rename/globstar/symlink rules, guard URL/path/wrapper/SSE policies, backend git patch/push/review filters & ACP permissions, and docs ZIP/PDF limits (#102, #103); fixed `ModelRunConfig` reasoning resets & live guard sync, per-model `context_target` fit propagation across context popovers/`room_for`/Connect/OpenCode ACP, live active-window theme preset repaints, long-thread windowed minimap active-turn tracking & post-layout jump alignment, and cross-thread voice draft chip isolation.
+
 ## [0.8.0] - 2026-12-18
 
 ### Apple Silicon MoEShift SSD-Streaming Runtime

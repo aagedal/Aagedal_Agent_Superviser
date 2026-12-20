@@ -380,7 +380,12 @@ impl ChatWindow {
                 self.backend
                     .app
                     .find_installed(mid)
-                    .and_then(|m| self.backend.app.fit(&m.model).map(|f| f.context))
+                    .and_then(|m| {
+                        self.backend
+                            .app
+                            .fit_for_model_id(&m.id, &m.model)
+                            .map(|f| f.context)
+                    })
             })
         })
     }
@@ -690,7 +695,7 @@ impl ChatWindow {
                 self.selected_model
                     .as_deref()
                     .and_then(|mid| self.backend.app.find_installed(mid))
-                    .and_then(|m| self.backend.app.fit(&m.model))
+                    .and_then(|m| self.backend.app.fit_for_model_id(&m.id, &m.model))
                     .map(|f| {
                         if f.kv_in_ram {
                             format!("{} (RAM)", f.kv.short_label())
@@ -1691,7 +1696,7 @@ impl ChatWindow {
                 .installed()
                 .into_iter()
                 .filter_map(|m| {
-                    let fit = self.backend.app.fit(&m.model)?;
+                    let fit = self.backend.app.fit_for_model_id(&m.id, &m.model)?;
                     let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
                     let running = matches!(state, Some(LoadState::Running { .. }));
                     let loading = matches!(state, Some(LoadState::Loading { .. }));

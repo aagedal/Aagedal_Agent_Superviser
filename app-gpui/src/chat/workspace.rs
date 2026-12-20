@@ -2431,7 +2431,7 @@ impl ChatWindow {
 
     pub(super) fn jump_to_transcript_find_match(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let query = self.transcript_find_input.read(cx).value().to_string();
@@ -2501,18 +2501,8 @@ impl ChatWindow {
         }
         if expanded {
             self.block_content_tops.borrow_mut().clear();
+            self.pending_jump_block = Some((self.chat_gen, block_idx));
             cx.notify();
-            let target_gen = self.chat_gen;
-            let ent = cx.entity().downgrade();
-            window.defer(cx, move |_, cx| {
-                if let Some(view) = ent.upgrade() {
-                    view.update(cx, |this, cx| {
-                        if this.chat_gen == target_gen {
-                            this.jump_to_block(block_idx, cx);
-                        }
-                    });
-                }
-            });
         } else {
             self.jump_to_block(block_idx, cx);
         }

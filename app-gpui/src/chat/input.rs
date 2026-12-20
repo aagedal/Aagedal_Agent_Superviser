@@ -36,11 +36,6 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
-    pub(super) fn is_settled(&self, project_id: &str, session_id: &str) -> bool {
-        self.settled
-            .contains(&(project_id.to_string(), session_id.to_string()))
-    }
-
     /// Returns `true` when an inactive thread currently has an unsent draft in its composer state.
     pub(super) fn session_has_unsent_draft(&self, project_id: &str, session_id: &str) -> bool {
         if self.active_session.as_deref() == Some(session_id)
@@ -60,7 +55,7 @@ impl ChatWindow {
     }
 
     /// Records a deliberate user sidebar action so the Sidebar Shift Guard doesn't swallow
-    /// subsequent clicks caused by the user's own archive/settle/pin/filter action.
+    /// subsequent clicks caused by the user's own archive/pin/filter action.
     pub(super) fn mark_sidebar_user_action(&mut self) {
         self.last_sidebar_user_action_at = Some(Instant::now());
         self.last_sidebar_shift_at.set(None);
@@ -75,7 +70,7 @@ impl ChatWindow {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(SHIFT_GUARD_MS))
     }
 
-    /// Opens the `n`-th visible non-archived/non-settled sidebar thread (0-based, for `⌘1`–`⌘9`),
+    /// Opens the `n`-th visible non-archived sidebar thread (0-based, for `⌘1`–`⌘9`),
     /// matching the exact top-to-bottom visual row order (Pinned → Active → expanded Working shelf).
     pub(super) fn jump_to_visible_thread_index(
         &mut self,
@@ -86,9 +81,7 @@ impl ChatWindow {
         let visible = self.visible_sessions(cx);
         let Some(target) = visible
             .into_iter()
-            .filter(|s| {
-                !self.is_archived(&s.project_id, &s.id) && !self.is_settled(&s.project_id, &s.id)
-            })
+            .filter(|s| !self.is_archived(&s.project_id, &s.id))
             .nth(idx)
         else {
             return false;
@@ -109,9 +102,9 @@ impl ChatWindow {
         let next = !self.pinned.contains(&key);
         if next {
             self.pinned.insert(key.clone());
-            // Pinning a settled thread reopens it automatically.
-            if self.settled.remove(&key) {
-                let _ = self.backend.app.set_chat_settled(&project_id, &session_id, false);
+            // Pinning an archived thread restores it automatically.
+            if self.archived.remove(&key) {
+                let _ = self.backend.app.set_chat_archived(&project_id, &session_id, false);
             }
         } else {
             self.pinned.remove(&key);
@@ -316,13 +309,12 @@ impl ChatWindow {
             .unwrap_or_else(|| s.title.clone())
     }
 
-    /// Partitions filtered sessions into `(pinned, active, working, settled, archived, group_by_project, search_empty)`
+    /// Partitions filtered sessions into `(pinned, active, working, archived, group_by_project, search_empty)`
     /// using the exact same rules for both sidebar rendering and keyboard navigation (`⌘1`–`⌘9`).
     pub(super) fn partition_sidebar_sessions(
         &self,
         cx: &App,
     ) -> (
-        SessionTree,
         SessionTree,
         SessionTree,
         SessionTree,
@@ -342,7 +334,6 @@ impl ChatWindow {
         let mut pinned_sessions: SessionTree = Vec::new();
         let mut active_sessions: SessionTree = Vec::new();
         let mut working_sessions: SessionTree = Vec::new();
-        let mut settled_sessions: SessionTree = Vec::new();
         for (s, depth) in all_active_sessions {
             let needs_attention_now = self
                 .pending_approvals_by_session
@@ -350,13 +341,7 @@ impl ChatWindow {
                 .is_some_and(|l| !l.is_empty())
                 || self.errored_sessions.contains(&s.id);
             let is_running_now = self.working_since_by_session.contains_key(&s.id);
-            let route_to_settled = self.is_settled(&s.project_id, &s.id)
-                && !(self.sidebar_filter == SidebarFilter::Attention && needs_attention_now)
-                && !(self.sidebar_filter == SidebarFilter::Active
-                    && (is_running_now || needs_attention_now));
-            if route_to_settled {
-                settled_sessions.push((s, 0));
-            } else if self.is_pinned(&s.project_id, &s.id) {
+            if self.is_pinned(&s.project_id, &s.id) {
                 pinned_sessions.push((s, 0));
             } else {
                 let is_bg_working =
@@ -372,7 +357,6 @@ impl ChatWindow {
             pinned_sessions,
             active_sessions,
             working_sessions,
-            settled_sessions,
             archived_sessions,
             group_by_project,
             search_empty,
@@ -380,10 +364,10 @@ impl ChatWindow {
     }
 
     pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
-        let (pinned, active, working, settled, archived, group_by_project, search_empty) =
+        let (pinned, active, working, archived, group_by_project, search_empty) =
             self.partition_sidebar_sessions(cx);
         let mut out: Vec<SessionMeta> = Vec::with_capacity(
-            pinned.len() + active.len() + working.len() + settled.len() + archived.len(),
+            pinned.len() + active.len() + working.len() + archived.len(),
         );
         // 1. Pinned threads always appear at the top.
         out.extend(pinned.into_iter().map(|(s, _)| s));
@@ -422,18 +406,9 @@ impl ChatWindow {
             out.extend(working.into_iter().map(|(s, _)| s));
         }
 
-        // 4. Settled shelf (when expanded).
-        let settled_expanded = self.show_settled
-            || !search_empty
-            || settled
-                .iter()
-                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
-        if settled_expanded {
-            out.extend(settled.into_iter().map(|(s, _)| s));
-        }
-
-        // 5. Archived shelf (when expanded).
+        // 4. Archived shelf (when expanded or searching).
         let archived_expanded = self.show_archived
+            || !search_empty
             || archived
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
@@ -1194,9 +1169,6 @@ impl ChatWindow {
         }
         if self.is_archived(&project_id, &session_id) {
             self.show_archived = true;
-        }
-        if self.is_settled(&project_id, &session_id) {
-            self.show_settled = true;
         }
         if self.sidebar_filter != SidebarFilter::All {
             self.sidebar_filter = SidebarFilter::All;

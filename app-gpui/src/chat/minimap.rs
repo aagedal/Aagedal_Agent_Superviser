@@ -305,9 +305,13 @@ pub(super) fn fisheye_width_px(mark_idx: usize, active_mark_idx: Option<usize>) 
 
 /// Determines which turns currently overlap the visible scroll window `[view_top, view_bottom]`
 /// and which turn index is the "current" turn for Previous/Next stepping.
+///
+/// Turns before `window_start_idx` are unmounted by long-thread turn windowing and are excluded
+/// from `in_view` / `current` so they never collide with mounted turns in `0..content_height`.
 pub(super) fn resolve_visible_turns(
     items: &[MinimapItem],
     total_blocks: usize,
+    window_start_idx: usize,
     block_tops: &HashMap<usize, f32>,
     view_top: f32,
     view_bottom: f32,
@@ -316,23 +320,37 @@ pub(super) fn resolve_visible_turns(
     if items.is_empty() {
         return (Vec::new(), None);
     }
-    let total_blocks_f = total_blocks.max(1) as f32;
+    let visible_blocks_f = total_blocks.saturating_sub(window_start_idx).max(1) as f32;
     let total_h = content_height.max(view_bottom).max(1.0);
 
-    let turn_start_y = |item: &MinimapItem| -> f32 {
-        block_tops
-            .get(&item.block_idx)
-            .copied()
-            .unwrap_or_else(|| (item.block_idx as f32 / total_blocks_f) * total_h)
-    };
-
-    let starts: Vec<f32> = items.iter().map(turn_start_y).collect();
+    let starts: Vec<Option<f32>> = items
+        .iter()
+        .map(|item| {
+            if item.block_idx < window_start_idx {
+                return None;
+            }
+            Some(block_tops.get(&item.block_idx).copied().unwrap_or_else(|| {
+                let rel = item.block_idx.saturating_sub(window_start_idx);
+                (rel as f32 / visible_blocks_f) * total_h
+            }))
+        })
+        .collect();
     let mut in_view = vec![false; items.len()];
     let mut first_visible_start: Option<usize> = None;
     let mut spanning_top: Option<usize> = None;
+    let mut first_mounted: Option<usize> = None;
 
-    for (i, &start_y) in starts.iter().enumerate() {
-        let end_y = starts.get(i + 1).copied().unwrap_or(total_h + 1.0);
+    for (i, start_opt) in starts.iter().enumerate() {
+        let Some(start_y) = *start_opt else {
+            continue;
+        };
+        if first_mounted.is_none() {
+            first_mounted = Some(i);
+        }
+        let end_y = starts[i + 1..]
+            .iter()
+            .find_map(|s| *s)
+            .unwrap_or(total_h + 1.0);
         if start_y <= view_bottom && end_y > view_top {
             in_view[i] = true;
         }
@@ -347,6 +365,7 @@ pub(super) fn resolve_visible_turns(
     let current = first_visible_start
         .or(spanning_top)
         .or_else(|| in_view.iter().position(|&v| v))
+        .or(first_mounted)
         .or(Some(0));
     (in_view, current)
 }
@@ -446,14 +465,17 @@ impl ChatWindow {
     }
 
     /// Scrolls the chat timeline directly to `block_idx`, auto-expanding the trailing turn window
-    /// when `block_idx` lies in earlier hidden turns, and using measured block coordinates when
-    /// available (falling back to a proportional offset otherwise).
+    /// when `block_idx` lies in earlier hidden turns and deferring scroll alignment until after
+    /// the expanded layout/prepaint pass populates fresh `block_content_tops`.
     pub(super) fn jump_to_block(&mut self, block_idx: usize, cx: &mut Context<Self>) {
         let expanded_window =
             turn_folding::window_for_block_idx(&self.blocks, self.visible_turn_window, block_idx);
         if expanded_window != self.visible_turn_window {
             self.visible_turn_window = expanded_window;
             self.block_content_tops.borrow_mut().clear();
+            self.pending_jump_block = Some((self.chat_gen, block_idx));
+            cx.notify();
+            return;
         }
         let max_y = self.scroll_handle.max_offset().y.as_f32();
         if max_y <= 0.0 || self.blocks.is_empty() {
@@ -489,10 +511,13 @@ impl ChatWindow {
         let view_top = (-self.scroll_handle.offset().y.as_f32()).max(0.0);
         let view_h = self.scroll_handle.bounds().size.height.as_f32().max(1.0);
         let content_h = self.scroll_handle.max_offset().y.as_f32().max(0.0) + view_h;
+        let (window_start, _) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
         let tops = self.block_content_tops.borrow();
         let (_, current) = resolve_visible_turns(
             &items,
             self.blocks.len(),
+            window_start,
             &tops,
             view_top,
             view_top + view_h,
@@ -540,10 +565,13 @@ impl ChatWindow {
         let rail_h = minimap_rail_height_px(items.len(), viewport_h);
         let mark_count = resolve_mark_count(items.len(), rail_h);
 
+        let (window_start, _) =
+            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
         let tops = self.block_content_tops.borrow();
         let (in_view, current_idx) = resolve_visible_turns(
             &items,
             self.blocks.len(),
+            window_start,
             &tops,
             view_top,
             view_bottom,
@@ -916,13 +944,32 @@ mod tests {
         tops.insert(4, 1500.0);
 
         // Viewport is in the middle of Turn 1's long reply (400..900).
-        let (in_view, current) = resolve_visible_turns(&items, blocks.len(), &tops, 400.0, 900.0, 2000.0);
+        let (in_view, current) =
+            resolve_visible_turns(&items, blocks.len(), 0, &tops, 400.0, 900.0, 2000.0);
         assert_eq!(in_view, vec![true, false, false]);
         assert_eq!(current, Some(0));
 
         // Viewport spans Turn 2 and Turn 3 (950..1600).
-        let (in_view, current) = resolve_visible_turns(&items, blocks.len(), &tops, 950.0, 1600.0, 2000.0);
+        let (in_view, current) =
+            resolve_visible_turns(&items, blocks.len(), 0, &tops, 950.0, 1600.0, 2000.0);
         assert_eq!(in_view, vec![true, true, true]);
+        assert_eq!(current, Some(1));
+
+        // When Turn 1 is hidden by long-thread turn windowing (`window_start_idx = 2`),
+        // only mounted turns (Turn 2 & Turn 3) may be marked in view or current.
+        let mut windowed_tops = HashMap::new();
+        windowed_tops.insert(2, 0.0);
+        windowed_tops.insert(4, 500.0);
+        let (in_view, current) = resolve_visible_turns(
+            &items,
+            blocks.len(),
+            2,
+            &windowed_tops,
+            0.0,
+            400.0,
+            1000.0,
+        );
+        assert_eq!(in_view, vec![false, true, false]);
         assert_eq!(current, Some(1));
     }
 

@@ -195,12 +195,16 @@ pub fn set_theme_config(cfg: ThemeConfig, cx: &mut App) -> anyhow::Result<()> {
 
 pub fn apply_theme_to_all_windows(cx: &mut App) {
     apply_theme(None, cx);
-    for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, cx| {
-            apply_theme(Some(window), cx);
-            window.refresh();
-        });
-    }
+    // Defer window updates so callers inside an active window click/key handler don't hit
+    // GPUI's re-entrant `handle.update` refusal on the currently borrowed window.
+    cx.defer(|cx| {
+        for handle in cx.windows() {
+            let _ = handle.update(cx, |_, window, cx| {
+                apply_theme(Some(window), cx);
+                window.refresh();
+            });
+        }
+    });
 }
 
 /// Agent Superviser accent & semantic palette for light and dark mode.

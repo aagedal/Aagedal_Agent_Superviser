@@ -311,7 +311,6 @@ impl ChatWindow {
             self.sessions.clear();
             self.sync_session_focus_handles(cx);
             self.archived.clear();
-            self.settled.clear();
             self.pinned.clear();
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
@@ -592,15 +591,12 @@ impl ChatWindow {
                     .then_with(|| b.updated_at.unwrap_or(0).cmp(&a.updated_at.unwrap_or(0)))
             });
 
-            let settled: HashSet<(String, String)> =
-                app.all_settled_chats().into_iter().collect();
             let pinned: HashSet<(String, String)> =
                 app.all_pinned_chats().into_iter().collect();
 
             let _ = tx.send((
                 sessions,
                 archived,
-                settled,
                 pinned,
                 busy_map,
                 provider_auth_errors,
@@ -612,7 +608,6 @@ impl ChatWindow {
             let Ok((
                 sessions,
                 archived,
-                settled,
                 pinned,
                 _snapshot_busy_map,
                 provider_auth_errors,
@@ -629,7 +624,6 @@ impl ChatWindow {
                 this.sessions = sessions;
                 this.sync_session_focus_handles(cx);
                 this.archived = archived;
-                this.settled = settled;
                 this.pinned = pinned;
                 for (provider, needed) in provider_auth_errors {
                     this.provider_auth_needed.insert(provider, needed);
@@ -1380,7 +1374,12 @@ impl ChatWindow {
                     self.backend
                         .app
                         .find_installed(mid)
-                        .and_then(|m| self.backend.app.fit(&m.model).map(|f| f.context))
+                        .and_then(|m| {
+                            self.backend
+                                .app
+                                .fit_for_model_id(&m.id, &m.model)
+                                .map(|f| f.context)
+                        })
                 })
             })
             .unwrap_or(0);
@@ -1431,7 +1430,12 @@ impl ChatWindow {
                 .find(|s| s.project_id == project_id && s.id == chat_id)
                 .map(|s| self.display_session_title(s))
                 .unwrap_or_else(|| "chat".into());
-            self.archived.insert(key);
+            self.archived.insert(key.clone());
+            // Archiving a pinned thread unpins it so it leaves the top inbox cleanly.
+            if self.pinned.remove(&key) {
+                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
+            }
+            self.done_sessions.remove(&chat_id);
             self.show_toast(
                 format!("Archived “{}”", thought_preview(&title)),
                 Some((project_id, chat_id.clone())),
@@ -1488,55 +1492,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    pub(super) fn settle_chat(
-        &mut self,
-        project_id: String,
-        chat_id: String,
-        settle: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.mark_sidebar_user_action();
-        if let Err(e) = self
-            .backend
-            .app
-            .set_chat_settled(&project_id, &chat_id, settle)
-        {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: format!("{e:#}"),
-                is_error: true,
-            });
-            cx.notify();
-            return;
-        }
-        let key = (project_id.clone(), chat_id.clone());
-        if settle {
-            let title = self
-                .sessions
-                .iter()
-                .find(|s| s.project_id == project_id && s.id == chat_id)
-                .map(|s| self.display_session_title(s))
-                .unwrap_or_else(|| "thread".into());
-            self.settled.insert(key.clone());
-            // Settling a pinned thread unpins it so it leaves the top inbox cleanly.
-            if self.pinned.remove(&key) {
-                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
-            }
-            self.done_sessions.remove(&chat_id);
-            self.show_toast_with_undo(
-                format!("Settled “{}”", thought_preview(&title)),
-                Some(ToastUndo::Settle(project_id, chat_id.clone())),
-                cx,
-            );
-            if self.active_session.as_deref() == Some(chat_id.as_str()) {
-                self.show_chat(None, window, cx);
-            }
-        } else {
-            self.settled.remove(&key);
-        }
-        cx.notify();
-    }
-
     pub(super) fn delete_chat(
         &mut self,
         project_id: String,
@@ -1574,7 +1529,6 @@ impl ChatWindow {
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
         self.mark_sidebar_user_action();
         self.archived.remove(&acp_cleanup_key);
-        self.settled.remove(&acp_cleanup_key);
         self.pinned.remove(&acp_cleanup_key);
         self.mru_sessions
             .retain(|(p, s, _)| !(p == &acp_cleanup_key.0 && s == &acp_cleanup_key.1));
@@ -2363,9 +2317,9 @@ impl ChatWindow {
         let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
         if let Some(ref sid) = start_session {
-            // Sending a message to a settled thread automatically reactivates it back to Active.
-            if self.settled.remove(&(pid.clone(), sid.clone())) {
-                let _ = self.backend.app.set_chat_settled(&pid, sid, false);
+            // Sending a message to an archived thread automatically restores it back to Active.
+            if self.archived.remove(&(pid.clone(), sid.clone())) {
+                let _ = self.backend.app.set_chat_archived(&pid, sid, false);
             }
             for r in &referenced_threads {
                 self.backend.app.threads.grant_read(

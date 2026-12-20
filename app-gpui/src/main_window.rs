@@ -641,7 +641,7 @@ impl MainWindow {
                 .installed()
                 .into_iter()
                 .filter_map(|m| {
-                    let fit = self.backend.app.fit(&m.model)?;
+                    let fit = self.backend.app.fit_for_model_id(&m.id, &m.model)?;
                     let state = loaded.iter().find(|l| l.id == m.id).map(|l| &l.state);
                     let running = matches!(state, Some(LoadState::Running { .. }));
                     let loading = matches!(state, Some(LoadState::Loading { .. }));
