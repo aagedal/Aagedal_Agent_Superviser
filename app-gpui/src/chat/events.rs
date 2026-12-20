@@ -1733,24 +1733,38 @@ impl ChatWindow {
         let Some((call_id, tool_name, raw_input)) = preview_req else {
             return;
         };
-        let path_rules = self
+        let (proj_hidden, proj_protected) = self
             .selected_project
             .as_deref()
             .and_then(|pid| self.backend.app.project(pid))
-            .map(|proj| {
-                entropy::PathBoundaryRules::new(proj.hidden_paths, proj.write_protected_paths)
-            })
-            .filter(|r| !r.is_empty());
+            .map(|proj| (proj.hidden_paths, proj.write_protected_paths))
+            .unwrap_or_default();
         let mine = self.chat_gen;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let lines = tokio::task::spawn_blocking(move || {
+                let loaded_cfg =
+                    superviser_backend::agent::load_project_entropy_config(&host_root);
+                let mut hidden = loaded_cfg.config.permissions.hidden_paths;
+                for r in proj_hidden {
+                    if !hidden.contains(&r) {
+                        hidden.push(r);
+                    }
+                }
+                let mut protected = loaded_cfg.config.permissions.write_protected_paths;
+                for r in proj_protected {
+                    if !protected.contains(&r) {
+                        protected.push(r);
+                    }
+                }
+                let path_rules = entropy::PathBoundaryRules::new(hidden, protected);
+                let rules_opt = (!path_rules.is_empty()).then_some(&path_rules);
                 compute_tool_diff_preview_with_rules(
                     Some(&host_root),
                     &tool_name,
                     &raw_input,
                     true,
-                    path_rules.as_ref(),
+                    rules_opt,
                 )
             })
             .await

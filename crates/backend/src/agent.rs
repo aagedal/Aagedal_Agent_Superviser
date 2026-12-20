@@ -28,7 +28,8 @@ use entropy::{
     SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
     WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace, WorkspaceFolder,
     WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config, authorize_mcp_oauth,
-    collect_config_direct_secrets, collect_config_secret_env_vars, compact_chat, config_sha256_hex,
+    collect_config_direct_secrets, collect_config_secret_env_vars, compact_chat_with_config,
+    config_sha256_hex,
     detect_post_edit_check, discover_agents, discover_imports, distill_project_memory,
     execute_skill_import, handoff_chat, is_lsp_post_edit_mode, parse_skill_import_args,
     probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
@@ -270,7 +271,7 @@ fn is_safe_git_ref(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
 }
 
-fn run_bounded_git_mention_cmd(workspace_root: &Path, args: &[&str]) -> Option<String> {
+fn run_bounded_git_mention_cmd_raw(workspace_root: &Path, args: &[&str]) -> Option<String> {
     use std::io::Read as _;
     if let Err(e) = crate::git::check_repo_git_config_safe(workspace_root) {
         tracing::warn!(
@@ -333,15 +334,74 @@ fn run_bounded_git_mention_cmd(workspace_root: &Path, args: &[&str]) -> Option<S
     if !status.is_some_and(|st| st.success()) {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Some("(empty)".to_string());
-    }
-    Some(entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS))
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Fast zero-subprocess check for Entropy v0.13 special `@` context mentions
+fn format_filtered_git_diff_mention(raw: &str, hidden_paths: &[String]) -> String {
+    let filtered = filter_diff_excluding_hidden(raw, hidden_paths);
+    let trimmed = filtered.trim();
+    if trimmed.is_empty() {
+        "(empty)".to_string()
+    } else {
+        entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS)
+    }
+}
+
+fn run_filtered_git_show_mention(
+    workspace_root: &Path,
+    git_ref: &str,
+    hidden_paths: &[String],
+) -> Option<String> {
+    // Reject non-commit/non-tag objects (e.g. raw blob/tree OIDs) so `@git:<blob>` can never
+    // dump hidden file contents bypassing diff path filtering.
+    let obj_type = run_bounded_git_mention_cmd_raw(workspace_root, &["cat-file", "-t", git_ref])?;
+    if !matches!(obj_type.trim(), "commit" | "tag") {
+        return None;
+    }
+    if hidden_paths.is_empty() {
+        let raw = run_bounded_git_mention_cmd_raw(
+            workspace_root,
+            &["show", "--no-color", "--stat", "--patch", git_ref],
+        )?;
+        let trimmed = raw.trim();
+        return Some(if trimmed.is_empty() {
+            "(empty)".to_string()
+        } else {
+            entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS)
+        });
+    }
+    let header = run_bounded_git_mention_cmd_raw(
+        workspace_root,
+        &["show", "--no-patch", "--no-color", "--format=medium", git_ref],
+    )?;
+    let patch_raw = run_bounded_git_mention_cmd_raw(
+        workspace_root,
+        &[
+            "show",
+            "-m",
+            "--first-parent",
+            "--no-color",
+            "--patch",
+            "--format=",
+            git_ref,
+        ],
+    )?;
+    let filtered_patch = filter_diff_excluding_hidden(&patch_raw, hidden_paths);
+    let mut combined = header.trim().to_string();
+    if !filtered_patch.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(filtered_patch.trim());
+    }
+    if combined.trim().is_empty() {
+        Some("(empty)".to_string())
+    } else {
+        Some(entropy::clip(&combined, MAX_AT_MENTION_BLOCK_CHARS))
+    }
+}
+
+/// Fast zero-subprocess check for Entropy special `@` context mentions
 /// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
 pub fn has_special_at_mentions(text: &str) -> bool {
     if !text.contains('@') {
@@ -366,8 +426,9 @@ pub fn has_special_at_mentions(text: &str) -> bool {
 }
 
 /// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) into
-/// bounded `<context source="...">` blocks using hardened Git invocations and cached LSP
-/// diagnostics. Returns `text` unchanged with zero subprocesses when none are present.
+/// bounded `<context source="...">` blocks using hardened Git invocations, merged workspace
+/// `hidden_paths` filtering, and cached LSP diagnostics. Returns `text` unchanged with zero
+/// subprocesses when none are present.
 pub fn expand_special_at_mentions(
     app: &App,
     project_id: &str,
@@ -377,13 +438,24 @@ pub fn expand_special_at_mentions(
     if !has_special_at_mentions(text) {
         return text.to_string();
     }
+    let project = app.project(project_id);
     let Some(root) = app
         .effective_chat_root(project_id, chat_id)
-        .or_else(|| app.project(project_id).map(|p| p.main().to_path_buf()))
+        .or_else(|| project.as_ref().map(|p| p.main().to_path_buf()))
     else {
         return text.to_string();
     };
     let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+    let loaded_cfg = load_project_entropy_config(&canon_root);
+    let mut hidden_paths = loaded_cfg.config.permissions.hidden_paths;
+    if let Some(proj) = project.as_ref() {
+        for rule in &proj.hidden_paths {
+            if !hidden_paths.contains(rule) {
+                hidden_paths.push(rule.clone());
+            }
+        }
+    }
+    let path_rules = entropy::PathBoundaryRules::new(hidden_paths.clone(), Vec::new());
     let lsp = app.chats.cached_lsp_manager(project_id, &canon_root);
 
     let mut seen: HashSet<String> = HashSet::new();
@@ -403,20 +475,19 @@ pub fn expand_special_at_mentions(
             if !seen.insert("diff".into()) {
                 continue;
             }
-            let body = run_bounded_git_mention_cmd(
-                &canon_root,
-                &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
-            )
-            .unwrap_or_else(|| "(git diff unavailable)".into());
+            let body = run_bounded_git_mention_cmd_raw(&canon_root, &["diff", "--no-color"])
+                .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths))
+                .unwrap_or_else(|| "(git diff unavailable)".into());
             Some(("@diff (git diff)".into(), body))
         } else if lower == "staged" {
             if !seen.insert("staged".into()) {
                 continue;
             }
-            let body = run_bounded_git_mention_cmd(
+            let body = run_bounded_git_mention_cmd_raw(
                 &canon_root,
-                &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"],
+                &["diff", "--cached", "--no-color"],
             )
+            .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths))
             .unwrap_or_else(|| "(git diff --cached unavailable)".into());
             Some(("@staged (git diff --cached)".into(), body))
         } else if lower == "problems" {
@@ -425,7 +496,7 @@ pub fn expand_special_at_mentions(
             }
             let body = lsp
                 .as_deref()
-                .and_then(|mgr| mgr.cached_diagnostics_summary())
+                .and_then(|mgr| mgr.cached_diagnostics_summary_with_rules(&path_rules))
                 .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
             Some((
                 "@problems (LSP diagnostics)".into(),
@@ -439,11 +510,8 @@ pub fn expand_special_at_mentions(
             if !seen.insert(key) {
                 continue;
             }
-            let body = run_bounded_git_mention_cmd(
-                &canon_root,
-                &["show", "--no-ext-diff", "--no-textconv", "--no-color", "--stat", "--patch", git_ref],
-            )
-            .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
+            let body = run_filtered_git_show_mention(&canon_root, git_ref, &hidden_paths)
+                .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {
             None
@@ -669,7 +737,7 @@ pub fn estimate_prompt_context_breakdown(
         }
         system_prompt.push_str(
             "\n\n## Visuals\n\
-             When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
+             When comparing metrics, benchmarks, or trends, you may emit a JSON visual block inside a ```` ```chart ```` or ```` ```dashboard ```` code fence (never ```` ```json ````) so it renders natively in chat. \
              Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
              `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
         );
@@ -1134,7 +1202,20 @@ pub async fn apply_worktree_patch_with_options(
     let target_root = app
         .effective_chat_root(project_id, Some(parent_session))
         .unwrap_or_else(|| project.main().to_path_buf());
-    if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
+    let loaded_cfg = load_project_entropy_config(&target_root);
+    let mut hidden_rules = loaded_cfg.config.permissions.hidden_paths;
+    for rule in &project.hidden_paths {
+        if !hidden_rules.contains(rule) {
+            hidden_rules.push(rule.clone());
+        }
+    }
+    let mut protected_rules = loaded_cfg.config.permissions.write_protected_paths;
+    for rule in &project.write_protected_paths {
+        if !protected_rules.contains(rule) {
+            protected_rules.push(rule.clone());
+        }
+    }
+    if !hidden_rules.is_empty() || !protected_rules.is_empty() {
         let touched_paths =
             crate::git::patch_touched_paths_hardened(&target_root, &patch_path).await?;
         let roots = [target_root.clone()];
@@ -1143,7 +1224,7 @@ pub async fn apply_worktree_patch_with_options(
             if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
                 &full,
                 &roots,
-                &project.hidden_paths,
+                &hidden_rules,
             ) {
                 bail!(
                     "Refusing to apply worktree patch: `{touched}` matches hidden path rule `{rule}`."
@@ -1152,7 +1233,7 @@ pub async fn apply_worktree_patch_with_options(
             if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
                 &full,
                 &roots,
-                &project.write_protected_paths,
+                &protected_rules,
             ) {
                 bail!(
                     "Refusing to apply worktree patch: `{touched}` matches write-protected path rule `{rule}`."
@@ -2162,7 +2243,14 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = store.load(&project.id, chat_id)?;
     let summary = tokio::select! {
-        res = compact_chat(&store, &endpoint, &mut chat, 4) => res?,
+        res = compact_chat_with_config(
+            &store,
+            &endpoint,
+            &mut chat,
+            4,
+            None,
+            &loaded_cfg.config.compaction,
+        ) => res?,
         _ = stopped.wait_for(|&s| s) => {
             bail!("Compaction cancelled.");
         }
@@ -3548,7 +3636,7 @@ async fn run_project_turn(
     if !minimal_context {
         system_prompt.push_str(
             "\n\n## Visuals\n\
-             When comparing metrics, benchmarks, or trends, you may emit a fenced `chart` or `dashboard` JSON block rendered natively in chat. \
+             When comparing metrics, benchmarks, or trends, you may emit a JSON visual block inside a ```` ```chart ```` or ```` ```dashboard ```` code fence (never ```` ```json ````) so it renders natively in chat. \
              Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
              `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
         );
@@ -5159,9 +5247,16 @@ pub async fn run_fresh_review(
     let main = std::fs::canonicalize(&effective_main)
         .with_context(|| format!("{} is gone", effective_main.display()))?;
 
+    let loaded_cfg = load_project_entropy_config(&main);
+    let entropy_cfg = loaded_cfg.config;
     let main_git = main.clone();
     let arg_owned = arg.to_string();
-    let hidden_for_review = project.hidden_paths.clone();
+    let mut hidden_for_review = entropy_cfg.permissions.hidden_paths.clone();
+    for rule in &project.hidden_paths {
+        if !hidden_for_review.contains(rule) {
+            hidden_for_review.push(rule.clone());
+        }
+    }
     let (target_label, status_short, diff_stat, diff_body, focus_note) =
         tokio::task::spawn_blocking(move || {
             collect_git_review_snapshot(&main_git, &arg_owned, &hidden_for_review)
@@ -5195,8 +5290,6 @@ pub async fn run_fresh_review(
         focus_note.as_deref(),
     );
 
-    let loaded_cfg = load_project_entropy_config(&main);
-    let entropy_cfg = loaded_cfg.config;
     let related: Vec<Folder> = project
         .related()
         .iter()
@@ -6702,5 +6795,91 @@ diff --git a/src/lib.rs b/src/lib.rs
         let stat = format_filtered_numstat(numstat_z, &hidden);
         assert!(!stat.contains("my secrets"));
         assert!(stat.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn expand_special_at_mentions_enforces_hidden_paths_and_rejects_blobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-mentions-hidden-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data");
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        std::fs::create_dir_all(repo_dir.join(".entropy")).unwrap();
+        std::fs::write(
+            repo_dir.join(".entropy/config.toml"),
+            "[permissions]\nhidden_paths = [\"config_secret.txt\"]\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join(".env"), "ENV_BASE=1\n").unwrap();
+        std::fs::write(repo_dir.join("config_secret.txt"), "CFG_BASE=1\n").unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "initial"]);
+
+        std::fs::write(repo_dir.join(".env"), "ENV_COMMIT=leak_commit\n").unwrap();
+        std::fs::write(repo_dir.join("config_secret.txt"), "CFG_COMMIT=leak_cfg\n").unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() { /* v2 */ }\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "second"]);
+
+        let blob_oid = git(&["rev-parse", "HEAD:.env"]);
+
+        // Stage a hidden + visible change and leave another hidden + visible change unstaged.
+        std::fs::write(repo_dir.join(".env"), "ENV_STAGED=leak_staged\n").unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() { /* staged */ }\n").unwrap();
+        git(&["add", ".env", "lib.rs"]);
+        std::fs::write(repo_dir.join("config_secret.txt"), "CFG_UNSTAGED=leak_unstaged\n").unwrap();
+        std::fs::write(repo_dir.join("lib.rs"), "pub fn ok() { /* unstaged */ }\n").unwrap();
+
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(&data_dir), false).unwrap();
+        let mut proj = Project::new(repo_dir.clone());
+        proj.hidden_paths = vec![".env".into()];
+        let saved = proj.normalized().unwrap();
+        app.settings.lock().unwrap().projects.push(saved.clone());
+
+        let diff_out = expand_special_at_mentions(&app, &saved.id, None, "Check @diff");
+        assert!(!diff_out.contains("leak_unstaged"), "{diff_out}");
+        assert!(diff_out.contains("/* unstaged */"), "{diff_out}");
+
+        let staged_out = expand_special_at_mentions(&app, &saved.id, None, "Check @staged");
+        assert!(!staged_out.contains("leak_staged"), "{staged_out}");
+        assert!(staged_out.contains("/* staged */"), "{staged_out}");
+
+        let head_out = expand_special_at_mentions(&app, &saved.id, None, "Check @git:HEAD");
+        assert!(!head_out.contains("leak_commit"), "{head_out}");
+        assert!(!head_out.contains("leak_cfg"), "{head_out}");
+        assert!(head_out.contains("/* v2 */"), "{head_out}");
+
+        let blob_out =
+            expand_special_at_mentions(&app, &saved.id, None, &format!("Check @git:{blob_oid}"));
+        assert!(!blob_out.contains("leak_commit"), "{blob_out}");
+        assert!(blob_out.contains("unavailable"), "{blob_out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
