@@ -20,6 +20,7 @@ pub(super) enum PaletteAction {
     ToggleDiffDrawer,
     ToggleFilesViewer,
     ToggleTerminal,
+    ToggleSplitThread,
     OpenPreviewPanel,
     ToggleInfoPanel,
     ToggleDeskDrawer,
@@ -282,6 +283,19 @@ impl ChatWindow {
             "terminal shell console run command script pty",
             PaletteAction::ToggleTerminal,
             924,
+        );
+        push_action(
+            if self.split_thread_pane.is_some() {
+                "Close Split Thread View"
+            } else {
+                "Open Split Thread View (side-by-side)"
+            },
+            Some("View a second thread side-by-side in the same window"),
+            Some("⌘\\"),
+            IconName::PanelLeft,
+            "split pane side by side multi thread compare",
+            PaletteAction::ToggleSplitThread,
+            923,
         );
         push_action(
             "Open Live Preview tab",
@@ -912,6 +926,9 @@ impl ChatWindow {
             }
             PaletteAction::ToggleTerminal => {
                 self.toggle_terminal_drawer(window, cx);
+            }
+            PaletteAction::ToggleSplitThread => {
+                self.toggle_split_thread_view(cx);
             }
             PaletteAction::OpenPreviewPanel => {
                 self.select_right_dock_tab(file_viewer::RightDockTab::Preview, cx);

@@ -2416,6 +2416,10 @@ impl ChatWindow {
             self.show_terminal_drawer = false;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.split_thread_pane.is_some() {
+            self.split_thread_pane = None;
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.show_side_chat {
             self.close_side_chat(window, cx);
         } else if self.desk_renaming_speaker.take().is_some()

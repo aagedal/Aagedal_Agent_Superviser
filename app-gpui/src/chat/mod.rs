@@ -67,7 +67,7 @@ use crate::{
     FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
     NewChatPickProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
     ToggleDeskDrawer, ToggleDictation, ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel,
-    ToggleShortcutsHelp, ToggleSidebar, ToggleTerminal,
+    ToggleShortcutsHelp, ToggleSidebar, ToggleSplitThread, ToggleTerminal,
 };
 
 
@@ -76,6 +76,7 @@ mod command_palette;
 mod composer_ux;
 mod diff_review;
 mod file_viewer;
+mod split_pane;
 mod terminal_drawer;
 mod context_popovers;
 mod desk_drawer;
@@ -479,6 +480,9 @@ pub struct ChatWindow {
     pending_user_question: Option<ask_user_card::PendingUserQuestion>,
     ask_user_other_input: Entity<InputState>,
     _ask_user_other_sub: Subscription,
+    // Single-window side-by-side Split Thread View (⌘\)
+    split_thread_pane: Option<split_pane::SplitThreadPane>,
+    split_pane_gen: u64,
     // Integrated per-thread bottom Terminal drawer (⌘J) & Live Preview probe
     show_terminal_drawer: bool,
     terminal_drawer_height: f32,
@@ -1638,6 +1642,8 @@ impl ChatWindow {
             pending_user_question: None,
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
+            split_thread_pane: None,
+            split_pane_gen: 0,
             show_terminal_drawer: false,
             terminal_drawer_height: 220.0,
             terminal_resizing: None,
@@ -7868,20 +7874,26 @@ impl Render for ChatWindow {
             && !full_sub
             && !self.chat_mode.is_desk()
             && self.is_right_dock_visible();
+        let split_w = if !full_sub && self.split_thread_pane.is_some() {
+            390.0
+        } else {
+            0.0
+        };
         let right_drawers_w = if full_sub {
             viewport_w
         } else if show_unified_right_dock {
             let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
-            if self.right_dock_expanded {
+            let dock_w = if self.right_dock_expanded {
                 max_w
             } else {
                 self.diff_drawer_width.clamp(min_w, max_w)
-            }
+            };
+            dock_w + split_w
         } else if self.chat_mode.is_desk() && self.show_desk_drawer {
             let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
-            self.diff_drawer_width.clamp(min_w, max_w)
+            self.diff_drawer_width.clamp(min_w, max_w) + split_w
         } else {
-            0.0
+            split_w
         };
         let sidebar_w = if self.sidebar_collapsed {
             0.0
@@ -8057,6 +8069,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.toggle_terminal_drawer(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSplitThread, _, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.toggle_split_thread_view(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDeskDrawer, _, cx| {
                 if this.has_blocking_modal() {
@@ -9682,6 +9700,40 @@ impl Render for ChatWindow {
                                         )
                                         .child(
                                             h_flex()
+                                                .id("header-toggle-split-thread")
+                                                .size(px(26.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(crate::design::radius::SM)
+                                                .cursor_pointer()
+                                                .when(self.split_thread_pane.is_some(), |d| d.bg(p.selected))
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new("Toggle Split Thread View (⌘\\)")
+                                                        .build(w, cx)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, _| {
+                                                        window.prevent_default();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_split_thread_view(cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::PanelLeft)
+                                                        .size(px(13.5))
+                                                        .text_color(if self.split_thread_pane.is_some() {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
                                                 .id("header-toggle-files-viewer")
                                                 .size(px(26.0))
                                                 .flex_shrink_0()
@@ -10868,6 +10920,13 @@ impl Render for ChatWindow {
                                     .when(self.show_terminal_drawer && !full_sub, |col| {
                                         col.child(self.render_terminal_drawer(p, is_dark, cx))
                                     }),
+                            )
+                            // Optional side-by-side Split Thread View (⌘\)
+                            .when_some(
+                                (!full_sub)
+                                    .then(|| self.split_thread_pane.as_ref())
+                                    .flatten(),
+                                |row, sp| row.child(self.render_split_thread_pane(sp, p, is_dark, cx)),
                             )
                             // Unified right-hand Workspace Dock (Workspace | Diff | Files | Preview | Side | Agent)
                             .when(show_unified_right_dock, |row| {
