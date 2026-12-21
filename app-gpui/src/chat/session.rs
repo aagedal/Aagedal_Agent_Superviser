@@ -83,6 +83,11 @@ impl ChatWindow {
         self.expanded_full_diffs.clear();
         self.diff_copied_path = None;
         self.diff_show_filter = false;
+        self.preview_target = None;
+        self.preview_show_source = false;
+        self.preview_source_text = None;
+        self.preview_error = None;
+        self.html_preview_host.borrow_mut().clear();
         self.skill_editor = None;
         self.skill_notice = None;
         self.confirm_delete_skill = None;

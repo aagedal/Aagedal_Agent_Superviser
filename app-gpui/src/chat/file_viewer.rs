@@ -602,7 +602,7 @@ impl ChatWindow {
                 .render_files_viewer_body(p, is_dark, cx)
                 .into_any_element(),
             RightDockTab::Preview => self
-                .render_live_preview_body(p, is_dark, cx)
+                .render_live_preview_body(p, is_dark, window, cx)
                 .into_any_element(),
             RightDockTab::SideChat => self
                 .render_side_chat_drawer(p, is_dark, cx)

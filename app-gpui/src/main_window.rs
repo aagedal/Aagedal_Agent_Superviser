@@ -1501,6 +1501,9 @@ impl Render for MainWindow {
             None if mode == AppMode::Server => NavView::Server,
             None => NavView::Chat,
         };
+        if active_nav != NavView::Chat {
+            self.chat.read(cx).hide_native_preview();
+        }
 
         v_flex()
             .size_full()

@@ -93,6 +93,45 @@ impl TerminalTab {
     }
 }
 
+/// Active target rendered inside the right-hand Preview tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum PreviewTarget {
+    LocalHtml {
+        rel_path: String,
+        abs_path: PathBuf,
+        root: PathBuf,
+    },
+    LocalMarkdown {
+        rel_path: String,
+        content: String,
+    },
+    LocalUrl(String),
+}
+
+impl PreviewTarget {
+    pub(super) fn is_web(&self) -> bool {
+        matches!(self, Self::LocalHtml { .. } | Self::LocalUrl(_))
+    }
+
+    pub(super) fn web_source(&self) -> Option<html_preview::WebPreviewSource> {
+        match self {
+            Self::LocalHtml { abs_path, root, .. } => Some(html_preview::WebPreviewSource::LocalFile {
+                file: abs_path.clone(),
+                root: root.clone(),
+            }),
+            Self::LocalUrl(url) => Some(html_preview::WebPreviewSource::LocalUrl(url.clone())),
+            Self::LocalMarkdown { .. } => None,
+        }
+    }
+
+    pub(super) fn label(&self) -> &str {
+        match self {
+            Self::LocalHtml { rel_path, .. } | Self::LocalMarkdown { rel_path, .. } => rel_path,
+            Self::LocalUrl(url) => url,
+        }
+    }
+}
+
 /// Live HTTP probe snapshot for a localhost preview URL.
 #[derive(Clone, Debug)]
 pub(super) struct PreviewProbe {
@@ -545,6 +584,161 @@ impl ChatWindow {
             return;
         }
         self.run_in_terminal_tab(None, Some("Setup".into()), cmd, cx);
+    }
+
+    /// Opens a workspace HTML, SVG, or Markdown file directly inside the Live Preview tab
+    /// (rendering HTML/SVG live via native WebView on macOS and Markdown via GPUI TextView).
+    pub(super) fn open_preview_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        if proj
+            .hidden_paths
+            .iter()
+            .any(|rule| superviser_core::project::path_matches_rule(&rel_path, rule))
+        {
+            self.preview_error = Some(format!("`{rel_path}` is hidden by project privacy rules."));
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        self.preview_error = None;
+        self.preview_show_source = false;
+        self.preview_source_text = None;
+        self.preview_loading = true;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let gen_id = self.preview_gen;
+        let low = rel_path.to_ascii_lowercase();
+        let is_md = low.ends_with(".md") || low.ends_with(".markdown");
+
+        if is_md {
+            self.html_preview_host.borrow_mut().hide();
+            let pid = proj.id.clone();
+            let sid = self.active_session.clone();
+            let rel_req = rel_path.clone();
+            let app = self.backend.app.clone();
+            let (tx, rx) = oneshot::channel();
+            self.backend.tokio.spawn_blocking(move || {
+                let res = files::read_project_file_for_chat(
+                    &app,
+                    &pid,
+                    sid.as_deref(),
+                    &rel_req,
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(res) = rx.await else { return };
+                let _ = this.update(cx, |this, cx| {
+                    if this.preview_gen != gen_id {
+                        return;
+                    }
+                    this.preview_loading = false;
+                    match res {
+                        Ok(read) => {
+                            this.preview_source_text = Some(read.content.clone());
+                            this.preview_target = Some(PreviewTarget::LocalMarkdown {
+                                rel_path,
+                                content: read.content,
+                            });
+                        }
+                        Err(err) => {
+                            this.preview_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        // Local HTML / SVG preview: validate canonical containment, then load in native WKWebView
+        // while reading the source off-thread so the Preview | Source toggle is instant.
+        match html_preview::resolve_local_html_preview_path(&root, &rel_path) {
+            Ok((abs_path, canonical_root)) => {
+                let target = PreviewTarget::LocalHtml {
+                    rel_path: rel_path.clone(),
+                    abs_path: abs_path.clone(),
+                    root: canonical_root.clone(),
+                };
+                if let Some(src) = target.web_source() {
+                    self.html_preview_host.borrow_mut().load(src);
+                }
+                self.preview_target = Some(target);
+                let pid = proj.id.clone();
+                let sid = self.active_session.clone();
+                let app = self.backend.app.clone();
+                let (tx, rx) = oneshot::channel();
+                self.backend.tokio.spawn_blocking(move || {
+                    let res = files::read_project_file_for_chat(
+                        &app,
+                        &pid,
+                        sid.as_deref(),
+                        &rel_path,
+                    )
+                    .ok()
+                    .map(|r| r.content);
+                    let _ = tx.send(res);
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(src_text) = rx.await else { return };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.preview_gen != gen_id {
+                            return;
+                        }
+                        this.preview_loading = false;
+                        this.preview_source_text = src_text;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.preview_loading = false;
+                self.preview_error = Some(format!("{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens a localhost dev-server URL inside the Live Preview tab (live WebView + HTTP probe).
+    pub(super) fn open_preview_url(&mut self, raw_url: String, cx: &mut Context<Self>) {
+        let Some(url) = html_preview::normalize_local_preview_url(&raw_url) else {
+            self.preview_error =
+                Some("Only localhost URLs (http://localhost:…, 127.0.0.1, [::1]) can preview here.".into());
+            cx.notify();
+            return;
+        };
+        self.preview_error = None;
+        self.preview_show_source = false;
+        self.preview_target = Some(PreviewTarget::LocalUrl(url.clone()));
+        self.html_preview_host
+            .borrow_mut()
+            .load(html_preview::WebPreviewSource::LocalUrl(url.clone()));
+        self.probe_preview_url(url, cx);
+    }
+
+    /// Reloads the currently active preview target (WebView or local Markdown file).
+    pub(super) fn reload_active_preview(&mut self, cx: &mut Context<Self>) {
+        match self.preview_target.clone() {
+            Some(PreviewTarget::LocalHtml { rel_path, .. }) => {
+                self.html_preview_host.borrow_mut().reload();
+                self.open_preview_file(rel_path, cx);
+            }
+            Some(PreviewTarget::LocalMarkdown { rel_path, .. }) => {
+                self.open_preview_file(rel_path, cx);
+            }
+            Some(PreviewTarget::LocalUrl(url)) => {
+                self.html_preview_host.borrow_mut().reload();
+                self.probe_preview_url(url, cx);
+            }
+            None => {}
+        }
     }
 
     /// Probes a local `http://localhost:<port>` URL asynchronously to populate the Live Preview tab.
@@ -1022,7 +1216,7 @@ impl ChatWindow {
                                                 file_viewer::RightDockTab::Preview,
                                                 cx,
                                             );
-                                            this.probe_preview_url(url_open.clone(), cx);
+                                            this.open_preview_url(url_open.clone(), cx);
                                         })),
                                 )
                             })
@@ -1196,15 +1390,364 @@ impl ChatWindow {
     }
 
     /// Renders the Live Preview tab body inside the unified right-hand Workspace Dock:
-    /// auto-detected localhost dev servers (with live HTTP probe + open in browser) and
-    /// workspace HTML/SVG/Markdown files.
+    /// renders HTML/SVG files & localhost servers LIVE (via embedded native WKWebView on macOS),
+    /// Markdown files via GPUI TextView, and includes a `Preview | Source` toggle + Reload + Open.
     pub(super) fn render_live_preview_body(
         &self,
         p: crate::theme::Palette,
-        _is_dark: bool,
+        is_dark: bool,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mono_font = crate::design::font::mono();
+
+        if let Some(target) = self.preview_target.clone() {
+            let show_source = self.preview_show_source;
+            let label = target.label().to_string();
+            let web_source = target.web_source();
+            let local_rel_for_files = match &target {
+                PreviewTarget::LocalHtml { rel_path, .. }
+                | PreviewTarget::LocalMarkdown { rel_path, .. } => Some(rel_path.clone()),
+                PreviewTarget::LocalUrl(_) => None,
+            };
+            let target_for_external = target.clone();
+            let probe_status = self
+                .preview_probe
+                .as_ref()
+                .filter(|pr| matches!(&target, PreviewTarget::LocalUrl(u) if u == &pr.url))
+                .and_then(|pr| pr.status);
+
+            return v_flex()
+                .size_full()
+                .min_h_0()
+                // Compact active-preview toolbar
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.6))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("preview-back-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ArrowLeft)
+                                        .tooltip("Back to Preview list")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preview_target = None;
+                                            this.preview_show_source = false;
+                                            this.preview_source_text = None;
+                                            this.preview_error = None;
+                                            this.html_preview_host.borrow_mut().hide();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .when_some(probe_status, |row, code| {
+                                    let col = if (200..300).contains(&code) {
+                                        p.good
+                                    } else if (300..400).contains(&code) {
+                                        p.info
+                                    } else {
+                                        p.bad
+                                    };
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(col.opacity(0.14))
+                                            .font_family(mono_font)
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(col)
+                                            .child(format!("{code}")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                // Preview | Source segmented switch
+                                .child(
+                                    h_flex()
+                                        .p(px(1.5))
+                                        .gap(px(1.5))
+                                        .rounded(crate::design::radius::SM)
+                                        .bg(p.chip)
+                                        .border_1()
+                                        .border_color(p.line.opacity(0.6))
+                                        .child(
+                                            div()
+                                                .id("preview-mode-live")
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py(px(1.5))
+                                                .rounded(crate::design::radius::XS)
+                                                .bg(if !show_source {
+                                                    if is_dark { p.surface_subtle } else { p.panel }
+                                                } else {
+                                                    hsla(0.0, 0.0, 0.0, 0.0)
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(if !show_source {
+                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if !show_source { p.text } else { p.muted })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_show_source = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Preview"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("preview-mode-source")
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .py(px(1.5))
+                                                .rounded(crate::design::radius::XS)
+                                                .bg(if show_source {
+                                                    if is_dark { p.surface_subtle } else { p.panel }
+                                                } else {
+                                                    hsla(0.0, 0.0, 0.0, 0.0)
+                                                })
+                                                .text_size(px(10.5))
+                                                .font_weight(if show_source {
+                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if show_source { p.text } else { p.muted })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.preview_show_source = true;
+                                                    this.html_preview_host.borrow_mut().hide();
+                                                    cx.notify();
+                                                }))
+                                                .child("Source"),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("preview-reload-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("Reload preview")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reload_active_preview(cx);
+                                        })),
+                                )
+                                .when_some(local_rel_for_files, |row, rel| {
+                                    row.child(
+                                        Button::new("preview-jump-files")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::FileCode)
+                                            .tooltip("Open in Files viewer")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.html_preview_host.borrow_mut().hide();
+                                                this.open_file_in_viewer(rel.clone(), None, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("preview-open-external")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::ExternalLink)
+                                        .tooltip("Open in default browser")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match &target_for_external {
+                                                PreviewTarget::LocalUrl(u) => {
+                                                    if let Err(e) = files::open_local_url(u) {
+                                                        this.show_toast(format!("{e}"), None, cx);
+                                                    }
+                                                }
+                                                PreviewTarget::LocalHtml { rel_path, .. }
+                                                | PreviewTarget::LocalMarkdown {
+                                                    rel_path, ..
+                                                } => {
+                                                    if let Some(pid) =
+                                                        this.selected_project.as_deref()
+                                                    {
+                                                        let sid = this.active_session.as_deref();
+                                                        if let Err(e) = files::open_file_for_chat(
+                                                            &this.backend.app,
+                                                            pid,
+                                                            sid,
+                                                            rel_path,
+                                                            "default",
+                                                            None,
+                                                        ) {
+                                                            this.show_toast(
+                                                                format!("{e:#}"),
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+                // Main Preview Viewport
+                .child(match (&target, show_source) {
+                    (PreviewTarget::LocalMarkdown { content, .. }, false) => div()
+                        .id("preview-markdown-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .p_4()
+                        .child(
+                            TextView::markdown("preview-markdown-view", content.clone())
+                                .selectable(true),
+                        )
+                        .into_any_element(),
+                    (_, false) if web_source.is_some() => {
+                        let source = web_source.unwrap();
+                        if html_preview::NativeHtmlPreview::is_supported() {
+                            let host = self.html_preview_host.clone();
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .bg(p.bg)
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| bounds,
+                                        move |bounds, _, _, _| {
+                                            host.borrow_mut().sync_and_show(bounds, &source);
+                                        },
+                                    )
+                                    .size_full(),
+                                )
+                                .into_any_element()
+                        } else {
+                            let fallback_text = self
+                                .preview_probe
+                                .as_ref()
+                                .map(|pr| pr.body_snippet.clone())
+                                .or_else(|| self.preview_source_text.clone())
+                                .unwrap_or_else(|| {
+                                    "Embedded live WebView preview is currently available on macOS. Click the external-link button above to open in your browser."
+                                        .into()
+                                });
+                            div()
+                                .id("preview-fallback-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .p_3()
+                                .child(
+                                    div()
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(fallback_text),
+                                )
+                                .into_any_element()
+                        }
+                    }
+                    (_, true) => {
+                        let probe_header = match &target {
+                            PreviewTarget::LocalUrl(_) => self.preview_probe.as_ref().map(|pr| {
+                                let mut meta = Vec::new();
+                                if let Some(t) = pr.title.as_deref().filter(|t| !t.is_empty()) {
+                                    meta.push(t.to_string());
+                                }
+                                if let Some(ct) = pr.content_type.as_deref().filter(|c| !c.is_empty()) {
+                                    meta.push(ct.to_string());
+                                }
+                                meta.join(" · ")
+                            }),
+                            _ => None,
+                        };
+                        let source_body = match &target {
+                            PreviewTarget::LocalUrl(_) => self
+                                .preview_probe
+                                .as_ref()
+                                .map(|pr| {
+                                    if let Some(err) = &pr.error {
+                                        err.clone()
+                                    } else {
+                                        pr.body_snippet.clone()
+                                    }
+                                })
+                                .unwrap_or_else(|| "Loading HTTP response…".into()),
+                            _ => self
+                                .preview_source_text
+                                .clone()
+                                .unwrap_or_else(|| "Loading source…".into()),
+                        };
+                        div()
+                            .id("preview-source-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .p_3()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .when_some(
+                                        probe_header.filter(|h| !h.is_empty()),
+                                        |col, hdr| {
+                                            col.child(
+                                                div()
+                                                    .font_family(mono_font)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted)
+                                                    .child(hdr),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono_font)
+                                            .text_size(px(11.0))
+                                            .line_height(px(17.0))
+                                            .text_color(p.text.opacity(0.9))
+                                            .child(source_body),
+                                    ),
+                            )
+                            .into_any_element()
+                    }
+                    _ => div().flex_1().into_any_element(),
+                })
+                .into_any_element();
+        }
+
         let preview_files: Vec<&String> = self
             .workspace_files
             .iter()
@@ -1221,7 +1764,7 @@ impl ChatWindow {
         v_flex()
             .size_full()
             .min_h_0()
-            // URL bar for probing any localhost dev server
+            // URL bar for opening any localhost dev server live
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -1242,11 +1785,11 @@ impl ChatWindow {
                         Button::new("preview-probe-go")
                             .primary()
                             .xsmall()
-                            .label("Inspect")
+                            .label("Preview")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let url = this.preview_url_input.read(cx).value().trim().to_string();
                                 if !url.is_empty() {
-                                    this.probe_preview_url(url, cx);
+                                    this.open_preview_url(url, cx);
                                 }
                             })),
                     )
@@ -1282,6 +1825,18 @@ impl ChatWindow {
                             .w_full()
                             .p_3()
                             .gap_3()
+                            .when_some(self.preview_error.clone(), |col, err| {
+                                col.child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded(crate::design::radius::SM)
+                                        .bg(p.bad.opacity(0.12))
+                                        .text_xs()
+                                        .text_color(p.bad)
+                                        .child(err),
+                                )
+                            })
                             // Detected localhost servers from terminal output
                             .when(!self.detected_preview_urls.is_empty(), |col| {
                                 col.child(
@@ -1340,7 +1895,7 @@ impl ChatWindow {
                                                                             )
                                                                         },
                                                                     );
-                                                                    this.probe_preview_url(
+                                                                    this.open_preview_url(
                                                                         u_probe.clone(),
                                                                         cx,
                                                                     );
@@ -1387,100 +1942,7 @@ impl ChatWindow {
                                         )),
                                 )
                             })
-                            // Live HTTP probe card
-                            .when(self.preview_loading, |col| {
-                                col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.accent)
-                                        .child("Probing local server…"),
-                                )
-                            })
-                            .when_some(self.preview_probe.as_ref(), |col, probe| {
-                                let status_color = match probe.status {
-                                    Some(s) if (200..300).contains(&s) => p.good,
-                                    Some(s) if (300..400).contains(&s) => p.info,
-                                    Some(_) => p.bad,
-                                    None => p.bad,
-                                };
-                                col.child(
-                                    v_flex()
-                                        .w_full()
-                                        .p_2p5()
-                                        .gap_1p5()
-                                        .rounded(crate::design::radius::MD)
-                                        .bg(p.surface_subtle)
-                                        .border_1()
-                                        .border_color(p.line.opacity(0.75))
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_xs()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(p.text)
-                                                        .truncate()
-                                                        .child(
-                                                            probe
-                                                                .title
-                                                                .clone()
-                                                                .unwrap_or_else(|| probe.url.clone()),
-                                                        ),
-                                                )
-                                                .when_some(probe.status, |row, code| {
-                                                    row.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded(crate::design::radius::XS)
-                                                            .bg(status_color.opacity(0.14))
-                                                            .font_family(mono_font)
-                                                            .text_size(px(10.5))
-                                                            .font_weight(
-                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                            )
-                                                            .text_color(status_color)
-                                                            .child(format!("HTTP {code}")),
-                                                    )
-                                                }),
-                                        )
-                                        .when_some(probe.content_type.clone(), |box_, ct| {
-                                            box_.child(
-                                                div()
-                                                    .font_family(mono_font)
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.muted)
-                                                    .child(ct),
-                                            )
-                                        })
-                                        .when_some(probe.error.clone(), |box_, err| {
-                                            box_.child(
-                                                div().text_xs().text_color(p.bad).child(err),
-                                            )
-                                        })
-                                        .when(!probe.body_snippet.is_empty(), |box_| {
-                                            box_.child(
-                                                div()
-                                                    .w_full()
-                                                    .max_h(px(220.0))
-                                                    .overflow_hidden()
-                                                    .p_2()
-                                                    .rounded(crate::design::radius::SM)
-                                                    .bg(p.bg)
-                                                    .font_family(mono_font)
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.muted)
-                                                    .child(probe.body_snippet.clone()),
-                                            )
-                                        }),
-                                )
-                            })
-                            // Workspace HTML / SVG / Markdown files
+                            // Workspace HTML / SVG / Markdown files — click to render LIVE in Preview
                             .child(
                                 v_flex()
                                     .gap_1()
@@ -1502,43 +1964,71 @@ impl ChatWindow {
                                     .children(preview_files.into_iter().enumerate().map(
                                         |(pi, rel)| {
                                             let open_rel = rel.clone();
+                                            let low = rel.to_ascii_lowercase();
+                                            let kind_badge = if low.ends_with(".md") {
+                                                "Markdown"
+                                            } else if low.ends_with(".svg") {
+                                                "SVG"
+                                            } else {
+                                                "HTML"
+                                            };
                                             h_flex()
                                                 .id(("preview-ws-file", pi))
                                                 .w_full()
                                                 .cursor_pointer()
                                                 .px_2()
-                                                .py_1()
+                                                .py_1p5()
                                                 .gap_1p5()
                                                 .items_center()
+                                                .justify_between()
                                                 .rounded(crate::design::radius::SM)
                                                 .hover(move |d| d.bg(p.hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.open_file_in_viewer(
-                                                        open_rel.clone(),
-                                                        None,
-                                                        cx,
-                                                    );
+                                                    this.open_preview_file(open_rel.clone(), cx);
                                                 }))
                                                 .child(
-                                                    Icon::new(IconName::FileText)
-                                                        .size(px(12.0))
-                                                        .text_color(p.accent),
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .child(
+                                                            Icon::new(if low.ends_with(".md") {
+                                                                IconName::FileText
+                                                            } else {
+                                                                IconName::Globe
+                                                            })
+                                                            .size(px(12.0))
+                                                            .text_color(p.accent),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .font_family(mono_font)
+                                                                .text_xs()
+                                                                .text_color(p.text)
+                                                                .truncate()
+                                                                .child(rel.clone()),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .font_family(mono_font)
-                                                        .text_xs()
-                                                        .text_color(p.text)
-                                                        .truncate()
-                                                        .child(rel.clone()),
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded(crate::design::radius::XS)
+                                                        .bg(p.chip)
+                                                        .text_size(px(9.5))
+                                                        .text_color(p.muted)
+                                                        .child(kind_badge),
                                                 )
                                         },
                                     )),
                             ),
                     ),
             )
+            .into_any_element()
     }
 }
 

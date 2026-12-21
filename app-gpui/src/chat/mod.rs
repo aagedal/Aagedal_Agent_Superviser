@@ -76,6 +76,7 @@ mod command_palette;
 mod composer_ux;
 mod diff_review;
 mod file_viewer;
+mod html_preview;
 mod split_pane;
 mod terminal_drawer;
 mod context_popovers;
@@ -499,6 +500,11 @@ pub struct ChatWindow {
     preview_probe: Option<terminal_drawer::PreviewProbe>,
     preview_loading: bool,
     preview_gen: u64,
+    preview_target: Option<terminal_drawer::PreviewTarget>,
+    preview_show_source: bool,
+    preview_source_text: Option<String>,
+    preview_error: Option<String>,
+    html_preview_host: std::rc::Rc<std::cell::RefCell<html_preview::NativeHtmlPreview>>,
     // Off-thread project scripts cache (avoids disk I/O during render())
     cached_discovered_scripts: HashMap<PathBuf, Vec<superviser_core::project::ProjectScript>>,
     scripts_discover_gen: u64,
@@ -977,7 +983,7 @@ impl ChatWindow {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let url = this.preview_url_input.read(cx).value().trim().to_string();
                     if !url.is_empty() {
-                        this.probe_preview_url(url, cx);
+                        this.open_preview_url(url, cx);
                     }
                 }
             },
@@ -1665,6 +1671,13 @@ impl ChatWindow {
             preview_probe: None,
             preview_loading: false,
             preview_gen: 0,
+            preview_target: None,
+            preview_show_source: false,
+            preview_source_text: None,
+            preview_error: None,
+            html_preview_host: std::rc::Rc::new(std::cell::RefCell::new(
+                html_preview::NativeHtmlPreview::default(),
+            )),
             cached_discovered_scripts: HashMap::new(),
             scripts_discover_gen: 0,
             session_snapshot_cache: HashMap::new(),
@@ -1729,6 +1742,11 @@ impl ChatWindow {
             this.ensure_initialized(cx);
         }
         this
+    }
+
+    /// Hides the native embedded HTML preview view (called when leaving Chat mode or closing Preview).
+    pub fn hide_native_preview(&self) {
+        self.html_preview_host.borrow_mut().hide();
     }
 
     /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
@@ -7928,6 +7946,26 @@ impl Render for ChatWindow {
             && self.active_right_dock_tab() == file_viewer::RightDockTab::Workspace;
         self.info_panel_last_rendered
             .set(show_floating_info_panel.then(Instant::now));
+        let any_modal_over_preview = self.show_command_palette
+            || self.show_shortcuts_help
+            || self.show_projects_popout
+            || self.show_skills_panel
+            || self.git_panel.is_some()
+            || self.inspected_image.is_some()
+            || self.pending_handoff.is_some()
+            || self.confirm_delete_chat.is_some()
+            || self.confirm_git_merge.is_some()
+            || self.confirm_git_ship
+            || self.confirm_discard_subagent_patch.is_some()
+            || self.skill_editor.is_some();
+        let preview_webview_active = show_unified_right_dock
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Preview
+            && self.preview_target.as_ref().is_some_and(|t| t.is_web())
+            && !self.preview_show_source
+            && !any_modal_over_preview;
+        if !preview_webview_active {
+            self.html_preview_host.borrow_mut().hide();
+        }
 
         h_flex()
             .id("chat-window-root")
