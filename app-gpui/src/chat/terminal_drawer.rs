@@ -93,6 +93,38 @@ impl TerminalTab {
     }
 }
 
+/// Finds the best default `index.html` / `index.htm` file in `workspace_files` to render
+/// automatically when opening the Preview tab (preferring root `index.html`, then shallowest
+/// nested `index.html`, while skipping any file matched by `hidden_paths`).
+pub(super) fn find_default_preview_index(
+    workspace_files: &[String],
+    hidden_paths: &[String],
+) -> Option<String> {
+    let mut candidates: Vec<(usize, u8, &str)> = workspace_files
+        .iter()
+        .filter_map(|rel| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            let ext_rank = if name.eq_ignore_ascii_case("index.html") {
+                0u8
+            } else if name.eq_ignore_ascii_case("index.htm") {
+                1u8
+            } else {
+                return None;
+            };
+            if hidden_paths
+                .iter()
+                .any(|rule| superviser_core::project::path_matches_rule(rel, rule))
+            {
+                return None;
+            }
+            let depth = rel.bytes().filter(|&b| b == b'/').count();
+            Some((depth, ext_rank, rel.as_str()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    candidates.first().map(|(_, _, rel)| (*rel).to_string())
+}
+
 /// Active target rendered inside the right-hand Preview tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PreviewTarget {
@@ -591,12 +623,29 @@ impl ChatWindow {
         self.run_in_terminal_tab(None, Some("Setup".into()), cmd, cx);
     }
 
+    /// Automatically opens the workspace's default `index.html` / `index.htm` when entering the
+    /// Preview tab with no active target (unless the user explicitly clicked Back to the list).
+    pub(super) fn maybe_auto_open_index_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_target.is_some() || self.preview_dismissed_auto {
+            return;
+        }
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        if let Some(index_rel) =
+            find_default_preview_index(&self.workspace_files, &proj.hidden_paths)
+        {
+            self.open_preview_file(index_rel, cx);
+        }
+    }
+
     /// Opens a workspace HTML, SVG, or Markdown file directly inside the Live Preview tab
     /// (rendering HTML/SVG live via native WebView on macOS and Markdown via GPUI TextView).
     pub(super) fn open_preview_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
         let Some(proj) = self.active_project() else {
             return;
         };
+        self.preview_dismissed_auto = false;
         if proj
             .hidden_paths
             .iter()
@@ -610,6 +659,7 @@ impl ChatWindow {
             return;
         };
         self.preview_error = None;
+        self.preview_dismissed_auto = false;
         self.preview_show_source = false;
         self.preview_source_text = None;
         self.preview_loading = true;
@@ -718,6 +768,7 @@ impl ChatWindow {
             return;
         };
         self.preview_error = None;
+        self.preview_dismissed_auto = false;
         self.preview_show_source = false;
         self.preview_target = Some(PreviewTarget::Url(url.clone()));
         self.probe_preview_url(url, cx);
@@ -1446,6 +1497,7 @@ impl ChatWindow {
                                         .tooltip("Back to Preview list")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.preview_target = None;
+                                            this.preview_dismissed_auto = true;
                                             this.preview_show_source = false;
                                             this.preview_source_text = None;
                                             this.preview_error = None;
@@ -2059,6 +2111,36 @@ mod tests {
         assert_eq!(
             extract_html_title("<html><head><TITLE> My App </TITLE></head></html>"),
             Some("My App".into())
+        );
+    }
+
+    #[test]
+    fn picks_root_or_shallowest_index_html_for_auto_preview() {
+        let files = vec![
+            "src/main.rs".into(),
+            "docs/nested/index.html".into(),
+            "public/index.html".into(),
+            "about.html".into(),
+        ];
+        assert_eq!(
+            find_default_preview_index(&files, &[]),
+            Some("public/index.html".into())
+        );
+
+        let with_root = vec![
+            "public/index.html".into(),
+            "index.htm".into(),
+            "index.html".into(),
+        ];
+        assert_eq!(
+            find_default_preview_index(&with_root, &[]),
+            Some("index.html".into())
+        );
+
+        // Respects hidden_paths when selecting an automatic preview target.
+        assert_eq!(
+            find_default_preview_index(&files, &["public/".into()]),
+            Some("docs/nested/index.html".into())
         );
     }
 }

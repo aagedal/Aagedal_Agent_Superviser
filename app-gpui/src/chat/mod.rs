@@ -28,7 +28,8 @@ use gpui_kit::{
     ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, canvas, div, hsla, img, point, px, rgb,
+    Subscription, UniformListScrollHandle, Window, canvas, div, hsla, img, point, px, rgb,
+    uniform_list,
 };
 use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
@@ -59,7 +60,7 @@ use crate::backend::{Backend, MutexExt};
 use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::theme::palette;
 use crate::windows::{
-    choose_folder, open_folder_in_file_manager, open_learn, open_project_settings, open_settings,
+    choose_folder, open_folder_in_file_manager, open_project_settings, open_settings,
     open_settings_subscriptions,
 };
 use crate::{
@@ -169,6 +170,8 @@ pub struct ChatWindow {
     sidebar_filters_open: bool,
     sidebar_width: f32,
     sidebar_resizing: Option<(f32, f32)>,
+    sidebar_uniform_scroll_handle: UniformListScrollHandle,
+    hovered_sidebar_session: Option<(String, String)>,
     mru_sessions: Vec<(String, String, ChatEngine)>,
     collapsed_projects: HashSet<String>,
     sidebar_group_by_project: bool,
@@ -501,6 +504,7 @@ pub struct ChatWindow {
     preview_loading: bool,
     preview_gen: u64,
     preview_target: Option<terminal_drawer::PreviewTarget>,
+    preview_dismissed_auto: bool,
     preview_show_source: bool,
     preview_source_text: Option<String>,
     preview_error: Option<String>,
@@ -1357,6 +1361,8 @@ impl ChatWindow {
             sidebar_filters_open: false,
             sidebar_width: 286.0,
             sidebar_resizing: None,
+            sidebar_uniform_scroll_handle: UniformListScrollHandle::new(),
+            hovered_sidebar_session: None,
             mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
             sidebar_group_by_project,
@@ -1672,6 +1678,7 @@ impl ChatWindow {
             preview_loading: false,
             preview_gen: 0,
             preview_target: None,
+            preview_dismissed_auto: false,
             preview_show_source: false,
             preview_source_text: None,
             preview_error: None,
@@ -7227,6 +7234,7 @@ impl Render for ChatWindow {
             group_by_project,
             rendered_pinned_sessions,
             rendered_active_sessions,
+            virtual_active_list,
             rendered_working_sessions,
             rendered_archived_sessions,
         ) = if self.sidebar_collapsed {
@@ -7240,6 +7248,7 @@ impl Render for ChatWindow {
                 false,
                 Vec::new(),
                 Vec::new(),
+                None,
                 Vec::new(),
                 Vec::new(),
             )
@@ -7272,9 +7281,10 @@ impl Render for ChatWindow {
             }
             *prev = current_order;
         }
-        let active_subagents = self.backend.app.subagents.active_count_by_session();
-        let active_pr_watches = self.backend.app.pr_watcher.active_watches_by_session();
-        let chat_titles = self.backend.app.chat_titles_snapshot();
+        let active_subagents = std::rc::Rc::new(self.backend.app.subagents.active_count_by_session());
+        let active_pr_watches = std::rc::Rc::new(self.backend.app.pr_watcher.active_watches_by_session());
+        let chat_titles = std::rc::Rc::new(self.backend.app.chat_titles_snapshot());
+        let sidebar_theme_cfg = std::rc::Rc::new(crate::theme::current_theme_config());
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
         let working_count = working_sessions.len();
         let working_expanded = self.show_working_shelf
@@ -7326,10 +7336,12 @@ impl Render for ChatWindow {
                     *depth,
                     false,
                     true,
+                    search_empty,
                     any_subscription_session,
                     &active_subagents,
                     &active_pr_watches,
                     &chat_titles,
+                    &sidebar_theme_cfg,
                     p,
                     window,
                     cx,
@@ -7338,7 +7350,17 @@ impl Render for ChatWindow {
             })
             .collect();
 
-        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if group_by_project {
+        // Use GPUI's `uniform_list` virtualization in flat mode whenever every active row has
+        // uniform height so scrolling stays 120 FPS even with hundreds of threads.
+        let use_virtual_active_list = !group_by_project
+            && search_empty
+            && self.confirm_delete_chat.is_none()
+            && self.renaming_session.is_none()
+            && !active_sessions.is_empty();
+
+        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if use_virtual_active_list {
+            Vec::new()
+        } else if group_by_project {
             // Order projects by most-recently-active chat, then append any remaining configured projects.
             let mut project_order: Vec<(String, String, Isolation)> = Vec::new();
             for (s, _) in &active_sessions {
@@ -7444,10 +7466,12 @@ impl Render for ChatWindow {
                                 *depth,
                                 false,
                                 false,
+                                search_empty,
                                 any_subscription_session,
                                 &active_subagents,
                                 &active_pr_watches,
                                 &chat_titles,
+                                &sidebar_theme_cfg,
                                 p,
                                 window,
                                 cx,
@@ -7616,10 +7640,12 @@ impl Render for ChatWindow {
                         *depth,
                         false,
                         true,
+                        search_empty,
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
                         &chat_titles,
+                        &sidebar_theme_cfg,
                         p,
                         window,
                         cx,
@@ -7639,10 +7665,12 @@ impl Render for ChatWindow {
                         *depth,
                         false,
                         true,
+                        search_empty,
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
                         &chat_titles,
+                        &sidebar_theme_cfg,
                         p,
                         window,
                         cx,
@@ -7664,10 +7692,12 @@ impl Render for ChatWindow {
                         *depth,
                         true,
                         true,
+                        search_empty,
                         any_subscription_session,
                         &active_subagents,
                         &active_pr_watches,
                         &chat_titles,
+                        &sidebar_theme_cfg,
                         p,
                         window,
                         cx,
@@ -7678,10 +7708,61 @@ impl Render for ChatWindow {
         } else {
             Vec::new()
         };
+        let active_empty_all = active_sessions.is_empty()
+            && pinned_sessions.is_empty()
+            && working_sessions.is_empty();
+        let virtual_active_list: Option<gpui_kit::AnyElement> = if use_virtual_active_list {
+            let active_rc = std::rc::Rc::new(active_sessions);
+            let sub_rc = active_subagents.clone();
+            let pr_rc = active_pr_watches.clone();
+            let titles_rc = chat_titles.clone();
+            let theme_rc = sidebar_theme_cfg.clone();
+            let item_count = active_rc.len();
+            Some(
+                uniform_list(
+                    "chat-list-virtual",
+                    item_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .filter_map(|i| {
+                                let (s, depth) = active_rc.get(i)?;
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .pb(px(4.0))
+                                        .child(this.render_session_row(
+                                            i,
+                                            s,
+                                            *depth,
+                                            false,
+                                            true,
+                                            true,
+                                            any_subscription_session,
+                                            &sub_rc,
+                                            &pr_rc,
+                                            &titles_rc,
+                                            &theme_rc,
+                                            p,
+                                            window,
+                                            cx,
+                                        ))
+                                        .into_any_element(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .track_scroll(&self.sidebar_uniform_scroll_handle)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
         (
-            active_sessions.is_empty()
-                && pinned_sessions.is_empty()
-                && working_sessions.is_empty(),
+            active_empty_all,
             working_count,
             working_expanded,
             archived_count,
@@ -7690,6 +7771,7 @@ impl Render for ChatWindow {
             group_by_project,
             rendered_pinned_sessions,
             rendered_active_sessions,
+            virtual_active_list,
             rendered_working_sessions,
             rendered_archived_sessions,
         )
@@ -7929,7 +8011,7 @@ impl Render for ChatWindow {
         let sidebar_w = if self.sidebar_collapsed {
             0.0
         } else {
-            self.sidebar_width.clamp(240.0, 420.0)
+            self.sidebar_width.clamp(256.0, 420.0)
         };
         let sidebar_active_count = self
             .sessions
@@ -8000,7 +8082,7 @@ impl Render for ChatWindow {
                         return;
                     }
                     let delta = ev.position.x.as_f32() - start_x;
-                    let next = (start_w + delta).clamp(240.0, 420.0);
+                    let next = (start_w + delta).clamp(256.0, 420.0);
                     if (next - this.sidebar_width).abs() >= 0.5 {
                         this.sidebar_width = next;
                         cx.notify();
@@ -8371,8 +8453,9 @@ impl Render for ChatWindow {
                     .w(px(sidebar_w))
                     .flex_shrink_0()
                     .h_full()
-                    // Top 44px draggable strip hosting the adaptive Chat/Server/Automations mode
-                    // switcher (Settings and Learn live in the bottom-left sidebar footer).
+                    // Top 44px draggable strip hosting the 5-mode segmented switcher
+                    // (Chat / Server / Automations / Settings / Learn), showing only the active
+                    // mode's name so all 5 stay accessible without clipping.
                     .child({
                         let tl_pad = crate::design::traffic_light_left_padding(window);
                         let avail_w = (sidebar_w - tl_pad.as_f32() - 10.0).max(0.0);
@@ -8849,45 +8932,37 @@ impl Render for ChatWindow {
                                         .child(sidebar_filter_strip),
                                 )
                             })
-                    .child(
-                        div()
-                            .id("chat-list")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .mt_1()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .when_some(self.starting_note.clone(), |col, note| {
-                                        col.child(
-                                            div()
-                                                .px_2()
-                                                .py_1()
-                                                .text_xs()
-                                                .text_color(p.muted)
-                                                .child(note),
-                                        )
-                                    })
-                                    .when_some(self.sessions_error.clone(), |col, err| {
-                                        col.child(
-                                            div()
-                                                .px_2()
-                                                .py_1()
-                                                .text_xs()
-                                                .text_color(p.bad)
-                                                .child(err),
-                                        )
-                                    })
-                                    // Highlighted draft card when not grouped (grouped mode places it inside its project)
-                                    .when(
-                                        !group_by_project
-                                            && self.active_session.is_none()
-                                            && self.draft_open
-                                            && search_empty,
-                                        |col| {
+                    .child({
+                        if let Some(vlist) = virtual_active_list {
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .mt_1()
+                                .gap_1()
+                                .when_some(self.starting_note.clone(), |col, note| {
+                                    col.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(note),
+                                    )
+                                })
+                                .when_some(self.sessions_error.clone(), |col, err| {
+                                    col.child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .text_xs()
+                                            .text_color(p.bad)
+                                            .child(err),
+                                    )
+                                })
+                                .when(
+                                    self.active_session.is_none() && self.draft_open,
+                                    |col| {
                                         col.when_some(
                                             active_proj_badge.clone(),
                                             |col, (mono, pname, iso, bg, fg)| {
@@ -8967,7 +9042,7 @@ impl Render for ChatWindow {
                                                                 .items_center()
                                                                 .gap_1p5()
                                                                 .child(render_isolation_icon(
-                                                                    "draft-iso",
+                                                                    "draft-iso-v",
                                                                     iso,
                                                                     p,
                                                                 ))
@@ -8989,155 +9064,413 @@ impl Render for ChatWindow {
                                                 )
                                             },
                                         )
-                                    })
-                                    .child(self.render_thread_groups_sidebar_section(p, cx))
-                                    .when(!rendered_pinned_sessions.is_empty(), |col| {
-                                        col.child(
-                                            v_flex()
-                                                .w_full()
-                                                .gap_0p5()
-                                                .pb_1p5()
-                                                .mb_1()
-                                                .border_b_1()
-                                                .border_color(p.line.opacity(0.6))
-                                                .child(
-                                                    h_flex()
-                                                        .px_1p5()
-                                                        .py(px(2.0))
-                                                        .gap_1()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::Pin)
-                                                                .size(px(10.0))
+                                    },
+                                )
+                                .child(self.render_thread_groups_sidebar_section(p, cx))
+                                .when(!rendered_pinned_sessions.is_empty(), |col| {
+                                    col.child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .gap_0p5()
+                                            .pb_1p5()
+                                            .mb_0p5()
+                                            .border_b_1()
+                                            .border_color(p.line.opacity(0.6))
+                                            .child(
+                                                h_flex()
+                                                    .px_1p5()
+                                                    .py(px(2.0))
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .child(
+                                                        Icon::new(IconName::Pin)
+                                                            .size(px(10.0))
+                                                            .text_color(p.muted.opacity(0.8)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.muted.opacity(0.85))
+                                                            .child("PINNED"),
+                                                    ),
+                                            )
+                                            .children(rendered_pinned_sessions),
+                                    )
+                                })
+                                .child(vlist)
+                                .when(working_count > 0, |col| {
+                                    col.child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .gap_0p5()
+                                            .pt_1p5()
+                                            .border_t_1()
+                                            .border_color(p.line.opacity(0.6))
+                                            .child(
+                                                h_flex()
+                                                    .id("toggle-working-shelf")
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .py(px(3.0))
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(crate::design::radius::SM)
+                                                    .hover(|d| d.bg(p.hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.mark_sidebar_user_action();
+                                                        this.show_working_shelf =
+                                                            !this.show_working_shelf;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(if working_expanded {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronRight
+                                                                })
+                                                                .size(px(10.5))
                                                                 .text_color(p.muted.opacity(0.8)),
-                                                        )
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .size(px(6.0))
+                                                                    .rounded_full()
+                                                                    .bg(p.accent),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.accent)
+                                                                    .child("WORKING"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.muted)
+                                                            .child(format!("{working_count}")),
+                                                    ),
+                                            )
+                                            .when(working_expanded, |shelf| {
+                                                shelf.child(
+                                                    div()
+                                                        .id("working-shelf-scroll")
+                                                        .max_h(px(160.0))
+                                                        .w_full()
+                                                        .overflow_y_scroll()
                                                         .child(
-                                                            div()
-                                                                .text_size(px(10.0))
-                                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                                .text_color(p.muted.opacity(0.85))
-                                                                .child("PINNED"),
+                                                            v_flex()
+                                                                .w_full()
+                                                                .gap_0p5()
+                                                                .children(rendered_working_sessions),
                                                         ),
                                                 )
-                                                .children(rendered_pinned_sessions),
-                                        )
-                                    })
-                                    .children(rendered_active_sessions)
-                                    .when(working_count > 0, |col| {
-                                        col.child(
-                                            v_flex()
-                                                .w_full()
-                                                .gap_0p5()
-                                                .mt_1p5()
-                                                .pt_1p5()
-                                                .border_t_1()
-                                                .border_color(p.line.opacity(0.6))
-                                                .child(
-                                                    h_flex()
-                                                        .id("toggle-working-shelf")
-                                                        .cursor_pointer()
-                                                        .px_1p5()
-                                                        .py(px(3.0))
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .rounded(crate::design::radius::SM)
-                                                        .hover(|d| d.bg(p.hover))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.mark_sidebar_user_action();
-                                                            this.show_working_shelf =
-                                                                !this.show_working_shelf;
-                                                            cx.notify();
-                                                        }))
-                                                        .child(
-                                                            h_flex()
-                                                                .gap_1()
-                                                                .items_center()
-                                                                .child(
-                                                                    Icon::new(if working_expanded {
-                                                                        IconName::ChevronDown
-                                                                    } else {
-                                                                        IconName::ChevronRight
-                                                                    })
-                                                                    .size(px(10.5))
-                                                                    .text_color(p.muted.opacity(0.8)),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .size(px(6.0))
-                                                                        .rounded_full()
-                                                                        .bg(p.accent),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(px(10.0))
-                                                                        .font_weight(
-                                                                            gpui_kit::FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(p.accent)
-                                                                        .child("WORKING"),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.0))
-                                                                .text_color(p.muted)
-                                                                .child(format!("{working_count}")),
-                                                        ),
-                                                )
-                                                .when(working_expanded, |shelf| {
-                                                    shelf.children(rendered_working_sessions)
-                                                }),
-                                        )
-                                    })
-                                    .when(
-                                        active_sessions_empty && self.sidebar_filter != SidebarFilter::All,
-                                        |col| {
+                                            }),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("chat-list")
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .mt_1()
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .when_some(self.starting_note.clone(), |col, note| {
                                             col.child(
                                                 div()
                                                     .px_2()
-                                                    .py_3()
+                                                    .py_1()
                                                     .text_xs()
                                                     .text_color(p.muted)
-                                                    .child(match self.sidebar_filter {
-                                                        SidebarFilter::Active => "No active threads right now.",
-                                                        SidebarFilter::Attention => "All clear — no threads need attention.",
-                                                        SidebarFilter::All => "No chats yet.",
+                                                    .child(note),
+                                            )
+                                        })
+                                        .when_some(self.sessions_error.clone(), |col, err| {
+                                            col.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .text_color(p.bad)
+                                                    .child(err),
+                                            )
+                                        })
+                                        // Highlighted draft card when not grouped (grouped mode places it inside its project)
+                                        .when(
+                                            !group_by_project
+                                                && self.active_session.is_none()
+                                                && self.draft_open
+                                                && search_empty,
+                                            |col| {
+                                            col.when_some(
+                                                active_proj_badge.clone(),
+                                                |col, (mono, pname, iso, bg, fg)| {
+                                                    let draft_model = if self.engine.is_subscription() {
+                                                        self.selected_model_name()
+                                                    } else {
+                                                        self.selected_model
+                                                            .as_deref()
+                                                            .map(|id| self.model_name(id))
+                                                    };
+                                                    col.child(
+                                                        v_flex()
+                                                            .flex_shrink_0()
+                                                            .w_full()
+                                                            .px_2p5()
+                                                            .py_2()
+                                                            .gap_1()
+                                                            .rounded(crate::design::radius::MD)
+                                                            .border_1()
+                                                            .border_color(p.accent.opacity(0.55))
+                                                            .bg(p.selected)
+                                                            .child(
+                                                                h_flex()
+                                                                    .w_full()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .items_center()
+                                                                            .gap_1p5()
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .size(px(18.0))
+                                                                                    .flex_shrink_0()
+                                                                                    .rounded(px(4.0))
+                                                                                    .items_center()
+                                                                                    .justify_center()
+                                                                                    .bg(bg)
+                                                                                    .text_color(fg)
+                                                                                    .text_size(px(9.0))
+                                                                                    .font_weight(
+                                                                                        gpui_kit::FontWeight::BOLD,
+                                                                                    )
+                                                                                    .child(mono),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_xs()
+                                                                                    .text_color(p.muted)
+                                                                                    .truncate()
+                                                                                    .child(pname),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(p.accent)
+                                                                            .child("Draft"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .text_sm()
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .child("New chat"),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(render_isolation_icon(
+                                                                        "draft-iso",
+                                                                        iso,
+                                                                        p,
+                                                                    ))
+                                                                    .when_some(
+                                                                        draft_model,
+                                                                        |row, model| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .text_xs()
+                                                                                    .text_color(p.muted)
+                                                                                    .truncate()
+                                                                                    .child(model),
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                        })
+                                        .child(self.render_thread_groups_sidebar_section(p, cx))
+                                        .when(!rendered_pinned_sessions.is_empty(), |col| {
+                                            col.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_0p5()
+                                                    .pb_1p5()
+                                                    .mb_1()
+                                                    .border_b_1()
+                                                    .border_color(p.line.opacity(0.6))
+                                                    .child(
+                                                        h_flex()
+                                                            .px_1p5()
+                                                            .py(px(2.0))
+                                                            .gap_1()
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Pin)
+                                                                    .size(px(10.0))
+                                                                    .text_color(p.muted.opacity(0.8)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(p.muted.opacity(0.85))
+                                                                    .child("PINNED"),
+                                                            ),
+                                                    )
+                                                    .children(rendered_pinned_sessions),
+                                            )
+                                        })
+                                        .children(rendered_active_sessions)
+                                        .when(working_count > 0, |col| {
+                                            col.child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_0p5()
+                                                    .mt_1p5()
+                                                    .pt_1p5()
+                                                    .border_t_1()
+                                                    .border_color(p.line.opacity(0.6))
+                                                    .child(
+                                                        h_flex()
+                                                            .id("toggle-working-shelf")
+                                                            .cursor_pointer()
+                                                            .px_1p5()
+                                                            .py(px(3.0))
+                                                            .gap_1p5()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .rounded(crate::design::radius::SM)
+                                                            .hover(|d| d.bg(p.hover))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.mark_sidebar_user_action();
+                                                                this.show_working_shelf =
+                                                                    !this.show_working_shelf;
+                                                                cx.notify();
+                                                            }))
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(if working_expanded {
+                                                                            IconName::ChevronDown
+                                                                        } else {
+                                                                            IconName::ChevronRight
+                                                                        })
+                                                                        .size(px(10.5))
+                                                                        .text_color(p.muted.opacity(0.8)),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(6.0))
+                                                                            .rounded_full()
+                                                                            .bg(p.accent),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.0))
+                                                                            .font_weight(
+                                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(p.accent)
+                                                                            .child("WORKING"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(p.muted)
+                                                                    .child(format!("{working_count}")),
+                                                            ),
+                                                    )
+                                                    .when(working_expanded, |shelf| {
+                                                        shelf.children(rendered_working_sessions)
                                                     }),
                                             )
-                                        },
-                                    )
-                                    .when(
-                                        active_sessions_empty && !search_empty,
-                                        |col| {
-                                            col.child(
-                                                div()
-                                                    .px_2()
-                                                    .py_3()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child("No matching chats."),
-                                            )
-                                        },
-                                    )
-                                    .when(
-                                        active_sessions_empty
-                                            && search_empty
-                                            && !group_by_project
-                                            && !self.draft_open,
-                                        |col| {
-                                            col.child(
-                                                div()
-                                                    .px_2()
-                                                    .py_3()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child("No chats yet."),
-                                            )
-                                        },
-                                    ),
-                            ),
-                    )
+                                        })
+                                        .when(
+                                            active_sessions_empty && self.sidebar_filter != SidebarFilter::All,
+                                            |col| {
+                                                col.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_3()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child(match self.sidebar_filter {
+                                                            SidebarFilter::Active => "No active threads right now.",
+                                                            SidebarFilter::Attention => "All clear — no threads need attention.",
+                                                            SidebarFilter::All => "No chats yet.",
+                                                        }),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            active_sessions_empty && !search_empty,
+                                            |col| {
+                                                col.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_3()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("No matching chats."),
+                                                )
+                                            },
+                                        )
+                                        .when(
+                                            active_sessions_empty
+                                                && search_empty
+                                                && !group_by_project
+                                                && !self.draft_open,
+                                            |col| {
+                                                col.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_3()
+                                                        .text_xs()
+                                                        .text_color(p.muted)
+                                                        .child("No chats yet."),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .into_any_element()
+                        }
+                    })
                     .when(archived_count > 0, |col| {
                         col.child(
                             v_flex()
@@ -9217,43 +9550,25 @@ impl Render for ChatWindow {
                                 }),
                         )
                     })
-                    .child({
-                        let show_footer_labels = sidebar_w >= 264.0;
+                    .child(
                         h_flex()
                             .w_full()
                             .flex_shrink_0()
                             .pt_2()
                             .items_center()
                             .justify_between()
-                            .gap_1()
                             .border_t_1()
                             .border_color(p.line.opacity(0.7))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .child(
-                                        Button::new("toolbar-settings-toggle")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Settings)
-                                            .when(show_footer_labels, |b| b.label("Settings"))
-                                            .tooltip("Settings: models, projects, knowledge, speech & safety (⌘,)")
-                                            .on_click(|_, _, cx| {
-                                                open_settings(None, cx);
-                                            }),
-                                    )
-                                    .child(
-                                        Button::new("toolbar-learn-toggle")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::BookOpen)
-                                            .when(show_footer_labels, |b| b.label("Learn"))
-                                            .tooltip("Learn: interactive concept map & shell command explainer (⌘⇧L)")
-                                            .on_click(|_, _, cx| {
-                                                open_learn(cx);
-                                            }),
-                                    ),
+                                Button::new("toolbar-settings-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings)
+                                    .label("Settings")
+                                    .tooltip("Settings (⌘,)")
+                                    .on_click(|_, _, cx| {
+                                        open_settings(None, cx);
+                                    }),
                             )
                             .child(
                                 h_flex()
@@ -9286,8 +9601,8 @@ impl Render for ChatWindow {
                                                 cx.notify();
                                             })),
                                     ),
-                            )
-                    })
+                            ),
+                    )
                     }),
                 )
                 .child(

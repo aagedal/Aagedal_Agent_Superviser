@@ -437,6 +437,8 @@ impl ChatWindow {
             }
             RightDockTab::Preview => {
                 self.show_preview_panel = true;
+                self.refresh_workspace_files_if_needed(cx);
+                self.maybe_auto_open_index_preview(cx);
             }
             RightDockTab::SideChat => {
                 self.show_side_chat = true;

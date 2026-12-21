@@ -84,6 +84,7 @@ impl ChatWindow {
         self.diff_copied_path = None;
         self.diff_show_filter = false;
         self.preview_target = None;
+        self.preview_dismissed_auto = false;
         self.preview_show_source = false;
         self.preview_source_text = None;
         self.preview_error = None;

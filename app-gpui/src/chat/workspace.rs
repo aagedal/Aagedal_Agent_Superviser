@@ -76,6 +76,11 @@ impl ChatWindow {
                 {
                     this.workspace_files = files;
                     this.workspace_files_loaded = true;
+                    if this.is_right_dock_visible()
+                        && this.active_right_dock_tab() == file_viewer::RightDockTab::Preview
+                    {
+                        this.maybe_auto_open_index_preview(cx);
+                    }
                     cx.notify();
                 }
             });
