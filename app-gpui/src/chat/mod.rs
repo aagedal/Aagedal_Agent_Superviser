@@ -8340,9 +8340,9 @@ impl Render for ChatWindow {
                                 p,
                             ))
                     })
-                    // Sidebar body: quiet single-row top strip, collapsible search/filters, thread list
+                    // Sidebar body: always-accessible Search + Filter + Customize + New thread,
+                    // collapsible filters strip, and contextual T3-style thread cards.
                     .child({
-                        let show_search_row = self.sidebar_search_open || !search_empty;
                         let filters_active = self.filter_project.is_some()
                             || self.sidebar_filter != SidebarFilter::All;
                         let show_filters_row = self.sidebar_filters_open || filters_active;
@@ -8350,6 +8350,7 @@ impl Render for ChatWindow {
                         let cur_theme = crate::theme::current_theme_config();
                         let row_opts = cur_theme.sidebar_rows;
                         let cur_density = cur_theme.sidebar_density;
+                        let ent_group = cx.entity().downgrade();
                         v_flex()
                             .flex_1()
                             .min_h_0()
@@ -8358,69 +8359,47 @@ impl Render for ChatWindow {
                             .pb_2p5()
                             .pt_1()
                             .gap_1p5()
-                            // Single calm top action strip: New thread + quiet icon toggles
+                            // T3-style top bar: live Search input + Filter + Customize + New thread
                             .child(
                                 h_flex()
                                     .w_full()
                                     .flex_shrink_0()
                                     .gap_1()
                                     .items_center()
-                                    .justify_between()
                                     .child(
                                         h_flex()
-                                            .id("new-chat")
                                             .flex_1()
                                             .min_w_0()
-                                            .h(px(28.0))
-                                            .px_2()
-                                            .gap_1p5()
                                             .items_center()
-                                            .rounded(crate::design::radius::SM)
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(p.text.opacity(0.88))
-                                            .hover(move |d| d.bg(p.hover))
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("New thread (⌘N · ⌘⇧N to pick project)")
-                                                    .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.start_quick_new_chat(window, cx);
-                                            }))
+                                            .gap_1()
                                             .child(
-                                                Icon::new(IconName::SquarePen)
-                                                    .size(px(13.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(p.muted),
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.sidebar_search).small()),
                                             )
-                                            .child(div().truncate().child("New thread")),
+                                            .when(!search_empty, |row| {
+                                                row.child(
+                                                    Button::new("sidebar-clear-search")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Close)
+                                                        .tooltip("Clear search")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.sidebar_search_open = false;
+                                                            this.sidebar_search
+                                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                                            this.refresh_sidebar_search(cx);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         h_flex()
                                             .flex_shrink_0()
                                             .gap_0p5()
                                             .items_center()
-                                            .child(
-                                                Button::new("sidebar-toggle-search")
-                                                    .xsmall()
-                                                    .when(show_search_row, |b| b.primary())
-                                                    .when(!show_search_row, |b| b.ghost())
-                                                    .icon(IconName::Search)
-                                                    .tooltip("Search threads (⌘F)")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.sidebar_search_open = !this.sidebar_search_open;
-                                                        if this.sidebar_search_open {
-                                                            this.sidebar_search
-                                                                .update(cx, |s, cx| s.focus(window, cx));
-                                                        } else {
-                                                            this.sidebar_search
-                                                                .update(cx, |s, cx| s.set_value("", window, cx));
-                                                            this.refresh_sidebar_search(cx);
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
                                             .child(
                                                 div().relative().child(
                                                     Button::new("sidebar-toggle-filters")
@@ -8451,36 +8430,6 @@ impl Render for ChatWindow {
                                                 ),
                                             )
                                             .child(
-                                                Button::new("sidebar-toggle-grouping")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(if grouped {
-                                                        IconName::FolderTree
-                                                    } else {
-                                                        IconName::List
-                                                    })
-                                                    .tooltip(if grouped {
-                                                        "Grouped by project — click for unified list"
-                                                    } else {
-                                                        "Unified list — click to group by project"
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.mark_sidebar_user_action();
-                                                        let next = !grouped;
-                                                        this.sidebar_group_by_project = next;
-                                                        if let Err(e) = this
-                                                            .backend
-                                                            .app
-                                                            .set_sidebar_group_by_project(next)
-                                                        {
-                                                            tracing::warn!(
-                                                                "saving sidebar grouping: {e:#}"
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
                                                 Popover::new("sidebar-row-customize-popover")
                                                     .anchor(Anchor::TopRight)
                                                     .arrow(false)
@@ -8489,9 +8438,10 @@ impl Render for ChatWindow {
                                                             .xsmall()
                                                             .ghost()
                                                             .icon(IconName::Eye)
-                                                            .tooltip("Customize sidebar rows"),
+                                                            .tooltip("Customize sidebar layout & rows"),
                                                     )
                                                     .content(move |_, _, _| {
+                                                        let ent_grp = ent_group.clone();
                                                         let toggle_opt = |id: &'static str,
                                                                           label: &'static str,
                                                                           checked: bool,
@@ -8524,7 +8474,7 @@ impl Render for ChatWindow {
                                                                 )
                                                         };
                                                         v_flex()
-                                                            .w(px(208.0))
+                                                            .w(px(216.0))
                                                             .gap_1()
                                                             .child(
                                                                 div()
@@ -8543,8 +8493,8 @@ impl Render for ChatWindow {
                                                                     .bg(p.chip)
                                                                     .children(
                                                                         [
-                                                                            crate::theme::SidebarDensity::Compact,
                                                                             crate::theme::SidebarDensity::Comfortable,
+                                                                            crate::theme::SidebarDensity::Compact,
                                                                         ]
                                                                         .into_iter()
                                                                         .enumerate()
@@ -8577,6 +8527,53 @@ impl Render for ChatWindow {
                                                                                 })
                                                                                 .child(d.label())
                                                                         }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .id("sb-row-group-proj")
+                                                                    .w_full()
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .rounded(crate::design::radius::SM)
+                                                                    .hover(move |d| d.bg(p.hover))
+                                                                    .on_click(move |_, _, cx| {
+                                                                        if let Some(v) = ent_grp.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                this.mark_sidebar_user_action();
+                                                                                let next = !this.sidebar_group_by_project;
+                                                                                this.sidebar_group_by_project = next;
+                                                                                if let Err(e) = this
+                                                                                    .backend
+                                                                                    .app
+                                                                                    .set_sidebar_group_by_project(next)
+                                                                                {
+                                                                                    tracing::warn!(
+                                                                                        "saving sidebar grouping: {e:#}"
+                                                                                    );
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(p.text)
+                                                                            .child("Group by project"),
+                                                                    )
+                                                                    .child(
+                                                                        Icon::new(IconName::Check)
+                                                                            .size(px(12.0))
+                                                                            .text_color(if grouped {
+                                                                                p.accent
+                                                                            } else {
+                                                                                hsla(0.0, 0.0, 0.0, 0.0)
+                                                                            }),
                                                                     ),
                                                             )
                                                             .child(
@@ -8625,39 +8622,19 @@ impl Render for ChatWindow {
                                                                 |o| o.show_isolation = !o.show_isolation,
                                                             ))
                                                     }),
+                                            )
+                                            .child(
+                                                Button::new("new-chat")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(IconName::SquarePen)
+                                                    .tooltip("New thread (⌘N · ⌘⇧N to pick project)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.start_quick_new_chat(window, cx);
+                                                    })),
                                             ),
                                     ),
                             )
-                            // Collapsible Search row (appears on ⌘F, Search toggle, or active query)
-                            .when(show_search_row, |col| {
-                                col.child(
-                                    h_flex()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(Input::new(&self.sidebar_search).small()),
-                                        )
-                                        .child(
-                                            Button::new("sidebar-close-search")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .tooltip("Close search")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.sidebar_search_open = false;
-                                                    this.sidebar_search
-                                                        .update(cx, |s, cx| s.set_value("", window, cx));
-                                                    this.refresh_sidebar_search(cx);
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            })
                             // Collapsible Filter block (project picker + All / Active / Attention)
                             .when(show_filters_row, |col| {
                                 col.child(

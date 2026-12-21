@@ -3540,13 +3540,15 @@ impl ChatWindow {
                 this.handle_dropped_external_paths(paths.paths(), window, cx);
             }))
             .when(compact_row, |d| d.px_2().py(px(5.0)).gap_0())
-            .when(!compact_row, |d| d.px_2p5().py_1p5().gap_0p5())
+            .when(!compact_row, |d| d.px_2p5().py_2().gap_1())
             .rounded(crate::design::radius::MD)
             .border_1()
             .border_color(if confirming_del {
                 p.bad.opacity(0.8)
             } else if is_focused {
                 p.accent
+            } else if active && !compact_row {
+                p.line.opacity(0.65)
             } else if has_unsent_draft && !active {
                 p.warn.opacity(0.32)
             } else {
@@ -3958,13 +3960,17 @@ impl ChatWindow {
                         .text_color(p.good)
                         .child("✓ Done")
                         .into_any_element()
-                } else if let Some(t) = rel_time.clone() {
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(t)
-                        .into_any_element()
+                } else if row_opts.show_time {
+                    if let Some(t) = rel_time.clone() {
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(p.muted.opacity(0.85))
+                            .child(t)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
                 } else {
                     div().into_any_element()
                 };
@@ -4070,13 +4076,17 @@ impl ChatWindow {
                         .text_color(p.good)
                         .child("✓")
                         .into_any_element()
-                } else if let Some(t) = rel_time.clone() {
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.0))
-                        .text_color(p.muted)
-                        .child(t)
-                        .into_any_element()
+                } else if row_opts.show_time {
+                    if let Some(t) = rel_time.clone() {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(p.muted.opacity(0.85))
+                            .child(t)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
                 } else {
                     div().into_any_element()
                 };
@@ -4258,16 +4268,25 @@ impl ChatWindow {
                                     )
                                 })
                             })
-                            .when(!footer_meta.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(11.0))
-                                        .text_color(p.muted.opacity(0.82))
-                                        .truncate()
-                                        .child(footer_meta),
-                                )
+                            .when(row_opts.show_model, |row| {
+                                let meta_label = if !footer_meta.is_empty() {
+                                    Some(footer_meta)
+                                } else if !show_harness_badge {
+                                    Some(harness_badge_label.to_string())
+                                } else {
+                                    None
+                                };
+                                row.when_some(meta_label, |row, label| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted.opacity(0.82))
+                                            .truncate()
+                                            .child(label),
+                                    )
+                                })
                             }),
                     )
                     .child(

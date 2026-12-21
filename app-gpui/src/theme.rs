@@ -143,10 +143,10 @@ impl MonoFont {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarDensity {
-    /// Quiet single-line T3 Code–style thread rows (default).
-    #[default]
+    /// Single-line minimal thread rows.
     Compact,
-    /// Multi-line detailed cards with full metadata footer.
+    /// T3 Code–style contextual cards with project, status, and metadata row (default).
+    #[default]
     Comfortable,
 }
 
@@ -184,7 +184,7 @@ pub struct SidebarRowOptions {
     #[serde(default = "default_true")]
     pub show_pr: bool,
     /// Show model / message-count subtitle in Comfortable mode (or compact tag in Compact mode).
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub show_model: bool,
     /// Show sandbox isolation shield icon on rows.
     #[serde(default)]
@@ -197,7 +197,7 @@ impl Default for SidebarRowOptions {
             show_time: true,
             show_worktree: true,
             show_pr: true,
-            show_model: false,
+            show_model: true,
             show_isolation: false,
         }
     }
@@ -610,13 +610,13 @@ mod tests {
         let raw = cfg.to_shareable_json();
         let parsed = ThemeConfig::from_shareable_json(&raw).unwrap();
         assert_eq!(parsed, cfg);
-        // Legacy theme JSON without new fields still deserializes cleanly with quiet defaults.
+        // Legacy theme JSON without new fields still deserializes cleanly with T3-style defaults.
         let legacy = ThemeConfig::from_shareable_json(r#"{"preset":"amber"}"#).unwrap();
         assert_eq!(legacy.preset, ThemePreset::Amber);
         assert_eq!(legacy.mono_font, MonoFont::System);
-        assert_eq!(legacy.sidebar_density, SidebarDensity::Compact);
+        assert_eq!(legacy.sidebar_density, SidebarDensity::Comfortable);
         assert!(legacy.sidebar_rows.show_time);
-        assert!(!legacy.sidebar_rows.show_model);
+        assert!(legacy.sidebar_rows.show_model);
         assert!(ThemeConfig::from_shareable_json(r#"{"accent_dark":"not-hex"}"#).is_err());
     }
 
