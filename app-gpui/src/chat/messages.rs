@@ -3453,9 +3453,16 @@ impl ChatWindow {
             worktree_branch: s.worktree_branch.clone(),
         };
         let click_ref = drag_ref.clone();
+        let theme_cfg = crate::theme::current_theme_config();
+        let compact_row = theme_cfg.sidebar_density == crate::theme::SidebarDensity::Compact
+            && !is_renaming
+            && !confirming_del
+            && search_hit.is_none();
+        let row_opts = theme_cfg.sidebar_rows;
         let card = v_flex()
             .id(("session-row", idx))
             .group(row_grp.clone())
+            .relative()
             .track_focus(&focus_handle)
             .tab_stop(true)
             .tab_index(0)
@@ -3506,9 +3513,8 @@ impl ChatWindow {
                 }
                 this.handle_dropped_external_paths(paths.paths(), window, cx);
             }))
-            .px_2p5()
-            .py_1p5()
-            .gap_0p5()
+            .when(compact_row, |d| d.px_2().py(px(5.0)).gap_0())
+            .when(!compact_row, |d| d.px_2p5().py_1p5().gap_0p5())
             .rounded(crate::design::radius::MD)
             .border_1()
             .border_color(if confirming_del {
@@ -3609,9 +3615,280 @@ impl ChatWindow {
                     _ => {}
                 }
             }))
-            // Row 1: When shown flat/searched, display Project badge + status; when grouped under
-            // a project header, show the chat title + status inline on a single crisp row.
-            .when(show_project_header, |card| {
+            // Compact 1-line T3 Code–style thread row
+            .when(compact_row, |card| {
+                let compact_status_dot = if awaiting_approval {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(p.warn)
+                        .child("⚠")
+                        .into_any_element()
+                } else if working_elapsed.is_some() {
+                    div()
+                        .size(px(6.5))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(p.accent)
+                        .into_any_element()
+                } else if is_errored {
+                    div()
+                        .size(px(6.5))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(p.bad)
+                        .into_any_element()
+                } else if is_done {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.good)
+                        .child("✓")
+                        .into_any_element()
+                } else if has_unsent_draft {
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(p.warn)
+                        .into_any_element()
+                } else if show_project_header {
+                    h_flex()
+                        .size(px(15.0))
+                        .flex_shrink_0()
+                        .rounded(crate::design::radius::XS)
+                        .items_center()
+                        .justify_center()
+                        .bg(badge_bg)
+                        .text_color(badge_fg)
+                        .text_size(px(8.0))
+                        .font_weight(gpui_kit::FontWeight::BOLD)
+                        .child(monogram.clone())
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(5.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(if active {
+                            p.accent.opacity(0.85)
+                        } else {
+                            p.muted.opacity(0.32)
+                        })
+                        .into_any_element()
+                };
+                let compact_right = if awaiting_approval {
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.warn)
+                        .child("Approve")
+                        .into_any_element()
+                } else if let Some(elapsed) = working_elapsed.clone() {
+                    div()
+                        .flex_shrink_0()
+                        .font_family(crate::design::font::mono())
+                        .text_size(px(10.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(p.accent)
+                        .child(elapsed)
+                        .into_any_element()
+                } else if row_opts.show_time {
+                    if let Some(t) = rel_time.clone() {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(p.muted.opacity(0.82))
+                            .child(t)
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }
+                } else {
+                    div().into_any_element()
+                };
+                let hover_bg = if active { p.selected } else { p.bg };
+                let row_grp_hover = row_grp.clone();
+                let pid_p_c = pid_pin.clone();
+                let sid_p_c = sid_pin.clone();
+                let pid_a_c = pid_arch.clone();
+                let sid_a_c = sid_arch.clone();
+                let pid_d_c = pid_del.clone();
+                let sid_d_c = sid_del.clone();
+                let title_d_c = title_del.clone();
+                let wt_compact = row_opts.show_worktree.then(|| worktree_badge.clone()).flatten();
+                let pr_compact = row_opts.show_pr.then(|| pr_watch_badge.clone()).flatten();
+                let model_compact = row_opts
+                    .show_model
+                    .then(|| s.model_name.clone())
+                    .flatten()
+                    .filter(|m| !m.is_empty());
+
+                card.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(compact_status_dot)
+                                .when(row_opts.show_isolation, |row| {
+                                    row.child(render_isolation_icon(("session-iso-c", idx), s.isolation, p))
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.5))
+                                        .line_height(px(17.0))
+                                        .text_color(if active {
+                                            p.text
+                                        } else {
+                                            p.text.opacity(0.88)
+                                        })
+                                        .font_weight(if active {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::NORMAL
+                                        })
+                                        .truncate()
+                                        .child(display_title.clone()),
+                                )
+                                .when_some(wt_compact, |row, br| {
+                                    let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(64.0))
+                                            .px_1()
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(p.accent.opacity(0.10))
+                                            .font_family(crate::design::font::mono())
+                                            .text_size(px(9.5))
+                                            .text_color(p.accent)
+                                            .truncate()
+                                            .child(short_br),
+                                    )
+                                })
+                                .when_some(pr_compact, |row, watch| {
+                                    let dot_color = super::git_modals::pr_watch_color(&watch, p);
+                                    row.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .px_1()
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(dot_color.opacity(0.12))
+                                            .font_family(crate::design::font::mono())
+                                            .text_size(px(9.5))
+                                            .text_color(dot_color)
+                                            .child(div().size(px(5.0)).rounded_full().bg(dot_color))
+                                            .child(format!("#{}", watch.pr_number)),
+                                    )
+                                })
+                                .when_some(model_compact, |row, m| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(72.0))
+                                            .text_size(px(10.0))
+                                            .text_color(p.muted.opacity(0.75))
+                                            .truncate()
+                                            .child(m),
+                                    )
+                                }),
+                        )
+                        .child(compact_right),
+                )
+                .child(
+                    h_flex()
+                        .absolute()
+                        .right_1()
+                        .top(px(2.0))
+                        .bottom(px(2.0))
+                        .px_1()
+                        .gap(px(1.0))
+                        .items_center()
+                        .rounded(crate::design::radius::SM)
+                        .bg(hover_bg)
+                        .opacity(0.0)
+                        .group_hover(row_grp_hover, |s| s.opacity(1.0))
+                        .when(!is_archived, |row| {
+                            row.child(
+                                Button::new(("session-c-pin", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if is_pinned {
+                                        IconName::PinOff
+                                    } else {
+                                        IconName::Pin
+                                    })
+                                    .tooltip(if is_pinned { "Unpin (p)" } else { "Pin (p)" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.sidebar_click_guarded() {
+                                            return;
+                                        }
+                                        this.toggle_pin_chat(pid_p_c.clone(), sid_p_c.clone(), cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("session-c-arch", idx))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_archived {
+                                    IconName::ArchiveRestore
+                                } else {
+                                    IconName::Archive
+                                })
+                                .tooltip(if is_archived { "Restore (a)" } else { "Archive (a)" })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.sidebar_click_guarded() {
+                                        return;
+                                    }
+                                    this.archive_chat(
+                                        pid_a_c.clone(),
+                                        sid_a_c.clone(),
+                                        !is_archived,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(("session-c-del", idx))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Trash)
+                                .tooltip("Delete chat")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if this.sidebar_click_guarded() {
+                                        return;
+                                    }
+                                    this.confirm_delete_chat = Some((
+                                        pid_d_c.clone(),
+                                        sid_d_c.clone(),
+                                        title_d_c.clone(),
+                                        engine_del,
+                                    ));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            // Comfortable multi-line layout (or when renaming / search-match / confirming delete)
+            .when(!compact_row && show_project_header, |card| {
                 let status_right = if awaiting_approval {
                     h_flex()
                         .flex_shrink_0()
@@ -3728,7 +4005,7 @@ impl ChatWindow {
                         .into_any_element()
                 })
             })
-            .when(!show_project_header, |card| {
+            .when(!compact_row && !show_project_header, |card| {
                 let status_right = if awaiting_approval {
                     div()
                         .flex_shrink_0()
@@ -3840,8 +4117,9 @@ impl ChatWindow {
                         .child(format!("{role_lbl}{count_suffix}: {}", hit.snippet)),
                 )
             })
-            // Row 3: Isolation icon + model metadata + Archive / Delete actions
-            .child(
+            // Row 3: Isolation icon + model metadata + Archive / Delete actions (Comfortable mode)
+            .when(!compact_row, |card| {
+                card.child(
                 h_flex()
                     .w_full()
                     .items_center()
@@ -3853,7 +4131,9 @@ impl ChatWindow {
                             .min_w_0()
                             .items_center()
                             .gap_1p5()
-                            .child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            .when(row_opts.show_isolation, |row| {
+                                row.child(render_isolation_icon(("session-iso", idx), s.isolation, p))
+                            })
                             .when(has_unsent_draft, |row| {
                                 row.child(
                                     h_flex()
@@ -3893,60 +4173,64 @@ impl ChatWindow {
                                         .child(harness_badge_label),
                                 )
                             })
-                            .when_some(worktree_badge, |row, br| {
-                                let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
-                                row.child(
-                                    div()
-                                        .id(("session-wt", idx))
-                                        .flex_shrink_0()
-                                        .max_w(px(108.0))
-                                        .px_1()
-                                        .py(px(0.5))
-                                        .rounded(crate::design::radius::XS)
-                                        .bg(p.accent.opacity(0.11))
-                                        .text_size(px(9.5))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(p.accent)
-                                        .truncate()
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(format!("Git worktree branch: {br}"))
-                                                .build(w, cx)
-                                        })
-                                         .child(format!("⎇ {short_br}")),
-                                 )
+                            .when(row_opts.show_worktree, |row| {
+                                row.when_some(worktree_badge, |row, br| {
+                                    let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
+                                    row.child(
+                                        div()
+                                            .id(("session-wt", idx))
+                                            .flex_shrink_0()
+                                            .max_w(px(108.0))
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(p.accent.opacity(0.11))
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.accent)
+                                            .truncate()
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(format!("Git worktree branch: {br}"))
+                                                    .build(w, cx)
+                                            })
+                                             .child(format!("⎇ {short_br}")),
+                                     )
+                                })
                              })
-                            .when_some(pr_watch_badge, |row, watch| {
-                                let dot_color = super::git_modals::pr_watch_color(&watch, p);
-                                let badge_tip = format!(
-                                    "Watching PR #{}: {} ({})",
-                                    watch.pr_number,
-                                    watch.pr_title,
-                                    watch.badge_label()
-                                );
-                                row.child(
-                                    h_flex()
-                                        .id(("session-pr-watch", idx))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_1()
-                                        .py(px(0.5))
-                                        .rounded(crate::design::radius::XS)
-                                        .bg(dot_color.opacity(0.11))
-                                        .text_size(px(9.5))
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(dot_color)
-                                        .tooltip(move |w, cx| {
-                                            Tooltip::new(badge_tip.clone()).build(w, cx)
-                                        })
-                                        .child(
-                                            div()
-                                                .size(px(5.5))
-                                                .rounded_full()
-                                                .bg(dot_color),
-                                        )
-                                        .child(format!("#{}", watch.pr_number)),
-                                )
+                            .when(row_opts.show_pr, |row| {
+                                row.when_some(pr_watch_badge, |row, watch| {
+                                    let dot_color = super::git_modals::pr_watch_color(&watch, p);
+                                    let badge_tip = format!(
+                                        "Watching PR #{}: {} ({})",
+                                        watch.pr_number,
+                                        watch.pr_title,
+                                        watch.badge_label()
+                                    );
+                                    row.child(
+                                        h_flex()
+                                            .id(("session-pr-watch", idx))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_1()
+                                            .py(px(0.5))
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(dot_color.opacity(0.11))
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(dot_color)
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(badge_tip.clone()).build(w, cx)
+                                            })
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                            .child(format!("#{}", watch.pr_number)),
+                                    )
+                                })
                             })
                             .when(!footer_meta.is_empty(), |row| {
                                 row.child(
@@ -4077,7 +4361,8 @@ impl ChatWindow {
                                     })),
                             ),
                     ),
-            )
+                )
+            })
             .when(confirming_del, |card| {
                 card.child(
                     h_flex()

@@ -49,6 +49,9 @@ pub(super) enum PaletteAction {
     EnhancePromptRephrase,
     NewThreadGroup,
     CycleThemePreset,
+    ToggleSidebarDensity,
+    CycleMonoFont,
+    ToggleSidebarFilters,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -588,6 +591,40 @@ impl ChatWindow {
             PaletteAction::CycleThemePreset,
             814,
         );
+        let cur_theme_cfg = crate::theme::current_theme_config();
+        let next_density = cur_theme_cfg.sidebar_density.toggle();
+        push_action(
+            &format!("Sidebar rows → {}", next_density.label()),
+            Some("Switch between quiet 1-line compact rows and comfortable multi-line cards"),
+            None,
+            IconName::List,
+            "sidebar density compact comfortable quiet rows layout",
+            PaletteAction::ToggleSidebarDensity,
+            813,
+        );
+        let next_mono = cur_theme_cfg.mono_font.next();
+        push_action(
+            &format!("Code font → {}", next_mono.label()),
+            Some("Cycle monospace font used in code blocks, diffs, and terminal"),
+            None,
+            IconName::FileCode,
+            "font mono typography code sf mono jetbrains menlo",
+            PaletteAction::CycleMonoFont,
+            812,
+        );
+        push_action(
+            if self.sidebar_filters_open {
+                "Hide sidebar filters"
+            } else {
+                "Show sidebar filters"
+            },
+            Some("Toggle project & status filter strip in the sidebar"),
+            None,
+            IconName::Settings2,
+            "sidebar filter project active attention",
+            PaletteAction::ToggleSidebarFilters,
+            811,
+        );
         push_action(
             "Expand / collapse all tool cards",
             None,
@@ -962,17 +999,41 @@ impl ChatWindow {
                 cx.notify();
             }
             PaletteAction::CycleThemePreset => {
-                let next = crate::theme::current_theme_config().preset.next();
-                let cfg = crate::theme::ThemeConfig {
-                    preset: next,
-                    accent_dark: None,
-                    accent_light: None,
-                };
+                let mut cfg = crate::theme::current_theme_config();
+                let next = cfg.preset.next();
+                cfg.preset = next;
+                cfg.accent_dark = None;
+                cfg.accent_light = None;
                 if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
                     self.show_toast(format!("Could not switch theme: {e:#}"), None, cx);
                 } else {
                     self.show_toast(format!("Switched accent theme to {}.", next.label()), None, cx);
                 }
+            }
+            PaletteAction::ToggleSidebarDensity => {
+                let mut cfg = crate::theme::current_theme_config();
+                cfg.sidebar_density = cfg.sidebar_density.toggle();
+                let label = cfg.sidebar_density.label();
+                if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                    self.show_toast(format!("Could not update sidebar density: {e:#}"), None, cx);
+                } else {
+                    self.show_toast(format!("Sidebar rows set to {label}."), None, cx);
+                }
+            }
+            PaletteAction::CycleMonoFont => {
+                let mut cfg = crate::theme::current_theme_config();
+                cfg.mono_font = cfg.mono_font.next();
+                let label = cfg.mono_font.label();
+                if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                    self.show_toast(format!("Could not update code font: {e:#}"), None, cx);
+                } else {
+                    self.show_toast(format!("Code font set to {label}."), None, cx);
+                }
+            }
+            PaletteAction::ToggleSidebarFilters => {
+                self.sidebar_collapsed = false;
+                self.sidebar_filters_open = !self.sidebar_filters_open;
+                cx.notify();
             }
             PaletteAction::ToggleAllTools => {
                 self.toggle_all_tools(cx);

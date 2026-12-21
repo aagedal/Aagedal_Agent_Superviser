@@ -159,6 +159,8 @@ pub struct ChatWindow {
     last_sidebar_shift_at: std::cell::Cell<Option<Instant>>,
     last_sidebar_user_action_at: Option<Instant>,
     sidebar_filter: SidebarFilter,
+    sidebar_search_open: bool,
+    sidebar_filters_open: bool,
     sidebar_width: f32,
     sidebar_resizing: Option<(f32, f32)>,
     mru_sessions: Vec<(String, String, ChatEngine)>,
@@ -1226,7 +1228,9 @@ impl ChatWindow {
             last_sidebar_shift_at: std::cell::Cell::new(None),
             last_sidebar_user_action_at: None,
             sidebar_filter: SidebarFilter::All,
-            sidebar_width: 308.0,
+            sidebar_search_open: false,
+            sidebar_filters_open: false,
+            sidebar_width: 286.0,
             sidebar_resizing: None,
             mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
@@ -7643,7 +7647,7 @@ impl Render for ChatWindow {
         let sidebar_w = if self.sidebar_collapsed {
             0.0
         } else {
-            self.sidebar_width.clamp(240.0, 420.0)
+            self.sidebar_width.clamp(220.0, 420.0)
         };
         let sidebar_active_count = self
             .sessions
@@ -7680,7 +7684,7 @@ impl Render for ChatWindow {
                         return;
                     }
                     let delta = ev.position.x.as_f32() - start_x;
-                    let next = (start_w + delta).clamp(240.0, 420.0);
+                    let next = (start_w + delta).clamp(220.0, 420.0);
                     if (next - this.sidebar_width).abs() >= 0.5 {
                         this.sidebar_width = next;
                         cx.notify();
@@ -7840,6 +7844,7 @@ impl Render for ChatWindow {
                 if this.sidebar_collapsed {
                     this.sidebar_collapsed = false;
                 }
+                this.sidebar_search_open = true;
                 this.sidebar_search.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }))
@@ -8047,281 +8052,487 @@ impl Render for ChatWindow {
                                 p,
                             )),
                     )
-                    // Sidebar body: search, project filter, thread list, archived, shortcuts
-                    .child(
+                    // Sidebar body: quiet single-row top strip, collapsible search/filters, thread list
+                    .child({
+                        let show_search_row = self.sidebar_search_open || !search_empty;
+                        let filters_active = self.filter_project.is_some()
+                            || self.sidebar_filter != SidebarFilter::All;
+                        let show_filters_row = self.sidebar_filters_open || filters_active;
+                        let grouped = self.sidebar_group_by_project;
+                        let cur_theme = crate::theme::current_theme_config();
+                        let row_opts = cur_theme.sidebar_rows;
+                        let cur_density = cur_theme.sidebar_density;
                         v_flex()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .px_3()
-                            .pb_3()
+                            .px_2p5()
+                            .pb_2p5()
                             .pt_1()
-                            .gap_2()
-                            // Top toolbar: wide Search input + New Chat overlay trigger
+                            .gap_1p5()
+                            // Single calm top action strip: New thread + quiet icon toggles
                             .child(
                                 h_flex()
                                     .w_full()
                                     .flex_shrink_0()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.sidebar_search).small()))
-                                    .child(
-                                        Button::new("new-chat")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::SquarePen)
-                                            .tooltip("New chat — choose a project (⌘⇧N)")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_new_chat_modal(window, cx);
-                                            })),
-                                    ),
-                            )
-                    // Second row: searchable project-filter dropdown
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_shrink_0()
-                            .gap_1p5()
-                            .items_center()
-                            .child(match filter_proj_badge {
-                                Some((mono, pname, bg, fg)) => h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
                                     .gap_1()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
-                                        div()
-                                            .id("project-filter-dropdown")
+                                        h_flex()
+                                            .id("new-chat")
                                             .flex_1()
                                             .min_w_0()
-                                            .cursor_pointer()
+                                            .h(px(28.0))
                                             .px_2()
-                                            .py(px(4.0))
+                                            .gap_1p5()
+                                            .items_center()
                                             .rounded(crate::design::radius::SM)
-                                            .bg(if is_dark { p.surface_subtle } else { p.panel })
-                                            .border_1()
-                                            .border_color(if self.show_projects_popout {
-                                                p.accent
-                                            } else {
-                                                p.accent.opacity(0.55)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(p.text.opacity(0.88))
+                                            .hover(move |d| d.bg(p.hover))
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("New thread (⌘N · ⌘⇧N to pick project)")
+                                                    .build(w, cx)
                                             })
-                                            .hover(|d| d.bg(p.hover))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.show_projects_popout {
-                                                    this.close_projects_popout(window, cx);
-                                                } else {
-                                                    this.open_projects_popout(window, cx);
-                                                }
+                                                this.start_quick_new_chat(window, cx);
                                             }))
                                             .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        h_flex()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .items_center()
-                                                            .gap_1p5()
+                                                Icon::new(IconName::SquarePen)
+                                                    .size(px(13.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(p.muted),
+                                            )
+                                            .child(div().truncate().child("New thread")),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .child(
+                                                Button::new("sidebar-toggle-search")
+                                                    .xsmall()
+                                                    .when(show_search_row, |b| b.primary())
+                                                    .when(!show_search_row, |b| b.ghost())
+                                                    .icon(IconName::Search)
+                                                    .tooltip("Search threads (⌘F)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.sidebar_search_open = !this.sidebar_search_open;
+                                                        if this.sidebar_search_open {
+                                                            this.sidebar_search
+                                                                .update(cx, |s, cx| s.focus(window, cx));
+                                                        } else {
+                                                            this.sidebar_search
+                                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                                            this.refresh_sidebar_search(cx);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div().relative().child(
+                                                    Button::new("sidebar-toggle-filters")
+                                                        .xsmall()
+                                                        .when(show_filters_row, |b| b.primary())
+                                                        .when(!show_filters_row, |b| b.ghost())
+                                                        .icon(IconName::SlidersHorizontal)
+                                                        .tooltip("Filter by project or status")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sidebar_filters_open =
+                                                                !this.sidebar_filters_open;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .when(
+                                                    !show_filters_row && sidebar_attention_count > 0,
+                                                    |wrap| {
+                                                        wrap.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(px(2.0))
+                                                                .right(px(2.0))
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(p.warn),
+                                                        )
+                                                    },
+                                                ),
+                                            )
+                                            .child(
+                                                Button::new("sidebar-toggle-grouping")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .icon(if grouped {
+                                                        IconName::FolderTree
+                                                    } else {
+                                                        IconName::List
+                                                    })
+                                                    .tooltip(if grouped {
+                                                        "Grouped by project — click for unified list"
+                                                    } else {
+                                                        "Unified list — click to group by project"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.mark_sidebar_user_action();
+                                                        let next = !grouped;
+                                                        this.sidebar_group_by_project = next;
+                                                        if let Err(e) = this
+                                                            .backend
+                                                            .app
+                                                            .set_sidebar_group_by_project(next)
+                                                        {
+                                                            tracing::warn!(
+                                                                "saving sidebar grouping: {e:#}"
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Popover::new("sidebar-row-customize-popover")
+                                                    .anchor(Anchor::TopRight)
+                                                    .arrow(false)
+                                                    .trigger(
+                                                        Button::new("sidebar-row-customize-btn")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Eye)
+                                                            .tooltip("Customize sidebar rows"),
+                                                    )
+                                                    .content(move |_, _, _| {
+                                                        let toggle_opt = |id: &'static str,
+                                                                          label: &'static str,
+                                                                          checked: bool,
+                                                                          apply: fn(&mut crate::theme::SidebarRowOptions)| {
+                                                            h_flex()
+                                                                .id(id)
+                                                                .w_full()
+                                                                .cursor_pointer()
+                                                                .px_2()
+                                                                .py_1()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .rounded(crate::design::radius::SM)
+                                                                .hover(move |d| d.bg(p.hover))
+                                                                .on_click(move |_, _, cx| {
+                                                                    let mut cfg = crate::theme::current_theme_config();
+                                                                    apply(&mut cfg.sidebar_rows);
+                                                                    let _ = crate::theme::set_theme_config(cfg, cx);
+                                                                })
+                                                                .child(div().text_xs().text_color(p.text).child(label))
+                                                                .child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .size(px(12.0))
+                                                                        .text_color(if checked {
+                                                                            p.accent
+                                                                        } else {
+                                                                            hsla(0.0, 0.0, 0.0, 0.0)
+                                                                        }),
+                                                                )
+                                                        };
+                                                        v_flex()
+                                                            .w(px(208.0))
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(p.muted)
+                                                                    .child("ROW DENSITY"),
+                                                            )
                                                             .child(
                                                                 h_flex()
-                                                                    .size(px(16.0))
-                                                                    .flex_shrink_0()
-                                                                    .rounded(px(3.0))
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .bg(bg)
-                                                                    .text_color(fg)
-                                                                    .text_size(px(8.5))
-                                                                    .font_weight(
-                                                                        gpui_kit::FontWeight::BOLD,
-                                                                    )
-                                                                    .child(mono),
+                                                                    .w_full()
+                                                                    .p(px(2.0))
+                                                                    .gap(px(2.0))
+                                                                    .rounded(crate::design::radius::SM)
+                                                                    .bg(p.chip)
+                                                                    .children(
+                                                                        [
+                                                                            crate::theme::SidebarDensity::Compact,
+                                                                            crate::theme::SidebarDensity::Comfortable,
+                                                                        ]
+                                                                        .into_iter()
+                                                                        .enumerate()
+                                                                        .map(|(di, d)| {
+                                                                            let active = cur_density == d;
+                                                                            h_flex()
+                                                                                .id(("sb-dens-opt", di))
+                                                                                .flex_1()
+                                                                                .py(px(3.0))
+                                                                                .justify_center()
+                                                                                .items_center()
+                                                                                .rounded(crate::design::radius::XS)
+                                                                                .cursor_pointer()
+                                                                                .bg(if active {
+                                                                                    if is_dark { p.surface_subtle } else { p.panel }
+                                                                                } else {
+                                                                                    hsla(0.0, 0.0, 0.0, 0.0)
+                                                                                })
+                                                                                .text_xs()
+                                                                                .font_weight(if active {
+                                                                                    gpui_kit::FontWeight::SEMIBOLD
+                                                                                } else {
+                                                                                    gpui_kit::FontWeight::NORMAL
+                                                                                })
+                                                                                .text_color(if active { p.text } else { p.muted })
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    let mut cfg = crate::theme::current_theme_config();
+                                                                                    cfg.sidebar_density = d;
+                                                                                    let _ = crate::theme::set_theme_config(cfg, cx);
+                                                                                })
+                                                                                .child(d.label())
+                                                                        }),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .text_xs()
-                                                                    .truncate()
-                                                                    .child(pname),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child("▾"),
-                                                    ),
+                                                                    .w_full()
+                                                                    .h(px(1.0))
+                                                                    .my_0p5()
+                                                                    .bg(p.line.opacity(0.65)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                    .text_color(p.muted)
+                                                                    .child("SHOW ON ROWS"),
+                                                            )
+                                                            .child(toggle_opt(
+                                                                "sb-row-time",
+                                                                "Relative time",
+                                                                row_opts.show_time,
+                                                                |o| o.show_time = !o.show_time,
+                                                            ))
+                                                            .child(toggle_opt(
+                                                                "sb-row-wt",
+                                                                "Worktree branch",
+                                                                row_opts.show_worktree,
+                                                                |o| o.show_worktree = !o.show_worktree,
+                                                            ))
+                                                            .child(toggle_opt(
+                                                                "sb-row-pr",
+                                                                "PR status",
+                                                                row_opts.show_pr,
+                                                                |o| o.show_pr = !o.show_pr,
+                                                            ))
+                                                            .child(toggle_opt(
+                                                                "sb-row-model",
+                                                                "Model & metadata",
+                                                                row_opts.show_model,
+                                                                |o| o.show_model = !o.show_model,
+                                                            ))
+                                                            .child(toggle_opt(
+                                                                "sb-row-iso",
+                                                                "Isolation badge",
+                                                                row_opts.show_isolation,
+                                                                |o| o.show_isolation = !o.show_isolation,
+                                                            ))
+                                                    }),
                                             ),
-                                    )
-                                    .child(
-                                        Button::new("clear-project-filter")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("×")
-                                            .tooltip("Show chats from all projects")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.filter_project = None;
-                                                this.refresh_sidebar_search(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .into_any_element(),
-                                None => div()
-                                    .id("project-filter-dropdown")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(4.0))
-                                    .rounded(crate::design::radius::SM)
-                                    .bg(if is_dark { p.surface_subtle } else { p.panel })
-                                    .border_1()
-                                    .border_color(if self.show_projects_popout {
-                                        p.accent
-                                    } else {
-                                        p.line
-                                    })
-                                    .hover(|d| d.bg(p.hover))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.show_projects_popout {
-                                            this.close_projects_popout(window, cx);
-                                        } else {
-                                            this.open_projects_popout(window, cx);
-                                        }
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(p.text.opacity(0.9))
-                                                    .truncate()
-                                                    .child("All projects"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child("▾"),
-                                            ),
-                                    )
-                                    .into_any_element(),
+                                    ),
+                            )
+                            // Collapsible Search row (appears on ⌘F, Search toggle, or active query)
+                            .when(show_search_row, |col| {
+                                col.child(
+                                    h_flex()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(Input::new(&self.sidebar_search).small()),
+                                        )
+                                        .child(
+                                            Button::new("sidebar-close-search")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close search")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sidebar_search_open = false;
+                                                    this.sidebar_search
+                                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                                    this.refresh_sidebar_search(cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
                             })
-                            // Unified list vs. grouped-by-project sidebar layout toggle
-                            .child({
-                                let grouped = self.sidebar_group_by_project;
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .p(px(2.0))
-                                    .gap(px(2.0))
-                                    .items_center()
-                                    .rounded(crate::design::radius::SM)
-                                    .bg(p.chip)
-                                    .border_1()
-                                    .border_color(p.line.opacity(0.75))
-                                    .child(
-                                        h_flex()
-                                            .id("sidebar-view-unified")
-                                            .size(px(22.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(crate::design::radius::XS)
-                                            .cursor_pointer()
-                                            .bg(if !grouped {
-                                                if is_dark { p.surface_subtle } else { p.panel }
-                                            } else {
-                                                hsla(0.0, 0.0, 0.0, 0.0)
-                                            })
-                                            .when(grouped, |el| el.hover(move |d| d.bg(p.hover)))
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("Unified thread list (all projects)")
-                                                    .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.sidebar_group_by_project {
-                                                    this.mark_sidebar_user_action();
-                                                    this.sidebar_group_by_project = false;
-                                                    if let Err(e) = this
-                                                        .backend
-                                                        .app
-                                                        .set_sidebar_group_by_project(false)
-                                                    {
-                                                        tracing::warn!(
-                                                            "saving sidebar grouping: {e:#}"
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::List)
-                                                    .size(px(12.5))
-                                                    .text_color(if !grouped {
-                                                        p.text
-                                                    } else {
-                                                        p.muted
-                                                    }),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .id("sidebar-view-grouped")
-                                            .size(px(22.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(crate::design::radius::XS)
-                                            .cursor_pointer()
-                                            .bg(if grouped {
-                                                if is_dark { p.surface_subtle } else { p.panel }
-                                            } else {
-                                                hsla(0.0, 0.0, 0.0, 0.0)
-                                            })
-                                            .when(!grouped, |el| el.hover(move |d| d.bg(p.hover)))
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("Group threads by project")
-                                                    .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.sidebar_group_by_project {
-                                                    this.mark_sidebar_user_action();
-                                                    this.sidebar_group_by_project = true;
-                                                    if let Err(e) = this
-                                                        .backend
-                                                        .app
-                                                        .set_sidebar_group_by_project(true)
-                                                    {
-                                                        tracing::warn!(
-                                                            "saving sidebar grouping: {e:#}"
-                                                        );
-                                                    }
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::FolderTree)
-                                                    .size(px(12.5))
-                                                    .text_color(if grouped {
-                                                        p.text
-                                                    } else {
-                                                        p.muted
-                                                    }),
-                                            ),
-                                    )
-                            }),
-                    )
-                    .child(sidebar_filter_strip)
+                            // Collapsible Filter block (project picker + All / Active / Attention)
+                            .when(show_filters_row, |col| {
+                                col.child(
+                                    v_flex()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .flex_shrink_0()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(match filter_proj_badge {
+                                                    Some((mono, pname, bg, fg)) => h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .id("project-filter-dropdown")
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .cursor_pointer()
+                                                                .px_2()
+                                                                .py(px(4.0))
+                                                                .rounded(crate::design::radius::SM)
+                                                                .bg(if is_dark { p.surface_subtle } else { p.panel })
+                                                                .border_1()
+                                                                .border_color(if self.show_projects_popout {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.accent.opacity(0.55)
+                                                                })
+                                                                .hover(|d| d.bg(p.hover))
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    if this.show_projects_popout {
+                                                                        this.close_projects_popout(window, cx);
+                                                                    } else {
+                                                                        this.open_projects_popout(window, cx);
+                                                                    }
+                                                                }))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .w_full()
+                                                                        .items_center()
+                                                                        .justify_between()
+                                                                        .gap_1p5()
+                                                                        .child(
+                                                                            h_flex()
+                                                                                .flex_1()
+                                                                                .min_w_0()
+                                                                                .items_center()
+                                                                                .gap_1p5()
+                                                                                .child(
+                                                                                    h_flex()
+                                                                                        .size(px(16.0))
+                                                                                        .flex_shrink_0()
+                                                                                        .rounded(px(3.0))
+                                                                                        .items_center()
+                                                                                        .justify_center()
+                                                                                        .bg(bg)
+                                                                                        .text_color(fg)
+                                                                                        .text_size(px(8.5))
+                                                                                        .font_weight(
+                                                                                            gpui_kit::FontWeight::BOLD,
+                                                                                        )
+                                                                                        .child(mono),
+                                                                                )
+                                                                                .child(
+                                                                                    div()
+                                                                                        .flex_1()
+                                                                                        .min_w_0()
+                                                                                        .text_xs()
+                                                                                        .truncate()
+                                                                                        .child(pname),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .text_xs()
+                                                                                .text_color(p.muted)
+                                                                                .child("▾"),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Button::new("clear-project-filter")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .label("×")
+                                                                .tooltip("Show chats from all projects")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.filter_project = None;
+                                                                    this.refresh_sidebar_search(cx);
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .into_any_element(),
+                                                    None => div()
+                                                        .id("project-filter-dropdown")
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py(px(4.0))
+                                                        .rounded(crate::design::radius::SM)
+                                                        .bg(if is_dark { p.surface_subtle } else { p.panel })
+                                                        .border_1()
+                                                        .border_color(if self.show_projects_popout {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        })
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            if this.show_projects_popout {
+                                                                this.close_projects_popout(window, cx);
+                                                            } else {
+                                                                this.open_projects_popout(window, cx);
+                                                            }
+                                                        }))
+                                                        .child(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .text_xs()
+                                                                        .text_color(p.text.opacity(0.9))
+                                                                        .truncate()
+                                                                        .child("All projects"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_xs()
+                                                                        .text_color(p.muted)
+                                                                        .child("▾"),
+                                                                ),
+                                                        )
+                                                        .into_any_element(),
+                                                })
+                                                .child(
+                                                    Button::new("new-chat-pick-project")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Plus)
+                                                        .tooltip("New chat — pick project (⌘⇧N)")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.open_new_chat_modal(window, cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .child(sidebar_filter_strip),
+                                )
+                            })
                     .child(
                         div()
                             .id("chat-list")
@@ -8742,8 +8953,8 @@ impl Render for ChatWindow {
                                             })),
                                     ),
                             ),
-                    ),
-                    ),
+                        )
+                    }),
                 )
                 .child(
                     div()
@@ -8768,7 +8979,7 @@ impl Render for ChatWindow {
                                 window.prevent_default();
                                 cx.stop_propagation();
                                 if ev.click_count >= 2 {
-                                    this.sidebar_width = 308.0;
+                                    this.sidebar_width = 286.0;
                                     this.sidebar_resizing = None;
                                 } else {
                                     this.sidebar_resizing =

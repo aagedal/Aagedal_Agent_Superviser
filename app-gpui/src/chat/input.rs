@@ -2344,6 +2344,10 @@ impl ChatWindow {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.sidebar_search_open && self.sidebar_search.read(cx).value().trim().is_empty() {
+            self.sidebar_search_open = false;
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.file_open_error.take().is_some()
             || self.rewind_menu_msg.take().is_some()
         {
