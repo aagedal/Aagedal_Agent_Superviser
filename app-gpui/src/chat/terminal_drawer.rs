@@ -482,7 +482,38 @@ impl ChatWindow {
         self.run_in_terminal_tab(active, None, cmd, cx);
     }
 
-    /// Returns merged user-configured + auto-discovered scripts for the active project.
+    /// Discovers project scripts (`package.json`, `Cargo.toml`, `Makefile`) off the UI thread
+    /// and caches them by project root so `render()` never performs synchronous disk I/O.
+    pub(super) fn refresh_project_scripts(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        if self.cached_discovered_scripts.contains_key(&root) {
+            return;
+        }
+        self.scripts_discover_gen = self.scripts_discover_gen.wrapping_add(1);
+        let gen_id = self.scripts_discover_gen;
+        let root_bg = root.clone();
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let discovered = superviser_core::project::discover_project_scripts(&root_bg);
+            let _ = tx.send(discovered);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(discovered) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.scripts_discover_gen != gen_id {
+                    return;
+                }
+                this.cached_discovered_scripts.insert(root, discovered);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Returns merged user-configured + cached auto-discovered scripts for the active project.
+    /// Never performs synchronous disk I/O during `render()`.
     pub(super) fn active_project_scripts(
         &self,
         proj: &Project,
@@ -491,12 +522,14 @@ impl ChatWindow {
         let root = self
             .project_root()
             .unwrap_or_else(|| proj.main().to_path_buf());
-        for disc in superviser_core::project::discover_project_scripts(&root) {
-            if !scripts
-                .iter()
-                .any(|s| s.command == disc.command || s.name.eq_ignore_ascii_case(&disc.name))
-            {
-                scripts.push(disc);
+        if let Some(discovered) = self.cached_discovered_scripts.get(&root) {
+            for disc in discovered {
+                if !scripts
+                    .iter()
+                    .any(|s| s.command == disc.command || s.name.eq_ignore_ascii_case(&disc.name))
+                {
+                    scripts.push(disc.clone());
+                }
             }
         }
         scripts

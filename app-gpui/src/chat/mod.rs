@@ -499,6 +499,12 @@ pub struct ChatWindow {
     preview_probe: Option<terminal_drawer::PreviewProbe>,
     preview_loading: bool,
     preview_gen: u64,
+    // Off-thread project scripts cache (avoids disk I/O during render())
+    cached_discovered_scripts: HashMap<PathBuf, Vec<superviser_core::project::ProjectScript>>,
+    scripts_discover_gen: u64,
+    // In-memory LRU transcript cache + git refresh throttle for instant thread switching
+    session_snapshot_cache: HashMap<(String, String, &'static str), CachedSessionSnapshot>,
+    git_last_refreshed: Option<(PathBuf, Instant)>,
     // Floating right-side workspace info panel (now hosted inside the unified right dock)
     show_info_panel: bool,
     info_panel_before_desk: Option<bool>,
@@ -1659,6 +1665,10 @@ impl ChatWindow {
             preview_probe: None,
             preview_loading: false,
             preview_gen: 0,
+            cached_discovered_scripts: HashMap::new(),
+            scripts_discover_gen: 0,
+            session_snapshot_cache: HashMap::new(),
+            git_last_refreshed: None,
             show_info_panel: !initial_desk_mode,
             info_panel_before_desk: initial_desk_mode.then_some(true),
             info_panel_last_rendered: std::cell::Cell::new(None),
@@ -1733,8 +1743,11 @@ impl ChatWindow {
         self.probe_subscription_providers(cx);
         self.start_system_metrics_polling(cx);
         if self.selected_project.is_some() {
-            self.refresh_desk_files(cx);
+            if self.chat_mode.is_desk() {
+                self.refresh_desk_files(cx);
+            }
             self.refresh_workspace_files(cx);
+            self.refresh_project_scripts(cx);
             self.refresh_isolation_choices(cx);
             self.refresh_sessions(cx);
             self.refresh_git(true, cx);

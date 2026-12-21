@@ -617,6 +617,7 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         self.checkpoint_busy = true;
         cx.notify();
         let mine = self.chat_gen;
@@ -700,6 +701,7 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         self.checkpoint_busy = true;
         cx.notify();
         let mine = self.chat_gen;
@@ -787,11 +789,13 @@ impl ChatWindow {
         else {
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         if restore_code {
             let Some(root) = self.project_root() else {
                 return;
             };
-            self.checkpoint_busy = true;
+            self.invalidate_session_snapshot(&sid);
+        self.checkpoint_busy = true;
             cx.notify();
             let mine = self.chat_gen;
             let app = self.backend.app.clone();

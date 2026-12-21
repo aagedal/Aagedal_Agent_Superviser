@@ -119,21 +119,25 @@ impl ChatWindow {
                 if self.backend.app.speech.is_recording() {
                     self.start_recording_ticker(cx);
                 }
-                if self.backend.app.speech.transcribing_progress().is_none() {
+                if self.chat_mode.is_desk() && self.backend.app.speech.transcribing_progress().is_none() {
                     self.refresh_desk_files(cx);
                 }
                 cx.notify();
             }
             AppEvent::Docs => {
-                self.refresh_desk_files(cx);
+                if self.chat_mode.is_desk() {
+                    self.refresh_desk_files(cx);
+                }
                 cx.notify();
             }
             AppEvent::Projects => {
+                self.cached_discovered_scripts.clear();
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
                 self.refresh_minimal_context();
                 self.refresh_web_search();
+                self.refresh_project_scripts(cx);
                 self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
                 cx.notify();
@@ -174,11 +178,46 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
-            AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
-            AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
-            AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
+            AppEvent::Acp(ev) => {
+                match &ev {
+                    AcpEvent::Update { session, .. }
+                    | AcpEvent::State { session, .. }
+                    | AcpEvent::GuardBlocked { session, .. } => {
+                        self.invalidate_session_snapshot(session);
+                    }
+                    _ => {}
+                }
+                self.handle_acp_event(ev, window, cx);
+            }
+            AppEvent::Chat(ev) => {
+                match &ev {
+                    ChatEvent::Message { chat, .. }
+                    | ChatEvent::Delta { chat, .. }
+                    | ChatEvent::ToolOutput { chat, .. }
+                    | ChatEvent::Tasks { chat, .. }
+                    | ChatEvent::Goal { chat, .. }
+                    | ChatEvent::Sources { chat, .. }
+                    | ChatEvent::State { chat, .. } => {
+                        self.invalidate_session_snapshot(chat);
+                    }
+                    _ => {}
+                }
+                self.handle_chat_event(ev, window, cx);
+            }
+            AppEvent::Subagent(rec) => {
+                self.invalidate_session_snapshot(&rec.parent_session);
+                self.handle_subagent_event(*rec, cx);
+            }
             AppEvent::PrWatch(ev) => self.handle_pr_watch_event(ev, window, cx),
-            AppEvent::Thread(ev) => self.handle_thread_event(ev, cx),
+            AppEvent::Thread(ev) => {
+                if let ThreadEvent::MessageDelivered {
+                    target_session_id, ..
+                } = &ev
+                {
+                    self.invalidate_session_snapshot(target_session_id);
+                }
+                self.handle_thread_event(ev, cx);
+            }
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
                 cx.notify();

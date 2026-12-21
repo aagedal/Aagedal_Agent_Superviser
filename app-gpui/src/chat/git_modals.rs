@@ -66,9 +66,11 @@ impl ChatWindow {
             self.git_status = None;
             self.git_pr_snapshot = None;
             self.git_branches.clear();
+            self.git_last_refreshed = None;
             cx.notify();
             return;
         };
+        self.git_last_refreshed = Some((root.clone(), Instant::now()));
         self.git_gen += 1;
         let mine = self.git_gen;
         let (tx, rx) = tokio::sync::oneshot::channel();
