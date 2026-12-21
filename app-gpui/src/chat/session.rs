@@ -770,7 +770,7 @@ impl ChatWindow {
                     active_goal: self.active_goal.clone(),
                     tasks: self.tasks.clone(),
                     tasks_expanded: self.tasks_expanded,
-                    usage: self.usage.clone(),
+                    usage: self.usage,
                     subagents: self.subagents.clone(),
                     checkpoints: self.checkpoints.clone(),
                     can_redo: self.can_redo,

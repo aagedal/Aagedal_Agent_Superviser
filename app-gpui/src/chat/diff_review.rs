@@ -60,12 +60,15 @@ fn tokenize_intraline(s: &str) -> Vec<&str> {
     tokens
 }
 
+/// Sequence of `(text, is_changed)` spans for intraline diff highlighting.
+pub(super) type IntralineSpans = Vec<(String, bool)>;
+
+/// Paired `(removed_spans, added_spans)` returned by [`compute_intraline_diff`].
+pub(super) type IntralineDiffPair = (IntralineSpans, IntralineSpans);
+
 /// Computes intraline changed spans `(text, is_changed)` for a paired removed (`old`) and
 /// added (`new`) line using an $O(N \cdot M)$ token LCS (falling back cleanly on huge lines).
-pub(super) fn compute_intraline_diff(
-    old: &str,
-    new: &str,
-) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
+pub(super) fn compute_intraline_diff(old: &str, new: &str) -> IntralineDiffPair {
     let a = tokenize_intraline(old);
     let b = tokenize_intraline(new);
     if a.is_empty() && b.is_empty() {

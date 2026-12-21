@@ -10973,7 +10973,7 @@ impl Render for ChatWindow {
                             // Optional side-by-side Split Thread View (⌘\)
                             .when_some(
                                 (!full_sub)
-                                    .then(|| self.split_thread_pane.as_ref())
+                                    .then_some(self.split_thread_pane.as_ref())
                                     .flatten(),
                                 |row, sp| row.child(self.render_split_thread_pane(sp, p, is_dark, cx)),
                             )

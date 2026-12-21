@@ -18,10 +18,12 @@ pub(super) const INFO_PANEL_CARD_WIDTH: f32 = 264.0;
 pub(super) const INFO_PANEL_SLOT_WIDTH: f32 = 282.0;
 /// Minimum available width in the chat workspace plane (viewport minus left sidebar and any
 /// open right drawers) required before showing the floating info panel.
+#[cfg(test)]
 pub(super) const INFO_PANEL_MIN_CHAT_WIDTH: f32 = 920.0;
 
 /// Returns whether the floating info panel fits comfortably given the viewport width and any
 /// open right-hand split drawers (Diff Review / Sub-Agent Inspector).
+#[cfg(test)]
 pub(super) fn info_panel_fits_width(
     viewport_w: f32,
     sidebar_w: f32,

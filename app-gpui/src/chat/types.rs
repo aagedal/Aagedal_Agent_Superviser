@@ -700,14 +700,14 @@ pub(super) fn insert_bounded_session_snapshot<K: Eq + std::hash::Hash + Clone>(
     snapshot: CachedSessionSnapshot,
     max_entries: usize,
 ) {
-    if cache.len() >= max_entries && !cache.contains_key(&key) {
-        if let Some(oldest_key) = cache
+    if cache.len() >= max_entries
+        && !cache.contains_key(&key)
+        && let Some(oldest_key) = cache
             .iter()
             .min_by_key(|(_, v)| v.cached_at)
             .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
-        }
+    {
+        cache.remove(&oldest_key);
     }
     cache.insert(key, snapshot);
 }

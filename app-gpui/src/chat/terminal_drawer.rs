@@ -96,26 +96,26 @@ impl TerminalTab {
 /// Active target rendered inside the right-hand Preview tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PreviewTarget {
-    LocalHtml {
+    Html {
         rel_path: String,
         root: PathBuf,
         hidden_paths: Vec<String>,
     },
-    LocalMarkdown {
+    Markdown {
         rel_path: String,
         content: String,
     },
-    LocalUrl(String),
+    Url(String),
 }
 
 impl PreviewTarget {
     pub(super) fn is_web(&self) -> bool {
-        matches!(self, Self::LocalHtml { .. } | Self::LocalUrl(_))
+        matches!(self, Self::Html { .. } | Self::Url(_))
     }
 
     pub(super) fn web_source(&self) -> Option<html_preview::WebPreviewSource> {
         match self {
-            Self::LocalHtml {
+            Self::Html {
                 rel_path,
                 root,
                 hidden_paths,
@@ -124,15 +124,15 @@ impl PreviewTarget {
                 root: root.clone(),
                 hidden_paths: hidden_paths.clone(),
             }),
-            Self::LocalUrl(url) => Some(html_preview::WebPreviewSource::LocalUrl(url.clone())),
-            Self::LocalMarkdown { .. } => None,
+            Self::Url(url) => Some(html_preview::WebPreviewSource::LocalUrl(url.clone())),
+            Self::Markdown { .. } => None,
         }
     }
 
     pub(super) fn label(&self) -> &str {
         match self {
-            Self::LocalHtml { rel_path, .. } | Self::LocalMarkdown { rel_path, .. } => rel_path,
-            Self::LocalUrl(url) => url,
+            Self::Html { rel_path, .. } | Self::Markdown { rel_path, .. } => rel_path,
+            Self::Url(url) => url,
         }
     }
 }
@@ -645,7 +645,7 @@ impl ChatWindow {
                     match res {
                         Ok(read) => {
                             this.preview_source_text = Some(read.content.clone());
-                            this.preview_target = Some(PreviewTarget::LocalMarkdown {
+                            this.preview_target = Some(PreviewTarget::Markdown {
                                 rel_path,
                                 content: read.content,
                             });
@@ -667,7 +667,7 @@ impl ChatWindow {
         // while reading the source off-thread so the Preview | Source toggle is instant.
         match html_preview::resolve_local_html_preview_path(&root, &rel_path) {
             Ok((_abs_path, canonical_root)) => {
-                let target = PreviewTarget::LocalHtml {
+                let target = PreviewTarget::Html {
                     rel_path: rel_path.clone(),
                     root: canonical_root,
                     hidden_paths: proj.hidden_paths.clone(),
@@ -719,21 +719,21 @@ impl ChatWindow {
         };
         self.preview_error = None;
         self.preview_show_source = false;
-        self.preview_target = Some(PreviewTarget::LocalUrl(url.clone()));
+        self.preview_target = Some(PreviewTarget::Url(url.clone()));
         self.probe_preview_url(url, cx);
     }
 
     /// Reloads the currently active preview target (WebView or local Markdown file).
     pub(super) fn reload_active_preview(&mut self, cx: &mut Context<Self>) {
         match self.preview_target.clone() {
-            Some(PreviewTarget::LocalHtml { rel_path, .. }) => {
+            Some(PreviewTarget::Html { rel_path, .. }) => {
                 self.html_preview_host.borrow_mut().reload();
                 self.open_preview_file(rel_path, cx);
             }
-            Some(PreviewTarget::LocalMarkdown { rel_path, .. }) => {
+            Some(PreviewTarget::Markdown { rel_path, .. }) => {
                 self.open_preview_file(rel_path, cx);
             }
-            Some(PreviewTarget::LocalUrl(url)) => {
+            Some(PreviewTarget::Url(url)) => {
                 self.html_preview_host.borrow_mut().reload();
                 self.probe_preview_url(url, cx);
             }
@@ -1406,15 +1406,15 @@ impl ChatWindow {
             let label = target.label().to_string();
             let web_source = target.web_source();
             let local_rel_for_files = match &target {
-                PreviewTarget::LocalHtml { rel_path, .. }
-                | PreviewTarget::LocalMarkdown { rel_path, .. } => Some(rel_path.clone()),
-                PreviewTarget::LocalUrl(_) => None,
+                PreviewTarget::Html { rel_path, .. }
+                | PreviewTarget::Markdown { rel_path, .. } => Some(rel_path.clone()),
+                PreviewTarget::Url(_) => None,
             };
             let target_for_external = target.clone();
             let probe_status = self
                 .preview_probe
                 .as_ref()
-                .filter(|pr| matches!(&target, PreviewTarget::LocalUrl(u) if u == &pr.url))
+                .filter(|pr| matches!(&target, PreviewTarget::Url(u) if u == &pr.url))
                 .and_then(|pr| pr.status);
 
             return v_flex()
@@ -1583,13 +1583,13 @@ impl ChatWindow {
                                         .tooltip("Open in default browser")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             match &target_for_external {
-                                                PreviewTarget::LocalUrl(u) => {
+                                                PreviewTarget::Url(u) => {
                                                     if let Err(e) = files::open_local_url(u) {
                                                         this.show_toast(format!("{e}"), None, cx);
                                                     }
                                                 }
-                                                PreviewTarget::LocalHtml { rel_path, .. }
-                                                | PreviewTarget::LocalMarkdown {
+                                                PreviewTarget::Html { rel_path, .. }
+                                                | PreviewTarget::Markdown {
                                                     rel_path, ..
                                                 } => {
                                                     if let Some(pid) =
@@ -1619,7 +1619,7 @@ impl ChatWindow {
                 )
                 // Main Preview Viewport
                 .child(match (&target, show_source) {
-                    (PreviewTarget::LocalMarkdown { content, .. }, false) => div()
+                    (PreviewTarget::Markdown { content, .. }, false) => div()
                         .id("preview-markdown-scroll")
                         .flex_1()
                         .min_h_0()
@@ -1680,7 +1680,7 @@ impl ChatWindow {
                     }
                     (_, true) => {
                         let probe_header = match &target {
-                            PreviewTarget::LocalUrl(_) => self.preview_probe.as_ref().map(|pr| {
+                            PreviewTarget::Url(_) => self.preview_probe.as_ref().map(|pr| {
                                 let mut meta = Vec::new();
                                 if let Some(t) = pr.title.as_deref().filter(|t| !t.is_empty()) {
                                     meta.push(t.to_string());
@@ -1693,7 +1693,7 @@ impl ChatWindow {
                             _ => None,
                         };
                         let source_body = match &target {
-                            PreviewTarget::LocalUrl(_) => self
+                            PreviewTarget::Url(_) => self
                                 .preview_probe
                                 .as_ref()
                                 .map(|pr| {
