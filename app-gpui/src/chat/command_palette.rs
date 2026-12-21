@@ -18,6 +18,7 @@ pub(super) enum PaletteAction {
     NewChatPickProject,
     ToggleSidebar,
     ToggleDiffDrawer,
+    ToggleFilesViewer,
     ToggleInfoPanel,
     ToggleDeskDrawer,
     CycleChatMode,
@@ -251,6 +252,21 @@ impl ChatWindow {
                 920,
             );
         }
+        push_action(
+            if self.is_right_dock_visible()
+                && self.active_right_dock_tab() == file_viewer::RightDockTab::Files
+            {
+                "Close Files & Code Viewer"
+            } else {
+                "Open Files & Code Viewer"
+            },
+            Some("Browse and read workspace files with syntax highlighting inside the right dock"),
+            Some("⌘O"),
+            IconName::FileCode,
+            "files code viewer browse tree inspect open",
+            PaletteAction::ToggleFilesViewer,
+            923,
+        );
         push_action(
             if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
             Some("Toggle workspace status, Git, tasks & context inspector"),
@@ -854,6 +870,9 @@ impl ChatWindow {
             PaletteAction::ToggleDiffDrawer => {
                 self.toggle_diff_drawer(None, cx);
                 self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleFilesViewer => {
+                self.toggle_files_viewer(window, cx);
             }
             PaletteAction::ToggleInfoPanel => {
                 self.toggle_info_panel_drawer(cx);

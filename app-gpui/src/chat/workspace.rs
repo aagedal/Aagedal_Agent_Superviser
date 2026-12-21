@@ -915,20 +915,30 @@ impl ChatWindow {
         if let Some(sc) = scope {
             self.diff_scope = sc;
             self.show_diff_drawer = true;
+            self.right_dock_tab = file_viewer::RightDockTab::Diff;
             self.show_desk_drawer = false;
-            self.inspected_subagent = None;
             self.subagent_full_view = false;
             self.refresh_diff_drawer(cx);
             cx.notify();
             return;
         }
-        self.show_diff_drawer = !self.show_diff_drawer;
-        if self.show_diff_drawer {
-            self.show_desk_drawer = false;
+        if self.is_right_dock_visible()
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Diff
+        {
+            self.show_diff_drawer = false;
+            self.show_info_panel = false;
+            self.show_files_viewer = false;
+            self.show_preview_panel = false;
+            self.show_side_chat = false;
             self.inspected_subagent = None;
-            self.subagent_full_view = false;
-            self.refresh_diff_drawer(cx);
+            cx.notify();
+            return;
         }
+        self.show_diff_drawer = true;
+        self.right_dock_tab = file_viewer::RightDockTab::Diff;
+        self.show_desk_drawer = false;
+        self.subagent_full_view = false;
+        self.refresh_diff_drawer(cx);
         cx.notify();
     }
 
@@ -1011,9 +1021,8 @@ impl ChatWindow {
     pub(super) fn open_diff_drawer_for_file(&mut self, path: String, cx: &mut Context<Self>) {
         self.diff_expanded_files.insert(path);
         self.show_diff_drawer = true;
+        self.right_dock_tab = file_viewer::RightDockTab::Diff;
         self.show_desk_drawer = false;
-        self.show_info_panel = false;
-        self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.refresh_diff_drawer(cx);
         cx.notify();
@@ -1042,10 +1051,11 @@ impl ChatWindow {
         Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w)
     }
 
-    pub(super) fn render_diff_drawer(
+    /// Renders the Diff Review tab content inside the unified right-hand Workspace Dock.
+    pub(super) fn render_diff_drawer_body(
         &self,
         p: crate::theme::Palette,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
@@ -1074,73 +1084,16 @@ impl ChatWindow {
             .map(|f| f.patch.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let (min_w, max_w) =
-            self.active_drawer_width_bounds(window.viewport_size().width.as_f32());
-        let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
-        let is_resizing = self.diff_resizing.is_some();
         let modified_blue = p.info;
         let ed_lbl = self.effective_editor_label();
 
-        h_flex()
-            .w(px(drawer_w))
-            .flex_shrink_0()
+        v_flex()
+            .size_full()
+            .min_w_0()
             .min_h_0()
-            .h_full()
             .bg(p.panel)
-            // Draggable left-edge resize handle (double-click resets to default width)
+            // Compact T3-style top bar: scope switcher + diff summary + icon controls
             .child(
-                div()
-                    .id("diff-drawer-resize-handle")
-                    .w(px(5.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_col_resize()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(if is_resizing {
-                        p.accent.opacity(0.22)
-                    } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
-                    })
-                    .hover(move |d| d.bg(p.accent.opacity(0.14)))
-                    .tooltip(|w, cx| {
-                        Tooltip::new("Drag to resize diff panel (double-click to reset)")
-                            .build(w, cx)
-                    })
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count >= 2 {
-                                this.diff_drawer_width = 380.0;
-                                this.diff_resizing = None;
-                            } else {
-                                this.diff_resizing = Some((ev.position.x.as_f32(), drawer_w));
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h_full()
-                            .bg(if is_resizing {
-                                p.accent
-                            } else {
-                                p.line.opacity(0.75)
-                            }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
-                    .bg(p.panel)
-                    // Compact T3-style top bar: scope switcher + diff summary + icon controls
-                    .child(
                         v_flex()
                             .flex_shrink_0()
                             .px_3()
@@ -1353,18 +1306,6 @@ impl ChatWindow {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.refresh_diff_drawer(cx);
                                                     })),
-                                            )
-                                            .child(
-                                                Button::new("diff-close")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Close)
-                                                    .tooltip("Close diff drawer (Esc / ⌘⇧D)")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.show_diff_drawer = false;
-                                                        this.focus_composer(window, cx);
-                                                        cx.notify();
-                                                    })),
                                             ),
                                     ),
                             )
@@ -1470,8 +1411,7 @@ impl ChatWindow {
                                     }),
                             )
                             .vertical_scrollbar(&self.diff_scroll_handle),
-                    ),
-            )
+                    )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1728,6 +1668,21 @@ impl ChatWindow {
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .child(
+                        Button::new(("diff-file-view", fi))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FileCode)
+                            .label("View")
+                            .tooltip("Open file in built-in Files viewer")
+                            .on_click({
+                                let p_view = p_open.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_file_in_viewer(p_view.clone(), None, cx);
+                                })
+                            }),
+                    )
                     .child(self.render_open_file_button(
                         format!("diff-file-open-{fi}"),
                         p_open,
@@ -2031,16 +1986,34 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let id_str: SharedString = id.into();
+        let p_in_app = path.clone();
         if !runs_code {
-            return Button::new(id_str)
-                .ghost()
-                .xsmall()
-                .label("Open")
-                .tooltip("Open in default system app")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.open_project_file(path.clone(), "default", cx);
-                }))
+            return h_flex()
+                .flex_shrink_0()
+                .gap_0p5()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!("{id_str}-view")))
+                        .ghost()
+                        .xsmall()
+                        .label("View")
+                        .tooltip("Inspect file inside Agent Superviser's built-in Files viewer")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_file_in_viewer(p_in_app.clone(), None, cx);
+                        })),
+                )
+                .child(
+                    Button::new(id_str)
+                        .ghost()
+                        .xsmall()
+                        .label("Open")
+                        .tooltip("Open in default system app")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_project_file(path.clone(), "default", cx);
+                        })),
+                )
                 .into_any_element();
         }
 

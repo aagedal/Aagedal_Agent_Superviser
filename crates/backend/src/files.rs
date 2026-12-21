@@ -235,6 +235,127 @@ fn strip_line_suffix(raw: &str) -> &str {
     base
 }
 
+/// In-app read-only text preview of a workspace file (respecting project roots & `hidden_paths`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FilePreview {
+    pub path: String,
+    pub content: String,
+    pub line_count: usize,
+    pub truncated: bool,
+    pub is_binary: bool,
+    pub byte_len: u64,
+}
+
+const MAX_FILE_PREVIEW_BYTES: usize = 512 * 1024;
+
+/// Safely reads a workspace file for the in-app code viewer and diff context expansion,
+/// enforcing project folder containment and `hidden_paths` rules.
+pub fn read_project_file_for_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    path: &str,
+) -> anyhow::Result<FilePreview> {
+    let project = project_with_chat_root(app, project_id, chat_id)
+        .ok_or_else(|| anyhow::anyhow!("that project no longer exists"))?;
+    read_file_in_project(&project, path)
+}
+
+/// Pure helper reading `path` inside `project` with containment + `hidden_paths` enforcement.
+pub fn read_file_in_project(
+    project: &superviser_core::project::Project,
+    path: &str,
+) -> anyhow::Result<FilePreview> {
+    let clean = strip_line_suffix(path.trim());
+    let file = project
+        .find(clean)
+        .ok_or_else(|| anyhow::anyhow!("{clean} isn't in this project's folders"))?;
+    if file.is_dir() {
+        anyhow::bail!("{clean} is a directory");
+    }
+    let roots: Vec<PathBuf> = project.folders.iter().map(|f| f.path.clone()).collect();
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        &file,
+        &roots,
+        &project.hidden_paths,
+    ) {
+        anyhow::bail!(
+            "Blocked by project {}: `{clean}` matches hidden path rule `{rule}`.",
+            project.name
+        );
+    }
+    let meta = std::fs::metadata(&file)?;
+    let byte_len = meta.len();
+    use std::io::Read as _;
+    let mut handle = std::fs::File::open(&file)?;
+    let mut buf = Vec::with_capacity((byte_len as usize).min(MAX_FILE_PREVIEW_BYTES + 1));
+    handle
+        .by_ref()
+        .take((MAX_FILE_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    let truncated = buf.len() > MAX_FILE_PREVIEW_BYTES;
+    if truncated {
+        buf.truncate(MAX_FILE_PREVIEW_BYTES);
+    }
+    let sample_len = buf.len().min(8192);
+    if buf[..sample_len].contains(&0) {
+        return Ok(FilePreview {
+            path: clean.to_string(),
+            content: String::new(),
+            line_count: 0,
+            truncated,
+            is_binary: true,
+            byte_len,
+        });
+    }
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+    Ok(FilePreview {
+        path: clean.to_string(),
+        content,
+        line_count,
+        truncated,
+        is_binary: false,
+        byte_len,
+    })
+}
+
+/// Parses an optional `:line` or `#L<line>` suffix from a file reference (e.g. `src/main.rs:42`).
+pub fn parse_file_line_ref(raw: &str) -> (String, Option<usize>) {
+    let trimmed = raw.trim();
+    if let Some((base, frag)) = trimmed.split_once('#') {
+        let digits: String = frag
+            .trim_start_matches(['L', 'l'])
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(line) = digits.parse::<usize>()
+            && line > 0
+        {
+            return (base.to_string(), Some(line));
+        }
+    }
+    let base = strip_line_suffix(trimmed);
+    if base.len() < trimmed.len() {
+        let suffix = &trimmed[base.len()..];
+        let digits = suffix
+            .trim_start_matches(':')
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if let Ok(line) = digits.parse::<usize>()
+            && line > 0
+        {
+            return (base.to_string(), Some(line));
+        }
+    }
+    (base.to_string(), None)
+}
+
 /// Opens a project file in its default system app (`how` = `"default"`, or `"default_force"`
 /// after explicit user confirmation for files that may execute code/scripts like `.html`/`.sh`),
 /// in a code editor (`"editor"`, using `editor` or the app's configured default editor),
@@ -444,6 +565,47 @@ mod tests {
         assert_eq!(short_editor_label("Visual Studio Code"), "VS Code");
         assert_eq!(short_editor_label("Sublime Text"), "Sublime");
         assert_eq!(short_editor_label("Zed"), "Zed");
+    }
+
+    #[test]
+    fn parse_file_line_ref_handles_colon_and_hash_suffixes() {
+        assert_eq!(parse_file_line_ref("src/main.rs"), ("src/main.rs".into(), None));
+        assert_eq!(parse_file_line_ref("src/main.rs:42"), ("src/main.rs".into(), Some(42)));
+        assert_eq!(parse_file_line_ref("src/main.rs:42:10"), ("src/main.rs".into(), Some(42)));
+        assert_eq!(parse_file_line_ref("src/main.rs#L17-L25"), ("src/main.rs".into(), Some(17)));
+    }
+
+    #[test]
+    fn read_file_in_project_reads_text_detects_binary_and_blocks_hidden() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-files-preview-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn hi() {}\n// second\n").unwrap();
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 3, 0]).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+
+        let mut proj = superviser_core::project::Project::new(dir.clone());
+        proj.hidden_paths = vec![".env".into()];
+
+        let ok = read_file_in_project(&proj, "src/lib.rs:2").unwrap();
+        assert_eq!(ok.path, "src/lib.rs");
+        assert_eq!(ok.line_count, 2);
+        assert!(!ok.is_binary);
+        assert!(!ok.truncated);
+
+        let bin = read_file_in_project(&proj, "blob.bin").unwrap();
+        assert!(bin.is_binary);
+
+        let hidden_err = read_file_in_project(&proj, ".env").unwrap_err();
+        assert!(hidden_err.to_string().contains("hidden path"));
+
+        assert!(read_file_in_project(&proj, "../outside.txt").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1102,14 +1102,23 @@ impl ChatWindow {
 
     pub(super) fn toggle_info_panel_drawer(&mut self, cx: &mut Context<Self>) {
         self.info_panel_before_desk = None;
-        self.show_info_panel = !self.show_info_panel;
-        if self.show_info_panel {
-            // Avoid right-side drawer collision on standard widths.
+        if self.is_right_dock_visible()
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Workspace
+        {
+            self.show_info_panel = false;
             self.show_diff_drawer = false;
-            self.show_desk_drawer = false;
+            self.show_files_viewer = false;
+            self.show_preview_panel = false;
+            self.show_side_chat = false;
             self.inspected_subagent = None;
             self.subagent_full_view = false;
+            cx.notify();
+            return;
         }
+        self.show_info_panel = true;
+        self.right_dock_tab = file_viewer::RightDockTab::Workspace;
+        self.show_desk_drawer = false;
+        self.subagent_full_view = false;
         cx.notify();
     }
 
@@ -2393,10 +2402,16 @@ impl ChatWindow {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.focus_composer(window, cx);
             cx.notify();
-        } else if self.show_diff_drawer {
-            self.show_diff_drawer = false;
-            self.focus_composer(window, cx);
+        } else if self.is_right_dock_visible()
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Files
+            && self.viewed_file.is_some()
+        {
+            self.viewed_file = None;
+            self.file_viewer_error = None;
+            self.file_viewer_untruncated = false;
             cx.notify();
+        } else if self.is_right_dock_visible() {
+            self.close_right_dock(window, cx);
         } else if self.show_side_chat {
             self.close_side_chat(window, cx);
         } else if self.desk_renaming_speaker.take().is_some()

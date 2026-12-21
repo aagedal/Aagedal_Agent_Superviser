@@ -2558,13 +2558,24 @@ impl ChatWindow {
                                             .bg(p.surface_subtle)
                                             .border_1()
                                             .border_color(p.line.opacity(0.75))
-                                            .child(
+                                            .child({
+                                                let p_view = label.clone();
                                                 div()
+                                                    .id(("msg-file-lbl", id_base))
+                                                    .cursor_pointer()
                                                     .text_xs()
-                                                    .font_family(crate::design::font::MONO)
+                                                    .font_family(crate::design::font::mono())
                                                     .text_color(p.accent)
-                                                    .child(label),
-                                            )
+                                                    .hover(|d| d.underline())
+                                                    .tooltip(|w, cx| {
+                                                        Tooltip::new("Open in built-in Files viewer")
+                                                            .build(w, cx)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_file_in_viewer(p_view.clone(), None, cx);
+                                                    }))
+                                                    .child(label)
+                                            })
                                             .child(self.render_open_file_button(
                                                 format!("msg-file-open-{id_base}"),
                                                 p_default,

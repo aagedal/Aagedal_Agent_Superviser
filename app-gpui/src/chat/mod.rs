@@ -66,13 +66,14 @@ use crate::{
     AddProject, ArchiveActiveChat, AttachImage, CopyLastReply, Dismiss, FocusChatSearch,
     FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
     NewChatPickProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
-    ToggleDeskDrawer, ToggleDictation, ToggleGitCommit, ToggleInfoPanel, ToggleShortcutsHelp,
-    ToggleSidebar,
+    ToggleDeskDrawer, ToggleDictation, ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel,
+    ToggleShortcutsHelp, ToggleSidebar,
 };
 
 
 mod command_palette;
 mod composer_ux;
+mod file_viewer;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -453,8 +454,19 @@ pub struct ChatWindow {
     diff_scroll_handle: ScrollHandle,
     diff_drawer_width: f32,
     diff_resizing: Option<(f32, f32)>,
-    // Floating right-side workspace info panel (shown automatically when window is wide enough,
-    // hidden by default in Desk mode so the Desk drawer owns the right edge cleanly)
+    // Unified right-hand Workspace Dock (Workspace | Diff | Files | Preview | Side | Agent)
+    right_dock_tab: file_viewer::RightDockTab,
+    right_dock_expanded: bool,
+    show_files_viewer: bool,
+    show_preview_panel: bool,
+    files_filter_input: Entity<InputState>,
+    _files_filter_sub: Subscription,
+    viewed_file: Option<file_viewer::ViewedFile>,
+    file_viewer_loading: Option<String>,
+    file_viewer_error: Option<String>,
+    file_viewer_gen: u64,
+    file_viewer_untruncated: bool,
+    // Floating right-side workspace info panel (now hosted inside the unified right dock)
     show_info_panel: bool,
     info_panel_before_desk: Option<bool>,
     info_panel_last_rendered: std::cell::Cell<Option<Instant>>,
@@ -888,6 +900,18 @@ impl ChatWindow {
         let transcript_find_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in this chat…")
         });
+        let files_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Filter workspace files…")
+        });
+        let files_filter_sub = cx.subscribe_in(
+            &files_filter_input,
+            window,
+            |_this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let side_chat_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Ask a quick side question…")
         });
@@ -1506,8 +1530,19 @@ impl ChatWindow {
             diff_filter_input,
             _diff_filter_sub: diff_filter_sub,
             diff_scroll_handle: ScrollHandle::new(),
-            diff_drawer_width: 380.0,
+            diff_drawer_width: 400.0,
             diff_resizing: None,
+            right_dock_tab: file_viewer::RightDockTab::Workspace,
+            right_dock_expanded: false,
+            show_files_viewer: false,
+            show_preview_panel: false,
+            files_filter_input,
+            _files_filter_sub: files_filter_sub,
+            viewed_file: None,
+            file_viewer_loading: None,
+            file_viewer_error: None,
+            file_viewer_gen: 0,
+            file_viewer_untruncated: false,
             show_info_panel: !initial_desk_mode,
             info_panel_before_desk: initial_desk_mode.then_some(true),
             info_panel_last_rendered: std::cell::Cell::new(None),
@@ -7629,20 +7664,24 @@ impl Render for ChatWindow {
             .cloned();
         let full_sub = self.subagent_full_view && inspected_rec.is_some();
         let viewport_w = window.viewport_size().width.as_f32();
+        let show_unified_right_dock = proj.is_some()
+            && !full_sub
+            && !self.chat_mode.is_desk()
+            && self.is_right_dock_visible();
         let right_drawers_w = if full_sub {
             viewport_w
-        } else {
-            let sub_w = if inspected_rec.is_some() { 420.0 } else { 0.0 };
-            let drawer_w = if (self.chat_mode.is_desk() && self.show_desk_drawer)
-                || (!self.chat_mode.is_desk() && self.show_diff_drawer)
-            {
-                let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
-                self.diff_drawer_width.clamp(min_w, max_w)
+        } else if show_unified_right_dock {
+            let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
+            if self.right_dock_expanded {
+                max_w
             } else {
-                0.0
-            };
-            let side_w = if self.show_side_chat { 340.0 } else { 0.0 };
-            sub_w + drawer_w + side_w
+                self.diff_drawer_width.clamp(min_w, max_w)
+            }
+        } else if self.chat_mode.is_desk() && self.show_desk_drawer {
+            let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
+            self.diff_drawer_width.clamp(min_w, max_w)
+        } else {
+            0.0
         };
         let sidebar_w = if self.sidebar_collapsed {
             0.0
@@ -7659,10 +7698,9 @@ impl Render for ChatWindow {
             .iter()
             .filter(|s| !self.is_archived(&s.project_id, &s.id) && self.session_needs_attention(s))
             .count();
-        let info_panel_fits = proj.is_some()
-            && !full_sub
-            && info_panel::info_panel_fits_width(viewport_w, sidebar_w, right_drawers_w);
-        let show_floating_info_panel = info_panel_fits && self.show_info_panel;
+        let info_panel_fits = proj.is_some() && !full_sub && !self.chat_mode.is_desk();
+        let show_floating_info_panel = show_unified_right_dock
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Workspace;
         self.info_panel_last_rendered
             .set(show_floating_info_panel.then(Instant::now));
 
@@ -7790,6 +7828,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.toggle_info_panel_drawer(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFilesViewer, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.toggle_files_viewer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDeskDrawer, _, cx| {
                 if this.has_blocking_modal() {
@@ -9364,8 +9408,49 @@ impl Render for ChatWindow {
                                         },
                                     )
                                     .when(info_panel_fits, |row| {
-                                        let open = self.show_info_panel;
+                                        let files_open = show_unified_right_dock
+                                            && self.active_right_dock_tab()
+                                                == file_viewer::RightDockTab::Files;
+                                        let open = show_unified_right_dock;
                                         row.child(
+                                            h_flex()
+                                                .id("header-toggle-files-viewer")
+                                                .size(px(26.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(crate::design::radius::SM)
+                                                .cursor_pointer()
+                                                .when(files_open, |d| d.bg(p.selected))
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(if files_open {
+                                                        "Hide Files Viewer (⌘O)"
+                                                    } else {
+                                                        "Open Files & Code Viewer (⌘O)"
+                                                    })
+                                                    .build(w, cx)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, _| {
+                                                        window.prevent_default();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_files_viewer(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::FileCode)
+                                                        .size(px(13.5))
+                                                        .text_color(if files_open {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
                                             h_flex()
                                                 .id("header-toggle-info-panel")
                                                 .size(px(26.0))
@@ -9378,17 +9463,24 @@ impl Render for ChatWindow {
                                                 .hover(move |d| d.bg(p.hover))
                                                 .tooltip(move |w, cx| {
                                                     Tooltip::new(if open {
-                                                        "Hide Workspace Inspector (⌘I)"
+                                                        "Hide Workspace Panel (⌘I)"
                                                     } else {
-                                                        "Show Workspace Inspector (⌘I)"
+                                                        "Show Workspace Panel (⌘I)"
                                                     })
                                                     .build(w, cx)
                                                 })
                                                 .on_mouse_down(MouseButton::Left, |_, window, _| {
                                                     window.prevent_default();
                                                 })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_info_panel_drawer(cx);
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if open {
+                                                        this.close_right_dock(window, cx);
+                                                    } else {
+                                                        this.select_right_dock_tab(
+                                                            file_viewer::RightDockTab::Workspace,
+                                                            cx,
+                                                        );
+                                                    }
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::PanelRight)
@@ -10109,21 +10201,7 @@ impl Render for ChatWindow {
                         let dock_git = (!self.chat_mode.is_desk())
                             .then(|| self.git_status.as_ref().filter(|s| s.is_repo).cloned())
                             .flatten();
-                        let info_panel_elem = show_floating_info_panel.then(|| {
-                            proj.as_ref().map(|pr| {
-                                self.render_floating_info_panel(pr, p, is_dark, cx)
-                                    .into_any_element()
-                            })
-                        }).flatten();
-                        let chat_area_w = (viewport_w
-                            - sidebar_w
-                            - right_drawers_w
-                            - if show_floating_info_panel {
-                                info_panel::INFO_PANEL_SLOT_WIDTH
-                            } else {
-                                0.0
-                            })
-                            .max(320.0);
+                        let chat_area_w = (viewport_w - sidebar_w - right_drawers_w).max(320.0);
                         let minimap_elem = (!centered_empty && !is_empty)
                             .then(|| self.render_timeline_minimap(chat_area_w, p, is_dark, cx))
                             .flatten();
@@ -10520,21 +10598,19 @@ impl Render for ChatWindow {
                                         )
                                     }),
                             )
-                            // Floating right-side workspace info panel (shown when window is wide enough)
-                            .when_some(info_panel_elem, |row, panel| row.child(panel))
-                            .when(!full_sub, |row| {
-                                row.when_some(inspected_rec, |row, rec| {
-                                    row.child(self.render_subagent_inspector(&rec, false, p, window, cx))
-                                })
+                            // Unified right-hand Workspace Dock (Workspace | Diff | Files | Preview | Side | Agent)
+                            .when(show_unified_right_dock, |row| {
+                                row.child(self.render_right_workspace_dock(
+                                    proj.as_ref(),
+                                    inspected_rec.as_ref(),
+                                    p,
+                                    is_dark,
+                                    window,
+                                    cx,
+                                ))
                             })
                             .when(self.chat_mode.is_desk() && self.show_desk_drawer && !full_sub, |row| {
                                 row.child(self.render_desk_drawer(p, window, cx))
-                            })
-                            .when(self.show_diff_drawer && !full_sub, |row| {
-                                row.child(self.render_diff_drawer(p, window, cx))
-                            })
-                            .when(self.show_side_chat && !full_sub, |row| {
-                                row.child(self.render_side_chat_drawer(p, is_dark, cx))
                             })
                     }),
             )
@@ -10544,11 +10620,8 @@ impl Render for ChatWindow {
                     .filter(|t| t.created_at.elapsed() < Duration::from_secs(6))
                     .cloned(),
                 |root, toast| {
-                    let right_drawer_open = self.show_info_panel
-                        || self.inspected_subagent.is_some()
-                        || (self.chat_mode.is_desk() && self.show_desk_drawer)
-                        || self.show_diff_drawer
-                        || self.show_side_chat;
+                    let right_drawer_open = show_unified_right_dock
+                        || (self.chat_mode.is_desk() && self.show_desk_drawer);
                     root.child(
                         h_flex()
                             .id("chat-toast-pill")

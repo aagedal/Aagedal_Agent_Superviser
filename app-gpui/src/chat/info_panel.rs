@@ -460,7 +460,85 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Renders the Workspace Info sections directly inside the unified right-hand Workspace Dock
+    /// (zero extra floating chrome/shadows).
+    pub(super) fn render_workspace_dock_info_body(
+        &self,
+        proj: &Project,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let divider_color = p.line.opacity(0.6);
+        let workspace_section = self.render_info_workspace_section(proj, p, cx);
+        let git_section = self.render_info_git_section(p, is_dark, cx);
+        let tasks_section = (!self.tasks.is_empty()).then(|| self.render_info_tasks_section(p, cx));
+        let limits_section = self.render_info_limits_or_model_section(p, is_dark, cx);
+        let context_section = self
+            .context_breakdown()
+            .map(|bd| self.render_info_context_section(&bd, p, is_dark, cx));
+        let resources_section = self
+            .system_metrics
+            .as_ref()
+            .map(|m| self.render_info_resources_section(m, p, is_dark));
+
+        div()
+            .id("chat-dock-info-body")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .pb_4()
+                    .child(workspace_section)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(divider_color)
+                            .child(git_section),
+                    )
+                    .when_some(tasks_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(limits_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(context_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(resources_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    }),
+            )
+    }
+
     /// Renders the T3 Code–style floating workspace info card on the right side of the chat pane.
+    #[allow(dead_code)]
     pub(super) fn render_floating_info_panel(
         &self,
         proj: &Project,
