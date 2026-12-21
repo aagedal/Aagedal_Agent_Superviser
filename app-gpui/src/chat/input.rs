@@ -2412,6 +2412,10 @@ impl ChatWindow {
             cx.notify();
         } else if self.is_right_dock_visible() {
             self.close_right_dock(window, cx);
+        } else if self.show_terminal_drawer {
+            self.show_terminal_drawer = false;
+            self.focus_composer(window, cx);
+            cx.notify();
         } else if self.show_side_chat {
             self.close_side_chat(window, cx);
         } else if self.desk_renaming_speaker.take().is_some()

@@ -19,6 +19,8 @@ pub(super) enum PaletteAction {
     ToggleSidebar,
     ToggleDiffDrawer,
     ToggleFilesViewer,
+    ToggleTerminal,
+    OpenPreviewPanel,
     ToggleInfoPanel,
     ToggleDeskDrawer,
     CycleChatMode,
@@ -266,6 +268,28 @@ impl ChatWindow {
             "files code viewer browse tree inspect open",
             PaletteAction::ToggleFilesViewer,
             923,
+        );
+        push_action(
+            if self.show_terminal_drawer {
+                "Hide integrated Terminal"
+            } else {
+                "Open integrated Terminal"
+            },
+            Some("Toggle the per-thread bottom terminal drawer bound to the active project/worktree"),
+            Some("⌘J"),
+            IconName::Terminal,
+            "terminal shell console run command script pty",
+            PaletteAction::ToggleTerminal,
+            924,
+        );
+        push_action(
+            "Open Live Preview tab",
+            Some("Inspect detected localhost dev servers and HTML/SVG/Markdown files"),
+            None,
+            IconName::Globe,
+            "preview browser localhost html live dev server",
+            PaletteAction::OpenPreviewPanel,
+            922,
         );
         push_action(
             if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
@@ -873,6 +897,12 @@ impl ChatWindow {
             }
             PaletteAction::ToggleFilesViewer => {
                 self.toggle_files_viewer(window, cx);
+            }
+            PaletteAction::ToggleTerminal => {
+                self.toggle_terminal_drawer(window, cx);
+            }
+            PaletteAction::OpenPreviewPanel => {
+                self.select_right_dock_tab(file_viewer::RightDockTab::Preview, cx);
             }
             PaletteAction::ToggleInfoPanel => {
                 self.toggle_info_panel_drawer(cx);

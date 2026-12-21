@@ -602,7 +602,7 @@ impl ChatWindow {
                 .render_files_viewer_body(p, is_dark, cx)
                 .into_any_element(),
             RightDockTab::Preview => self
-                .render_preview_panel_body(p, is_dark, cx)
+                .render_live_preview_body(p, is_dark, cx)
                 .into_any_element(),
             RightDockTab::SideChat => self
                 .render_side_chat_drawer(p, is_dark, cx)
@@ -1283,33 +1283,6 @@ impl ChatWindow {
                     ),
             )
             .into_any_element()
-    }
-
-    /// Lightweight placeholder for the Preview tab (fleshed out in Batch 4 with localhost auto-detect
-    /// & live HTML/SVG preview).
-    pub(super) fn render_preview_panel_body(
-        &self,
-        p: crate::theme::Palette,
-        _is_dark: bool,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .p_4()
-            .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child("Live Preview"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child("Local dev server URLs and HTML/SVG workspace previews appear here."),
-            )
     }
 }
 

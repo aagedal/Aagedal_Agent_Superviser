@@ -157,6 +157,126 @@ impl ProjectKind {
     }
 }
 
+/// Category for a user-facing quick-run project script (e.g. `Dev`, `Test`, `Build`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectScriptKind {
+    Dev,
+    Test,
+    Build,
+    Lint,
+    Setup,
+    #[default]
+    Custom,
+}
+
+impl ProjectScriptKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dev => "Dev",
+            Self::Test => "Test",
+            Self::Build => "Build",
+            Self::Lint => "Lint",
+            Self::Setup => "Setup",
+            Self::Custom => "Script",
+        }
+    }
+}
+
+/// A named shell script configured on (or auto-discovered for) a project, runnable in 1 click
+/// inside Agent Superviser's integrated Terminal drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectScript {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub kind: ProjectScriptKind,
+}
+
+/// Auto-discovers common runnable scripts (`dev`, `test`, `build`, `lint`) from workspace
+/// manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Makefile`).
+pub fn discover_project_scripts(root: &Path) -> Vec<ProjectScript> {
+    let mut out: Vec<ProjectScript> = Vec::new();
+    let mut push_unique = |name: String, command: String, kind: ProjectScriptKind| {
+        if !out.iter().any(|s| s.command == command || s.name.eq_ignore_ascii_case(&name)) {
+            out.push(ProjectScript { name, command, kind });
+        }
+    };
+
+    // Node / JS / TS projects via package.json
+    let pkg_path = root.join("package.json");
+    if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(scripts) = val.get("scripts").and_then(|s| s.as_object())
+    {
+        let runner = if root.join("pnpm-lock.yaml").exists() {
+            "pnpm"
+        } else if root.join("bun.lockb").exists() || root.join("bun.lock").exists() {
+            "bun"
+        } else if root.join("yarn.lock").exists() {
+            "yarn"
+        } else {
+            "npm"
+        };
+        let preferred = [
+            ("dev", "Dev server", ProjectScriptKind::Dev),
+            ("start", "Start", ProjectScriptKind::Dev),
+            ("test", "Test", ProjectScriptKind::Test),
+            ("build", "Build", ProjectScriptKind::Build),
+            ("lint", "Lint", ProjectScriptKind::Lint),
+            ("typecheck", "Typecheck", ProjectScriptKind::Lint),
+        ];
+        for (key, label, kind) in preferred {
+            if scripts.contains_key(key) {
+                let cmd = if runner == "npm" && key != "test" && key != "start" {
+                    format!("npm run {key}")
+                } else if runner == "npm" {
+                    format!("npm {key}")
+                } else {
+                    format!("{runner} {key}")
+                };
+                push_unique(label.to_string(), cmd, kind);
+            }
+        }
+    }
+
+    // Rust projects via Cargo.toml
+    if root.join("Cargo.toml").exists() {
+        push_unique("Cargo check".into(), "cargo check".into(), ProjectScriptKind::Build);
+        push_unique("Cargo test".into(), "cargo test".into(), ProjectScriptKind::Test);
+        push_unique("Cargo build".into(), "cargo build".into(), ProjectScriptKind::Build);
+        push_unique("Cargo clippy".into(), "cargo clippy".into(), ProjectScriptKind::Lint);
+    }
+
+    // Python projects
+    if root.join("pyproject.toml").exists() || root.join("pytest.ini").exists() {
+        push_unique("Pytest".into(), "pytest".into(), ProjectScriptKind::Test);
+    }
+
+    // Go projects
+    if root.join("go.mod").exists() {
+        push_unique("Go test".into(), "go test ./...".into(), ProjectScriptKind::Test);
+        push_unique("Go build".into(), "go build ./...".into(), ProjectScriptKind::Build);
+    }
+
+    // Makefile common targets
+    if let Ok(raw) = std::fs::read_to_string(root.join("Makefile")) {
+        for (target, label, kind) in [
+            ("dev", "Make dev", ProjectScriptKind::Dev),
+            ("test", "Make test", ProjectScriptKind::Test),
+            ("build", "Make build", ProjectScriptKind::Build),
+            ("lint", "Make lint", ProjectScriptKind::Lint),
+        ] {
+            let prefix = format!("{target}:");
+            if raw.lines().any(|l| l.starts_with(&prefix)) {
+                push_unique(label.into(), format!("make {target}"), kind);
+            }
+        }
+    }
+
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -213,6 +333,13 @@ pub struct Project {
     /// Whether this project inherits global personal memory (`<data_dir>/MEMORY.md`).
     #[serde(default = "default_true")]
     pub include_global_memory: bool,
+    /// Optional user-defined quick-run scripts (Dev, Test, Build, Lint) shown in the header Run menu.
+    #[serde(default)]
+    pub scripts: Vec<ProjectScript>,
+    /// Optional shell command automatically run when a new thread worktree is created
+    /// (e.g. `cp ../.env .env && pnpm install`).
+    #[serde(default)]
+    pub worktree_setup_command: String,
 }
 
 /// Default rules applied to newly created projects (and optionally pushed to existing ones).
@@ -298,6 +425,8 @@ impl Project {
             approvals: defaults.approvals,
             custom_system_prompt: String::new(),
             include_global_memory: true,
+            scripts: Vec::new(),
+            worktree_setup_command: String::new(),
         }
     }
 
@@ -1543,5 +1672,29 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn discovers_project_scripts_from_package_json_and_cargo() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-proj-scripts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"scripts":{"dev":"vite","test":"vitest","build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+
+        let scripts = discover_project_scripts(&dir);
+        assert!(scripts.iter().any(|s| s.command == "pnpm dev" && s.kind == ProjectScriptKind::Dev));
+        assert!(scripts.iter().any(|s| s.command == "pnpm test" && s.kind == ProjectScriptKind::Test));
+        assert!(scripts.iter().any(|s| s.command == "cargo test" && s.kind == ProjectScriptKind::Test));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

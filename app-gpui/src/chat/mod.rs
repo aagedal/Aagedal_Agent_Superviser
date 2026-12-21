@@ -67,7 +67,7 @@ use crate::{
     FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
     NewChatPickProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
     ToggleDeskDrawer, ToggleDictation, ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel,
-    ToggleShortcutsHelp, ToggleSidebar,
+    ToggleShortcutsHelp, ToggleSidebar, ToggleTerminal,
 };
 
 
@@ -75,6 +75,7 @@ mod command_palette;
 mod composer_ux;
 mod diff_review;
 mod file_viewer;
+mod terminal_drawer;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -474,6 +475,22 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
+    // Integrated per-thread bottom Terminal drawer (⌘J) & Live Preview probe
+    show_terminal_drawer: bool,
+    terminal_drawer_height: f32,
+    terminal_resizing: Option<(f32, f32)>,
+    terminal_tabs: Vec<terminal_drawer::TerminalTab>,
+    active_terminal_tab: Option<usize>,
+    terminal_next_tab_id: usize,
+    terminal_cmd_input: Entity<InputState>,
+    _terminal_cmd_sub: Subscription,
+    preview_url_input: Entity<InputState>,
+    _preview_url_sub: Subscription,
+    detected_preview_urls: Vec<String>,
+    active_preview_url: Option<String>,
+    preview_probe: Option<terminal_drawer::PreviewProbe>,
+    preview_loading: bool,
+    preview_gen: u64,
     // Floating right-side workspace info panel (now hosted inside the unified right dock)
     show_info_panel: bool,
     info_panel_before_desk: Option<bool>,
@@ -920,6 +937,34 @@ impl ChatWindow {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_diff_line_comment(window, cx);
+                }
+            },
+        );
+        let terminal_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Run a command in this project/worktree… (Enter to run)")
+        });
+        let terminal_cmd_sub = cx.subscribe_in(
+            &terminal_cmd_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_terminal_command(window, cx);
+                }
+            },
+        );
+        let preview_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://localhost:3000")
+        });
+        let preview_url_sub = cx.subscribe_in(
+            &preview_url_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let url = this.preview_url_input.read(cx).value().trim().to_string();
+                    if !url.is_empty() {
+                        this.probe_preview_url(url, cx);
+                    }
                 }
             },
         );
@@ -1570,6 +1615,21 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
+            show_terminal_drawer: false,
+            terminal_drawer_height: 220.0,
+            terminal_resizing: None,
+            terminal_tabs: Vec::new(),
+            active_terminal_tab: None,
+            terminal_next_tab_id: 0,
+            terminal_cmd_input,
+            _terminal_cmd_sub: terminal_cmd_sub,
+            preview_url_input,
+            _preview_url_sub: preview_url_sub,
+            detected_preview_urls: Vec::new(),
+            active_preview_url: None,
+            preview_probe: None,
+            preview_loading: false,
+            preview_gen: 0,
             show_info_panel: !initial_desk_mode,
             info_panel_before_desk: initial_desk_mode.then_some(true),
             info_panel_last_rendered: std::cell::Cell::new(None),
@@ -7741,7 +7801,22 @@ impl Render for ChatWindow {
                 self.diff_resizing.is_some() || self.sidebar_resizing.is_some(),
                 |d| d.cursor_col_resize(),
             )
+            .when(self.terminal_resizing.is_some(), |d| d.cursor_row_resize())
             .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
+                if let Some((start_y, start_h)) = this.terminal_resizing {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.terminal_resizing = None;
+                        cx.notify();
+                        return;
+                    }
+                    let delta = start_y - ev.position.y.as_f32();
+                    let next = (start_h + delta).clamp(140.0, 480.0);
+                    if (next - this.terminal_drawer_height).abs() >= 0.5 {
+                        this.terminal_drawer_height = next;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some((start_x, start_w)) = this.sidebar_resizing {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.sidebar_resizing = None;
@@ -7777,7 +7852,8 @@ impl Render for ChatWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let changed = this.diff_resizing.take().is_some()
-                        || this.sidebar_resizing.take().is_some();
+                        || this.sidebar_resizing.take().is_some()
+                        || this.terminal_resizing.take().is_some();
                     if changed {
                         cx.notify();
                     }
@@ -7787,7 +7863,8 @@ impl Render for ChatWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     let changed = this.diff_resizing.take().is_some()
-                        || this.sidebar_resizing.take().is_some();
+                        || this.sidebar_resizing.take().is_some()
+                        || this.terminal_resizing.take().is_some();
                     if changed {
                         cx.notify();
                     }
@@ -7861,6 +7938,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.toggle_files_viewer(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.toggle_terminal_drawer(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDeskDrawer, _, cx| {
                 if this.has_blocking_modal() {
@@ -9348,6 +9431,9 @@ impl Render for ChatWindow {
                                                 })
                                             },
                                         )
+                                    })
+                                    .when(self.show_terminal_drawer && !full_sub, |col| {
+                                        col.child(self.render_terminal_drawer(p, is_dark, cx))
                                     }),
                             )
                             // Unified right-side controls: Desk (Record/Meetings) or Git + Context/Unload
@@ -9438,8 +9524,50 @@ impl Render for ChatWindow {
                                         let files_open = show_unified_right_dock
                                             && self.active_right_dock_tab()
                                                 == file_viewer::RightDockTab::Files;
+                                        let term_open = self.show_terminal_drawer;
                                         let open = show_unified_right_dock;
-                                        row.child(
+                                        row.when_some(proj.as_ref(), |r, pr| {
+                                            r.child(self.render_scripts_header_popover(pr, p, cx))
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .id("header-toggle-terminal")
+                                                .size(px(26.0))
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(crate::design::radius::SM)
+                                                .cursor_pointer()
+                                                .when(term_open, |d| d.bg(p.selected))
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(if term_open {
+                                                        "Hide Terminal (⌘J)"
+                                                    } else {
+                                                        "Open Terminal (⌘J)"
+                                                    })
+                                                    .build(w, cx)
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, _| {
+                                                        window.prevent_default();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_terminal_drawer(window, cx);
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::Terminal)
+                                                        .size(px(13.5))
+                                                        .text_color(if term_open {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
                                             h_flex()
                                                 .id("header-toggle-files-viewer")
                                                 .size(px(26.0))
@@ -10623,6 +10751,9 @@ impl Render for ChatWindow {
                                                         }),
                                                 ),
                                         )
+                                    })
+                                    .when(self.show_terminal_drawer && !full_sub, |col| {
+                                        col.child(self.render_terminal_drawer(p, is_dark, cx))
                                     }),
                             )
                             // Unified right-hand Workspace Dock (Workspace | Diff | Files | Preview | Side | Agent)

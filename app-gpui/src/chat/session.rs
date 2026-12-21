@@ -2948,6 +2948,9 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
+                        if use_worktree && this.active_session.is_none() {
+                            this.maybe_run_worktree_setup_script(cx);
+                        }
                         if let Some(ov) = draft_shell_ov.or_else(|| this.draft_persistent_shell_override.take()) {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);
