@@ -59,7 +59,7 @@ use crate::backend::{Backend, MutexExt};
 use crate::settings::{ProjectEditorTab, SettingsTab};
 use crate::theme::palette;
 use crate::windows::{
-    choose_folder, open_folder_in_file_manager, open_project_settings, open_settings,
+    choose_folder, open_folder_in_file_manager, open_learn, open_project_settings, open_settings,
     open_settings_subscriptions,
 };
 use crate::{
@@ -7898,7 +7898,7 @@ impl Render for ChatWindow {
         let sidebar_w = if self.sidebar_collapsed {
             0.0
         } else {
-            self.sidebar_width.clamp(220.0, 420.0)
+            self.sidebar_width.clamp(240.0, 420.0)
         };
         let sidebar_active_count = self
             .sessions
@@ -7949,7 +7949,7 @@ impl Render for ChatWindow {
                         return;
                     }
                     let delta = ev.position.x.as_f32() - start_x;
-                    let next = (start_w + delta).clamp(220.0, 420.0);
+                    let next = (start_w + delta).clamp(240.0, 420.0);
                     if (next - this.sidebar_width).abs() >= 0.5 {
                         this.sidebar_width = next;
                         cx.notify();
@@ -8320,9 +8320,11 @@ impl Render for ChatWindow {
                     .w(px(sidebar_w))
                     .flex_shrink_0()
                     .h_full()
-                    // Top 44px draggable strip hosting the Chat/Server mode switcher at the
-                    // exact same size and position as Server mode's TitleBar.
-                    .child(
+                    // Top 44px draggable strip hosting the adaptive Chat/Server/Automations mode
+                    // switcher (Settings and Learn live in the bottom-left sidebar footer).
+                    .child({
+                        let tl_pad = crate::design::traffic_light_left_padding(window);
+                        let avail_w = (sidebar_w - tl_pad.as_f32() - 10.0).max(0.0);
                         crate::design::window_drag_strip("chat-sidebar-titlebar", window, cx)
                             .w_full()
                             .h(px(crate::main_window::UNIFIED_TOOLBAR_HEIGHT))
@@ -8330,13 +8332,14 @@ impl Render for ChatWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .pl(crate::design::traffic_light_left_padding(window))
+                            .pl(tl_pad)
                             .pr_2()
-                            .child(crate::main_window::render_mode_switcher(
+                            .child(crate::main_window::render_sidebar_mode_switcher(
                                 crate::main_window::NavView::Chat,
+                                avail_w,
                                 p,
-                            )),
-                    )
+                            ))
+                    })
                     // Sidebar body: quiet single-row top strip, collapsible search/filters, thread list
                     .child({
                         let show_search_row = self.sidebar_search_open || !search_empty;
@@ -9186,25 +9189,43 @@ impl Render for ChatWindow {
                                 }),
                         )
                     })
-                    .child(
+                    .child({
+                        let show_footer_labels = sidebar_w >= 264.0;
                         h_flex()
                             .w_full()
                             .flex_shrink_0()
                             .pt_2()
                             .items_center()
                             .justify_between()
+                            .gap_1()
                             .border_t_1()
                             .border_color(p.line.opacity(0.7))
                             .child(
-                                Button::new("toolbar-settings-toggle")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Settings)
-                                    .label("Settings")
-                                    .tooltip("Settings (⌘,)")
-                                    .on_click(|_, _, cx| {
-                                        open_settings(None, cx);
-                                    }),
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new("toolbar-settings-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Settings)
+                                            .when(show_footer_labels, |b| b.label("Settings"))
+                                            .tooltip("Settings: models, projects, knowledge, speech & safety (⌘,)")
+                                            .on_click(|_, _, cx| {
+                                                open_settings(None, cx);
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("toolbar-learn-toggle")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::BookOpen)
+                                            .when(show_footer_labels, |b| b.label("Learn"))
+                                            .tooltip("Learn: interactive concept map & shell command explainer (⌘⇧L)")
+                                            .on_click(|_, _, cx| {
+                                                open_learn(cx);
+                                            }),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -9237,8 +9258,8 @@ impl Render for ChatWindow {
                                                 cx.notify();
                                             })),
                                     ),
-                            ),
-                        )
+                            )
+                    })
                     }),
                 )
                 .child(

@@ -48,63 +48,106 @@ enum SecondaryNav {
     Learn,
 }
 
-/// Shared Chat / Server / Settings / Automations / Learn segmented controller rendered at the exact
-/// same size and position across every view.
-/// Settings, Automations, and Learn display only their icons when unselected to save space,
-/// revealing their labels when active.
-pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
-    let segment = |id: &'static str,
-                   icon: IconName,
-                   label: Option<&'static str>,
-                   is_active: bool,
-                   tip: &'static str,
-                   target: NavView| {
-        h_flex()
-            .id(id)
-            .h(px(24.0))
-            .px(if label.is_some() { px(7.0) } else { px(5.0) })
-            .gap(px(4.0))
-            .items_center()
-            .justify_center()
-            .rounded(crate::design::radius::SM)
-            .cursor_pointer()
-            .bg(if is_active {
-                p.accent
-            } else {
-                hsla(0.0, 0.0, 0.0, 0.0)
-            })
-            .text_color(if is_active { p.accent_text } else { p.muted })
-            .when(!is_active, |el| {
-                el.hover(move |d| d.bg(p.hover).text_color(p.text))
-            })
-            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
-                window.prevent_default();
-            })
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                match target {
-                    NavView::Chat => switch_mode(AppMode::Chat, false, cx),
-                    NavView::Server => switch_mode(AppMode::Server, false, cx),
-                    NavView::Settings => open_settings(None, cx),
-                    NavView::Automations => open_automations(cx),
-                    NavView::Learn => open_learn(cx),
-                }
-            })
-            .child(
-                Icon::new(icon)
-                    .size(px(12.5))
-                    .flex_shrink_0()
-                    .text_color(if is_active { p.accent_text } else { p.muted }),
+/// Adaptive label density for the sidebar top mode switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitcherStyle {
+    /// Wide sidebar: icon + label on every primary mode (`Chat`, `Server`, `Automations`).
+    AllLabels,
+    /// Medium sidebar: icon + label on the active mode only; icon-only with tooltips on others.
+    ActiveLabelOnly,
+    /// Narrow sidebar: icon-only with tooltips on all modes so buttons never clip.
+    IconsOnly,
+}
+
+/// Chooses the label density for the 3-mode sidebar switcher (`Chat` / `Server` / `Automations`)
+/// given the horizontal pixels available inside the sidebar titlebar.
+pub fn mode_switcher_style(available_width: f32, active: NavView) -> ModeSwitcherStyle {
+    let active_only_min = match active {
+        NavView::Automations => 176.0,
+        NavView::Server => 142.0,
+        _ => 132.0,
+    };
+    if available_width >= 244.0 {
+        ModeSwitcherStyle::AllLabels
+    } else if available_width >= active_only_min {
+        ModeSwitcherStyle::ActiveLabelOnly
+    } else {
+        ModeSwitcherStyle::IconsOnly
+    }
+}
+
+fn mode_switcher_segment(
+    id: &'static str,
+    icon: IconName,
+    label: Option<&'static str>,
+    is_active: bool,
+    tip: &'static str,
+    target: NavView,
+    p: crate::theme::Palette,
+) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .h(px(24.0))
+        .px(if label.is_some() { px(7.0) } else { px(6.0) })
+        .gap(px(4.0))
+        .items_center()
+        .justify_center()
+        .rounded(crate::design::radius::SM)
+        .cursor_pointer()
+        .bg(if is_active {
+            p.accent
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .text_color(if is_active { p.accent_text } else { p.muted })
+        .when(!is_active, |el| {
+            el.hover(move |d| d.bg(p.hover).text_color(p.text))
+        })
+        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            match target {
+                NavView::Chat => switch_mode(AppMode::Chat, false, cx),
+                NavView::Server => switch_mode(AppMode::Server, false, cx),
+                NavView::Settings => open_settings(None, cx),
+                NavView::Automations => open_automations(cx),
+                NavView::Learn => open_learn(cx),
+            }
+        })
+        .child(
+            Icon::new(icon)
+                .size(px(12.5))
+                .flex_shrink_0()
+                .text_color(if is_active { p.accent_text } else { p.muted }),
+        )
+        .when_some(label, |el, lbl| {
+            el.child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(lbl),
             )
-            .when_some(label, |el, lbl| {
-                el.child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .child(lbl),
-                )
-            })
+        })
+}
+
+/// Adaptive top-of-sidebar mode switcher hosting the 3 primary workspace modes (`Chat`, `Server`,
+/// `Automations`). `Settings` and `Learn` live in the bottom-left sidebar footer so the top bar
+/// stays clean and never clips at narrow sidebar widths.
+pub fn render_sidebar_mode_switcher(
+    active: NavView,
+    available_width: f32,
+    p: crate::theme::Palette,
+) -> impl IntoElement {
+    let style = mode_switcher_style(available_width, active);
+    let label_for = |target: NavView, text: &'static str| -> Option<&'static str> {
+        match style {
+            ModeSwitcherStyle::AllLabels => Some(text),
+            ModeSwitcherStyle::ActiveLabelOnly => (active == target).then_some(text),
+            ModeSwitcherStyle::IconsOnly => None,
+        }
     };
 
     h_flex()
@@ -116,45 +159,91 @@ pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl I
         .bg(p.chip)
         .border_1()
         .border_color(p.line.opacity(0.75))
-        .child(segment(
+        .child(mode_switcher_segment(
+            "toolbar-mode-chat",
+            IconName::Bot,
+            label_for(NavView::Chat, "Chat"),
+            active == NavView::Chat,
+            "Chat Mode: integrated chat, projects & local models",
+            NavView::Chat,
+            p,
+        ))
+        .child(mode_switcher_segment(
+            "toolbar-mode-server",
+            IconName::Globe,
+            label_for(NavView::Server, "Server"),
+            active == NavView::Server,
+            "Server Mode: guarded local API for external harnesses & Chat UIs",
+            NavView::Server,
+            p,
+        ))
+        .child(mode_switcher_segment(
+            "toolbar-mode-automations",
+            IconName::Clock,
+            label_for(NavView::Automations, "Automations"),
+            active == NavView::Automations,
+            "Automations: scheduled tasks & recurring agent runs (⌘⇧T)",
+            NavView::Automations,
+            p,
+        ))
+}
+
+/// Full-width Chat / Server / Automations / Settings / Learn segmented controller used in
+/// full-window views (Server, Settings, Automations, Learn) and when the chat sidebar is collapsed.
+pub fn render_mode_switcher(active: NavView, p: crate::theme::Palette) -> impl IntoElement {
+    h_flex()
+        .flex_shrink_0()
+        .p(px(2.0))
+        .gap(px(1.5))
+        .items_center()
+        .rounded(crate::design::radius::MD)
+        .bg(p.chip)
+        .border_1()
+        .border_color(p.line.opacity(0.75))
+        .child(mode_switcher_segment(
             "toolbar-mode-chat",
             IconName::Bot,
             Some("Chat"),
             active == NavView::Chat,
             "Chat Mode: integrated chat, projects & local models",
             NavView::Chat,
+            p,
         ))
-        .child(segment(
+        .child(mode_switcher_segment(
             "toolbar-mode-server",
             IconName::Globe,
             Some("Server"),
             active == NavView::Server,
             "Server Mode: guarded local API for external harnesses & Chat UIs",
             NavView::Server,
+            p,
         ))
-        .child(segment(
-            "toolbar-mode-settings",
-            IconName::Settings,
-            (active == NavView::Settings).then_some("Settings"),
-            active == NavView::Settings,
-            "Settings: models, projects, knowledge, speech & safety (⌘,)",
-            NavView::Settings,
-        ))
-        .child(segment(
+        .child(mode_switcher_segment(
             "toolbar-mode-automations",
             IconName::Clock,
             (active == NavView::Automations).then_some("Automations"),
             active == NavView::Automations,
             "Automations: scheduled tasks & recurring agent runs (⌘⇧T)",
             NavView::Automations,
+            p,
         ))
-        .child(segment(
+        .child(mode_switcher_segment(
+            "toolbar-mode-settings",
+            IconName::Settings,
+            (active == NavView::Settings).then_some("Settings"),
+            active == NavView::Settings,
+            "Settings: models, projects, knowledge, speech & safety (⌘,)",
+            NavView::Settings,
+            p,
+        ))
+        .child(mode_switcher_segment(
             "toolbar-mode-learn",
             IconName::BookOpen,
             (active == NavView::Learn).then_some("Learn"),
             active == NavView::Learn,
             "Learn: interactive concept map & shell command explainer (⌘⇧L)",
             NavView::Learn,
+            p,
         ))
 }
 
@@ -1452,5 +1541,35 @@ impl Render for MainWindow {
                             .into_any_element(),
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_mode_switcher_adapts_to_available_width() {
+        assert_eq!(
+            mode_switcher_style(260.0, NavView::Chat),
+            ModeSwitcherStyle::AllLabels
+        );
+        assert_eq!(
+            mode_switcher_style(190.0, NavView::Chat),
+            ModeSwitcherStyle::ActiveLabelOnly
+        );
+        assert_eq!(
+            mode_switcher_style(120.0, NavView::Chat),
+            ModeSwitcherStyle::IconsOnly
+        );
+        // Longer active label ("Automations") falls back to icon-only sooner to avoid clipping.
+        assert_eq!(
+            mode_switcher_style(160.0, NavView::Automations),
+            ModeSwitcherStyle::IconsOnly
+        );
+        assert_eq!(
+            mode_switcher_style(180.0, NavView::Automations),
+            ModeSwitcherStyle::ActiveLabelOnly
+        );
     }
 }
