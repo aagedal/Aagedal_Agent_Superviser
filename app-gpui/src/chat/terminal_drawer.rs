@@ -98,8 +98,8 @@ impl TerminalTab {
 pub(super) enum PreviewTarget {
     LocalHtml {
         rel_path: String,
-        abs_path: PathBuf,
         root: PathBuf,
+        hidden_paths: Vec<String>,
     },
     LocalMarkdown {
         rel_path: String,
@@ -115,9 +115,14 @@ impl PreviewTarget {
 
     pub(super) fn web_source(&self) -> Option<html_preview::WebPreviewSource> {
         match self {
-            Self::LocalHtml { abs_path, root, .. } => Some(html_preview::WebPreviewSource::LocalFile {
-                file: abs_path.clone(),
+            Self::LocalHtml {
+                rel_path,
+                root,
+                hidden_paths,
+            } => Some(html_preview::WebPreviewSource::LocalFile {
+                rel_path: rel_path.clone(),
                 root: root.clone(),
+                hidden_paths: hidden_paths.clone(),
             }),
             Self::LocalUrl(url) => Some(html_preview::WebPreviewSource::LocalUrl(url.clone())),
             Self::LocalMarkdown { .. } => None,
@@ -657,18 +662,16 @@ impl ChatWindow {
             return;
         }
 
-        // Local HTML / SVG preview: validate canonical containment, then load in native WKWebView
+        // Local HTML / SVG preview: validate canonical containment, then let the wry WebView
+        // load it via the `aspreview` custom protocol (enforcing `hidden_paths` for all assets)
         // while reading the source off-thread so the Preview | Source toggle is instant.
         match html_preview::resolve_local_html_preview_path(&root, &rel_path) {
-            Ok((abs_path, canonical_root)) => {
+            Ok((_abs_path, canonical_root)) => {
                 let target = PreviewTarget::LocalHtml {
                     rel_path: rel_path.clone(),
-                    abs_path: abs_path.clone(),
-                    root: canonical_root.clone(),
+                    root: canonical_root,
+                    hidden_paths: proj.hidden_paths.clone(),
                 };
-                if let Some(src) = target.web_source() {
-                    self.html_preview_host.borrow_mut().load(src);
-                }
                 self.preview_target = Some(target);
                 let pid = proj.id.clone();
                 let sid = self.active_session.clone();
@@ -717,9 +720,6 @@ impl ChatWindow {
         self.preview_error = None;
         self.preview_show_source = false;
         self.preview_target = Some(PreviewTarget::LocalUrl(url.clone()));
-        self.html_preview_host
-            .borrow_mut()
-            .load(html_preview::WebPreviewSource::LocalUrl(url.clone()));
         self.probe_preview_url(url, cx);
     }
 
@@ -1644,8 +1644,8 @@ impl ChatWindow {
                                 .child(
                                     canvas(
                                         move |bounds, _, _| bounds,
-                                        move |bounds, _, _, _| {
-                                            host.borrow_mut().sync_and_show(bounds, &source);
+                                        move |bounds, _, window, _| {
+                                            host.borrow_mut().sync_and_show(window, bounds, &source);
                                         },
                                     )
                                     .size_full(),
