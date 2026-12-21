@@ -49,6 +49,15 @@ pub enum AcpEvent {
     Starting { project: String, text: String },
 }
 
+/// A single structured multiple-choice clarification question emitted by the `ask_user` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct UserQuestionItem {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
 /// What a chat window hears from the built-in harness.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -61,6 +70,12 @@ pub enum ChatEvent {
     ToolOutput { chat: String, call: String, chunk: String },
     /// A call waits for the user's yes or no.
     Approval { chat: String, call: String, name: String, arguments: String },
+    /// Structured interactive multiple-choice question card waiting for user selection.
+    UserQuestion {
+        chat: String,
+        request_id: String,
+        questions: Vec<UserQuestionItem>,
+    },
     /// Live context window usage (tokens used out of model context size, plus KV/prompt cache telemetry).
     Usage {
         chat: String,

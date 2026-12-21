@@ -33,6 +33,7 @@ pub(super) enum PaletteAction {
     CopyLastReply,
     PinCurrentChat,
     ArchiveCurrentChat,
+    FinishCleanupWorktree,
     RenameCurrentChat,
     UndoCheckpoint,
     RedoCheckpoint,
@@ -435,6 +436,17 @@ impl ChatWindow {
                 PaletteAction::ArchiveCurrentChat,
                 850,
             );
+            if self.active_chat_worktree().is_some() {
+                push_action(
+                    "Finish & clean up worktree",
+                    Some("Archive this thread and remove its linked Git worktree"),
+                    None,
+                    IconName::GitBranch,
+                    "worktree cleanup finish archive remove branch",
+                    PaletteAction::FinishCleanupWorktree,
+                    848,
+                );
+            }
         }
         if self.engine == ChatEngine::Builtin && self.selected_project.is_some() {
             push_action(
@@ -964,6 +976,9 @@ impl ChatWindow {
                     let archived_now = self.is_archived(&pid, &sid);
                     self.archive_chat(pid, sid, !archived_now, window, cx);
                 }
+            }
+            PaletteAction::FinishCleanupWorktree => {
+                self.finish_and_cleanup_worktree_thread(window, cx);
             }
             PaletteAction::RenameCurrentChat => {
                 if let (Some(pid), Some(sid)) =

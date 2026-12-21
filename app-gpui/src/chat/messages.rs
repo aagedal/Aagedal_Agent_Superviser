@@ -2897,7 +2897,22 @@ impl ChatWindow {
                                     )
                                 })
                                 .when_some(turn_edits, |row, (file_count, adds, dels, _)| {
-                                    let review_tip = if file_count == 1 {
+                                    let turn_scope = msg_index
+                                        .and_then(|mi| {
+                                            self.checkpoints
+                                                .iter()
+                                                .copied()
+                                                .filter(|&c| c <= mi)
+                                                .max()
+                                                .map(DiffScope::Turn)
+                                        })
+                                        .unwrap_or(review_scope);
+                                    let review_tip = if matches!(turn_scope, DiffScope::Turn(_)) {
+                                        format!(
+                                            "Inspect this turn's checkpoint diff across {file_count} file{}",
+                                            if file_count == 1 { "" } else { "s" }
+                                        )
+                                    } else if file_count == 1 {
                                         "Review the file changes made in this chat (⌘⇧D)".to_string()
                                     } else {
                                         format!("Review changes across {file_count} files (⌘⇧D)")
@@ -2922,7 +2937,7 @@ impl ChatWindow {
                                                 Tooltip::new(review_tip.clone()).build(w, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_diff_drawer(Some(review_scope), cx);
+                                                this.toggle_diff_drawer(Some(turn_scope), cx);
                                             }))
                                             .child(
                                                 div()

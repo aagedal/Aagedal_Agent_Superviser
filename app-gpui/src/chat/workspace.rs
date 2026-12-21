@@ -980,6 +980,21 @@ impl ChatWindow {
                     }
                     _ => Ok(DiffReport::default()),
                 },
+                DiffScope::Turn(turn_msg_idx) => match (pid, sid) {
+                    (Some(p), Some(s)) => {
+                        tokio::task::spawn_blocking(move || {
+                            checkpoints.diff_for_turn(&root, &p, &s, turn_msg_idx)
+                        })
+                        .await
+                        .map_err(|e| format!("{e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                        .map(|opt| match opt {
+                            Some(raw) => git::parse_unified_diff(&raw),
+                            None => DiffReport::default(),
+                        })
+                    }
+                    _ => Ok(DiffReport::default()),
+                },
             };
             let _ = tx.send(res);
         });
@@ -1169,6 +1184,92 @@ impl ChatWindow {
                                                             this.refresh_diff_drawer(cx);
                                                         }))
                                                     }),
+                                            )
+                                            .when_some(
+                                                match scope {
+                                                    DiffScope::Turn(m) => Some(m),
+                                                    _ => None,
+                                                },
+                                                |row, turn_msg| {
+                                                    let mut sorted_cps: Vec<usize> =
+                                                        self.checkpoints.iter().copied().collect();
+                                                    sorted_cps.sort_unstable();
+                                                    let pos = sorted_cps
+                                                        .iter()
+                                                        .rposition(|&c| c <= turn_msg);
+                                                    let total_turns = sorted_cps.len();
+                                                    let turn_label = pos
+                                                        .map(|i| format!("Turn {}/{total_turns}", i + 1))
+                                                        .unwrap_or_else(|| "Turn".into());
+                                                    let prev_msg = pos
+                                                        .and_then(|i| i.checked_sub(1))
+                                                        .and_then(|i| sorted_cps.get(i).copied());
+                                                    let next_msg = pos
+                                                        .and_then(|i| sorted_cps.get(i + 1).copied());
+                                                    row.child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .px_1()
+                                                            .gap(px(2.0))
+                                                            .items_center()
+                                                            .rounded(crate::design::radius::SM)
+                                                            .bg(p.accent.opacity(0.12))
+                                                            .border_1()
+                                                            .border_color(p.accent.opacity(0.35))
+                                                            .child(
+                                                                Button::new("diff-turn-prev")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(prev_msg.is_none())
+                                                                    .label("‹")
+                                                                    .tooltip("Previous turn checkpoint")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = prev_msg {
+                                                                                this.diff_scope =
+                                                                                    DiffScope::Turn(m);
+                                                                                this.diff_expanded_files
+                                                                                    .clear();
+                                                                                this.refresh_diff_drawer(
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.accent)
+                                                                    .child(turn_label),
+                                                            )
+                                                            .child(
+                                                                Button::new("diff-turn-next")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(next_msg.is_none())
+                                                                    .label("›")
+                                                                    .tooltip("Next turn checkpoint")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = next_msg {
+                                                                                this.diff_scope =
+                                                                                    DiffScope::Turn(m);
+                                                                                this.diff_expanded_files
+                                                                                    .clear();
+                                                                                this.refresh_diff_drawer(
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                },
                                             )
                                             .when_some(report, |row, r| {
                                                 row.child(
@@ -1453,6 +1554,9 @@ impl ChatWindow {
                                                     }
                                                     DiffScope::ThisChat => {
                                                         "No changes recorded since this chat started."
+                                                    }
+                                                    DiffScope::Turn(_) => {
+                                                        "No file changes recorded during this turn."
                                                     }
                                                 }
                                             };

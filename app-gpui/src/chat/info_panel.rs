@@ -1371,6 +1371,17 @@ impl ChatWindow {
                                         Box::new(|this, w, cx| this.toggle_git_setup_panel(w, cx)),
                                     ));
                                 }
+                                if active_wt.is_some() {
+                                    items.push(make_item(
+                                        "info-ga-cleanup-wt",
+                                        IconName::Archive,
+                                        "Finish & clean up worktree".into(),
+                                        !git_busy,
+                                        Box::new(|this, w, cx| {
+                                            this.finish_and_cleanup_worktree_thread(w, cx);
+                                        }),
+                                    ));
+                                }
                                 items.push(make_item(
                                     "info-ga-refresh",
                                     IconName::RefreshCw,

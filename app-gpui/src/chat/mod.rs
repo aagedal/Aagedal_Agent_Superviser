@@ -71,6 +71,7 @@ use crate::{
 };
 
 
+mod ask_user_card;
 mod command_palette;
 mod composer_ux;
 mod diff_review;
@@ -475,6 +476,9 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
+    pending_user_question: Option<ask_user_card::PendingUserQuestion>,
+    ask_user_other_input: Entity<InputState>,
+    _ask_user_other_sub: Subscription,
     // Integrated per-thread bottom Terminal drawer (⌘J) & Live Preview probe
     show_terminal_drawer: bool,
     terminal_drawer_height: f32,
@@ -966,6 +970,22 @@ impl ChatWindow {
                         this.probe_preview_url(url, cx);
                     }
                 }
+            },
+        );
+        let ask_user_other_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Or type a custom answer… (Enter to submit)")
+        });
+        let ask_user_other_sub = cx.subscribe_in(
+            &ask_user_other_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.submit_pending_user_question(false, window, cx);
+                }
+                InputEvent::Change => {
+                    cx.notify();
+                }
+                _ => {}
             },
         );
         let files_filter_sub = cx.subscribe_in(
@@ -1615,6 +1635,9 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
+            pending_user_question: None,
+            ask_user_other_input,
+            _ask_user_other_sub: ask_user_other_sub,
             show_terminal_drawer: false,
             terminal_drawer_height: 220.0,
             terminal_resizing: None,
@@ -2761,6 +2784,88 @@ impl ChatWindow {
             hover_bg: p.hover,
             selected: false,
         };
+        // Crisp 1-click Local | Worktree segmented pill on empty Git drafts (T3 Code–style)
+        let wt_segmented_pill = can_pick_worktree.then(|| {
+            let is_wt = effective_wt;
+            let ent_loc = entity_wt.clone();
+            let ent_new_wt = entity_wt.clone();
+            h_flex()
+                .flex_shrink_0()
+                .p(px(2.0))
+                .gap(px(2.0))
+                .items_center()
+                .rounded(crate::design::radius::SM)
+                .bg(p.chip)
+                .border_1()
+                .border_color(p.line.opacity(0.75))
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id_prefix}-wt-seg-local")))
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .rounded(crate::design::radius::XS)
+                        .bg(if !is_wt {
+                            p.panel
+                        } else {
+                            hsla(0.0, 0.0, 0.0, 0.0)
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if !is_wt {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(if !is_wt { p.text } else { p.muted })
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Run in main project folder (Local)").build(w, cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            ent_loc.update(cx, |this, cx| {
+                                this.draft_worktree_mode = WorktreeMode::Main;
+                                cx.notify();
+                            });
+                        })
+                        .child("Local"),
+                )
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("{id_prefix}-wt-seg-wt")))
+                        .cursor_pointer()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .gap(px(3.0))
+                        .items_center()
+                        .rounded(crate::design::radius::XS)
+                        .bg(if is_wt {
+                            p.panel
+                        } else {
+                            hsla(0.0, 0.0, 0.0, 0.0)
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if is_wt {
+                            gpui_kit::FontWeight::SEMIBOLD
+                        } else {
+                            gpui_kit::FontWeight::NORMAL
+                        })
+                        .text_color(if is_wt { p.accent } else { p.muted })
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Start in an isolated Git worktree branch").build(w, cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            ent_new_wt.update(cx, |this, cx| {
+                                this.draft_worktree_mode = WorktreeMode::NewWorktree;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            Icon::new(IconName::GitBranch)
+                                .size(px(10.5))
+                                .text_color(if is_wt { p.accent } else { p.muted }),
+                        )
+                        .child("Worktree"),
+                )
+        });
         let git_busy = self.git_busy.is_some();
 
         // Compact diff stats pill shown on empty hero chats when uncommitted changes exist
@@ -3105,6 +3210,7 @@ impl ChatWindow {
                                     )
                             }),
                     )
+                    .when_some(wt_segmented_pill, |left, seg| left.child(seg))
                     .when(can_pick_worktree, |left| {
                         left.child(
                             Popover::new(SharedString::from(format!("{id_prefix}-wt-pop")))
@@ -4495,6 +4601,13 @@ impl ChatWindow {
             && let Some(approval_card) = self.render_sticky_approval_dock(steer_supported, p, cx)
         {
             dock = dock.child(approval_card);
+        }
+
+        // Structured interactive clarification card (`ask_user`) directly above the composer.
+        if !centered
+            && let Some(pending_q) = self.pending_user_question.as_ref()
+        {
+            dock = dock.child(self.render_ask_user_card(pending_q, p, is_dark, cx));
         }
 
         // Structured Plan-to-Build approval bar once a read-only Plan turn finishes.

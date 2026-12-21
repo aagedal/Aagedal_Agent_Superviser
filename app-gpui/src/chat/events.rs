@@ -36,6 +36,7 @@ impl ChatWindow {
                     | ChatEvent::Delta { chat, .. }
                     | ChatEvent::ToolOutput { chat, .. }
                     | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::UserQuestion { chat, .. }
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Notice { chat, .. }
@@ -67,6 +68,7 @@ impl ChatWindow {
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::UserQuestion { chat, .. }
                     | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Goal { chat, .. }
@@ -941,6 +943,22 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
+            ChatEvent::UserQuestion {
+                chat,
+                request_id,
+                questions,
+            } => {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
+                    self.pending_user_question = Some(
+                        ask_user_card::PendingUserQuestion::new(chat, request_id, questions),
+                    );
+                    self.ask_user_other_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                }
+            }
             ChatEvent::Tasks { chat, tasks } => {
                 if self.engine == ChatEngine::Builtin
                     && self.active_session.as_deref() == Some(chat.as_str())
@@ -976,6 +994,14 @@ impl ChatWindow {
                 }
             }
             ChatEvent::State { chat, busy, error } => {
+                if !busy
+                    && self
+                        .pending_user_question
+                        .as_ref()
+                        .is_some_and(|q| q.chat_id == chat)
+                {
+                    self.pending_user_question = None;
+                }
                 if busy {
                     self.done_sessions.remove(&chat);
                     let since = *self

@@ -91,6 +91,8 @@ impl ChatEngine {
 pub(super) enum DiffScope {
     WorkingTree,
     ThisChat,
+    /// Checkpoint delta produced by a single turn (anchored at its user `msg_index`).
+    Turn(usize),
 }
 
 /// Top-level chat workflow mode in the built-in harness:
