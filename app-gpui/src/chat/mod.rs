@@ -73,6 +73,7 @@ use crate::{
 
 mod command_palette;
 mod composer_ux;
+mod diff_review;
 mod file_viewer;
 mod context_popovers;
 mod desk_drawer;
@@ -449,6 +450,13 @@ pub struct ChatWindow {
     diff_confirm_discard: Option<String>,
     diff_untruncated_files: HashSet<String>,
     diff_show_filter: bool,
+    diff_split_view: bool,
+    diff_expanded_context: HashMap<(String, usize), Vec<(usize, String)>>,
+    diff_review_comments: Vec<diff_review::DiffReviewComment>,
+    diff_comment_draft_target: Option<(String, usize, String)>,
+    diff_comment_input: Entity<InputState>,
+    _diff_comment_sub: Subscription,
+    diff_comment_next_id: usize,
     diff_filter_input: Entity<InputState>,
     _diff_filter_sub: Subscription,
     diff_scroll_handle: ScrollHandle,
@@ -903,6 +911,18 @@ impl ChatWindow {
         let files_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter workspace files…")
         });
+        let diff_comment_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Write an inline review comment… (Enter to add)")
+        });
+        let diff_comment_sub = cx.subscribe_in(
+            &diff_comment_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_diff_line_comment(window, cx);
+                }
+            },
+        );
         let files_filter_sub = cx.subscribe_in(
             &files_filter_input,
             window,
@@ -1527,6 +1547,13 @@ impl ChatWindow {
             diff_confirm_discard: None,
             diff_untruncated_files: HashSet::new(),
             diff_show_filter: false,
+            diff_split_view: false,
+            diff_expanded_context: HashMap::new(),
+            diff_review_comments: Vec::new(),
+            diff_comment_draft_target: None,
+            diff_comment_input,
+            _diff_comment_sub: diff_comment_sub,
+            diff_comment_next_id: 0,
             diff_filter_input,
             _diff_filter_sub: diff_filter_sub,
             diff_scroll_handle: ScrollHandle::new(),
