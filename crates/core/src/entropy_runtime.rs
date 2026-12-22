@@ -393,11 +393,11 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
     let _update_guard = entropy_update_lock().lock().await;
     let start_remove_gen = ENTROPY_REMOVE_GEN.load(Ordering::Acquire);
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .user_agent("AgentSuperviser")
-        .build()
-        .context("building HTTP client for Entropy update")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(180),
+        false,
+    )
+    .context("building HTTP client for Entropy update")?;
 
     let releases: Vec<GitHubRelease> = client
         .get(RELEASES_API)

@@ -203,9 +203,18 @@ pub fn discover_project_scripts(root: &Path) -> Vec<ProjectScript> {
         }
     };
 
+    const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+    let read_capped = |p: &Path| -> Option<String> {
+        let f = std::fs::File::open(p).ok()?;
+        let mut buf = String::new();
+        use std::io::Read;
+        f.take(MAX_MANIFEST_BYTES).read_to_string(&mut buf).ok()?;
+        Some(buf)
+    };
+
     // Node / JS / TS projects via package.json
     let pkg_path = root.join("package.json");
-    if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+    if let Some(raw) = read_capped(&pkg_path)
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
         && let Some(scripts) = val.get("scripts").and_then(|s| s.as_object())
     {
@@ -232,6 +241,9 @@ pub fn discover_project_scripts(root: &Path) -> Vec<ProjectScript> {
                     format!("npm run {key}")
                 } else if runner == "npm" {
                     format!("npm {key}")
+                } else if runner == "bun" && key == "test" {
+                    // `bun test` runs Bun's built-in test runner instead of the package.json script.
+                    "bun run test".to_string()
                 } else {
                     format!("{runner} {key}")
                 };
@@ -260,7 +272,7 @@ pub fn discover_project_scripts(root: &Path) -> Vec<ProjectScript> {
     }
 
     // Makefile common targets
-    if let Ok(raw) = std::fs::read_to_string(root.join("Makefile")) {
+    if let Some(raw) = read_capped(&root.join("Makefile")) {
         for (target, label, kind) in [
             ("dev", "Make dev", ProjectScriptKind::Dev),
             ("test", "Make test", ProjectScriptKind::Test),
@@ -268,7 +280,10 @@ pub fn discover_project_scripts(root: &Path) -> Vec<ProjectScript> {
             ("lint", "Make lint", ProjectScriptKind::Lint),
         ] {
             let prefix = format!("{target}:");
-            if raw.lines().any(|l| l.starts_with(&prefix)) {
+            if raw.lines().any(|l| {
+                l.strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.starts_with('='))
+            }) {
                 push_unique(label.into(), format!("make {target}"), kind);
             }
         }
@@ -486,6 +501,25 @@ impl Project {
         self.tools_off.retain(|k| TOOL_GROUPS.iter().any(|g| g.key == k));
         self.mcp_off = tidy(self.mcp_off.iter().cloned());
         self.custom_system_prompt = self.custom_system_prompt.trim().to_string();
+        self.worktree_setup_command = self
+            .worktree_setup_command
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut seen_scripts = std::collections::HashSet::new();
+        self.scripts.retain_mut(|s| {
+            s.name = s.name.trim().to_string();
+            s.command = s.command.trim().to_string();
+            if s.command.is_empty() {
+                return false;
+            }
+            if s.name.is_empty() {
+                s.name = s.command.clone();
+            }
+            seen_scripts.insert((s.name.to_ascii_lowercase(), s.command.clone()))
+        });
         Ok(self)
     }
 

@@ -373,9 +373,14 @@ fn detect_discrete_vram() -> Option<u64> {
     if let Ok(raw) = std::env::var(VRAM_ENV) {
         return parse_vram_env(&raw);
     }
-    if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
+    let mut cmd = std::process::Command::new("nvidia-smi");
+    cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    if let Ok(out) = cmd.output()
         && out.status.success()
         && let Some(vram) = parse_nvidia_smi_mib(&String::from_utf8_lossy(&out.stdout))
     {
@@ -414,12 +419,14 @@ fn detect_linux_drm_vram() -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 fn detect_windows_registry_vram() -> Option<u64> {
+    use std::os::windows::process::CommandExt;
     let out = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-Command",
             "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue | ForEach-Object { $_.'HardwareInformation.qwMemorySize' }",
         ])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .ok()?;
     if !out.status.success() {
@@ -851,7 +858,7 @@ fn sample_gpu_percent() -> Option<f32> {
             number: CFNumberRef,
             the_type: isize,
             value_ptr: *mut c_void,
-        ) -> bool;
+        ) -> u8;
         fn CFRelease(cf: CFTypeRef);
     }
 
@@ -874,7 +881,8 @@ fn sample_gpu_percent() -> Option<f32> {
                 K_CF_NUMBER_SINT64_TYPE,
                 (&mut int_val as *mut i64).cast::<c_void>(),
             )
-        } {
+        } != 0
+        {
             return Some((int_val as f32).clamp(0.0, 100.0));
         }
         let mut float_val: f64 = 0.0;
@@ -884,7 +892,8 @@ fn sample_gpu_percent() -> Option<f32> {
                 K_CF_NUMBER_FLOAT64_TYPE,
                 (&mut float_val as *mut f64).cast::<c_void>(),
             )
-        } && float_val.is_finite()
+        } != 0
+            && float_val.is_finite()
         {
             return Some((float_val as f32).clamp(0.0, 100.0));
         }
@@ -1284,17 +1293,31 @@ pub fn probe_thermal_status() -> ThermalStatus {
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        if let Ok(out) = std::process::Command::new("nvidia-smi")
-            .args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"])
-            .output()
-            && out.status.success()
-            && let Some((temp_c, level)) = parse_nvidia_temp_c(&String::from_utf8_lossy(&out.stdout))
-        {
-            return ThermalStatus {
-                level,
-                gpu_temp_c: Some(temp_c),
-                detail: Some(format!("GPU {temp_c} °C")),
-            };
+        if !NVIDIA_SMI_MISSING.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut cmd = std::process::Command::new("nvidia-smi");
+            cmd.args(["--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            match cmd.output() {
+                Ok(out)
+                    if out.status.success()
+                        && let Some((temp_c, level)) =
+                            parse_nvidia_temp_c(&String::from_utf8_lossy(&out.stdout)) =>
+                {
+                    return ThermalStatus {
+                        level,
+                        gpu_temp_c: Some(temp_c),
+                        detail: Some(format!("GPU {temp_c} °C")),
+                    };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    NVIDIA_SMI_MISSING.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
         ThermalStatus::default()
     }
@@ -1392,9 +1415,14 @@ impl ThermalPacer {
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     handle.spawn_blocking(run);
                 } else {
-                    let _ = std::thread::Builder::new()
+                    let flag_err = std::sync::Arc::clone(&self.refresh_in_flight);
+                    if std::thread::Builder::new()
                         .name("thermal-probe".into())
-                        .spawn(run);
+                        .spawn(run)
+                        .is_err()
+                    {
+                        flag_err.store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
             cached

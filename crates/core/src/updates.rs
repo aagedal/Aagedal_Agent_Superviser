@@ -251,7 +251,10 @@ fn select_latest_llama_release(
                 is_safe_asset_name(&a.name)
                     && a.name.starts_with("llama-")
                     && a.name.ends_with(asset_suffix)
-                    && a.browser_download_url.starts_with(LLAMA_DOWNLOAD_PREFIX)
+                    && crate::app_update::is_trusted_url(
+                        &a.browser_download_url,
+                        LLAMA_DOWNLOAD_PREFIX,
+                    )
             })?;
             let sha256 = asset
                 .digest
@@ -389,11 +392,11 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         return Ok(None);
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .user_agent("AgentSuperviser")
-        .build()
-        .context("building HTTP client for llama.cpp update")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(300),
+        false,
+    )
+    .context("building HTTP client for llama.cpp update")?;
 
     let releases: Vec<GitHubRelease> = client
         .get(LLAMA_RELEASES_API)
@@ -681,11 +684,11 @@ pub async fn update_mlx_runtime_with(
         return Ok(MlxUpdateStatus::Skipped);
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("AgentSuperviser")
-        .build()
-        .context("building HTTP client for PyPI MLX check")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(30),
+        true,
+    )
+    .context("building HTTP client for PyPI MLX check")?;
 
     let (lm_res, core_res) = tokio::join!(
         fetch_pypi_version(&client, PYPI_MLX_LM_API, "mlx-lm"),

@@ -301,7 +301,7 @@ fn select_latest_splash_release(releases: &[GitHubRelease]) -> Option<SplashRele
             is_safe_asset_name(&a.name)
                 && a.name.starts_with("splash-")
                 && a.name.ends_with(ASSET_SUFFIX)
-                && a.browser_download_url.starts_with(DOWNLOAD_PREFIX)
+                && crate::app_update::is_trusted_url(&a.browser_download_url, DOWNLOAD_PREFIX)
         }) else {
             continue;
         };
@@ -492,11 +492,11 @@ async fn download_and_activate_splash(
 
     on_progress(0.03, "Checking latest Splash release…");
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .user_agent("AgentSuperviser")
-        .build()
-        .context("building HTTP client for Splash download")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(600),
+        false,
+    )
+    .context("building HTTP client for Splash download")?;
 
     let releases: Vec<GitHubRelease> = client
         .get(RELEASES_API)
