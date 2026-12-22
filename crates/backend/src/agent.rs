@@ -1327,6 +1327,21 @@ impl McpManagersState {
 }
 
 /// Active harness turns, per-chat isolated approval sessions, and warm per-(project, root) stdio LSP / MCP managers.
+/// A pending `ask_user` interactive clarification request currently awaiting user input.
+#[derive(Debug, Clone)]
+pub struct PendingUserQuestionRequest {
+    pub chat: String,
+    pub request_id: String,
+    pub questions: Vec<crate::events::UserQuestionItem>,
+}
+
+struct PendingQuestionEntry {
+    request: PendingUserQuestionRequest,
+    responder: tokio::sync::oneshot::Sender<String>,
+}
+
+type PendingQuestionMap = Arc<Mutex<HashMap<String, PendingQuestionEntry>>>;
+
 #[derive(Default)]
 pub struct Chats {
     /// Isolated per-chat `SessionManager` instances so "Allow for this session" never leaks across
@@ -1335,8 +1350,8 @@ pub struct Chats {
     /// Maps each chat id with a `SessionManager` to its owning project id for cleanup on project removal.
     chat_projects: Mutex<HashMap<String, String>>,
     pending_approvals: ApprovalMap,
-    /// Pending `ask_user` interactive question responders keyed by `request_id`.
-    pending_questions: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    /// Pending `ask_user` interactive question prompts & responders keyed by `request_id`.
+    pending_questions: PendingQuestionMap,
     /// Active turn chat ids mapped to their owning project id.
     active_turns: Mutex<HashMap<String, String>>,
     /// Warm per-(project, workspace root) stdio LSP managers alongside their config fingerprint,
@@ -1373,13 +1388,44 @@ impl Chats {
 
     /// Resolves a pending `ask_user` interactive question prompt from the UI.
     pub fn respond_user_question(&self, request_id: &str, answer_json: String) -> bool {
-        let tx = self.pending_questions.lock().unwrap().remove(request_id);
-        if let Some(tx) = tx {
-            let _ = tx.send(answer_json);
+        let entry = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id);
+        if let Some(entry) = entry {
+            let _ = entry.responder.send(answer_json);
             true
         } else {
             false
         }
+    }
+
+    /// Pending `ask_user` interactive question currently awaiting an answer for `chat`, if any.
+    pub fn pending_question(&self, chat: &str) -> Option<PendingUserQuestionRequest> {
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .find(|e| e.request.chat == chat)
+            .map(|e| e.request.clone())
+    }
+
+    /// All currently pending `ask_user` interactive questions, keyed by chat id.
+    pub fn all_pending_questions(&self) -> HashMap<String, PendingUserQuestionRequest> {
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|e| (e.request.chat.clone(), e.request.clone()))
+            .collect()
+    }
+
+    fn clear_questions_for_chat(&self, chat: &str) {
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.request.chat != chat);
     }
 
     #[cfg(test)]
@@ -1467,6 +1513,7 @@ impl Chats {
 
     pub fn stop(&self, chat: &str) {
         self.clear_approvals_for_chat(chat);
+        self.clear_questions_for_chat(chat);
         if let Some(session) = self.existing_session(chat) {
             session.stop(chat);
         }
@@ -1485,6 +1532,7 @@ impl Chats {
     /// Stops `chat` and marks it deleted so an active turn won't save its file back to disk.
     pub fn stop_and_delete(&self, chat: &str) {
         self.clear_approvals_for_chat(chat);
+        self.clear_questions_for_chat(chat);
         self.chat_projects.lock().unwrap().remove(chat);
         self.persistent_shells.lock().unwrap().remove(chat);
         if let Some(session) = self.sessions.lock().unwrap().remove(chat) {
@@ -3828,7 +3876,21 @@ fn assistant_message_text(msg: &Value) -> String {
 struct AskUserToolProvider {
     chat_id: String,
     bus: EventBus,
-    pending_questions: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    pending_questions: PendingQuestionMap,
+}
+
+struct PendingQuestionGuard {
+    map: PendingQuestionMap,
+    request_id: String,
+}
+
+impl Drop for PendingQuestionGuard {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.request_id);
+    }
 }
 
 impl ToolProvider for AskUserToolProvider {
@@ -3900,25 +3962,41 @@ impl ToolProvider for AskUserToolProvider {
             if questions.is_empty() {
                 return "Error: ask_user requires at least one question with options.".into();
             }
+            if *cancel.borrow() {
+                return r#"{"cancelled":true}"#.to_string();
+            }
             static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let request_id = format!("ask-{}-{seq}", self.chat_id);
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let request = PendingUserQuestionRequest {
+                chat: self.chat_id.clone(),
+                request_id: request_id.clone(),
+                questions: questions.clone(),
+            };
             self.pending_questions
                 .lock()
-                .unwrap()
-                .insert(request_id.clone(), tx);
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    request_id.clone(),
+                    PendingQuestionEntry {
+                        request,
+                        responder: tx,
+                    },
+                );
+            let _cleanup_guard = PendingQuestionGuard {
+                map: self.pending_questions.clone(),
+                request_id: request_id.clone(),
+            };
             self.bus.emit(AppEvent::Chat(ChatEvent::UserQuestion {
                 chat: self.chat_id.clone(),
                 request_id: request_id.clone(),
                 questions,
             }));
-            let result = tokio::select! {
+            tokio::select! {
                 ans = rx => ans.unwrap_or_else(|_| r#"{"skipped":true}"#.to_string()),
-                _ = cancel.changed() => r#"{"cancelled":true}"#.to_string(),
-            };
-            self.pending_questions.lock().unwrap().remove(&request_id);
-            result
+                _ = cancel.wait_for(|&c| c) => r#"{"cancelled":true}"#.to_string(),
+            }
         })
     }
 }

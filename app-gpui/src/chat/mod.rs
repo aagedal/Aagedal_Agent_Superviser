@@ -357,6 +357,7 @@ pub struct ChatWindow {
     acp_bg_updates: HashMap<(String, String), Vec<Value>>,
     chat_gen: u64,
     list_gen: u64,
+    builtin_refresh_gen: HashMap<String, u64>,
     send_gen: u64,
     last_dispatch_gen: u64,
     /// Per-dispatch cancellation flag for the currently viewed chat's pre-turn send so sending
@@ -461,7 +462,7 @@ pub struct ChatWindow {
     diff_split_view: bool,
     diff_expanded_context: HashMap<(String, usize), Vec<(usize, String)>>,
     diff_review_comments: Vec<diff_review::DiffReviewComment>,
-    diff_comment_draft_target: Option<(String, usize, String)>,
+    diff_comment_draft_target: Option<(String, usize, bool, String)>,
     diff_comment_input: Entity<InputState>,
     _diff_comment_sub: Subscription,
     diff_comment_next_id: usize,
@@ -482,7 +483,7 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
-    pending_user_question: Option<ask_user_card::PendingUserQuestion>,
+    pending_user_questions_by_session: HashMap<String, ask_user_card::PendingUserQuestion>,
     ask_user_other_input: Entity<InputState>,
     _ask_user_other_sub: Subscription,
     // Single-window side-by-side Split Thread View (⌘\)
@@ -1554,6 +1555,7 @@ impl ChatWindow {
             acp_bg_updates: HashMap::new(),
             chat_gen: 0,
             list_gen: 0,
+            builtin_refresh_gen: HashMap::new(),
             send_gen: 0,
             last_dispatch_gen: 0,
             active_send_cancel: None,
@@ -1667,7 +1669,7 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
-            pending_user_question: None,
+            pending_user_questions_by_session: HashMap::new(),
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
             split_thread_pane: None,
@@ -1763,7 +1765,9 @@ impl ChatWindow {
 
     /// Hides the native embedded HTML preview view (called when leaving Chat mode or closing Preview).
     pub fn hide_native_preview(&self) {
-        self.html_preview_host.borrow_mut().hide();
+        if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+            host.hide();
+        }
     }
 
     /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
@@ -4659,7 +4663,7 @@ impl ChatWindow {
 
         // Structured interactive clarification card (`ask_user`) directly above the composer.
         if !centered
-            && let Some(pending_q) = self.pending_user_question.as_ref()
+            && let Some(pending_q) = self.active_pending_user_question()
         {
             dock = dock.child(self.render_ask_user_card(pending_q, p, is_dark, cx));
         }
@@ -7361,12 +7365,10 @@ impl Render for ChatWindow {
             .collect();
 
         // Use GPUI's `uniform_list` virtualization in flat mode whenever every active row has
-        // uniform height so scrolling stays 120 FPS even with hundreds of threads.
-        let use_virtual_active_list = !group_by_project
-            && search_empty
-            && self.confirm_delete_chat.is_none()
-            && self.renaming_session.is_none()
-            && !active_sessions.is_empty();
+        // uniform height so scrolling stays 120 FPS even with hundreds of threads. Keep it mounted
+        // during inline rename and delete confirmation so scroll position never jumps to the top.
+        let use_virtual_active_list =
+            !group_by_project && search_empty && !active_sessions.is_empty();
 
         let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if use_virtual_active_list {
             Vec::new()
@@ -7400,6 +7402,7 @@ impl Render for ChatWindow {
                     self.pending_approvals_by_session
                         .get(&s.id)
                         .is_some_and(|list| !list.is_empty())
+                        || self.pending_user_questions_by_session.contains_key(&s.id)
                 });
                 let has_busy = group_items
                     .iter()
@@ -8030,8 +8033,10 @@ impl Render for ChatWindow {
             && self.preview_target.as_ref().is_some_and(|t| t.is_web())
             && !self.preview_show_source
             && !any_modal_over_preview;
-        if !preview_webview_active {
-            self.html_preview_host.borrow_mut().hide();
+        if !preview_webview_active
+            && let Ok(mut host) = self.html_preview_host.try_borrow_mut()
+        {
+            host.hide();
         }
 
         h_flex()
@@ -9081,7 +9086,73 @@ impl Render for ChatWindow {
                                                             .child("PINNED"),
                                                     ),
                                             )
-                                            .children(rendered_pinned_sessions),
+                                            .child(
+                                                div()
+                                                    .id("sidebar-pinned-scroll")
+                                                    .w_full()
+                                                    .max_h(px(200.0))
+                                                    .overflow_y_scroll()
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .gap_0p5()
+                                                            .children(rendered_pinned_sessions),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .when_some(self.confirm_delete_chat.clone(), |col, (pid_d, sid_d, title_d, eng_d)| {
+                                    col.child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded(crate::design::radius::MD)
+                                            .bg(p.bad.opacity(0.10))
+                                            .border_1()
+                                            .border_color(p.bad.opacity(0.4))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(format!("Delete \"{title_d}\"?")),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .justify_end()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("vlist-confirm-del-no")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.confirm_delete_chat = None;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("vlist-confirm-del-yes")
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Delete")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.delete_chat(
+                                                                        pid_d.clone(),
+                                                                        sid_d.clone(),
+                                                                        eng_d,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
                                     )
                                 })
                                 .child(vlist)
@@ -11279,6 +11350,7 @@ impl Render for ChatWindow {
                                 row.child(self.render_right_workspace_dock(
                                     proj.as_ref(),
                                     inspected_rec.as_ref(),
+                                    preview_webview_active,
                                     p,
                                     is_dark,
                                     window,

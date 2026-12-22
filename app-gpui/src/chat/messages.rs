@@ -3353,7 +3353,8 @@ impl ChatWindow {
         let awaiting_approval = self
             .pending_approvals_by_session
             .get(&s.id)
-            .is_some_and(|list| !list.is_empty());
+            .is_some_and(|list| !list.is_empty())
+            || self.pending_user_questions_by_session.contains_key(&s.id);
         let active_subagent_count = active_subagents
             .get(&(s.project_id.clone(), s.id.clone()))
             .copied()

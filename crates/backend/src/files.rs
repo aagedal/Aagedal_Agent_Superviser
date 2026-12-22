@@ -285,6 +285,9 @@ pub fn read_file_in_project(
         );
     }
     let meta = std::fs::metadata(&file)?;
+    if !meta.is_file() {
+        anyhow::bail!("{clean} is not a regular file");
+    }
     let byte_len = meta.len();
     use std::io::Read as _;
     let mut handle = std::fs::File::open(&file)?;
@@ -486,21 +489,54 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
     spawn_system_open(url)
 }
 
-/// Opens a strictly loopback `http://127.0.0.1:<port>/...` URL (such as a local `kiwix-serve`
-/// offline article) in the user's default web browser.
-pub fn open_local_url(url: &str) -> std::io::Result<()> {
-    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
-        return Err(std::io::Error::other("only http://127.0.0.1:<port> links"));
+/// Validates a strictly loopback `http(s)://(127.0.0.1|localhost|[::1]):<port>/...` URL.
+pub fn validate_local_url(url: &str) -> std::io::Result<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(std::io::Error::other("invalid localhost URL"));
+    }
+    let Some(after_scheme) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return Err(std::io::Error::other(
+            "only http(s)://localhost:<port>, 127.0.0.1:<port>, or [::1]:<port> links",
+        ));
     };
-    let port_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let port_str = &rest[..port_end];
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(std::io::Error::other("invalid localhost authority"));
+    }
+    let port_str = if let Some(rest) = authority.strip_prefix("[::1]:") {
+        rest
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" {
+            return Err(std::io::Error::other(
+                "only localhost, 127.0.0.1, or [::1] links",
+            ));
+        }
+        port
+    } else {
+        return Err(std::io::Error::other("localhost URL must include a port"));
+    };
     let port: u16 = port_str
         .parse()
         .map_err(|_| std::io::Error::other("invalid localhost port"))?;
     if port == 0 {
         return Err(std::io::Error::other("invalid localhost port"));
     }
-    spawn_system_open(url)
+    Ok(())
+}
+
+/// Opens a strictly loopback `http(s)://(127.0.0.1|localhost|[::1]):<port>/...` URL (such as a
+/// local dev server or `kiwix-serve` offline article) in the user's default web browser.
+pub fn open_local_url(url: &str) -> std::io::Result<()> {
+    validate_local_url(url)?;
+    spawn_system_open(url.trim())
 }
 
 /// Opens a verified local Markdown guide file (`.md`/`.markdown`, never symlinked or executable)
@@ -610,12 +646,18 @@ mod tests {
 
     #[test]
     fn open_local_url_rejects_non_loopback_urls() {
+        assert!(validate_local_url("http://localhost:3000").is_ok());
+        assert!(validate_local_url("https://localhost:8443/app").is_ok());
+        assert!(validate_local_url("http://127.0.0.1:5173/index.html").is_ok());
+        assert!(validate_local_url("http://[::1]:4000/").is_ok());
         assert!(open_local_url("https://example.com").is_err());
         assert!(open_local_url("http://example.com:8080/a").is_err());
         assert!(open_local_url("http://127.0.0.1/no-port").is_err());
         assert!(open_local_url("http://127.0.0.1:abc/content").is_err());
         assert!(open_local_url("http://127.0.0.1:0/content").is_err());
         assert!(open_local_url("http://127.0.0.1:99999/content").is_err());
+        assert!(open_local_url("http://localhost@evil.com:3000").is_err());
+        assert!(open_local_url("http://[::1]evil.com:3000").is_err());
         assert!(open_local_url("file:///etc/passwd").is_err());
     }
 }

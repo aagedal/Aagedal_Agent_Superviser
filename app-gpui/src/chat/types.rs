@@ -686,14 +686,18 @@ pub(super) struct CachedSessionSnapshot {
     pub tasks: Vec<TaskItem>,
     pub tasks_expanded: bool,
     pub usage: Option<UsageTelemetry>,
+    pub last_turn_metrics: Option<TurnMetrics>,
+    pub session_metrics: TurnMetrics,
     pub subagents: Vec<SubagentRecord>,
     pub checkpoints: HashSet<usize>,
     pub can_redo: bool,
     pub citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
     pub cached_at: Instant,
+    pub last_accessed: Instant,
 }
 
-/// Inserts a session snapshot into a bounded cache, evicting the oldest entry if full.
+/// Inserts a session snapshot into a bounded LRU cache, evicting the least recently accessed entry
+/// if full.
 pub(super) fn insert_bounded_session_snapshot<K: Eq + std::hash::Hash + Clone>(
     cache: &mut HashMap<K, CachedSessionSnapshot>,
     key: K,
@@ -704,7 +708,7 @@ pub(super) fn insert_bounded_session_snapshot<K: Eq + std::hash::Hash + Clone>(
         && !cache.contains_key(&key)
         && let Some(oldest_key) = cache
             .iter()
-            .min_by_key(|(_, v)| v.cached_at)
+            .min_by_key(|(_, v)| v.last_accessed)
             .map(|(k, _)| k.clone())
     {
         cache.remove(&oldest_key);
@@ -717,6 +721,7 @@ mod session_cache_tests {
     use super::*;
 
     fn empty_snapshot(age_secs: u64) -> CachedSessionSnapshot {
+        let ts = Instant::now() - Duration::from_secs(age_secs);
         CachedSessionSnapshot {
             blocks: Vec::new(),
             builtin_msg_count: 0,
@@ -725,11 +730,14 @@ mod session_cache_tests {
             tasks: Vec::new(),
             tasks_expanded: false,
             usage: None,
+            last_turn_metrics: None,
+            session_metrics: TurnMetrics::default(),
             subagents: Vec::new(),
             checkpoints: HashSet::new(),
             can_redo: false,
             citations_by_msg: HashMap::new(),
-            cached_at: Instant::now() - Duration::from_secs(age_secs),
+            cached_at: ts,
+            last_accessed: ts,
         }
     }
 

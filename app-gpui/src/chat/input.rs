@@ -132,6 +132,7 @@ impl ChatWindow {
         self.pending_approvals_by_session
             .get(&s.id)
             .is_some_and(|v| !v.is_empty())
+            || self.pending_user_questions_by_session.contains_key(&s.id)
             || self.errored_sessions.contains(&s.id)
             || self.done_sessions.contains(&s.id)
     }
@@ -142,6 +143,7 @@ impl ChatWindow {
                 .pending_approvals_by_session
                 .get(&s.id)
                 .is_some_and(|v| !v.is_empty())
+            || self.pending_user_questions_by_session.contains_key(&s.id)
             || (self.active_session.as_deref() == Some(s.id.as_str())
                 && self.selected_project.as_deref() == Some(s.project_id.as_str()))
     }
@@ -478,6 +480,9 @@ impl ChatWindow {
         let len = visible.len() as isize;
         let next = ((cur as isize + delta).rem_euclid(len)) as usize;
         let target = &visible[next];
+        self.sidebar_list_view
+            .read(cx)
+            .scroll_to_session(&target.project_id, &target.id);
         if let Some(fh) = self
             .session_focus_handles
             .get(&(target.project_id.clone(), target.id.clone()))
@@ -489,12 +494,16 @@ impl ChatWindow {
     pub(super) fn focus_edge_session_row(&self, first: bool, window: &mut Window, cx: &mut App) {
         let visible = self.visible_sessions(cx);
         let target = if first { visible.first() } else { visible.last() };
-        if let Some(s) = target
-            && let Some(fh) = self
+        if let Some(s) = target {
+            self.sidebar_list_view
+                .read(cx)
+                .scroll_to_session(&s.project_id, &s.id);
+            if let Some(fh) = self
                 .session_focus_handles
                 .get(&(s.project_id.clone(), s.id.clone()))
-        {
-            fh.focus(window, cx);
+            {
+                fh.focus(window, cx);
+            }
         }
     }
 

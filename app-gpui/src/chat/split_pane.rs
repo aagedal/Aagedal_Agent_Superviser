@@ -38,7 +38,11 @@ pub(super) fn extract_split_turns_from_chat(chat: &Chat, max_turns: usize) -> Ve
             Some(Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|p| {
-                    (p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    if p.get("superviser_meta").and_then(|v| v.as_bool()) == Some(true) {
+                        return None;
+                    }
+                    let ty = p.get("type").and_then(|t| t.as_str());
+                    matches!(ty, Some("text" | "input_text"))
                         .then(|| p.get("text").and_then(|t| t.as_str()))
                         .flatten()
                 })
@@ -91,6 +95,7 @@ impl ChatWindow {
     /// non-archived thread different from the active thread.
     pub(super) fn toggle_split_thread_view(&mut self, cx: &mut Context<Self>) {
         if self.split_thread_pane.is_some() {
+            self.split_pane_gen = self.split_pane_gen.wrapping_add(1);
             self.split_thread_pane = None;
             cx.notify();
             return;
@@ -132,10 +137,20 @@ impl ChatWindow {
 
     /// Opens `meta` in the secondary side-by-side split pane and loads its recent transcript.
     pub(super) fn open_thread_in_split(&mut self, meta: &SessionMeta, cx: &mut Context<Self>) {
+        self.split_pane_gen = self.split_pane_gen.wrapping_add(1);
         let title = self.display_session_title(meta);
         let cached_turns = self
             .acp_live_blocks
             .get(&(meta.project_id.clone(), meta.id.clone()))
+            .or_else(|| {
+                self.session_snapshot_cache
+                    .get(&(
+                        meta.project_id.clone(),
+                        meta.id.clone(),
+                        meta.engine.harness_key(),
+                    ))
+                    .map(|s| &s.blocks)
+            })
             .map(|b| extract_split_turns_from_blocks(b, 24));
         self.split_thread_pane = Some(SplitThreadPane {
             project_id: meta.project_id.clone(),
@@ -164,7 +179,12 @@ impl ChatWindow {
         let sid = pane.session_id.clone();
         let eng = pane.engine;
         if eng != ChatEngine::Builtin {
-            if let Some(blocks) = self.acp_live_blocks.get(&(pid, sid)) {
+            let live = self.acp_live_blocks.get(&(pid.clone(), sid.clone()));
+            let cached = self
+                .session_snapshot_cache
+                .get(&(pid.clone(), sid.clone(), eng.harness_key()))
+                .map(|s| &s.blocks);
+            if let Some(blocks) = live.or(cached) {
                 pane.turns = extract_split_turns_from_blocks(blocks, 24);
             }
             pane.loading = false;
@@ -176,12 +196,14 @@ impl ChatWindow {
         self.split_pane_gen = self.split_pane_gen.wrapping_add(1);
         let mine = self.split_pane_gen;
         let data_dir = self.backend.app.paths.data.clone();
+        let pid_bg = pid.clone();
+        let sid_bg = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
                 let store = entropy::ChatStore::in_data_dir(&data_dir);
                 store
-                    .load(&pid, &sid)
+                    .load(&pid_bg, &sid_bg)
                     .map(|chat| extract_split_turns_from_chat(&chat, 24))
                     .map_err(|e| format!("{e:#}"))
             })
@@ -196,7 +218,11 @@ impl ChatWindow {
                 if this.split_pane_gen != mine {
                     return;
                 }
-                if let Some(pane) = this.split_thread_pane.as_mut() {
+                if let Some(pane) = this.split_thread_pane.as_mut()
+                    && pane.project_id == pid
+                    && pane.session_id == sid
+                    && pane.engine == ChatEngine::Builtin
+                {
                     pane.loading = false;
                     match res {
                         Ok(turns) => {
@@ -247,6 +273,16 @@ impl ChatWindow {
         is_dark: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let live_title = self
+            .sessions
+            .iter()
+            .find(|s| {
+                s.project_id == pane.project_id
+                    && s.id == pane.session_id
+                    && s.engine == pane.engine
+            })
+            .map(|s| self.display_session_title(s))
+            .unwrap_or_else(|| pane.title.clone());
         let is_busy = self.working_since_by_session.contains_key(&pane.session_id);
         let mono_font = crate::design::font::mono();
         let (badge_bg, badge_fg) = project_badge_colors(&pane.project_id, is_dark);
@@ -311,7 +347,7 @@ impl ChatWindow {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
                                     .truncate()
-                                    .child(pane.title.clone()),
+                                    .child(live_title),
                             )
                             .when_some(pane.worktree_branch.clone(), |row, br| {
                                 let short = br.strip_prefix("as/").unwrap_or(&br).to_string();
@@ -352,6 +388,7 @@ impl ChatWindow {
                                     .icon(IconName::Maximize2)
                                     .tooltip("Open this thread in primary pane")
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.split_pane_gen = this.split_pane_gen.wrapping_add(1);
                                         this.split_thread_pane = None;
                                         this.open_session(
                                             pid_open.clone(),
@@ -379,6 +416,7 @@ impl ChatWindow {
                                     .icon(IconName::Close)
                                     .tooltip("Close split view (⌘\\)")
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.split_pane_gen = this.split_pane_gen.wrapping_add(1);
                                         this.split_thread_pane = None;
                                         cx.notify();
                                     })),

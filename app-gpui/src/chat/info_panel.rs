@@ -436,26 +436,27 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        let root_check = root.clone();
         let mine = self.git_gen;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let snap = git::pr_snapshot(&root, None).await.ok();
-            let _ = tx.send(snap);
+            let res = git::pr_snapshot(&root, None).await;
+            let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {
-            let Ok(snap) = rx.await else {
+            let Ok(Ok(snap)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.git_gen != mine {
+                if this.git_gen != mine
+                    || this.project_root().as_deref() != Some(root_check.as_path())
+                {
                     return;
                 }
-                if let Some(ref s) = snap
-                    && let Some(gs) = &mut this.git_status
-                {
-                    gs.open_pr = Some(s.to_info());
+                if let Some(gs) = &mut this.git_status {
+                    gs.open_pr = Some(snap.to_info());
                 }
-                this.git_pr_snapshot = snap;
+                this.git_pr_snapshot = Some(snap);
                 cx.notify();
             });
         })
@@ -1100,7 +1101,8 @@ impl ChatWindow {
         let has_diff_stats = st.total_added > 0 || st.total_removed > 0;
         let added = st.total_added;
         let removed = st.total_removed;
-        let diff_open = self.show_diff_drawer;
+        let diff_open = self.is_right_dock_visible()
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Diff;
         let vs_label = st
             .upstream
             .as_deref()
@@ -1117,6 +1119,7 @@ impl ChatWindow {
             "Working tree clean · Open Diff Review (⌘⇧D)".into()
         };
 
+        let chat_busy = self.busy;
         let entity_git_menu = cx.entity().clone();
         let st_has_remote = st.has_remote;
         let st_behind = st.behind;
@@ -1378,7 +1381,7 @@ impl ChatWindow {
                                         "info-ga-cleanup-wt",
                                         IconName::Archive,
                                         "Finish & clean up worktree".into(),
-                                        !git_busy,
+                                        !git_busy && !chat_busy,
                                         Box::new(|this, w, cx| {
                                             this.finish_and_cleanup_worktree_thread(w, cx);
                                         }),
@@ -1411,14 +1414,8 @@ impl ChatWindow {
                     .when(diff_open, |d| d.bg(p.selected))
                     .hover(move |d| d.bg(p.hover))
                     .tooltip(move |w, cx| Tooltip::new(changes_tip.clone()).build(w, cx))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.show_diff_drawer {
-                            this.show_diff_drawer = false;
-                            this.focus_composer(window, cx);
-                            cx.notify();
-                        } else {
-                            this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_diff_drawer(Some(DiffScope::WorkingTree), cx);
                     }))
                     .child(
                         h_flex()

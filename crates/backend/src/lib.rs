@@ -27,7 +27,10 @@ pub mod subagents;
 pub mod threads;
 
 pub use acp::{AcpBackend, AcpModelOption};
-pub use agent::{ApprovalScope, FreshReviewResult, PromptContextBreakdown, TurnOptions};
+pub use agent::{
+    ApprovalScope, FreshReviewResult, PendingUserQuestionRequest, PromptContextBreakdown,
+    TurnOptions,
+};
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport};
 pub use attachments::ImageAttachment;
 pub use automations::{
