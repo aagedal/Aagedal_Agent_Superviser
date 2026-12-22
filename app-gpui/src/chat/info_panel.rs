@@ -2417,6 +2417,11 @@ impl ChatWindow {
             .py_2p5()
             .gap_1()
             .child(metric_row("CPU", cpu_ratio, cpu_label))
+            .when_some(m.gpu_percent, |col, gpu| {
+                let gpu_ratio = (gpu / 100.0).clamp(0.0, 1.0);
+                let gpu_label = format!("{}%", gpu.round().clamp(0.0, 100.0) as u32);
+                col.child(metric_row("GPU", gpu_ratio, gpu_label))
+            })
             .when(m.memory_total > 0, |col| {
                 col.child(metric_row("Memory", mem_ratio, mem_label))
             })

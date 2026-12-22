@@ -680,12 +680,15 @@ pub fn parse_macos_swap_used(output: &str) -> Option<u64> {
     Some((val * mult).round() as u64)
 }
 
-/// Live host telemetry snapshot for the floating workspace info panel (CPU, memory, disk, hostname).
+/// Live host telemetry snapshot for the floating workspace info panel (CPU, GPU, memory, disk, hostname).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SystemMetrics {
     pub host_name: String,
     /// Aggregate CPU utilization percentage (`0.0..=100.0`).
     pub cpu_percent: f32,
+    /// Aggregate GPU utilization percentage (`0.0..=100.0`) when supported by the host OS/driver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f32>,
     /// Used physical RAM in bytes (Activity Monitor–equivalent on macOS).
     pub memory_used: u64,
     /// Total physical RAM in bytes.
@@ -759,9 +762,12 @@ impl SystemMetricsCollector {
             .and_then(|disks| pick_disk_stats(disks, workspace_path))
             .unwrap_or_else(|| (0, 0, String::new()));
 
+        let gpu_percent = sample_gpu_percent();
+
         SystemMetrics {
             host_name: self.host_name.clone(),
             cpu_percent,
+            gpu_percent,
             memory_used,
             memory_total,
             disk_used,
@@ -769,6 +775,216 @@ impl SystemMetricsCollector {
             disk_mount,
         }
     }
+}
+
+/// Parses one or more newline-separated GPU utilization percentages (e.g. from `nvidia-smi` or
+/// Linux sysfs `gpu_busy_percent`), returning the maximum active GPU percentage clamped to `0..=100`.
+#[cfg(any(test, target_os = "linux", target_os = "windows"))]
+fn parse_gpu_percent_lines(raw: &str) -> Option<f32> {
+    let mut max_pct: Option<f32> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim().trim_end_matches('%').trim();
+        if let Ok(val) = trimmed.parse::<f32>()
+            && val.is_finite()
+        {
+            let clamped = val.clamp(0.0, 100.0);
+            max_pct = Some(max_pct.map_or(clamped, |prev| prev.max(clamped)));
+        }
+    }
+    max_pct
+}
+
+/// Samples current GPU utilization percentage (`0.0..=100.0`) using in-process OS counters on macOS
+/// (IOKit `IOAccelerator` `PerformanceStatistics`), sysfs / `nvidia-smi` on Linux, and `nvidia-smi`
+/// on Windows.
+#[cfg(target_os = "macos")]
+fn sample_gpu_percent() -> Option<f32> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    type CFAllocatorRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFMutableDictionaryRef = *mut c_void;
+    type CFStringRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFTypeRef = *const c_void;
+    type CFTypeID = usize;
+    type KernReturn = i32;
+    type MachPort = u32;
+    type IoIterator = u32;
+    type IoObject = u32;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const KERN_SUCCESS: KernReturn = 0;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CFMutableDictionaryRef;
+        fn IOServiceGetMatchingServices(
+            main_port: MachPort,
+            matching: CFDictionaryRef,
+            existing: *mut IoIterator,
+        ) -> KernReturn;
+        fn IOIteratorNext(iterator: IoIterator) -> IoObject;
+        fn IORegistryEntryCreateCFProperties(
+            entry: IoObject,
+            properties: *mut CFMutableDictionaryRef,
+            allocator: CFAllocatorRef,
+            options: u32,
+        ) -> KernReturn;
+        fn IOObjectRelease(object: IoObject) -> KernReturn;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFDictionaryGetTypeID() -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFNumberGetValue(
+            number: CFNumberRef,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe fn cf_dict_get_percent(dict: CFDictionaryRef, key: &CStr) -> Option<f32> {
+        let cf_key = unsafe {
+            CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), K_CF_STRING_ENCODING_UTF8)
+        };
+        if cf_key.is_null() {
+            return None;
+        }
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key) };
+        unsafe { CFRelease(cf_key) };
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut int_val: i64 = 0;
+        if unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                (&mut int_val as *mut i64).cast::<c_void>(),
+            )
+        } {
+            return Some((int_val as f32).clamp(0.0, 100.0));
+        }
+        let mut float_val: f64 = 0.0;
+        if unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&mut float_val as *mut f64).cast::<c_void>(),
+            )
+        } && float_val.is_finite()
+        {
+            return Some((float_val as f32).clamp(0.0, 100.0));
+        }
+        None
+    }
+
+    unsafe {
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut iter: IoIterator = 0;
+        if IOServiceGetMatchingServices(0, matching.cast_const(), &mut iter) != KERN_SUCCESS {
+            return None;
+        }
+        let perf_key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"PerformanceStatistics".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if perf_key.is_null() {
+            IOObjectRelease(iter);
+            return None;
+        }
+
+        let mut max_util: Option<f32> = None;
+        loop {
+            let service = IOIteratorNext(iter);
+            if service == 0 {
+                break;
+            }
+            let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
+            if IORegistryEntryCreateCFProperties(service, &mut props, std::ptr::null(), 0)
+                == KERN_SUCCESS
+                && !props.is_null()
+            {
+                let perf_val = CFDictionaryGetValue(props.cast_const(), perf_key);
+                if !perf_val.is_null() && CFGetTypeID(perf_val) == CFDictionaryGetTypeID() {
+                    let util = cf_dict_get_percent(perf_val, c"Device Utilization %")
+                        .or_else(|| cf_dict_get_percent(perf_val, c"Renderer Utilization %"))
+                        .or_else(|| cf_dict_get_percent(perf_val, c"Tiler Utilization %"));
+                    if let Some(u) = util {
+                        max_util = Some(max_util.map_or(u, |prev| prev.max(u)));
+                    }
+                }
+                CFRelease(props.cast_const());
+            }
+            IOObjectRelease(service);
+        }
+
+        CFRelease(perf_key);
+        IOObjectRelease(iter);
+        max_util
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_gpu_percent() -> Option<f32> {
+    let mut max_pct: Option<f32> = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let path = entry.path().join("device/gpu_busy_percent");
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Some(val) = parse_gpu_percent_lines(&raw)
+            {
+                max_pct = Some(max_pct.map_or(val, |prev| prev.max(val)));
+            }
+        }
+    }
+    if max_pct.is_some() {
+        return max_pct;
+    }
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gpu_percent_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "windows")]
+fn sample_gpu_percent() -> Option<f32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_gpu_percent_lines(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn sample_gpu_percent() -> Option<f32> {
+    None
 }
 
 fn normalize_host_name(raw: Option<&str>) -> String {
@@ -1473,5 +1689,13 @@ Pages occupied by compressor:                 205050.
         // Switching back to FullSpeed immediately clears any pending cooldown.
         pacer.set_mode(ThermalMode::FullSpeed);
         assert_eq!(pacer.cooldown_remaining(), Duration::ZERO);
+    }
+
+    #[test]
+    fn parses_and_clamps_gpu_utilization_lines() {
+        assert_eq!(parse_gpu_percent_lines("42\n"), Some(42.0));
+        assert_eq!(parse_gpu_percent_lines("18%\n73%\n"), Some(73.0));
+        assert_eq!(parse_gpu_percent_lines("120\n"), Some(100.0));
+        assert_eq!(parse_gpu_percent_lines("n/a\n"), None);
     }
 }

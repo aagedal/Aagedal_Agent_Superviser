@@ -28,8 +28,7 @@ use gpui_kit::{
     ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, UniformListScrollHandle, Window, canvas, div, hsla, img, point, px, rgb,
-    uniform_list,
+    Subscription, Window, canvas, div, hsla, img, point, px, rgb,
 };
 use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
@@ -92,6 +91,7 @@ mod minimap;
 mod presenter;
 mod session;
 mod side_chat;
+mod sidebar_list;
 mod skills_panel;
 mod subagents_panel;
 mod turn_folding;
@@ -170,7 +170,8 @@ pub struct ChatWindow {
     sidebar_filters_open: bool,
     sidebar_width: f32,
     sidebar_resizing: Option<(f32, f32)>,
-    sidebar_uniform_scroll_handle: UniformListScrollHandle,
+    sidebar_list_snapshot: std::rc::Rc<std::cell::RefCell<sidebar_list::SidebarListSnapshot>>,
+    sidebar_list_view: Entity<sidebar_list::SidebarListView>,
     hovered_sidebar_session: Option<(String, String)>,
     mru_sessions: Vec<(String, String, ChatEngine)>,
     collapsed_projects: HashSet<String>,
@@ -1307,6 +1308,14 @@ impl ChatWindow {
 
         let initial_pinned: HashSet<(String, String)> =
             backend.app.all_pinned_chats().into_iter().collect();
+        let sidebar_list_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            sidebar_list::SidebarListSnapshot::default(),
+        ));
+        let chat_entity_for_sidebar = cx.entity();
+        let snap_for_sidebar = sidebar_list_snapshot.clone();
+        let sidebar_list_view = cx.new(|cx| {
+            sidebar_list::SidebarListView::new(chat_entity_for_sidebar, snap_for_sidebar, cx)
+        });
         let mut this = Self {
             backend,
             focus_handle,
@@ -1361,7 +1370,8 @@ impl ChatWindow {
             sidebar_filters_open: false,
             sidebar_width: 286.0,
             sidebar_resizing: None,
-            sidebar_uniform_scroll_handle: UniformListScrollHandle::new(),
+            sidebar_list_snapshot,
+            sidebar_list_view,
             hovered_sidebar_session: None,
             mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
@@ -7712,51 +7722,26 @@ impl Render for ChatWindow {
             && pinned_sessions.is_empty()
             && working_sessions.is_empty();
         let virtual_active_list: Option<gpui_kit::AnyElement> = if use_virtual_active_list {
-            let active_rc = std::rc::Rc::new(active_sessions);
-            let sub_rc = active_subagents.clone();
-            let pr_rc = active_pr_watches.clone();
-            let titles_rc = chat_titles.clone();
-            let theme_rc = sidebar_theme_cfg.clone();
-            let item_count = active_rc.len();
+            {
+                let mut snap = self.sidebar_list_snapshot.borrow_mut();
+                snap.active_sessions = active_sessions;
+                snap.active_subagents = (*active_subagents).clone();
+                snap.active_pr_watches = (*active_pr_watches).clone();
+                snap.chat_titles = std::sync::Arc::clone(&chat_titles);
+                snap.theme_cfg = (*sidebar_theme_cfg).clone();
+                snap.any_subscription_session = any_subscription_session;
+                snap.palette = Some(p);
+                snap.is_dark = is_dark;
+            }
             Some(
-                uniform_list(
-                    "chat-list-virtual",
-                    item_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                        range
-                            .filter_map(|i| {
-                                let (s, depth) = active_rc.get(i)?;
-                                Some(
-                                    div()
-                                        .w_full()
-                                        .pb(px(4.0))
-                                        .child(this.render_session_row(
-                                            i,
-                                            s,
-                                            *depth,
-                                            false,
-                                            true,
-                                            true,
-                                            any_subscription_session,
-                                            &sub_rc,
-                                            &pr_rc,
-                                            &titles_rc,
-                                            &theme_rc,
-                                            p,
-                                            window,
-                                            cx,
-                                        ))
-                                        .into_any_element(),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .track_scroll(&self.sidebar_uniform_scroll_handle)
-                .into_any_element(),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.sidebar_list_view.clone())
+                    .into_any_element(),
             )
         } else {
             None
@@ -9926,9 +9911,6 @@ impl Render for ChatWindow {
                                                 })
                                             },
                                         )
-                                    })
-                                    .when(self.show_terminal_drawer && !full_sub, |col| {
-                                        col.child(self.render_terminal_drawer(p, is_dark, cx))
                                     }),
                             )
                             // Unified right-side controls: Desk (Record/Meetings) or Git + Context/Unload

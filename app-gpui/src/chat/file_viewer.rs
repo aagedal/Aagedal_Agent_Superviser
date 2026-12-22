@@ -624,12 +624,16 @@ impl ChatWindow {
             }
         };
 
+        let compact_tabs = drawer_w < 390.0;
         let make_tab = |tab: RightDockTab, icon: IconName, badge: Option<gpui_kit::AnyElement>| {
             let selected = active_tab == tab;
+            let show_label = selected || !compact_tabs;
+            let tip = tab.label();
             h_flex()
                 .id(("dock-tab", tab as usize))
+                .flex_shrink_0()
                 .cursor_pointer()
-                .px_2()
+                .px(if show_label { px(7.0) } else { px(6.0) })
                 .py(px(4.0))
                 .gap_1()
                 .items_center()
@@ -640,6 +644,7 @@ impl ChatWindow {
                     hsla(0.0, 0.0, 0.0, 0.0)
                 })
                 .when(!selected, |el| el.hover(move |d| d.bg(p.hover)))
+                .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
                 .text_xs()
                 .font_weight(if selected {
                     gpui_kit::FontWeight::SEMIBOLD
@@ -656,19 +661,20 @@ impl ChatWindow {
                         .flex_shrink_0()
                         .text_color(if selected { p.accent } else { p.muted }),
                 )
-                .child(tab.label())
+                .when(show_label, |row| row.child(tab.label()))
                 .when_some(badge, |row, b| row.child(b))
         };
 
-        let diff_badge = has_diff_stats.then(|| {
-            h_flex()
-                .gap(px(3.0))
-                .font_family(crate::design::font::mono())
-                .text_size(px(10.0))
-                .child(div().text_color(p.good).child(format!("+{diff_added}")))
-                .child(div().text_color(p.bad).child(format!("-{diff_removed}")))
-                .into_any_element()
-        });
+        let diff_badge = (has_diff_stats && (!compact_tabs || active_tab == RightDockTab::Diff))
+            .then(|| {
+                h_flex()
+                    .gap(px(3.0))
+                    .font_family(crate::design::font::mono())
+                    .text_size(px(10.0))
+                    .child(div().text_color(p.good).child(format!("+{diff_added}")))
+                    .child(div().text_color(p.bad).child(format!("-{diff_removed}")))
+                    .into_any_element()
+            });
 
         h_flex()
             .w(px(drawer_w))
