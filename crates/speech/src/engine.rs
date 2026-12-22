@@ -325,24 +325,40 @@ impl SpeechModel for TranscribeCppAdapter {
             }
         }
         let res = recover_transcribe_cpp_run(self.session.run(samples, &opts))?;
-        let segments = if !res.segments.is_empty() {
-            Some(
-                res.segments
-                    .into_iter()
-                    .map(|s| TranscriptionSegment {
-                        start: (s.t0_ms.max(0) as f32) / 1000.0,
-                        end: (s.t1_ms.max(s.t0_ms.max(0)) as f32) / 1000.0,
-                        text: s.text,
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
-        Ok(TranscriptionResult {
-            text: res.text,
-            segments,
-        })
+        Ok(build_transcribe_cpp_result(res, samples.len()))
+    }
+}
+
+fn build_transcribe_cpp_result(
+    res: transcribe_cpp::Transcript,
+    sample_count: usize,
+) -> TranscriptionResult {
+    let segments = if !res.segments.is_empty() {
+        Some(
+            res.segments
+                .into_iter()
+                .map(|s| TranscriptionSegment {
+                    start: (s.t0_ms.max(0) as f32) / 1000.0,
+                    end: (s.t1_ms.max(s.t0_ms.max(0)) as f32) / 1000.0,
+                    text: s.text,
+                })
+                .collect(),
+        )
+    } else if !res.text.trim().is_empty() {
+        // Models without native token/segment timestamps (such as Voxtral Mini 4B Realtime)
+        // emit plain text per chunk; synthesize a chunk-span segment so `VadChunked` preserves
+        // VAD chunk timestamps for seeking, live transcripts, and speaker diarization.
+        Some(vec![TranscriptionSegment {
+            start: 0.0,
+            end: sample_count as f32 / 16_000.0,
+            text: res.text.clone(),
+        }])
+    } else {
+        None
+    };
+    TranscriptionResult {
+        text: res.text,
+        segments,
     }
 }
 
@@ -1292,5 +1308,32 @@ mod tests {
 
         let blank = build_miskal_result("   ".to_string(), 24_000);
         assert!(blank.segments.is_none());
+    }
+
+    #[test]
+    fn transcribe_cpp_result_synthesizes_chunk_segment_when_model_omits_timestamps() {
+        // Models like Voxtral Mini 4B Realtime return plain text with no native segments.
+        let no_ts = transcribe_cpp::Transcript {
+            text: "bonjour le monde".to_string(),
+            segments: Vec::new(),
+            ..Default::default()
+        };
+        let res = build_transcribe_cpp_result(no_ts, 32_000);
+        assert_eq!(res.text, "bonjour le monde");
+        let segs = res
+            .segments
+            .expect("timestamp-less transcribe.cpp result must synthesize a chunk segment");
+        assert_eq!(segs.len(), 1);
+        assert!((segs[0].start - 0.0).abs() < 1e-6);
+        assert!((segs[0].end - 2.0).abs() < 1e-6);
+        assert_eq!(segs[0].text, "bonjour le monde");
+
+        // Blank text stays segment-free.
+        let empty = transcribe_cpp::Transcript {
+            text: "  ".to_string(),
+            segments: Vec::new(),
+            ..Default::default()
+        };
+        assert!(build_transcribe_cpp_result(empty, 32_000).segments.is_none());
     }
 }
