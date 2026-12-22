@@ -477,7 +477,7 @@ fn spawn_main_window_then(
     });
     cx.spawn(async move |cx| match open_task.await {
         Ok((handle, entity)) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
@@ -541,7 +541,7 @@ pub fn open_popout_chat(
         });
         cx.spawn(async move |cx| match open_task.await {
             Ok((handle, entity)) => {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     cx.global_mut::<AppGlobals>()
                         .popout_windows
                         .push((handle, entity));
@@ -1041,7 +1041,7 @@ pub fn open_setup(cx: &mut App) {
         });
         cx.spawn(async move |cx| match open_task.await {
             Ok((handle, entity)) => {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                     activate_regular(cx);
                     cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
