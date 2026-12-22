@@ -575,6 +575,129 @@ impl CheckpointStore {
         }
         Ok(Some(text))
     }
+
+    /// Computes a unified diff covering ONLY the turn starting at `turn_msg_index` (the checkpoint
+    /// with greatest `msg_index <= turn_msg_index` up to the next checkpoint, or up to the live
+    /// working tree if `turn_msg_index` is the latest recorded turn).
+    pub fn diff_for_turn(
+        &self,
+        project_root: &Path,
+        project_id: &str,
+        chat_id: &str,
+        turn_msg_index: usize,
+    ) -> anyhow::Result<Option<String>> {
+        let _op = self.op_lock.lock().unwrap();
+        let (base_tree, next_tree) = {
+            let _guard = self.lock.lock().unwrap();
+            let cps = self.load_unlocked(project_id, chat_id).checkpoints;
+            let Some(pos) = cps.iter().rposition(|c| c.msg_index <= turn_msg_index) else {
+                return Ok(None);
+            };
+            let base = cps[pos].tree_sha.clone();
+            let next = cps.get(pos + 1).map(|c| c.tree_sha.clone());
+            (base, next)
+        };
+        if !is_git_repo(project_root) {
+            return Ok(None);
+        }
+        validate_tree_sha(&base_tree)?;
+        const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+        if let Some(next_tree) = next_tree {
+            validate_tree_sha(&next_tree)?;
+            let mut child = git_cmd(project_root)
+                .args([
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    &base_tree,
+                    &next_tree,
+                    "--",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .context("running git diff between turn checkpoints")?;
+            let stderr_pipe = child.stderr.take();
+            let stderr_handle = std::thread::spawn(move || {
+                use std::io::Read;
+                let mut err = Vec::new();
+                if let Some(pipe) = stderr_pipe {
+                    let _ = pipe.take(256 * 1024).read_to_end(&mut err);
+                }
+                err
+            });
+            let mut stdout_buf = Vec::new();
+            if let Some(pipe) = child.stdout.take() {
+                use std::io::Read;
+                let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
+            }
+            let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
+            if truncated {
+                stdout_buf.truncate(MAX_DIFF_BYTES);
+                let _ = child.kill();
+            }
+            let status = child.wait().context("waiting for turn git diff")?;
+            let stderr_buf = stderr_handle.join().unwrap_or_default();
+            if !truncated && !status.success() {
+                bail!("turn git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
+            }
+            let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
+            if truncated {
+                text.push_str("\n... (diff truncated at 8 MB)\n");
+            }
+            return Ok(Some(text));
+        }
+
+        // Latest turn: diff base_tree against live working tree.
+        let tmp_index = TempIndexGuard::new_in(Some(&self.root), "turndiff");
+        seed_temp_index(project_root, tmp_index.path());
+        let add = git_cmd(project_root)
+            .env("GIT_INDEX_FILE", tmp_index.path())
+            .args(["add", "-A"])
+            .output()
+            .context("staging working tree for turn checkpoint diff")?;
+        if !add.status.success() {
+            bail!("turn checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
+        }
+        let mut child = git_cmd(project_root)
+            .env("GIT_INDEX_FILE", tmp_index.path())
+            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree, "--"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .context("running git diff between turn checkpoint and working tree")?;
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut err = Vec::new();
+            if let Some(pipe) = stderr_pipe {
+                let _ = pipe.take(256 * 1024).read_to_end(&mut err);
+            }
+            err
+        });
+        let mut stdout_buf = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            use std::io::Read;
+            let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
+        }
+        let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
+        if truncated {
+            stdout_buf.truncate(MAX_DIFF_BYTES);
+            let _ = child.kill();
+        }
+        let status = child.wait().context("waiting for turn git diff")?;
+        let stderr_buf = stderr_handle.join().unwrap_or_default();
+        drop(tmp_index);
+        if !truncated && !status.success() {
+            bail!("turn git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
+        }
+        let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
+        if truncated {
+            text.push_str("\n... (diff truncated at 8 MB)\n");
+        }
+        Ok(Some(text))
+    }
 }
 
 fn sanitize_segment(raw: &str) -> String {
@@ -1331,6 +1454,48 @@ mod tests {
         store.undo_latest(&repo, "p", "c").unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("target")).unwrap(), "original-file\n");
         assert!(!repo.join("later.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn diff_for_turn_isolates_single_turn_deltas() {
+        let base = std::env::temp_dir().join(format!(
+            "superviser-cp-turndiff-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let store_dir = base.join("store");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git").current_dir(&repo).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "v0\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "v0\n").unwrap();
+        run(&["add", "a.txt", "b.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let store = CheckpointStore::in_dir(store_dir);
+        // Turn 1 starts at msg 0, modifies only a.txt
+        store.capture(&repo, "p", "c", 0).unwrap();
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        // Turn 2 starts at msg 2, modifies only b.txt
+        store.capture(&repo, "p", "c", 2).unwrap();
+        std::fs::write(repo.join("b.txt"), "v2\n").unwrap();
+
+        let turn1 = store.diff_for_turn(&repo, "p", "c", 1).unwrap().unwrap();
+        assert!(turn1.contains("a.txt") && turn1.contains("+v1"));
+        assert!(!turn1.contains("b.txt"));
+
+        let turn2 = store.diff_for_turn(&repo, "p", "c", 3).unwrap().unwrap();
+        assert!(turn2.contains("b.txt") && turn2.contains("+v2"));
+        assert!(!turn2.contains("a.txt"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

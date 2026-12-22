@@ -83,6 +83,12 @@ impl ChatWindow {
         self.expanded_full_diffs.clear();
         self.diff_copied_path = None;
         self.diff_show_filter = false;
+        self.preview_target = None;
+        self.preview_dismissed_auto = false;
+        self.preview_show_source = false;
+        self.preview_source_text = None;
+        self.preview_error = None;
+        self.html_preview_host.borrow_mut().clear();
         self.skill_editor = None;
         self.skill_notice = None;
         self.confirm_delete_skill = None;
@@ -130,11 +136,21 @@ impl ChatWindow {
                 self.show_info_panel = prev;
             }
         }
-        self.refresh_desk_files(cx);
+        if self.chat_mode.is_desk() {
+            self.refresh_desk_files(cx);
+        }
+        self.git_last_refreshed = None;
         self.refresh_project_config_async(cx);
         self.refresh_project_memory(cx);
         self.refresh_workspace_files(cx);
-        self.refresh_isolation_choices(cx);
+        self.refresh_project_scripts(cx);
+        if self
+            .selected_project
+            .as_deref()
+            .is_some_and(|pid| !self.isolation_choices.contains_key(pid))
+        {
+            self.refresh_isolation_choices(cx);
+        }
     }
 
     pub fn select_project(
@@ -729,7 +745,42 @@ impl ChatWindow {
         }
     }
 
+    /// Removes any cached transcript snapshot for `session_id` (across all projects/engines)
+    /// whenever live events or mutations change that session's messages or metadata.
+    pub(super) fn invalidate_session_snapshot(&mut self, session_id: &str) {
+        self.session_snapshot_cache
+            .retain(|(_, sid, _), _| sid != session_id);
+    }
+
     pub(super) fn save_current_thread_ui_state(&mut self, cx: &App) {
+        // Snapshot the loaded transcript into our bounded LRU cache so switching back to this
+        // thread renders instantaneously instead of blanking and reloading from disk/ACP.
+        if self.loading_chat_gen.is_none()
+            && !self.busy
+            && !self.blocks.is_empty()
+            && let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+        {
+            let key = (pid.clone(), sid.clone(), self.engine.harness_key());
+            insert_bounded_session_snapshot(
+                &mut self.session_snapshot_cache,
+                key,
+                CachedSessionSnapshot {
+                    blocks: self.blocks.clone(),
+                    builtin_msg_count: self.builtin_msg_count,
+                    active_parent_id: self.active_parent_id.clone(),
+                    active_goal: self.active_goal.clone(),
+                    tasks: self.tasks.clone(),
+                    tasks_expanded: self.tasks_expanded,
+                    usage: self.usage,
+                    subagents: self.subagents.clone(),
+                    checkpoints: self.checkpoints.clone(),
+                    can_redo: self.can_redo,
+                    citations_by_msg: self.citations_by_msg.clone(),
+                    cached_at: Instant::now(),
+                },
+                MAX_CACHED_SESSION_SNAPSHOTS,
+            );
+        }
         // Save per-thread UI state (draft text, images, referenced threads, active skill,
         // follow-up queue, scroll position) before switching away so nothing leaks or gets wiped.
         let prev_key = (self.selected_project.clone(), self.active_session.clone());
@@ -825,8 +876,22 @@ impl ChatWindow {
         self.draft_worktree_mode = WorktreeMode::Auto;
         self.active_parent_id = None;
         if self.selected_project.is_some() {
-            self.refresh_git(true, cx);
+            let cur_root = self.project_root();
+            let same_root_fresh = cur_root.as_ref().is_some_and(|r| {
+                self.git_last_refreshed.as_ref().is_some_and(|(prev_r, at)| {
+                    prev_r == r && at.elapsed() < Duration::from_secs(8)
+                })
+            });
+            let root_changed = cur_root.as_ref().is_some_and(|r| {
+                self.git_last_refreshed
+                    .as_ref()
+                    .is_none_or(|(prev_r, _)| prev_r != r)
+            });
+            if !same_root_fresh {
+                self.refresh_git(root_changed, cx);
+            }
             self.refresh_workspace_files_if_needed(cx);
+            self.refresh_project_scripts(cx);
             if self.show_diff_drawer {
                 self.refresh_diff_drawer(cx);
             } else {
@@ -948,6 +1013,64 @@ impl ChatWindow {
             return;
         };
         self.focus_composer(window, cx);
+
+        // Instant switch fast path: if we already have a fresh in-memory snapshot for this
+        // non-busy thread, paint it immediately without blanking or waiting on disk / ACP RPCs.
+        let cache_key = (pid.clone(), sid.clone(), self.engine.harness_key());
+        let live_busy = self.is_backend_session_busy(self.engine, &sid);
+        let max_age = if self.engine == ChatEngine::Builtin {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_secs(90)
+        };
+        if !live_busy
+            && let Some(snap) = self
+                .session_snapshot_cache
+                .get(&cache_key)
+                .filter(|s| s.cached_at.elapsed() < max_age)
+                .cloned()
+        {
+            self.blocks = snap.blocks;
+            self.builtin_msg_count = snap.builtin_msg_count;
+            self.active_parent_id = snap.active_parent_id;
+            self.active_goal = snap.active_goal;
+            self.tasks = snap.tasks;
+            self.tasks_expanded = snap.tasks_expanded;
+            self.usage = snap.usage;
+            self.subagents = snap.subagents;
+            self.checkpoints = snap.checkpoints;
+            self.can_redo = snap.can_redo;
+            self.citations_by_msg = snap.citations_by_msg;
+            self.reapply_pending_approvals(&sid);
+            let restore_y = self.pending_restore_scroll_y.take();
+            let should_jump = restore_y.is_none() && self.auto_scroll;
+            if should_jump {
+                self.jump_to_bottom();
+            } else if let Some(saved_y) = restore_y {
+                self.auto_scroll = false;
+                self.last_offset_y = saved_y;
+            }
+            let ent_scroll = cx.entity().downgrade();
+            window.defer(cx, move |_, cx| {
+                if let Some(v) = ent_scroll.upgrade() {
+                    v.update(cx, |this, _| {
+                        if this.chat_gen != mine {
+                            return;
+                        }
+                        if should_jump {
+                            this.jump_to_bottom();
+                        } else if let Some(saved_y) = restore_y {
+                            let cur = this.scroll_handle.offset();
+                            this.scroll_handle.set_offset(point(cur.x, saved_y));
+                            this.last_offset_y = this.scroll_handle.offset().y;
+                        }
+                    });
+                }
+            });
+            cx.notify();
+            return;
+        }
+
         self.loading_chat_gen = Some(mine);
 
         let app = self.backend.app.clone();
@@ -1500,6 +1623,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.invalidate_session_snapshot(&chat_id);
         let pid = project_id;
         self.confirm_delete_chat = None;
         let was_active = self.active_session.as_deref() == Some(chat_id.as_str())
@@ -2948,6 +3072,9 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
+                        if use_worktree && this.active_session.is_none() {
+                            this.maybe_run_worktree_setup_script(cx);
+                        }
                         if let Some(ov) = draft_shell_ov.or_else(|| this.draft_persistent_shell_override.take()) {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);

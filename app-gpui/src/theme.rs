@@ -79,6 +79,130 @@ impl ThemePreset {
     }
 }
 
+/// Curated monospace font choices for code, diffs, terminal, and numeric readouts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonoFont {
+    #[default]
+    System,
+    JetBrainsMono,
+    Menlo,
+    FiraCode,
+    Monaco,
+}
+
+impl MonoFont {
+    pub const ALL: &'static [Self] = &[
+        Self::System,
+        Self::JetBrainsMono,
+        Self::Menlo,
+        Self::FiraCode,
+        Self::Monaco,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => {
+                #[cfg(target_os = "macos")]
+                {
+                    "SF Mono"
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    "Consolas"
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    "System Mono"
+                }
+            }
+            Self::JetBrainsMono => "JetBrains Mono",
+            Self::Menlo => "Menlo",
+            Self::FiraCode => "Fira Code",
+            Self::Monaco => "Monaco",
+        }
+    }
+
+    pub fn family(self) -> &'static str {
+        match self {
+            Self::System => crate::design::font::MONO,
+            Self::JetBrainsMono => "JetBrains Mono",
+            Self::Menlo => "Menlo",
+            Self::FiraCode => "Fira Code",
+            Self::Monaco => "Monaco",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+}
+
+/// Thread row layout density in the chat sidebar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarDensity {
+    /// Single-line minimal thread rows.
+    Compact,
+    /// T3 Code–style contextual cards with project, status, and metadata row (default).
+    #[default]
+    Comfortable,
+}
+
+impl SidebarDensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Comfortable,
+            Self::Comfortable => Self::Compact,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Customizable sidebar thread-row elements (inspired by T3 Code's row customization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarRowOptions {
+    /// Show relative timestamps / elapsed runtime on the right side of each row.
+    #[serde(default = "default_true")]
+    pub show_time: bool,
+    /// Show Git worktree branch badge on rows bound to a worktree.
+    #[serde(default = "default_true")]
+    pub show_worktree: bool,
+    /// Show watched GitHub PR status pill on rows watching a PR.
+    #[serde(default = "default_true")]
+    pub show_pr: bool,
+    /// Show model / message-count subtitle in Comfortable mode (or compact tag in Compact mode).
+    #[serde(default = "default_true")]
+    pub show_model: bool,
+    /// Show sandbox isolation shield icon on rows.
+    #[serde(default)]
+    pub show_isolation: bool,
+}
+
+impl Default for SidebarRowOptions {
+    fn default() -> Self {
+        Self {
+            show_time: true,
+            show_worktree: true,
+            show_pr: true,
+            show_model: true,
+            show_isolation: false,
+        }
+    }
+}
+
 /// Persisted theme configuration (stored in `<data_dir>/theme.json`), shareable as JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,6 +214,15 @@ pub struct ThemeConfig {
     /// Optional custom hex accent override for light mode (e.g. `"#1d7a46"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent_light: Option<String>,
+    /// Preferred monospace font family across code blocks, diffs, and terminal.
+    #[serde(default)]
+    pub mono_font: MonoFont,
+    /// Sidebar thread list density (`Compact` single-line vs `Comfortable` multi-line).
+    #[serde(default)]
+    pub sidebar_density: SidebarDensity,
+    /// Fine-grained sidebar row element toggles.
+    #[serde(default)]
+    pub sidebar_rows: SidebarRowOptions,
 }
 
 impl ThemeConfig {
@@ -99,6 +232,9 @@ impl ThemeConfig {
             "preset": self.preset,
             "accent_dark": self.accent_dark,
             "accent_light": self.accent_light,
+            "mono_font": self.mono_font,
+            "sidebar_density": self.sidebar_density,
+            "sidebar_rows": self.sidebar_rows,
         }))
         .unwrap_or_else(|_| "{}".to_string())
     }
@@ -343,6 +479,7 @@ pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
     let p = palette(is_dark);
 
     let theme = Theme::global_mut(cx);
+    theme.mono_font_family = current_theme_config().mono_font.family().into();
     theme.background = p.bg;
     theme.foreground = p.text;
     theme.title_bar = p.bg;
@@ -460,10 +597,36 @@ mod tests {
             preset: ThemePreset::Ocean,
             accent_dark: Some("#56a3f5".into()),
             accent_light: None,
+            mono_font: MonoFont::JetBrainsMono,
+            sidebar_density: SidebarDensity::Comfortable,
+            sidebar_rows: SidebarRowOptions {
+                show_time: true,
+                show_worktree: false,
+                show_pr: true,
+                show_model: true,
+                show_isolation: true,
+            },
         };
         let raw = cfg.to_shareable_json();
         let parsed = ThemeConfig::from_shareable_json(&raw).unwrap();
         assert_eq!(parsed, cfg);
+        // Legacy theme JSON without new fields still deserializes cleanly with T3-style defaults.
+        let legacy = ThemeConfig::from_shareable_json(r#"{"preset":"amber"}"#).unwrap();
+        assert_eq!(legacy.preset, ThemePreset::Amber);
+        assert_eq!(legacy.mono_font, MonoFont::System);
+        assert_eq!(legacy.sidebar_density, SidebarDensity::Comfortable);
+        assert!(legacy.sidebar_rows.show_time);
+        assert!(legacy.sidebar_rows.show_model);
         assert!(ThemeConfig::from_shareable_json(r#"{"accent_dark":"not-hex"}"#).is_err());
+    }
+
+    #[test]
+    fn mono_font_cycles_all_variants() {
+        let mut cur = MonoFont::System;
+        for _ in 0..MonoFont::ALL.len() {
+            assert!(!cur.family().is_empty());
+            cur = cur.next();
+        }
+        assert_eq!(cur, MonoFont::System);
     }
 }

@@ -46,7 +46,9 @@ pub use feeds::{
     FeedEntry, FeedHeadline, FeedsManager, FeedsSettings, FeedsToolProvider, TOOL_GET_WEATHER,
     TOOL_NEWS_HEADLINES, default_feeds,
 };
-pub use events::{AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask};
+pub use events::{
+    AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask, UserQuestionItem,
+};
 pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
     TurnCitations,

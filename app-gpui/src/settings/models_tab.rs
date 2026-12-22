@@ -3771,11 +3771,10 @@ impl SettingsWindow {
                                     .border_1()
                                     .border_color(if selected { p.accent } else { p.line })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = crate::theme::ThemeConfig {
-                                            preset,
-                                            accent_dark: None,
-                                            accent_light: None,
-                                        };
+                                        let mut next = crate::theme::current_theme_config();
+                                        next.preset = preset;
+                                        next.accent_dark = None;
+                                        next.accent_light = None;
                                         if let Err(e) = crate::theme::set_theme_config(next, cx) {
                                             this.set_notice(format!("Could not save theme: {e:#}"), true, cx);
                                         } else {
@@ -3800,6 +3799,83 @@ impl SettingsWindow {
                                             .child(preset.label()),
                                     )
                             })),
+                    )
+                    // Code font & sidebar row density controls
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pt_1p5()
+                            .border_t_1()
+                            .border_color(p.line.opacity(0.6))
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Code font"),
+                                    )
+                                    .children(crate::theme::MonoFont::ALL.iter().enumerate().map(|(fi, &font)| {
+                                        let active = cur_theme.mono_font == font;
+                                        Button::new(("theme-mono-font", fi))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(font.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let mut next = crate::theme::current_theme_config();
+                                                next.mono_font = font;
+                                                if let Err(e) = crate::theme::set_theme_config(next, cx) {
+                                                    this.set_notice(format!("Could not save font: {e:#}"), true, cx);
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Sidebar"),
+                                    )
+                                    .children(
+                                        [
+                                            crate::theme::SidebarDensity::Compact,
+                                            crate::theme::SidebarDensity::Comfortable,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(di, density)| {
+                                            let active = cur_theme.sidebar_density == density;
+                                            Button::new(("theme-sidebar-density", di))
+                                                .xsmall()
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .label(density.label())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let mut next = crate::theme::current_theme_config();
+                                                    next.sidebar_density = density;
+                                                    if let Err(e) = crate::theme::set_theme_config(next, cx) {
+                                                        this.set_notice(format!("Could not save sidebar density: {e:#}"), true, cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        }),
+                                    ),
+                            ),
                     )
             })
             .child(self.render_agent_roles_card(p, cx))

@@ -36,6 +36,7 @@ impl ChatWindow {
                     | ChatEvent::Delta { chat, .. }
                     | ChatEvent::ToolOutput { chat, .. }
                     | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::UserQuestion { chat, .. }
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Notice { chat, .. }
@@ -67,6 +68,7 @@ impl ChatWindow {
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::UserQuestion { chat, .. }
                     | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Goal { chat, .. }
@@ -117,21 +119,25 @@ impl ChatWindow {
                 if self.backend.app.speech.is_recording() {
                     self.start_recording_ticker(cx);
                 }
-                if self.backend.app.speech.transcribing_progress().is_none() {
+                if self.chat_mode.is_desk() && self.backend.app.speech.transcribing_progress().is_none() {
                     self.refresh_desk_files(cx);
                 }
                 cx.notify();
             }
             AppEvent::Docs => {
-                self.refresh_desk_files(cx);
+                if self.chat_mode.is_desk() {
+                    self.refresh_desk_files(cx);
+                }
                 cx.notify();
             }
             AppEvent::Projects => {
+                self.cached_discovered_scripts.clear();
                 self.rebuild_project_select(window, cx);
                 self.refresh_post_edit_check();
                 self.refresh_persistent_shell();
                 self.refresh_minimal_context();
                 self.refresh_web_search();
+                self.refresh_project_scripts(cx);
                 self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
                 cx.notify();
@@ -172,11 +178,46 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
-            AppEvent::Acp(ev) => self.handle_acp_event(ev, window, cx),
-            AppEvent::Chat(ev) => self.handle_chat_event(ev, window, cx),
-            AppEvent::Subagent(rec) => self.handle_subagent_event(*rec, cx),
+            AppEvent::Acp(ev) => {
+                match &ev {
+                    AcpEvent::Update { session, .. }
+                    | AcpEvent::State { session, .. }
+                    | AcpEvent::GuardBlocked { session, .. } => {
+                        self.invalidate_session_snapshot(session);
+                    }
+                    _ => {}
+                }
+                self.handle_acp_event(ev, window, cx);
+            }
+            AppEvent::Chat(ev) => {
+                match &ev {
+                    ChatEvent::Message { chat, .. }
+                    | ChatEvent::Delta { chat, .. }
+                    | ChatEvent::ToolOutput { chat, .. }
+                    | ChatEvent::Tasks { chat, .. }
+                    | ChatEvent::Goal { chat, .. }
+                    | ChatEvent::Sources { chat, .. }
+                    | ChatEvent::State { chat, .. } => {
+                        self.invalidate_session_snapshot(chat);
+                    }
+                    _ => {}
+                }
+                self.handle_chat_event(ev, window, cx);
+            }
+            AppEvent::Subagent(rec) => {
+                self.invalidate_session_snapshot(&rec.parent_session);
+                self.handle_subagent_event(*rec, cx);
+            }
             AppEvent::PrWatch(ev) => self.handle_pr_watch_event(ev, window, cx),
-            AppEvent::Thread(ev) => self.handle_thread_event(ev, cx),
+            AppEvent::Thread(ev) => {
+                if let ThreadEvent::MessageDelivered {
+                    target_session_id, ..
+                } = &ev
+                {
+                    self.invalidate_session_snapshot(target_session_id);
+                }
+                self.handle_thread_event(ev, cx);
+            }
             AppEvent::Download(dl) if dl.finished => {
                 self.sync_selected_model();
                 cx.notify();
@@ -941,6 +982,22 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
+            ChatEvent::UserQuestion {
+                chat,
+                request_id,
+                questions,
+            } => {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
+                    self.pending_user_question = Some(
+                        ask_user_card::PendingUserQuestion::new(chat, request_id, questions),
+                    );
+                    self.ask_user_other_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                }
+            }
             ChatEvent::Tasks { chat, tasks } => {
                 if self.engine == ChatEngine::Builtin
                     && self.active_session.as_deref() == Some(chat.as_str())
@@ -976,6 +1033,14 @@ impl ChatWindow {
                 }
             }
             ChatEvent::State { chat, busy, error } => {
+                if !busy
+                    && self
+                        .pending_user_question
+                        .as_ref()
+                        .is_some_and(|q| q.chat_id == chat)
+                {
+                    self.pending_user_question = None;
+                }
                 if busy {
                     self.done_sessions.remove(&chat);
                     let since = *self

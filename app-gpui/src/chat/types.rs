@@ -91,6 +91,8 @@ impl ChatEngine {
 pub(super) enum DiffScope {
     WorkingTree,
     ThisChat,
+    /// Checkpoint delta produced by a single turn (anchored at its user `msg_index`).
+    Turn(usize),
 }
 
 /// Top-level chat workflow mode in the built-in harness:
@@ -667,6 +669,80 @@ impl AttachedImage {
             preview: Some(Arc::new(image.clone())),
             dimensions,
         })
+    }
+}
+
+/// Maximum number of recently visited threads kept warm in memory for instant switching.
+pub(super) const MAX_CACHED_SESSION_SNAPSHOTS: usize = 24;
+
+/// Cached transcript + metadata snapshot of a recently viewed session so switching back and forth
+/// between threads paints immediately without blanking or re-reading disk / ACP RPCs.
+#[derive(Clone)]
+pub(super) struct CachedSessionSnapshot {
+    pub blocks: Vec<ChatBlock>,
+    pub builtin_msg_count: usize,
+    pub active_parent_id: Option<String>,
+    pub active_goal: Option<String>,
+    pub tasks: Vec<TaskItem>,
+    pub tasks_expanded: bool,
+    pub usage: Option<UsageTelemetry>,
+    pub subagents: Vec<SubagentRecord>,
+    pub checkpoints: HashSet<usize>,
+    pub can_redo: bool,
+    pub citations_by_msg: HashMap<usize, superviser_backend::TurnCitations>,
+    pub cached_at: Instant,
+}
+
+/// Inserts a session snapshot into a bounded cache, evicting the oldest entry if full.
+pub(super) fn insert_bounded_session_snapshot<K: Eq + std::hash::Hash + Clone>(
+    cache: &mut HashMap<K, CachedSessionSnapshot>,
+    key: K,
+    snapshot: CachedSessionSnapshot,
+    max_entries: usize,
+) {
+    if cache.len() >= max_entries
+        && !cache.contains_key(&key)
+        && let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, v)| v.cached_at)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, snapshot);
+}
+
+#[cfg(test)]
+mod session_cache_tests {
+    use super::*;
+
+    fn empty_snapshot(age_secs: u64) -> CachedSessionSnapshot {
+        CachedSessionSnapshot {
+            blocks: Vec::new(),
+            builtin_msg_count: 0,
+            active_parent_id: None,
+            active_goal: None,
+            tasks: Vec::new(),
+            tasks_expanded: false,
+            usage: None,
+            subagents: Vec::new(),
+            checkpoints: HashSet::new(),
+            can_redo: false,
+            citations_by_msg: HashMap::new(),
+            cached_at: Instant::now() - Duration::from_secs(age_secs),
+        }
+    }
+
+    #[test]
+    fn session_snapshot_cache_evicts_oldest_entry_when_full() {
+        let mut cache: HashMap<&'static str, CachedSessionSnapshot> = HashMap::new();
+        insert_bounded_session_snapshot(&mut cache, "old", empty_snapshot(60), 2);
+        insert_bounded_session_snapshot(&mut cache, "mid", empty_snapshot(20), 2);
+        insert_bounded_session_snapshot(&mut cache, "new", empty_snapshot(1), 2);
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains_key("old"));
+        assert!(cache.contains_key("mid"));
+        assert!(cache.contains_key("new"));
     }
 }
 

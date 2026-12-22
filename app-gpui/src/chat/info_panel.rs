@@ -18,10 +18,12 @@ pub(super) const INFO_PANEL_CARD_WIDTH: f32 = 264.0;
 pub(super) const INFO_PANEL_SLOT_WIDTH: f32 = 282.0;
 /// Minimum available width in the chat workspace plane (viewport minus left sidebar and any
 /// open right drawers) required before showing the floating info panel.
+#[cfg(test)]
 pub(super) const INFO_PANEL_MIN_CHAT_WIDTH: f32 = 920.0;
 
 /// Returns whether the floating info panel fits comfortably given the viewport width and any
 /// open right-hand split drawers (Diff Review / Sub-Agent Inspector).
+#[cfg(test)]
 pub(super) fn info_panel_fits_width(
     viewport_w: f32,
     sidebar_w: f32,
@@ -460,7 +462,85 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Renders the Workspace Info sections directly inside the unified right-hand Workspace Dock
+    /// (zero extra floating chrome/shadows).
+    pub(super) fn render_workspace_dock_info_body(
+        &self,
+        proj: &Project,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let divider_color = p.line.opacity(0.6);
+        let workspace_section = self.render_info_workspace_section(proj, p, cx);
+        let git_section = self.render_info_git_section(p, is_dark, cx);
+        let tasks_section = (!self.tasks.is_empty()).then(|| self.render_info_tasks_section(p, cx));
+        let limits_section = self.render_info_limits_or_model_section(p, is_dark, cx);
+        let context_section = self
+            .context_breakdown()
+            .map(|bd| self.render_info_context_section(&bd, p, is_dark, cx));
+        let resources_section = self
+            .system_metrics
+            .as_ref()
+            .map(|m| self.render_info_resources_section(m, p, is_dark));
+
+        div()
+            .id("chat-dock-info-body")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .w_full()
+                    .pb_4()
+                    .child(workspace_section)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .border_t_1()
+                            .border_color(divider_color)
+                            .child(git_section),
+                    )
+                    .when_some(tasks_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(limits_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(context_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    })
+                    .when_some(resources_section, |card, sec| {
+                        card.child(
+                            v_flex()
+                                .w_full()
+                                .border_t_1()
+                                .border_color(divider_color)
+                                .child(sec),
+                        )
+                    }),
+            )
+    }
+
     /// Renders the T3 Code–style floating workspace info card on the right side of the chat pane.
+    #[allow(dead_code)]
     pub(super) fn render_floating_info_panel(
         &self,
         proj: &Project,
@@ -1291,6 +1371,17 @@ impl ChatWindow {
                                         "Set up Git & GitHub…".into(),
                                         !git_busy,
                                         Box::new(|this, w, cx| this.toggle_git_setup_panel(w, cx)),
+                                    ));
+                                }
+                                if active_wt.is_some() {
+                                    items.push(make_item(
+                                        "info-ga-cleanup-wt",
+                                        IconName::Archive,
+                                        "Finish & clean up worktree".into(),
+                                        !git_busy,
+                                        Box::new(|this, w, cx| {
+                                            this.finish_and_cleanup_worktree_thread(w, cx);
+                                        }),
                                     ));
                                 }
                                 items.push(make_item(
@@ -2326,6 +2417,11 @@ impl ChatWindow {
             .py_2p5()
             .gap_1()
             .child(metric_row("CPU", cpu_ratio, cpu_label))
+            .when_some(m.gpu_percent, |col, gpu| {
+                let gpu_ratio = (gpu / 100.0).clamp(0.0, 1.0);
+                let gpu_label = format!("{}%", gpu.round().clamp(0.0, 100.0) as u32);
+                col.child(metric_row("GPU", gpu_ratio, gpu_label))
+            })
             .when(m.memory_total > 0, |col| {
                 col.child(metric_row("Memory", mem_ratio, mem_label))
             })

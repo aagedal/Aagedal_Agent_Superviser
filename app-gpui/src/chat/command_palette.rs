@@ -18,6 +18,10 @@ pub(super) enum PaletteAction {
     NewChatPickProject,
     ToggleSidebar,
     ToggleDiffDrawer,
+    ToggleFilesViewer,
+    ToggleTerminal,
+    ToggleSplitThread,
+    OpenPreviewPanel,
     ToggleInfoPanel,
     ToggleDeskDrawer,
     CycleChatMode,
@@ -30,6 +34,7 @@ pub(super) enum PaletteAction {
     CopyLastReply,
     PinCurrentChat,
     ArchiveCurrentChat,
+    FinishCleanupWorktree,
     RenameCurrentChat,
     UndoCheckpoint,
     RedoCheckpoint,
@@ -49,6 +54,9 @@ pub(super) enum PaletteAction {
     EnhancePromptRephrase,
     NewThreadGroup,
     CycleThemePreset,
+    ToggleSidebarDensity,
+    CycleMonoFont,
+    ToggleSidebarFilters,
     ToggleAllTools,
     ToggleAllThinking,
     ToggleShortcutsHelp,
@@ -249,6 +257,56 @@ impl ChatWindow {
             );
         }
         push_action(
+            if self.is_right_dock_visible()
+                && self.active_right_dock_tab() == file_viewer::RightDockTab::Files
+            {
+                "Close Files & Code Viewer"
+            } else {
+                "Open Files & Code Viewer"
+            },
+            Some("Browse and read workspace files with syntax highlighting inside the right dock"),
+            Some("⌘O"),
+            IconName::FileCode,
+            "files code viewer browse tree inspect open",
+            PaletteAction::ToggleFilesViewer,
+            923,
+        );
+        push_action(
+            if self.show_terminal_drawer {
+                "Hide integrated Terminal"
+            } else {
+                "Open integrated Terminal"
+            },
+            Some("Toggle the per-thread bottom terminal drawer bound to the active project/worktree"),
+            Some("⌘J"),
+            IconName::Terminal,
+            "terminal shell console run command script pty",
+            PaletteAction::ToggleTerminal,
+            924,
+        );
+        push_action(
+            if self.split_thread_pane.is_some() {
+                "Close Split Thread View"
+            } else {
+                "Open Split Thread View (side-by-side)"
+            },
+            Some("View a second thread side-by-side in the same window"),
+            Some("⌘\\"),
+            IconName::PanelLeft,
+            "split pane side by side multi thread compare",
+            PaletteAction::ToggleSplitThread,
+            923,
+        );
+        push_action(
+            "Open Live Preview tab",
+            Some("Inspect detected localhost dev servers and HTML/SVG/Markdown files"),
+            None,
+            IconName::Globe,
+            "preview browser localhost html live dev server",
+            PaletteAction::OpenPreviewPanel,
+            922,
+        );
+        push_action(
             if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
             Some("Toggle workspace status, Git, tasks & context inspector"),
             Some("⌘I"),
@@ -392,6 +450,17 @@ impl ChatWindow {
                 PaletteAction::ArchiveCurrentChat,
                 850,
             );
+            if self.active_chat_worktree().is_some() {
+                push_action(
+                    "Finish & clean up worktree",
+                    Some("Archive this thread and remove its linked Git worktree"),
+                    None,
+                    IconName::GitBranch,
+                    "worktree cleanup finish archive remove branch",
+                    PaletteAction::FinishCleanupWorktree,
+                    848,
+                );
+            }
         }
         if self.engine == ChatEngine::Builtin && self.selected_project.is_some() {
             push_action(
@@ -587,6 +656,40 @@ impl ChatWindow {
             "theme accent color palette appearance",
             PaletteAction::CycleThemePreset,
             814,
+        );
+        let cur_theme_cfg = crate::theme::current_theme_config();
+        let next_density = cur_theme_cfg.sidebar_density.toggle();
+        push_action(
+            &format!("Sidebar rows → {}", next_density.label()),
+            Some("Switch between quiet 1-line compact rows and comfortable multi-line cards"),
+            None,
+            IconName::List,
+            "sidebar density compact comfortable quiet rows layout",
+            PaletteAction::ToggleSidebarDensity,
+            813,
+        );
+        let next_mono = cur_theme_cfg.mono_font.next();
+        push_action(
+            &format!("Code font → {}", next_mono.label()),
+            Some("Cycle monospace font used in code blocks, diffs, and terminal"),
+            None,
+            IconName::FileCode,
+            "font mono typography code sf mono jetbrains menlo",
+            PaletteAction::CycleMonoFont,
+            812,
+        );
+        push_action(
+            if self.sidebar_filters_open {
+                "Hide sidebar filters"
+            } else {
+                "Show sidebar filters"
+            },
+            Some("Toggle project & status filter strip in the sidebar"),
+            None,
+            IconName::Settings2,
+            "sidebar filter project active attention",
+            PaletteAction::ToggleSidebarFilters,
+            811,
         );
         push_action(
             "Expand / collapse all tool cards",
@@ -818,6 +921,18 @@ impl ChatWindow {
                 self.toggle_diff_drawer(None, cx);
                 self.focus_composer(window, cx);
             }
+            PaletteAction::ToggleFilesViewer => {
+                self.toggle_files_viewer(window, cx);
+            }
+            PaletteAction::ToggleTerminal => {
+                self.toggle_terminal_drawer(window, cx);
+            }
+            PaletteAction::ToggleSplitThread => {
+                self.toggle_split_thread_view(cx);
+            }
+            PaletteAction::OpenPreviewPanel => {
+                self.select_right_dock_tab(file_viewer::RightDockTab::Preview, cx);
+            }
             PaletteAction::ToggleInfoPanel => {
                 self.toggle_info_panel_drawer(cx);
                 self.focus_composer(window, cx);
@@ -878,6 +993,9 @@ impl ChatWindow {
                     let archived_now = self.is_archived(&pid, &sid);
                     self.archive_chat(pid, sid, !archived_now, window, cx);
                 }
+            }
+            PaletteAction::FinishCleanupWorktree => {
+                self.finish_and_cleanup_worktree_thread(window, cx);
             }
             PaletteAction::RenameCurrentChat => {
                 if let (Some(pid), Some(sid)) =
@@ -962,17 +1080,41 @@ impl ChatWindow {
                 cx.notify();
             }
             PaletteAction::CycleThemePreset => {
-                let next = crate::theme::current_theme_config().preset.next();
-                let cfg = crate::theme::ThemeConfig {
-                    preset: next,
-                    accent_dark: None,
-                    accent_light: None,
-                };
+                let mut cfg = crate::theme::current_theme_config();
+                let next = cfg.preset.next();
+                cfg.preset = next;
+                cfg.accent_dark = None;
+                cfg.accent_light = None;
                 if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
                     self.show_toast(format!("Could not switch theme: {e:#}"), None, cx);
                 } else {
                     self.show_toast(format!("Switched accent theme to {}.", next.label()), None, cx);
                 }
+            }
+            PaletteAction::ToggleSidebarDensity => {
+                let mut cfg = crate::theme::current_theme_config();
+                cfg.sidebar_density = cfg.sidebar_density.toggle();
+                let label = cfg.sidebar_density.label();
+                if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                    self.show_toast(format!("Could not update sidebar density: {e:#}"), None, cx);
+                } else {
+                    self.show_toast(format!("Sidebar rows set to {label}."), None, cx);
+                }
+            }
+            PaletteAction::CycleMonoFont => {
+                let mut cfg = crate::theme::current_theme_config();
+                cfg.mono_font = cfg.mono_font.next();
+                let label = cfg.mono_font.label();
+                if let Err(e) = crate::theme::set_theme_config(cfg, cx) {
+                    self.show_toast(format!("Could not update code font: {e:#}"), None, cx);
+                } else {
+                    self.show_toast(format!("Code font set to {label}."), None, cx);
+                }
+            }
+            PaletteAction::ToggleSidebarFilters => {
+                self.sidebar_collapsed = false;
+                self.sidebar_filters_open = !self.sidebar_filters_open;
+                cx.notify();
             }
             PaletteAction::ToggleAllTools => {
                 self.toggle_all_tools(cx);

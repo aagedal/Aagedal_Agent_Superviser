@@ -66,9 +66,11 @@ impl ChatWindow {
             self.git_status = None;
             self.git_pr_snapshot = None;
             self.git_branches.clear();
+            self.git_last_refreshed = None;
             cx.notify();
             return;
         };
+        self.git_last_refreshed = Some((root.clone(), Instant::now()));
         self.git_gen += 1;
         let mine = self.git_gen;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4838,7 +4840,8 @@ impl ChatWindow {
                     ("⌘L", "Focus message composer"),
                     ("⌘[ / ⌘]  or  ⌘⌥↑ / ⌘⌥↓", "Previous / next visible chat"),
                     ("↑ / ↓  (in chat list)", "Move between chats (↵ open, p pin, a archive, r rename)"),
-                    ("⌘I / ⌘⇧D / ⌘⇧J", "Toggle Inspector / Diff Review / Desk drawer"),
+                    ("⌘I / ⌘O / ⌘⇧D / ⌘⇧J", "Toggle Workspace Dock / Files Viewer / Diff / Desk"),
+                    ("⌘J / ⌘\\", "Toggle integrated Terminal / Split Thread View"),
                     ("⌘⇧P / ⌘⇧M / ⌘⇧R", "Projects filter / model selector / reasoning effort"),
                     ("⌘, / ⌘⇧T / ⌘⇧L", "Open Settings / Automations / Learn"),
                 ],

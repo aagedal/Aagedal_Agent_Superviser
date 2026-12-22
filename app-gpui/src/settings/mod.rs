@@ -220,6 +220,7 @@ pub(super) struct ProjectEditor {
     pub(super) hidden_paths_input: Entity<InputState>,
     pub(super) write_protected_paths_input: Entity<InputState>,
     pub(super) done_check_input: Entity<InputState>,
+    pub(super) worktree_setup_input: Entity<InputState>,
     pub(super) detected_check_cmd: Option<String>,
     pub(super) custom_prompt_input: Entity<TextareaState>,
     pub(super) memory_notes: Vec<String>,
@@ -261,6 +262,8 @@ impl ProjectEditor {
                 != split_comma_list(&self.original.write_protected_paths.join(", "))
             || self.done_check_input.read(cx).value().trim()
                 != self.original.done_check_command.trim()
+            || self.worktree_setup_input.read(cx).value().trim()
+                != self.original.worktree_setup_command.trim()
             || self.custom_prompt_input.read(cx).value().trim()
                 != self.original.custom_system_prompt.trim()
     }
@@ -3259,6 +3262,7 @@ impl SettingsWindow {
         let hidden_paths_val = project.hidden_paths.join(", ");
         let protected_paths_val = project.write_protected_paths.join(", ");
         let done_check_val = project.done_check_command.clone();
+        let worktree_setup_val = project.worktree_setup_command.clone();
         let custom_prompt_val = project.custom_system_prompt.clone();
 
         let name_input = cx.new(|cx| {
@@ -3297,6 +3301,12 @@ impl SettingsWindow {
             let mut s = InputState::new(window, cx)
                 .placeholder("Optional command run before finishing (e.g. cargo test, npm test)");
             s.set_value(done_check_val, window, cx);
+            s
+        });
+        let worktree_setup_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Optional command run when a new thread worktree starts (e.g. pnpm install)");
+            s.set_value(worktree_setup_val, window, cx);
             s
         });
         let custom_prompt_input = cx.new(|cx| {
@@ -3387,6 +3397,15 @@ impl SettingsWindow {
                 _ => {}
             },
         );
+        let worktree_setup_sub = cx.subscribe_in(
+            &worktree_setup_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
         let custom_prompt_sub = cx.subscribe_in(
             &custom_prompt_input,
             window,
@@ -3460,6 +3479,7 @@ impl SettingsWindow {
             hidden_paths_input,
             write_protected_paths_input,
             done_check_input,
+            worktree_setup_input,
             detected_check_cmd: None,
             custom_prompt_input,
             memory_notes: proj_mem_notes,
@@ -3480,6 +3500,7 @@ impl SettingsWindow {
                 hidden_paths_sub,
                 protected_paths_sub,
                 done_check_sub,
+                worktree_setup_sub,
                 custom_prompt_sub,
                 memory_add_sub,
                 memory_edit_sub,
@@ -3576,6 +3597,8 @@ impl SettingsWindow {
         project.write_protected_paths =
             split_comma_list(&editor.write_protected_paths_input.read(cx).value());
         project.done_check_command = editor.done_check_input.read(cx).value().trim().to_string();
+        project.worktree_setup_command =
+            editor.worktree_setup_input.read(cx).value().trim().to_string();
         project.custom_system_prompt = editor.custom_prompt_input.read(cx).value().trim().to_string();
 
         let app = self.backend.app.clone();
@@ -3610,6 +3633,7 @@ impl SettingsWindow {
                             let hidden_paths_val = saved.hidden_paths.join(", ");
                             let protected_paths_val = saved.write_protected_paths.join(", ");
                             let done_check_val = saved.done_check_command.clone();
+                            let wt_setup_val = saved.worktree_setup_command.clone();
                             let custom_prompt_val = saved.custom_system_prompt.clone();
                             ed.name_input
                                 .update(cx, |s, cx| s.set_value(name_val, window, cx));
@@ -3625,6 +3649,8 @@ impl SettingsWindow {
                                 .update(cx, |s, cx| s.set_value(protected_paths_val, window, cx));
                             ed.done_check_input
                                 .update(cx, |s, cx| s.set_value(done_check_val, window, cx));
+                            ed.worktree_setup_input
+                                .update(cx, |s, cx| s.set_value(wt_setup_val, window, cx));
                             ed.custom_prompt_input
                                 .update(cx, |s, cx| s.set_value(custom_prompt_val, window, cx));
                         }

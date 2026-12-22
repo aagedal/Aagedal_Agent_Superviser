@@ -76,6 +76,11 @@ impl ChatWindow {
                 {
                     this.workspace_files = files;
                     this.workspace_files_loaded = true;
+                    if this.is_right_dock_visible()
+                        && this.active_right_dock_tab() == file_viewer::RightDockTab::Preview
+                    {
+                        this.maybe_auto_open_index_preview(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -617,6 +622,7 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         self.checkpoint_busy = true;
         cx.notify();
         let mine = self.chat_gen;
@@ -700,6 +706,7 @@ impl ChatWindow {
             cx.notify();
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         self.checkpoint_busy = true;
         cx.notify();
         let mine = self.chat_gen;
@@ -787,11 +794,13 @@ impl ChatWindow {
         else {
             return;
         };
+        self.invalidate_session_snapshot(&sid);
         if restore_code {
             let Some(root) = self.project_root() else {
                 return;
             };
-            self.checkpoint_busy = true;
+            self.invalidate_session_snapshot(&sid);
+        self.checkpoint_busy = true;
             cx.notify();
             let mine = self.chat_gen;
             let app = self.backend.app.clone();
@@ -915,20 +924,30 @@ impl ChatWindow {
         if let Some(sc) = scope {
             self.diff_scope = sc;
             self.show_diff_drawer = true;
+            self.right_dock_tab = file_viewer::RightDockTab::Diff;
             self.show_desk_drawer = false;
-            self.inspected_subagent = None;
             self.subagent_full_view = false;
             self.refresh_diff_drawer(cx);
             cx.notify();
             return;
         }
-        self.show_diff_drawer = !self.show_diff_drawer;
-        if self.show_diff_drawer {
-            self.show_desk_drawer = false;
+        if self.is_right_dock_visible()
+            && self.active_right_dock_tab() == file_viewer::RightDockTab::Diff
+        {
+            self.show_diff_drawer = false;
+            self.show_info_panel = false;
+            self.show_files_viewer = false;
+            self.show_preview_panel = false;
+            self.show_side_chat = false;
             self.inspected_subagent = None;
-            self.subagent_full_view = false;
-            self.refresh_diff_drawer(cx);
+            cx.notify();
+            return;
         }
+        self.show_diff_drawer = true;
+        self.right_dock_tab = file_viewer::RightDockTab::Diff;
+        self.show_desk_drawer = false;
+        self.subagent_full_view = false;
+        self.refresh_diff_drawer(cx);
         cx.notify();
     }
 
@@ -970,6 +989,21 @@ impl ChatWindow {
                     }
                     _ => Ok(DiffReport::default()),
                 },
+                DiffScope::Turn(turn_msg_idx) => match (pid, sid) {
+                    (Some(p), Some(s)) => {
+                        tokio::task::spawn_blocking(move || {
+                            checkpoints.diff_for_turn(&root, &p, &s, turn_msg_idx)
+                        })
+                        .await
+                        .map_err(|e| format!("{e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                        .map(|opt| match opt {
+                            Some(raw) => git::parse_unified_diff(&raw),
+                            None => DiffReport::default(),
+                        })
+                    }
+                    _ => Ok(DiffReport::default()),
+                },
             };
             let _ = tx.send(res);
         });
@@ -983,6 +1017,7 @@ impl ChatWindow {
                 this.diff_loading = false;
                 match res {
                     Ok(Ok(report)) => {
+                        this.diff_expanded_context.clear();
                         this.diff_expanded_files
                             .retain(|path| report.files.iter().any(|f| &f.path == path));
                         if this.diff_expanded_files.is_empty()
@@ -1011,9 +1046,8 @@ impl ChatWindow {
     pub(super) fn open_diff_drawer_for_file(&mut self, path: String, cx: &mut Context<Self>) {
         self.diff_expanded_files.insert(path);
         self.show_diff_drawer = true;
+        self.right_dock_tab = file_viewer::RightDockTab::Diff;
         self.show_desk_drawer = false;
-        self.show_info_panel = false;
-        self.inspected_subagent = None;
         self.subagent_full_view = false;
         self.refresh_diff_drawer(cx);
         cx.notify();
@@ -1042,10 +1076,11 @@ impl ChatWindow {
         Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w)
     }
 
-    pub(super) fn render_diff_drawer(
+    /// Renders the Diff Review tab content inside the unified right-hand Workspace Dock.
+    pub(super) fn render_diff_drawer_body(
         &self,
         p: crate::theme::Palette,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
@@ -1074,73 +1109,16 @@ impl ChatWindow {
             .map(|f| f.patch.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let (min_w, max_w) =
-            self.active_drawer_width_bounds(window.viewport_size().width.as_f32());
-        let drawer_w = self.diff_drawer_width.clamp(min_w, max_w);
-        let is_resizing = self.diff_resizing.is_some();
         let modified_blue = p.info;
         let ed_lbl = self.effective_editor_label();
 
-        h_flex()
-            .w(px(drawer_w))
-            .flex_shrink_0()
+        v_flex()
+            .size_full()
+            .min_w_0()
             .min_h_0()
-            .h_full()
             .bg(p.panel)
-            // Draggable left-edge resize handle (double-click resets to default width)
+            // Compact T3-style top bar: scope switcher + diff summary + icon controls
             .child(
-                div()
-                    .id("diff-drawer-resize-handle")
-                    .w(px(5.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .cursor_col_resize()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(if is_resizing {
-                        p.accent.opacity(0.22)
-                    } else {
-                        hsla(0.0, 0.0, 0.0, 0.0)
-                    })
-                    .hover(move |d| d.bg(p.accent.opacity(0.14)))
-                    .tooltip(|w, cx| {
-                        Tooltip::new("Drag to resize diff panel (double-click to reset)")
-                            .build(w, cx)
-                    })
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if ev.click_count >= 2 {
-                                this.diff_drawer_width = 380.0;
-                                this.diff_resizing = None;
-                            } else {
-                                this.diff_resizing = Some((ev.position.x.as_f32(), drawer_w));
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h_full()
-                            .bg(if is_resizing {
-                                p.accent
-                            } else {
-                                p.line.opacity(0.75)
-                            }),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
-                    .bg(p.panel)
-                    // Compact T3-style top bar: scope switcher + diff summary + icon controls
-                    .child(
                         v_flex()
                             .flex_shrink_0()
                             .px_3()
@@ -1216,6 +1194,92 @@ impl ChatWindow {
                                                         }))
                                                     }),
                                             )
+                                            .when_some(
+                                                match scope {
+                                                    DiffScope::Turn(m) => Some(m),
+                                                    _ => None,
+                                                },
+                                                |row, turn_msg| {
+                                                    let mut sorted_cps: Vec<usize> =
+                                                        self.checkpoints.iter().copied().collect();
+                                                    sorted_cps.sort_unstable();
+                                                    let pos = sorted_cps
+                                                        .iter()
+                                                        .rposition(|&c| c <= turn_msg);
+                                                    let total_turns = sorted_cps.len();
+                                                    let turn_label = pos
+                                                        .map(|i| format!("Turn {}/{total_turns}", i + 1))
+                                                        .unwrap_or_else(|| "Turn".into());
+                                                    let prev_msg = pos
+                                                        .and_then(|i| i.checked_sub(1))
+                                                        .and_then(|i| sorted_cps.get(i).copied());
+                                                    let next_msg = pos
+                                                        .and_then(|i| sorted_cps.get(i + 1).copied());
+                                                    row.child(
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .px_1()
+                                                            .gap(px(2.0))
+                                                            .items_center()
+                                                            .rounded(crate::design::radius::SM)
+                                                            .bg(p.accent.opacity(0.12))
+                                                            .border_1()
+                                                            .border_color(p.accent.opacity(0.35))
+                                                            .child(
+                                                                Button::new("diff-turn-prev")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(prev_msg.is_none())
+                                                                    .label("‹")
+                                                                    .tooltip("Previous turn checkpoint")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = prev_msg {
+                                                                                this.diff_scope =
+                                                                                    DiffScope::Turn(m);
+                                                                                this.diff_expanded_files
+                                                                                    .clear();
+                                                                                this.refresh_diff_drawer(
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px_1()
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.accent)
+                                                                    .child(turn_label),
+                                                            )
+                                                            .child(
+                                                                Button::new("diff-turn-next")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .disabled(next_msg.is_none())
+                                                                    .label("›")
+                                                                    .tooltip("Next turn checkpoint")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            if let Some(m) = next_msg {
+                                                                                this.diff_scope =
+                                                                                    DiffScope::Turn(m);
+                                                                                this.diff_expanded_files
+                                                                                    .clear();
+                                                                                this.refresh_diff_drawer(
+                                                                                    cx,
+                                                                                );
+                                                                            }
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    )
+                                                },
+                                            )
                                             .when_some(report, |row, r| {
                                                 row.child(
                                                     h_flex()
@@ -1252,7 +1316,23 @@ impl ChatWindow {
                                                 let filter_active =
                                                     self.diff_show_filter || !filter_query.is_empty();
                                                 let patch_copy = full_patch_for_copy.clone();
+                                                let is_split = self.diff_split_view;
                                                 row.child(
+                                                    Button::new("diff-toggle-split")
+                                                        .xsmall()
+                                                        .when(is_split, |b| b.primary())
+                                                        .when(!is_split, |b| b.ghost())
+                                                        .label(if is_split { "Split" } else { "Unified" })
+                                                        .tooltip("Toggle Unified vs. Side-by-side Split diff view")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.diff_split_view = !this.diff_split_view;
+                                                            if this.diff_split_view && this.diff_drawer_width < 560.0 {
+                                                                this.diff_drawer_width = 620.0;
+                                                            }
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
                                                     Button::new("diff-review-ai")
                                                         .xsmall()
                                                         .ghost()
@@ -1353,21 +1433,64 @@ impl ChatWindow {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.refresh_diff_drawer(cx);
                                                     })),
-                                            )
-                                            .child(
-                                                Button::new("diff-close")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .icon(IconName::Close)
-                                                    .tooltip("Close diff drawer (Esc / ⌘⇧D)")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.show_diff_drawer = false;
-                                                        this.focus_composer(window, cx);
-                                                        cx.notify();
-                                                    })),
                                             ),
                                     ),
                             )
+                            .when(!self.diff_review_comments.is_empty(), |hdr| {
+                                let count = self.diff_review_comments.len();
+                                hdr.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(crate::design::radius::SM)
+                                        .bg(p.accent.opacity(0.11))
+                                        .border_1()
+                                        .border_color(p.accent.opacity(0.32))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child(format!(
+                                                    "{count} inline comment{} queued",
+                                                    if count == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Button::new("diff-clear-review-comments")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Clear")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.diff_review_comments.clear();
+                                                            this.diff_comment_draft_target = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("diff-send-batched-review")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .label(format!("Send Review ({count})"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.submit_batched_diff_review(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
                             .when(self.diff_show_filter, |hdr| {
                                 let count_label = if filter_query.is_empty() {
                                     format!(
@@ -1441,6 +1564,9 @@ impl ChatWindow {
                                                     DiffScope::ThisChat => {
                                                         "No changes recorded since this chat started."
                                                     }
+                                                    DiffScope::Turn(_) => {
+                                                        "No file changes recorded during this turn."
+                                                    }
                                                 }
                                             };
                                             d.child(
@@ -1470,8 +1596,7 @@ impl ChatWindow {
                                     }),
                             )
                             .vertical_scrollbar(&self.diff_scroll_handle),
-                    ),
-            )
+                    )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1728,6 +1853,21 @@ impl ChatWindow {
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .child(
+                        Button::new(("diff-file-view", fi))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FileCode)
+                            .label("View")
+                            .tooltip("Open file in built-in Files viewer")
+                            .on_click({
+                                let p_view = p_open.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_file_in_viewer(p_view.clone(), None, cx);
+                                })
+                            }),
+                    )
                     .child(self.render_open_file_button(
                         format!("diff-file-open-{fi}"),
                         p_open,
@@ -1771,159 +1911,624 @@ impl ChatWindow {
         } else {
             MAX_PATCH_LINES_PER_FILE
         };
+        let lang = super::file_viewer::detect_syntax_lang(&file.path);
+        let mono_font = crate::design::font::mono();
         let added_bg = p.good.opacity(if is_dark { 0.13 } else { 0.11 });
         let removed_bg = p.bad.opacity(if is_dark { 0.14 } else { 0.11 });
+        let added_emph = p.good.opacity(if is_dark { 0.30 } else { 0.24 });
+        let removed_emph = p.bad.opacity(if is_dark { 0.32 } else { 0.24 });
         let hunk_bg = p.bg.opacity(if is_dark { 0.65 } else { 0.7 });
+        let file_comments: Vec<&super::diff_review::DiffReviewComment> = self
+            .diff_review_comments
+            .iter()
+            .filter(|c| c.path == file.path)
+            .collect();
 
-        let mut diff_lines: Vec<gpui_kit::AnyElement> = parsed_rows
-            .into_iter()
-            .take(row_limit)
-            .enumerate()
-            .map(|(ri, row)| match row {
-                ParsedDiffRow::HunkSeparator {
-                    skipped_lines,
-                    is_first,
-                    context,
-                    header,
-                } => {
-                    let hunk_header_for_comment = header.clone();
-                    let path_for_comment = p_hunk_base.clone();
-                    let label = match skipped_lines {
-                        Some(n) if n > 0 => format!(
-                            "{} {n} unmodified line{}",
-                            if is_first { "⌃" } else { "↕" },
-                            if n == 1 { "" } else { "s" }
-                        ),
-                        _ => header,
-                    };
-                    h_flex()
-                        .w_full()
-                        .px_2p5()
-                        .py(px(3.0))
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .bg(hunk_bg)
-                        .border_t_1()
-                        .border_b_1()
-                        .border_color(p.line.opacity(0.45))
-                        .child(
+        let render_inline_comments_for_line =
+            |line_no: Option<usize>,
+             row_key: usize,
+             cx: &mut Context<Self>|
+             -> Vec<gpui_kit::AnyElement> {
+                let mut extras: Vec<gpui_kit::AnyElement> = Vec::new();
+                let Some(lno) = line_no else {
+                    return extras;
+                };
+                for c in file_comments.iter().filter(|c| c.line_no == lno) {
+                    let cid = c.id;
+                    extras.push(
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(p.accent.opacity(0.09))
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(p.accent.opacity(0.28))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .child(format!("Line {lno}: {}", c.comment)),
+                            )
+                            .child(
+                                Button::new(("diff-rm-comment", cid))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("Remove comment")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.diff_review_comments.retain(|x| x.id != cid);
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                if self
+                    .diff_comment_draft_target
+                    .as_ref()
+                    .is_some_and(|(tp, tl, _)| tp == &file.path && *tl == lno)
+                {
+                    extras.push(
+                        h_flex()
+                            .id(("diff-comment-draft-box", row_key))
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_1p5()
+                            .items_center()
+                            .bg(p.surface_subtle)
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(p.accent.opacity(0.5))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.diff_comment_input).xsmall()),
+                            )
+                            .child(
+                                Button::new(("diff-comment-add", row_key))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Add")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.commit_diff_line_comment(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("diff-comment-cancel", row_key))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.diff_comment_draft_target = None;
+                                        this.diff_comment_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                extras
+            };
+
+        let mut diff_lines: Vec<gpui_kit::AnyElement> = Vec::new();
+        if self.diff_split_view {
+            let split_rows = super::diff_review::build_split_diff_rows(&parsed_rows);
+            for (ri, srow) in split_rows.into_iter().take(row_limit).enumerate() {
+                match srow {
+                    super::diff_review::SplitDiffRow::HunkSeparator {
+                        hunk_index,
+                        skipped_lines,
+                        gap_start_new,
+                        gap_end_new,
+                        is_first,
+                        context,
+                        header,
+                    } => {
+                        let expanded_lines = self
+                            .diff_expanded_context
+                            .get(&(file.path.clone(), hunk_index));
+                        if let Some(ctx_lines) = expanded_lines {
+                            for (lno, text) in ctx_lines {
+                                diff_lines.push(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .bg(p.panel)
+                                        .child(
+                                            div()
+                                                .w(px(40.0))
+                                                .flex_shrink_0()
+                                                .pr_2()
+                                                .text_right()
+                                                .font_family(mono_font)
+                                                .text_size(px(10.5))
+                                                .line_height(px(16.5))
+                                                .text_color(p.muted.opacity(0.65))
+                                                .child(lno.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .pr_2()
+                                                .font_family(mono_font)
+                                                .text_size(px(11.0))
+                                                .line_height(px(16.5))
+                                                .child(super::diff_review::render_highlighted_diff_line(
+                                                    text, None, lang, added_emph, p, is_dark,
+                                                )),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                        } else {
+                            let can_expand = matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
+                            let label = match skipped_lines {
+                                Some(n) if n > 0 => format!(
+                                    "{} {n} unmodified line{}",
+                                    if is_first { "⌃" } else { "↕" },
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                                _ => header,
+                            };
+                            let p_exp = file.path.clone();
+                            diff_lines.push(
+                                h_flex()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py(px(3.0))
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .bg(hunk_bg)
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(p.line.opacity(0.45))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono_font)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted)
+                                                    .child(label),
+                                            )
+                                            .when_some(context, |bar, ctx| {
+                                                bar.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .font_family(mono_font)
+                                                        .text_size(px(10.5))
+                                                        .text_color(p.muted.opacity(0.75))
+                                                        .truncate()
+                                                        .child(ctx),
+                                                )
+                                            }),
+                                    )
+                                    .when(can_expand, |bar| {
+                                        let gs = gap_start_new.unwrap_or(1);
+                                        let ge = gap_end_new.unwrap_or(1);
+                                        bar.child(
+                                            Button::new(("diff-split-expand", fi * 10_000 + ri))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Expand")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.expand_diff_hunk_context(
+                                                        p_exp.clone(),
+                                                        hunk_index,
+                                                        gs,
+                                                        ge,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    super::diff_review::SplitDiffRow::Pair { left, right } => {
+                        let intraline = match (&left, &right) {
+                            (
+                                Some((_, PatchLineKind::Removed, old_t)),
+                                Some((_, PatchLineKind::Added, new_t)),
+                            ) => Some(super::diff_review::compute_intraline_diff(old_t, new_t)),
+                            _ => None,
+                        };
+                        let render_half = |side: Option<(Option<usize>, PatchLineKind, String)>,
+                                           spans: Option<&[(String, bool)]>,
+                                           is_right: bool,
+                                           cx: &mut Context<Self>| {
+                            let Some((lno, kind, text)) = side else {
+                                return h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .bg(p.bg.opacity(0.35))
+                                    .child(div().child(" "));
+                            };
+                            let (bar_col, row_bg, gutter_col, emph) = match kind {
+                                PatchLineKind::Added => (p.good, added_bg, p.good, added_emph),
+                                PatchLineKind::Removed => (p.bad, removed_bg, p.bad, removed_emph),
+                                PatchLineKind::Context => {
+                                    (hsla(0.0, 0.0, 0.0, 0.0), p.panel, p.muted.opacity(0.7), added_emph)
+                                }
+                            };
+                            let p_c = file.path.clone();
+                            let prev_c = text.clone();
+                            let gutter_id = fi * 200_000 + ri * 2 + usize::from(is_right);
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_2()
-                                .items_center()
+                                .items_stretch()
+                                .bg(row_bg)
+                                .child(div().w(px(2.0)).flex_shrink_0().bg(bar_col))
                                 .child(
                                     div()
+                                        .id(("diff-s-lno", gutter_id))
+                                        .w(px(34.0))
                                         .flex_shrink_0()
-                                        .font_family(crate::design::font::MONO)
-                                        .text_size(px(10.5))
-                                        .text_color(p.muted)
-                                        .child(label),
+                                        .pr_1p5()
+                                        .py(px(0.5))
+                                        .text_right()
+                                        .cursor_pointer()
+                                        .font_family(mono_font)
+                                        .text_size(px(10.0))
+                                        .line_height(px(16.5))
+                                        .text_color(gutter_col)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(n) = lno {
+                                                this.diff_comment_draft_target =
+                                                    Some((p_c.clone(), n, prev_c.clone()));
+                                                this.diff_comment_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(lno.map(|n| n.to_string()).unwrap_or_default()),
                                 )
-                                .when_some(context, |bar, ctx| {
-                                    bar.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(crate::design::font::MONO)
-                                            .text_size(px(10.5))
-                                            .text_color(p.muted.opacity(0.75))
-                                            .truncate()
-                                            .child(ctx),
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new(("diff-hunk-comment", fi * 10_000 + ri))
-                                .xsmall()
-                                .ghost()
-                                .label("Comment")
-                                .tooltip("Comment on this hunk in chat")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let snippet = format!(
-                                        "Regarding @{path_for_comment} (`{hunk_header_for_comment}`): "
-                                    );
-                                    let cur = this.composer.read(cx).value().to_string();
-                                    let next = if cur.trim().is_empty() {
-                                        snippet
-                                    } else {
-                                        format!("{cur}\n{snippet}")
-                                    };
-                                    this.composer.update(cx, |s, cx| {
-                                        s.set_value(next, window, cx);
-                                        s.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element()
-                }
-                ParsedDiffRow::Line {
-                    kind,
-                    line_no,
-                    text,
-                } => {
-                    let (bar_col, row_bg, gutter_col) = match kind {
-                        PatchLineKind::Added => (p.good, added_bg, p.good),
-                        PatchLineKind::Removed => (p.bad, removed_bg, p.bad),
-                        PatchLineKind::Context => {
-                            (hsla(0.0, 0.0, 0.0, 0.0), p.panel, p.muted.opacity(0.72))
-                        }
-                    };
-                    let num_str = line_no
-                        .map(|n| n.to_string())
-                        .unwrap_or_default();
-                    let display = if text.is_empty() {
-                        " ".to_string()
-                    } else {
-                        text
-                    };
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_stretch()
-                        .bg(row_bg)
-                        .child(div().w(px(2.5)).flex_shrink_0().bg(bar_col))
-                        .child(
-                            div()
-                                .w(px(40.0))
-                                .flex_shrink_0()
-                                .pr_2()
-                                .py(px(0.5))
-                                .text_right()
-                                .font_family(crate::design::font::MONO)
-                                .text_size(px(10.5))
-                                .line_height(px(16.5))
-                                .text_color(gutter_col)
-                                .child(num_str),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pr_1p5()
+                                        .py(px(0.5))
+                                        .font_family(mono_font)
+                                        .text_size(px(10.5))
+                                        .line_height(px(16.5))
+                                        .child(super::diff_review::render_highlighted_diff_line(
+                                            &text, spans, lang, emph, p, is_dark,
+                                        )),
+                                )
+                        };
+                        let right_lno = right.as_ref().and_then(|(n, _, _)| *n);
+                        let left_half = render_half(
+                            left,
+                            intraline.as_ref().map(|(o, _)| o.as_slice()),
+                            false,
+                            cx,
+                        );
+                        let right_half = render_half(
+                            right,
+                            intraline.as_ref().map(|(_, n)| n.as_slice()),
+                            true,
+                            cx,
+                        );
+                        diff_lines.push(
+                            h_flex()
+                                .w_full()
                                 .min_w_0()
-                                .pr_2p5()
-                                .py(px(0.5))
-                                .font_family(crate::design::font::MONO)
-                                .text_size(px(11.0))
-                                .line_height(px(16.5))
-                                .text_color(p.text)
-                                .child(display),
-                        )
-                        .into_any_element()
+                                .items_stretch()
+                                .child(left_half)
+                                .child(div().w(px(1.0)).flex_shrink_0().bg(p.line.opacity(0.5)))
+                                .child(right_half)
+                                .into_any_element(),
+                        );
+                        diff_lines.extend(render_inline_comments_for_line(
+                            right_lno,
+                            fi * 100_000 + ri,
+                            cx,
+                        ));
+                    }
+                    super::diff_review::SplitDiffRow::Meta(note) => {
+                        diff_lines.push(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_1()
+                                .font_family(mono_font)
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(note)
+                                .into_any_element(),
+                        );
+                    }
                 }
-                ParsedDiffRow::Meta(note) => div()
-                    .w_full()
-                    .px_3()
-                    .py_1()
-                    .font_family(crate::design::font::MONO)
-                    .text_size(px(10.5))
-                    .text_color(p.muted)
-                    .child(note)
-                    .into_any_element(),
-            })
-            .collect();
+            }
+        } else {
+            let intraline_map = super::diff_review::compute_unified_intraline_map(&parsed_rows);
+            let mut hunk_counter = 0usize;
+            for (ri, row) in parsed_rows.into_iter().take(row_limit).enumerate() {
+                match row {
+                    ParsedDiffRow::HunkSeparator {
+                        skipped_lines,
+                        is_first,
+                        context,
+                        header,
+                        gap_start_new,
+                        gap_end_new,
+                    } => {
+                        let this_hunk = hunk_counter;
+                        hunk_counter += 1;
+                        let hunk_header_for_comment = header.clone();
+                        let path_for_comment = p_hunk_base.clone();
+                        if let Some(ctx_lines) =
+                            self.diff_expanded_context.get(&(file.path.clone(), this_hunk))
+                        {
+                            for (lno, text) in ctx_lines {
+                                diff_lines.push(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_stretch()
+                                        .bg(p.panel)
+                                        .child(div().w(px(2.5)).flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .w(px(40.0))
+                                                .flex_shrink_0()
+                                                .pr_2()
+                                                .py(px(0.5))
+                                                .text_right()
+                                                .font_family(mono_font)
+                                                .text_size(px(10.5))
+                                                .line_height(px(16.5))
+                                                .text_color(p.muted.opacity(0.65))
+                                                .child(lno.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .pr_2p5()
+                                                .py(px(0.5))
+                                                .font_family(mono_font)
+                                                .text_size(px(11.0))
+                                                .line_height(px(16.5))
+                                                .child(super::diff_review::render_highlighted_diff_line(
+                                                    text, None, lang, added_emph, p, is_dark,
+                                                )),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                            continue;
+                        }
+                        let can_expand = matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
+                        let label = match skipped_lines {
+                            Some(n) if n > 0 => format!(
+                                "{} {n} unmodified line{}",
+                                if is_first { "⌃" } else { "↕" },
+                                if n == 1 { "" } else { "s" }
+                            ),
+                            _ => header,
+                        };
+                        let p_exp = file.path.clone();
+                        diff_lines.push(
+                            h_flex()
+                                .w_full()
+                                .px_2p5()
+                                .py(px(3.0))
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(hunk_bg)
+                                .border_t_1()
+                                .border_b_1()
+                                .border_color(p.line.opacity(0.45))
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono_font)
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .child(label),
+                                        )
+                                        .when_some(context, |bar, ctx| {
+                                            bar.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono_font)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted.opacity(0.75))
+                                                    .truncate()
+                                                    .child(ctx),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(can_expand, |bar| {
+                                            let gs = gap_start_new.unwrap_or(1);
+                                            let ge = gap_end_new.unwrap_or(1);
+                                            bar.child(
+                                                Button::new(("diff-hunk-expand", fi * 10_000 + ri))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Expand")
+                                                    .tooltip("Expand unmodified context lines")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.expand_diff_hunk_context(
+                                                                p_exp.clone(),
+                                                                this_hunk,
+                                                                gs,
+                                                                ge,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(("diff-hunk-comment", fi * 10_000 + ri))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Comment")
+                                                .tooltip("Comment on this hunk in chat")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let snippet = format!(
+                                                            "Regarding @{path_for_comment} (`{hunk_header_for_comment}`): "
+                                                        );
+                                                        let cur = this
+                                                            .composer
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        let next = if cur.trim().is_empty() {
+                                                            snippet
+                                                        } else {
+                                                            format!("{cur}\n{snippet}")
+                                                        };
+                                                        this.composer.update(cx, |s, cx| {
+                                                            s.set_value(next, window, cx);
+                                                            s.focus(window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    ParsedDiffRow::Line {
+                        kind,
+                        line_no,
+                        text,
+                    } => {
+                        let (bar_col, row_bg, gutter_col, emph) = match kind {
+                            PatchLineKind::Added => (p.good, added_bg, p.good, added_emph),
+                            PatchLineKind::Removed => (p.bad, removed_bg, p.bad, removed_emph),
+                            PatchLineKind::Context => (
+                                hsla(0.0, 0.0, 0.0, 0.0),
+                                p.panel,
+                                p.muted.opacity(0.72),
+                                added_emph,
+                            ),
+                        };
+                        let num_str = line_no.map(|n| n.to_string()).unwrap_or_default();
+                        let p_c = file.path.clone();
+                        let prev_c = text.clone();
+                        let spans = intraline_map.get(ri).and_then(|o| o.as_deref());
+                        diff_lines.push(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_stretch()
+                                .bg(row_bg)
+                                .child(div().w(px(2.5)).flex_shrink_0().bg(bar_col))
+                                .child(
+                                    div()
+                                        .id(("diff-u-lno", fi * 100_000 + ri))
+                                        .w(px(40.0))
+                                        .flex_shrink_0()
+                                        .pr_2()
+                                        .py(px(0.5))
+                                        .text_right()
+                                        .cursor_pointer()
+                                        .font_family(mono_font)
+                                        .text_size(px(10.5))
+                                        .line_height(px(16.5))
+                                        .text_color(gutter_col)
+                                        .hover(move |d| d.text_color(p.accent))
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Click line number to add inline review comment")
+                                                .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(n) = line_no {
+                                                this.diff_comment_draft_target =
+                                                    Some((p_c.clone(), n, prev_c.clone()));
+                                                this.diff_comment_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(num_str),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .pr_2p5()
+                                        .py(px(0.5))
+                                        .font_family(mono_font)
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.5))
+                                        .child(super::diff_review::render_highlighted_diff_line(
+                                            &text, spans, lang, emph, p, is_dark,
+                                        )),
+                                )
+                                .into_any_element(),
+                        );
+                        diff_lines.extend(render_inline_comments_for_line(
+                            line_no,
+                            fi * 100_000 + ri,
+                            cx,
+                        ));
+                    }
+                    ParsedDiffRow::Meta(note) => {
+                        diff_lines.push(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_1()
+                                .font_family(mono_font)
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(note)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
 
         if total_rows > MAX_PATCH_LINES_PER_FILE {
             let remaining = total_rows - MAX_PATCH_LINES_PER_FILE;
@@ -2031,16 +2636,34 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let id_str: SharedString = id.into();
+        let p_in_app = path.clone();
         if !runs_code {
-            return Button::new(id_str)
-                .ghost()
-                .xsmall()
-                .label("Open")
-                .tooltip("Open in default system app")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.open_project_file(path.clone(), "default", cx);
-                }))
+            return h_flex()
+                .flex_shrink_0()
+                .gap_0p5()
+                .items_center()
+                .child(
+                    Button::new(SharedString::from(format!("{id_str}-view")))
+                        .ghost()
+                        .xsmall()
+                        .label("View")
+                        .tooltip("Inspect file inside Agent Superviser's built-in Files viewer")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_file_in_viewer(p_in_app.clone(), None, cx);
+                        })),
+                )
+                .child(
+                    Button::new(id_str)
+                        .ghost()
+                        .xsmall()
+                        .label("Open")
+                        .tooltip("Open in default system app")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_project_file(path.clone(), "default", cx);
+                        })),
+                )
                 .into_any_element();
         }
 
@@ -2605,16 +3228,18 @@ enum DiffFileKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PatchLineKind {
+pub(super) enum PatchLineKind {
     Context,
     Added,
     Removed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ParsedDiffRow {
+pub(super) enum ParsedDiffRow {
     HunkSeparator {
         skipped_lines: Option<usize>,
+        gap_start_new: Option<usize>,
+        gap_end_new: Option<usize>,
         is_first: bool,
         context: Option<String>,
         header: String,
@@ -2687,14 +3312,24 @@ fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
             in_hunk = true;
             if let Some((old_s, new_s, ctx)) = parse_hunk_header(line) {
                 let is_first = hunk_index == 0;
-                let skipped = if is_first {
-                    (new_s > 1).then_some(new_s - 1)
+                let (skipped, gap_start_new, gap_end_new) = if is_first {
+                    if new_s > 1 {
+                        (Some(new_s - 1), Some(1), Some(new_s))
+                    } else {
+                        (None, None, None)
+                    }
+                } else if let Some(end) = prev_new_end
+                    && let Some(n) = new_s.checked_sub(end).filter(|&n| n > 0)
+                {
+                    (Some(n), Some(end), Some(new_s))
                 } else {
-                    prev_new_end.and_then(|end| new_s.checked_sub(end).filter(|&n| n > 0))
+                    (None, None, None)
                 };
                 if skipped.is_some() || ctx.is_some() || !is_first {
                     rows.push(ParsedDiffRow::HunkSeparator {
                         skipped_lines: skipped,
+                        gap_start_new,
+                        gap_end_new,
                         is_first,
                         context: ctx,
                         header: line.to_string(),
@@ -2706,6 +3341,8 @@ fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
             } else {
                 rows.push(ParsedDiffRow::HunkSeparator {
                     skipped_lines: None,
+                    gap_start_new: None,
+                    gap_end_new: None,
                     is_first: hunk_index == 0,
                     context: None,
                     header: line.to_string(),
@@ -2815,6 +3452,8 @@ index 111..222 100644
             rows[0],
             ParsedDiffRow::HunkSeparator {
                 skipped_lines: Some(9),
+                gap_start_new: Some(1),
+                gap_end_new: Some(10),
                 is_first: true,
                 context: Some("fn demo()".into()),
                 header: "@@ -10,3 +10,3 @@ fn demo()".into(),
@@ -2848,6 +3487,8 @@ index 111..222 100644
             rows[5],
             ParsedDiffRow::HunkSeparator {
                 skipped_lines: Some(17),
+                gap_start_new: Some(13),
+                gap_end_new: Some(30),
                 is_first: false,
                 context: Some("fn second()".into()),
                 header: "@@ -30,2 +30,2 @@ fn second()".into(),

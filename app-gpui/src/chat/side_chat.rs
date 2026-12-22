@@ -167,6 +167,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.show_side_chat = true;
+        self.right_dock_tab = file_viewer::RightDockTab::SideChat;
         if let Some(ex) = focus_excerpt {
             let narrowed = preferred_passage_from_clipboard(&ex, cx).unwrap_or(ex);
             self.side_chat_focus = Some(minimap::strip_markdown_preview(&narrowed, 480));
@@ -454,12 +455,9 @@ impl ChatWindow {
             .unwrap_or_else(|| "No local model loaded".into());
 
         v_flex()
-            .w(px(340.0))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
+            .min_h_0()
             .bg(if is_dark { p.surface_subtle } else { p.panel })
-            .border_l_1()
-            .border_color(p.line)
             .child(
                 h_flex()
                     .h(px(40.0))

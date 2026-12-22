@@ -1335,6 +1335,8 @@ pub struct Chats {
     /// Maps each chat id with a `SessionManager` to its owning project id for cleanup on project removal.
     chat_projects: Mutex<HashMap<String, String>>,
     pending_approvals: ApprovalMap,
+    /// Pending `ask_user` interactive question responders keyed by `request_id`.
+    pending_questions: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
     /// Active turn chat ids mapped to their owning project id.
     active_turns: Mutex<HashMap<String, String>>,
     /// Warm per-(project, workspace root) stdio LSP managers alongside their config fingerprint,
@@ -1366,6 +1368,17 @@ impl Chats {
             mcp_caps: Some(mcp_caps),
             automations: Some(automations),
             ..Self::default()
+        }
+    }
+
+    /// Resolves a pending `ask_user` interactive question prompt from the UI.
+    pub fn respond_user_question(&self, request_id: &str, answer_json: String) -> bool {
+        let tx = self.pending_questions.lock().unwrap().remove(request_id);
+        if let Some(tx) = tx {
+            let _ = tx.send(answer_json);
+            true
+        } else {
+            false
         }
     }
 
@@ -3632,6 +3645,17 @@ async fn run_project_turn(
         provider
     });
 
+    // Interactive structured clarification questions (`ask_user`) rendered as a tactile card above
+    // the composer so the user can answer multi-choice decisions without typing prose.
+    if !minimal_context {
+        let ask_provider = Arc::new(AskUserToolProvider {
+            chat_id: chat.id.clone(),
+            bus: app.bus.clone(),
+            pending_questions: app.chats.pending_questions.clone(),
+        });
+        extra_tools.push(ask_provider as Arc<dyn ToolProvider>);
+    }
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
     if !minimal_context {
         system_prompt.push_str(
@@ -3798,6 +3822,104 @@ fn assistant_message_text(msg: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
+    }
+}
+
+struct AskUserToolProvider {
+    chat_id: String,
+    bus: EventBus,
+    pending_questions: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+}
+
+impl ToolProvider for AskUserToolProvider {
+    fn definitions(&self) -> Vec<Value> {
+        vec![json!({
+            "type": "function",
+            "function": {
+                "name": "ask_user",
+                "description": "Ask the user 1–4 crisp multiple-choice clarifying questions when a missing product or architecture decision would materially change the implementation. Put the recommended option first prefixed with '(Recommended) '.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": { "type": "string" },
+                                    "options": {
+                                        "type": "array",
+                                        "minItems": 2,
+                                        "maxItems": 6,
+                                        "items": { "type": "string" }
+                                    },
+                                    "multi_select": { "type": "boolean" }
+                                },
+                                "required": ["question", "options"]
+                            }
+                        }
+                    },
+                    "required": ["questions"]
+                }
+            }
+        })]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        name == "ask_user"
+    }
+
+    fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+        false
+    }
+
+    fn run(
+        &self,
+        _name: &str,
+        arguments: &str,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        _on_output: Option<entropy::OutputCallback>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> {
+        let args = arguments.to_string();
+        Box::pin(async move {
+            let parsed: Value = match serde_json::from_str(&args) {
+                Ok(v) => v,
+                Err(e) => return format!("Invalid ask_user JSON: {e}"),
+            };
+            let questions: Vec<crate::events::UserQuestionItem> = parsed
+                .get("questions")
+                .and_then(|q| serde_json::from_value(q.clone()).ok())
+                .unwrap_or_default();
+            let questions: Vec<crate::events::UserQuestionItem> = questions
+                .into_iter()
+                .filter(|q| !q.question.trim().is_empty() && !q.options.is_empty())
+                .take(4)
+                .collect();
+            if questions.is_empty() {
+                return "Error: ask_user requires at least one question with options.".into();
+            }
+            static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let request_id = format!("ask-{}-{seq}", self.chat_id);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.pending_questions
+                .lock()
+                .unwrap()
+                .insert(request_id.clone(), tx);
+            self.bus.emit(AppEvent::Chat(ChatEvent::UserQuestion {
+                chat: self.chat_id.clone(),
+                request_id: request_id.clone(),
+                questions,
+            }));
+            let result = tokio::select! {
+                ans = rx => ans.unwrap_or_else(|_| r#"{"skipped":true}"#.to_string()),
+                _ = cancel.changed() => r#"{"cancelled":true}"#.to_string(),
+            };
+            self.pending_questions.lock().unwrap().remove(&request_id);
+            result
+        })
     }
 }
 

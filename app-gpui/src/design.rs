@@ -91,14 +91,19 @@ pub fn window_drag_strip(
         ))
 }
 
-/// Platform-appropriate monospace font stack (Menlo on macOS, monospace on Linux, Consolas on Windows).
+/// Platform-appropriate monospace font stack (SF Mono on macOS, Consolas on Windows, monospace on Linux).
 pub mod font {
     #[cfg(target_os = "macos")]
-    pub const MONO: &str = "Menlo";
+    pub const MONO: &str = "SF Mono";
     #[cfg(target_os = "windows")]
     pub const MONO: &str = "Consolas";
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub const MONO: &str = "monospace";
+
+    /// Returns the active monospace font family from the persisted theme configuration.
+    pub fn mono() -> &'static str {
+        crate::theme::current_theme_config().mono_font.family()
+    }
 }
 
 /// Geometry radii scaled off a single base radius (`R = 8px`).

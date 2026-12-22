@@ -222,9 +222,8 @@ impl ChatWindow {
             .map(|s| s.id.clone());
         if let Some(id) = target {
             self.inspected_subagent = Some(id);
-            self.show_diff_drawer = false;
+            self.right_dock_tab = file_viewer::RightDockTab::Subagent;
             self.show_desk_drawer = false;
-            self.show_info_panel = false;
             self.subagent_followup_error = None;
             self.ensure_inspected_patch_loaded(cx);
             cx.notify();
@@ -245,9 +244,8 @@ impl ChatWindow {
             None => if delta >= 0 { 0 } else { self.subagents.len() - 1 },
         };
         self.inspected_subagent = Some(self.subagents[next_idx].id.clone());
-        self.show_diff_drawer = false;
+        self.right_dock_tab = file_viewer::RightDockTab::Subagent;
         self.show_desk_drawer = false;
-        self.show_info_panel = false;
         self.subagent_followup_error = None;
         self.ensure_inspected_patch_loaded(cx);
         cx.notify();
@@ -576,17 +574,8 @@ impl ChatWindow {
         let root = if full_view {
             v_flex().flex_1().min_w_0().min_h_0().bg(p.bg)
         } else {
-            let viewport_w: f32 = window.viewport_size().width.into();
-            let (min_w, max_w) = self.active_drawer_width_bounds(viewport_w);
-            let split_w = 420.0_f32.clamp(min_w, max_w);
-            v_flex()
-                .w(px(split_w))
-                .flex_shrink_0()
-                .min_h_0()
-                .h_full()
-                .bg(p.bg)
-                .border_l_1()
-                .border_color(p.accent.opacity(0.45))
+            let _ = window;
+            v_flex().size_full().min_w_0().min_h_0().bg(p.bg)
         };
 
         root
