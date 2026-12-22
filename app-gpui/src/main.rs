@@ -357,8 +357,11 @@ fn main() {
                 backend: backend.clone(),
                 tray,
                 main_window: None,
+                main_window_opening: false,
+                main_window_waiters: Vec::new(),
                 popout_windows: Vec::new(),
                 setup: None,
+                setup_opening: false,
                 icon_refresh_gen: 0,
             });
 

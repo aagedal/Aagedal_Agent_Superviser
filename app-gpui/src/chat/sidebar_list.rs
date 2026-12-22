@@ -980,10 +980,12 @@ impl SidebarListView {
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
                                                     ce_ref.update(cx, |this, cx| {
-                                                        this.attach_referenced_thread(
-                                                            click_ref.clone(),
-                                                            cx,
-                                                        );
+                                                        if !this.sidebar_click_guarded() {
+                                                            this.attach_referenced_thread(
+                                                                click_ref.clone(),
+                                                                cx,
+                                                            );
+                                                        }
                                                     });
                                                 }),
                                         )

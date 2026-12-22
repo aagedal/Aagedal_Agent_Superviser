@@ -10,3 +10,10 @@ The macOS app bundles six local runtimes and models:
 - **Silero VAD v4** (`silero_vad_v4.onnx`, github.com/snakers4/silero-vad), MIT License, bundled in `crates/speech/assets/silero_vad_v4.onnx` for local voice activity detection and silence removal.
 
 Signed releases re-sign all bundled Mach-O binaries and shared libraries with the app's Developer ID certificate for Apple Hardened Runtime and notarization.
+
+## Third-party code notices
+
+Agent Superviser is licensed under GPL-3.0-or-later (`Contents/Resources/licenses/LICENSE`) and includes Rust ports of:
+
+- **safeagents** (Apache-2.0, `Contents/Resources/licenses/NOTICE-guard.md` and `Contents/Resources/licenses/LICENSE-safeagents`)
+- **atif-scan** (MIT, `Contents/Resources/licenses/NOTICE-scan.md` and `Contents/Resources/licenses/LICENSE-atif-scan`)

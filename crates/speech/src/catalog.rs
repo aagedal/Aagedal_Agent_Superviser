@@ -831,11 +831,14 @@ pub fn discover_hf_hub_speech_models_in(
                 }
                 let canon = std::fs::canonicalize(&fpath).unwrap_or_else(|_| fpath.clone());
 
-                if is_handy_gguf && lower_f.ends_with(".gguf") {
+                if is_handy_gguf
+                    && lower_f.ends_with(".gguf")
+                    && is_asr_gguf_filename(&lower_repo, &lower_f)
+                {
                     if !seen.insert(canon) {
                         continue;
                     }
-                    let model = build_handy_gguf_discovered(&fname, fpath, meta.len());
+                    let model = build_handy_gguf_discovered("Handy", &fname, fpath, meta.len());
                     out.push(model);
                 } else if is_whisper_cpp
                     && lower_f.ends_with(".bin")
@@ -849,7 +852,42 @@ pub fn discover_hf_hub_speech_models_in(
     }
 }
 
+/// Returns `false` for non-ASR `transcribe.cpp` auxiliary GGUFs (speaker diarization, VAD,
+/// language-ID, or turn-detection models) so they never show up as transcription models.
+fn is_asr_gguf_filename(repo_lower: &str, file_lower: &str) -> bool {
+    const NON_ASR_PATTERNS: &[&str] = &[
+        "diar",
+        "sortformer",
+        "silero",
+        "lang-id",
+        "langid",
+        "voxlingua",
+        "smart-turn",
+        "smart_turn",
+        "-turn",
+        "_turn",
+        "-vad",
+        "_vad",
+    ];
+    for pat in NON_ASR_PATTERNS {
+        if repo_lower.contains(pat) || file_lower.contains(pat) {
+            return false;
+        }
+    }
+    !(file_lower.starts_with("vad-") || file_lower.starts_with("vad_"))
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
 fn build_handy_gguf_discovered(
+    app_name: &str,
     filename: &str,
     load_path: PathBuf,
     size_bytes: u64,
@@ -939,10 +977,10 @@ fn build_handy_gguf_discovered(
     DiscoveredSpeechModel {
         id: curated_id
             .clone()
-            .unwrap_or_else(|| format!("external:handy:{}", slug_id(stem))),
+            .unwrap_or_else(|| format!("external:{}:{}", slug_id(app_name), slug_id(stem))),
         name: display_name,
         backend: SpeechBackend::TranscribeCpp,
-        app: "Handy".to_string(),
+        app: app_name.to_string(),
         load_path,
         size_bytes,
         is_fp32: false,
@@ -1003,12 +1041,31 @@ fn scan_external_speech_dir(
         }
         if path.is_dir() {
             scan_external_speech_dir(app_name, &path, depth + 1, seen, out);
-        } else if path.is_file()
-            && let Some(model) = inspect_whisper_bin_file(app_name, &path, &name)
-        {
-            let canon = std::fs::canonicalize(&model.load_path).unwrap_or_else(|_| model.load_path.clone());
-            if seen.insert(canon) {
-                out.push(model);
+        } else if path.is_file() {
+            if let Some(model) = inspect_whisper_bin_file(app_name, &path, &name) {
+                let canon = std::fs::canonicalize(&model.load_path)
+                    .unwrap_or_else(|_| model.load_path.clone());
+                if seen.insert(canon) {
+                    out.push(model);
+                }
+            } else {
+                let lower_name = name.to_ascii_lowercase();
+                if lower_name.ends_with(".gguf")
+                    && is_asr_gguf_filename("", &lower_name)
+                    && let Ok(meta) = std::fs::metadata(&path)
+                    && meta.len() > 0
+                    && has_gguf_magic(&path)
+                {
+                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if seen.insert(canon) {
+                        out.push(build_handy_gguf_discovered(
+                            app_name,
+                            &name,
+                            path,
+                            meta.len(),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -3549,5 +3606,29 @@ mod tests {
         assert!(!cancelled_dest.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filters_out_non_asr_handy_ggufs() {
+        assert!(is_asr_gguf_filename(
+            "models--handy-computer--voxtral-mini-4b-realtime-2602-gguf",
+            "voxtral-mini-4b-realtime-2602-q4_k_m.gguf"
+        ));
+        assert!(!is_asr_gguf_filename(
+            "models--handy-computer--sortformer",
+            "diar_streaming_sortformer_4spk-v2.1-f32.gguf"
+        ));
+        assert!(!is_asr_gguf_filename(
+            "models--handy-computer--lang-id",
+            "lang-id-voxlingua107-ecapa-q8_0.gguf"
+        ));
+        assert!(!is_asr_gguf_filename(
+            "models--handy-computer--nemotron",
+            "nemotron3-diar-q8_0.gguf"
+        ));
+        assert!(!is_asr_gguf_filename(
+            "models--handy-computer--vad",
+            "silero-vad-v4.gguf"
+        ));
     }
 }

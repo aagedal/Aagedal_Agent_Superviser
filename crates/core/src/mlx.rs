@@ -1079,11 +1079,11 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             "bootstrapping pinned standalone uv {UV_PINNED_VERSION} into {}",
             target.display()
         );
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .user_agent("AgentSuperviser")
-            .build()
-            .context("creating HTTP client for uv download")?;
+        let client = crate::app_update::build_trusted_updater_http_client(
+            Duration::from_secs(120),
+            false,
+        )
+        .context("creating HTTP client for uv download")?;
 
         let resp = client
             .get(&download_url)

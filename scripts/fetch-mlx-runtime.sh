@@ -28,7 +28,6 @@ if [ -z "${UV_SHA256:-}" ] && [ "$UV_VERSION" = "$UV_PINNED_VERSION" ]; then
 fi
 UV_ARCHIVE_NAME="uv-aarch64-apple-darwin.tar.gz"
 UV_URL_ARM64="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${UV_ARCHIVE_NAME}"
-UV_SHA256_URL="${UV_URL_ARM64}.sha256"
 # Pin upstream mlx-lm commit with Qwen4 (`qwen4_exp`) support until PyPI publishes mlx-lm >= 0.32.3.
 MLX_LM_SPEC="${MLX_LM_SPEC:-mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca}"
 # Require core mlx >= 0.33.0 (improved Metal qmv/qmm/FP4 kernels, M1/M2 SDPA fixes, sliding-window attention).
@@ -159,11 +158,16 @@ fi
 
 # Install mlx-lm directly into the standalone Python tree (no pyvenv.cfg, zero build-machine paths).
 # If a hash-locked requirements file exists at app-gpui/mlx-requirements.lock, enforce --require-hashes.
+# Unset MACOSX_DEPLOYMENT_TARGET so uv selects the host's macOS arm64 wheels (e.g. mlx>=0.33.0 on macosx_15_0+),
+# and provide the pretend version for setuptools-scm when building the SHA-256-pinned mlx-lm commit tarball.
 echo "Installing ${MLX_LM_SPEC} and ${MLX_SPEC} into standalone Python..."
 if [ -f "$ROOT/app-gpui/mlx-requirements.lock" ]; then
-  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --no-compile --require-hashes -r "$ROOT/app-gpui/mlx-requirements.lock"
+  env -u MACOSX_DEPLOYMENT_TARGET \
+    SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MLX_LM="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MLX_LM:-0.32.3.dev0}" \
+    "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --no-compile --require-hashes -r "$ROOT/app-gpui/mlx-requirements.lock"
 else
-  "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile "$MLX_LM_SPEC" "$MLX_SPEC"
+  env -u MACOSX_DEPLOYMENT_TARGET \
+    "$STAGE/uv" pip install --break-system-packages --python "$STAGE/python/bin/python3" --upgrade --no-compile "$MLX_LM_SPEC" "$MLX_SPEC"
 fi
 
 # Verify relocatable import and record installed mlx-lm and core mlx versions.

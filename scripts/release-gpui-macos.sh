@@ -246,19 +246,45 @@ if [ -d "$MLX_DIR" ]; then
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
   done < <(find "$MLX_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
 
-  # Sign remaining Mach-O executables (standalone python binary, bundled uv, etc.).
+  # Sign all remaining Mach-O files (standalone python, bundled uv, framework/bundle binaries
+  # regardless of executable bit) by checking Mach-O magic headers directly.
   while IFS= read -r -d '' file; do
-    case "$file" in
-      *.dylib|*.so) continue ;;
-    esac
-    if file -b "$file" | grep -q "Mach-O"; then
-      codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
-    fi
-  done < <(find "$MLX_DIR" -type f -perm +111 -print0)
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+  done < <(python3 - "$MLX_DIR" <<'PY'
+import os, sys
+
+root = sys.argv[1]
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+}
+
+for dirpath, _, filenames in os.walk(root):
+    for name in filenames:
+        if name.endswith((".dylib", ".so", ".a", ".o")):
+            continue
+        path = os.path.join(dirpath, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                magic = f.read(4)
+        except OSError:
+            continue
+        if magic in MACHO_MAGICS:
+            sys.stdout.buffer.write(path.encode("utf-8") + b"\0")
+PY
+  )
 fi
 
 echo "Signing Agent Superviser.app..."
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+codesign --force --options runtime --timestamp --entitlements "$ROOT/app-gpui/Entitlements.plist" --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 TMP_DIR="$(mktemp -d)"
@@ -308,7 +334,7 @@ fi
   TMP_SUMS="$(mktemp "$DIST_DIR/.SHA256SUMS.XXXXXX")"
   trap 'rm -f "$TMP_SUMS"' EXIT
   if [ -f SHA256SUMS.txt ]; then
-    awk -v f="$DMG_NAME" '$2 != f' SHA256SUMS.txt > "$TMP_SUMS"
+    awk -v prefix="Agent-Superviser_${VERSION}_" -v f="$DMG_NAME" 'index($2, prefix) == 1 && $2 != f' SHA256SUMS.txt > "$TMP_SUMS"
   fi
   printf '%s\n' "$NEW_SUM" >> "$TMP_SUMS"
   chmod 644 "$TMP_SUMS"

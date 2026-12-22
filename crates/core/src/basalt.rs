@@ -864,7 +864,7 @@ fn select_latest_basalt_release(
             is_safe_asset_name(&a.name)
                 && a.name.starts_with("basalt-")
                 && a.name.ends_with(asset_suffix)
-                && a.browser_download_url.starts_with(DOWNLOAD_PREFIX)
+                && crate::app_update::is_trusted_url(&a.browser_download_url, DOWNLOAD_PREFIX)
         }) else {
             continue;
         };
@@ -1019,12 +1019,11 @@ async fn download_and_activate_basalt(
     let start_remove_gen = BASALT_REMOVE_GEN.load(Ordering::Acquire);
     on_progress(0.02, "Checking latest Basalt release…");
 
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(120))
-        .build()
-        .context("building HTTP client for Basalt")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(600),
+        false,
+    )
+    .context("building HTTP client for Basalt")?;
 
     let releases: Vec<GitHubRelease> = client
         .get(RELEASES_API)

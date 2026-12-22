@@ -349,7 +349,7 @@ fn is_safe_asset_name(name: &str) -> bool {
         && !name.contains('\0')
 }
 
-fn is_trusted_url(raw: &str, prefix: &str) -> bool {
+pub(crate) fn is_trusted_url(raw: &str, prefix: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw) else {
         return false;
     };
@@ -369,6 +369,48 @@ fn is_trusted_redirect_host(host: &str) -> bool {
             | "release-assets.githubusercontent.com"
     ) || (lower.ends_with(".githubusercontent.com")
         && lower.len() > ".githubusercontent.com".len())
+}
+
+fn is_trusted_updater_redirect_host(host: &str, allow_pypi: bool) -> bool {
+    if is_trusted_redirect_host(host) {
+        return true;
+    }
+    if allow_pypi {
+        let lower = host.to_ascii_lowercase();
+        return matches!(lower.as_str(), "pypi.org" | "files.pythonhosted.org");
+    }
+    false
+}
+
+/// Builds a hardened HTTPS-only `reqwest::Client` for runtime and app auto-updaters that
+/// rejects non-HTTPS redirects and redirects to untrusted hosts.
+pub(crate) fn build_trusted_updater_http_client(
+    timeout: Duration,
+    allow_pypi: bool,
+) -> anyhow::Result<reqwest::Client> {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("refusing non-HTTPS redirect");
+        }
+        if !attempt
+            .url()
+            .host_str()
+            .is_some_and(|h| is_trusted_updater_redirect_host(h, allow_pypi))
+        {
+            return attempt.error("refusing redirect to untrusted host");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .user_agent(format!("AgentSuperviser/{CURRENT_VERSION}"))
+        .https_only(true)
+        .timeout(timeout)
+        .redirect(redirect_policy)
+        .build()
+        .context("building hardened HTTP client for updates")
 }
 
 fn parse_digest_sha256(digest: Option<&str>) -> Option<String> {
@@ -515,29 +557,7 @@ fn select_newest_release<'a>(
 }
 
 fn build_http_client(timeout: Duration) -> anyhow::Result<reqwest::Client> {
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many redirects");
-        }
-        if attempt.url().scheme() != "https" {
-            return attempt.error("refusing non-HTTPS redirect");
-        }
-        if !attempt
-            .url()
-            .host_str()
-            .is_some_and(is_trusted_redirect_host)
-        {
-            return attempt.error("refusing redirect to untrusted host");
-        }
-        attempt.follow()
-    });
-    reqwest::Client::builder()
-        .user_agent(format!("AgentSuperviser/{CURRENT_VERSION}"))
-        .https_only(true)
-        .timeout(timeout)
-        .redirect(redirect_policy)
-        .build()
-        .context("building HTTP client for app updates")
+    build_trusted_updater_http_client(timeout, false)
 }
 
 async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Option<String> {
@@ -719,8 +739,10 @@ where
         bail!("invalid release version");
     }
 
-    let stage_dir = paths.app_update_cache_dir().join(&safe_ver);
+    let cache_root = paths.app_update_cache_dir();
+    let stage_dir = cache_root.join(&safe_ver);
     paths::private_dir(&stage_dir).context("creating app update cache directory")?;
+    prune_old_update_cache_dirs(&cache_root, &safe_ver);
     let dmg_path = stage_dir.join(asset_name);
 
     // Reuse an already-downloaded file if its SHA-256 already matches (offloaded off async worker).
@@ -829,9 +851,8 @@ where
 
     #[cfg(target_os = "macos")]
     {
-        if let Some(current_app) = current_macos_app_bundle()
-            && is_parent_dir_writable(&current_app)
-        {
+        let current_app = current_macos_app_bundle();
+        if let Some(current_app) = current_app.as_ref().filter(|p| is_parent_dir_writable(p)) {
             let dmg_clone = dmg_path.clone();
             let current_clone = current_app.clone();
             let version = release.version.clone();
@@ -846,17 +867,83 @@ where
             }
             return Ok(StagedAppUpdate::MacosAppBundle {
                 version: release.version.clone(),
-                current_app,
+                current_app: current_app.clone(),
                 staged_app,
                 dmg_path,
             });
         }
+        // Even when we cannot swap in place (non-admin /Applications or App Translocation),
+        // mount and verify the incoming `.app` bundle's Apple code signature, Team ID, and
+        // Info.plist version before offering the DMG to the user as verified.
+        let dmg_clone = dmg_path.clone();
+        let current_clone = current_app.clone();
+        let version = release.version.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_macos_dmg_bundle(&dmg_clone, current_clone.as_deref(), &version)
+        })
+        .await
+        .context("macOS update verification task failed")??;
     }
 
     Ok(StagedAppUpdate::InstallerFile {
         version: release.version.clone(),
         path: dmg_path,
     })
+}
+
+fn prune_old_update_cache_dirs(cache_root: &Path, keep_ver: &str) {
+    let Ok(entries) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str() == Some(keep_ver) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Parses `CFBundleShortVersionString` and `CFBundleVersion` from an XML `Info.plist`.
+pub fn parse_info_plist_versions(xml: &str) -> (Option<String>, Option<String>) {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return (None, None);
+    };
+    let Some(dict) = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "dict")
+    else {
+        return (None, None);
+    };
+    let mut short_ver = None;
+    let mut bundle_ver = None;
+    let mut pending_key: Option<&str> = None;
+    for child in dict.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "key" => pending_key = child.text().map(str::trim),
+            "string" => {
+                if let Some(key) = pending_key.take() {
+                    let val = child.text().map(str::trim).unwrap_or("").to_string();
+                    if !val.is_empty() {
+                        if key == "CFBundleShortVersionString" {
+                            short_ver = Some(val);
+                        } else if key == "CFBundleVersion" {
+                            bundle_ver = Some(val);
+                        }
+                    }
+                }
+            }
+            _ => {
+                pending_key = None;
+            }
+        }
+    }
+    (short_ver, bundle_ver)
 }
 
 fn sha256_file(path: &Path) -> anyhow::Result<String> {
@@ -898,6 +985,231 @@ pub fn parse_codesign_bundle_id(output: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_app_bundle_signature_and_version(
+    new_app: &Path,
+    current_app: Option<&Path>,
+    expected_version: &str,
+) -> anyhow::Result<()> {
+    use std::process::Command;
+
+    // Verify full code signature of the incoming bundle (also cryptographically seals Info.plist).
+    let verify = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(new_app)
+        .output()
+        .context("running codesign --verify on update bundle")?;
+    if !verify.status.success() {
+        let stderr = String::from_utf8_lossy(&verify.stderr);
+        bail!("update code signature verification failed: {}", stderr.trim());
+    }
+
+    // Verify Bundle Identifier & TeamIdentifier parity.
+    let new_info_out = Command::new("/usr/bin/codesign")
+        .args(["-dvv"])
+        .arg(new_app)
+        .output()
+        .context("inspecting update bundle signature")?;
+    if !new_info_out.status.success() {
+        let stderr = String::from_utf8_lossy(&new_info_out.stderr);
+        bail!("inspecting update bundle signature failed: {}", stderr.trim());
+    }
+    let new_info = String::from_utf8_lossy(&new_info_out.stderr);
+    let new_bundle_id = parse_codesign_bundle_id(&new_info)
+        .context("update bundle is missing a signed bundle identifier")?;
+    if new_bundle_id != BUNDLE_IDENTIFIER {
+        bail!(
+            "update bundle identifier mismatch (expected {BUNDLE_IDENTIFIER}, got {new_bundle_id})"
+        );
+    }
+
+    if let Some(current_app) = current_app {
+        let cur_info_out = Command::new("/usr/bin/codesign")
+            .args(["-dvv"])
+            .arg(current_app)
+            .output()
+            .context("inspecting current bundle signature")?;
+        if !cur_info_out.status.success() {
+            let stderr = String::from_utf8_lossy(&cur_info_out.stderr);
+            bail!(
+                "inspecting current bundle signature failed: {}",
+                stderr.trim()
+            );
+        }
+        let cur_info = String::from_utf8_lossy(&cur_info_out.stderr);
+        if let Some(expected_team) = parse_codesign_team_id(&cur_info) {
+            if !expected_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                bail!("current bundle has an invalid TeamIdentifier");
+            }
+            let new_team = parse_codesign_team_id(&new_info)
+                .context("update bundle is missing a Developer ID TeamIdentifier")?;
+            if new_team != expected_team {
+                bail!(
+                    "update signing TeamIdentifier mismatch (expected {expected_team}, got {new_team})"
+                );
+            }
+            // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
+            let designated_req = format!(
+                "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{expected_team}\""
+            );
+            let req_verify = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict", "-R"])
+                .arg(&designated_req)
+                .arg(new_app)
+                .output()
+                .context("verifying Developer ID trust chain on update bundle")?;
+            if !req_verify.status.success() {
+                let stderr = String::from_utf8_lossy(&req_verify.stderr);
+                bail!(
+                    "update bundle failed Apple Developer ID trust verification: {}",
+                    stderr.trim()
+                );
+            }
+        }
+    } else {
+        // Without a running .app bundle (e.g. App Translocation), still require a valid Apple
+        // Developer ID Application certificate chain.
+        let designated_req =
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]";
+        let req_verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-R"])
+            .arg(designated_req)
+            .arg(new_app)
+            .output()
+            .context("verifying Developer ID trust chain on update bundle")?;
+        if !req_verify.status.success() {
+            let stderr = String::from_utf8_lossy(&req_verify.stderr);
+            bail!(
+                "update bundle failed Apple Developer ID trust verification: {}",
+                stderr.trim()
+            );
+        }
+    }
+
+    // Verify sealed Info.plist version matches the expected release and is strictly newer
+    // than the running version to prevent downgrade/rollback attacks and update loops.
+    let info_plist = new_app.join("Contents/Info.plist");
+    let plist_xml = Command::new("/usr/bin/plutil")
+        .args(["-convert", "xml1", "-o", "-"])
+        .arg(&info_plist)
+        .output()
+        .context("reading update bundle Info.plist")?;
+    if !plist_xml.status.success() {
+        let stderr = String::from_utf8_lossy(&plist_xml.stderr);
+        bail!("reading update Info.plist failed: {}", stderr.trim());
+    }
+    let xml_str = String::from_utf8_lossy(&plist_xml.stdout);
+    let (short_ver, bundle_ver) = parse_info_plist_versions(&xml_str);
+    let short_ver = short_ver.context("update bundle Info.plist missing CFBundleShortVersionString")?;
+    let bundle_ver = bundle_ver.context("update bundle Info.plist missing CFBundleVersion")?;
+    if short_ver != expected_version || bundle_ver != expected_version {
+        bail!(
+            "update bundle Info.plist version mismatch (expected {expected_version}, got CFBundleShortVersionString={short_ver}, CFBundleVersion={bundle_ver})"
+        );
+    }
+    if !is_newer_version(&short_ver, CURRENT_VERSION) {
+        bail!(
+            "refusing to install update bundle {short_ver} which is not newer than current {CURRENT_VERSION}"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_dmg_bundle(
+    dmg_path: &Path,
+    current_app: Option<&Path>,
+    version: &str,
+) -> anyhow::Result<()> {
+    use std::process::Command;
+
+    struct MountGuard {
+        mount_point: PathBuf,
+        attached: bool,
+    }
+    impl Drop for MountGuard {
+        fn drop(&mut self) {
+            let detached = if self.attached {
+                Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-force", "-quiet"])
+                    .arg(&self.mount_point)
+                    .status()
+                    .is_ok_and(|s| s.success())
+            } else {
+                true
+            };
+            if detached {
+                let _ = std::fs::remove_dir(&self.mount_point);
+            }
+        }
+    }
+
+    let nonce = random_nonce_hex()?;
+    let mount_point = dmg_path
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join(format!("mnt-{nonce}"));
+    paths::private_dir(&mount_point)?;
+
+    let mut guard = MountGuard {
+        mount_point: mount_point.clone(),
+        attached: false,
+    };
+
+    let attach = Command::new("/usr/bin/hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-noautoopen",
+            "-readonly",
+            "-quiet",
+            "-mountpoint",
+        ])
+        .arg(&mount_point)
+        .arg(dmg_path)
+        .output()
+        .context("running hdiutil attach")?;
+    if !attach.status.success() {
+        let stderr = String::from_utf8_lossy(&attach.stderr);
+        bail!("mounting update DMG failed: {}", stderr.trim());
+    }
+    guard.attached = true;
+
+    let new_app = mount_point.join("Agent Superviser.app");
+    let meta = std::fs::symlink_metadata(&new_app)
+        .context("mounted DMG does not contain Agent Superviser.app")?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("Agent Superviser.app inside DMG is not a regular application bundle");
+    }
+
+    verify_macos_app_bundle_signature_and_version(&new_app, current_app, version)?;
+    drop(guard);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn prune_stale_staged_bundles(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with(".Agent Superviser.app.update-")
+            || name.starts_with(".Agent Superviser.app.backup-")
+        {
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -967,82 +1279,12 @@ fn stage_macos_bundle_from_dmg(
         bail!("Agent Superviser.app inside DMG is not a regular application bundle");
     }
 
-    // Verify full code signature of the incoming bundle.
-    let verify = Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&new_app)
-        .output()
-        .context("running codesign --verify on update bundle")?;
-    if !verify.status.success() {
-        let stderr = String::from_utf8_lossy(&verify.stderr);
-        bail!("update code signature verification failed: {}", stderr.trim());
-    }
-
-    // Verify Bundle Identifier & TeamIdentifier parity against the running bundle.
-    let new_info_out = Command::new("/usr/bin/codesign")
-        .args(["-dvv"])
-        .arg(&new_app)
-        .output()
-        .context("inspecting update bundle signature")?;
-    if !new_info_out.status.success() {
-        let stderr = String::from_utf8_lossy(&new_info_out.stderr);
-        bail!("inspecting update bundle signature failed: {}", stderr.trim());
-    }
-    let new_info = String::from_utf8_lossy(&new_info_out.stderr);
-    let new_bundle_id = parse_codesign_bundle_id(&new_info)
-        .context("update bundle is missing a signed bundle identifier")?;
-    if new_bundle_id != BUNDLE_IDENTIFIER {
-        bail!(
-            "update bundle identifier mismatch (expected {BUNDLE_IDENTIFIER}, got {new_bundle_id})"
-        );
-    }
-
-    let cur_info_out = Command::new("/usr/bin/codesign")
-        .args(["-dvv"])
-        .arg(current_app)
-        .output()
-        .context("inspecting current bundle signature")?;
-    if !cur_info_out.status.success() {
-        let stderr = String::from_utf8_lossy(&cur_info_out.stderr);
-        bail!(
-            "inspecting current bundle signature failed: {}",
-            stderr.trim()
-        );
-    }
-    let cur_info = String::from_utf8_lossy(&cur_info_out.stderr);
-    if let Some(expected_team) = parse_codesign_team_id(&cur_info) {
-        if !expected_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            bail!("current bundle has an invalid TeamIdentifier");
-        }
-        let new_team = parse_codesign_team_id(&new_info)
-            .context("update bundle is missing a Developer ID TeamIdentifier")?;
-        if new_team != expected_team {
-            bail!(
-                "update signing TeamIdentifier mismatch (expected {expected_team}, got {new_team})"
-            );
-        }
-        // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
-        let designated_req = format!(
-            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{expected_team}\""
-        );
-        let req_verify = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "-R"])
-            .arg(&designated_req)
-            .arg(&new_app)
-            .output()
-            .context("verifying Developer ID trust chain on update bundle")?;
-        if !req_verify.status.success() {
-            let stderr = String::from_utf8_lossy(&req_verify.stderr);
-            bail!(
-                "update bundle failed Apple Developer ID trust verification: {}",
-                stderr.trim()
-            );
-        }
-    }
+    verify_macos_app_bundle_signature_and_version(&new_app, Some(current_app), version)?;
 
     let parent = current_app
         .parent()
         .context("current app bundle has no parent directory")?;
+    prune_stale_staged_bundles(parent);
     let safe_ver: String = version
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -1117,7 +1359,7 @@ backup="$4"
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
-  if [ "$i" -ge 300 ]; then
+  if [ "$i" -ge 900 ]; then
     exit 1
   fi
   /bin/sleep 0.1
@@ -1458,5 +1700,31 @@ TeamIdentifier=ABC1234567
         assert!(err.to_string().contains("untrusted"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_info_plist_bundle_versions_and_blocks_url_traversal() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.0</string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            parse_info_plist_versions(plist),
+            (Some("1.0.0".into()), Some("1.0.0".into()))
+        );
+        assert!(is_trusted_url(
+            "https://github.com/aagedal/Aagedal_Agent_Superviser/releases/download/v1.0.0/Agent-Superviser_1.0.0_aarch64.dmg",
+            APP_DOWNLOAD_PREFIX
+        ));
+        assert!(!is_trusted_url(
+            "https://github.com/aagedal/Aagedal_Agent_Superviser/releases/download/../../../../evil/repo/x.dmg",
+            APP_DOWNLOAD_PREFIX
+        ));
+        assert!(build_trusted_updater_http_client(Duration::from_secs(10), true).is_ok());
     }
 }

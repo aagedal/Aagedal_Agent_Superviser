@@ -1,5 +1,5 @@
 {
-  "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh and scripts/fetch-kiwix-tools.sh download the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
+  "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh, fetch-kiwix-tools.sh, fetch-moeshift.sh, and fetch-whisper-cpp.sh download or build the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
   "llama-server": {
     "version": "b13604",
     "release": "v1.2.0",

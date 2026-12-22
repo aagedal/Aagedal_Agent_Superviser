@@ -102,7 +102,12 @@ impl Backend {
                 self.pr_poller.abort();
                 self.automation_scheduler.abort();
                 self.app.speech.stop_audio();
-                let _ = self.app.speech.stop_meeting().await;
+                crate::chat::terminate_all_active_terminal_trees();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.app.speech.stop_meeting(),
+                )
+                .await;
                 self.app.shutdown_async().await;
             })
             .await;

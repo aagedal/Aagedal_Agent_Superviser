@@ -76,6 +76,11 @@ pub enum ChatEvent {
         request_id: String,
         questions: Vec<UserQuestionItem>,
     },
+    /// A pending `ask_user` question was answered or cleared (keeps multiple windows in sync).
+    UserQuestionResolved {
+        chat: String,
+        request_id: String,
+    },
     /// Live context window usage (tokens used out of model context size, plus KV/prompt cache telemetry).
     Usage {
         chat: String,

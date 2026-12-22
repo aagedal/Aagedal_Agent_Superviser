@@ -210,10 +210,11 @@ fn decode_avif_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
         };
     }
     if let Some(mir) = info.mirror {
+        // ISO/IEC 23008-12 §6.5.12: axis 0 = vertical (top-to-bottom), axis 1 = horizontal (left-to-right).
         dyn_img = if mir.axis == 0 {
-            dyn_img.fliph()
-        } else {
             dyn_img.flipv()
+        } else {
+            dyn_img.fliph()
         };
     }
 
@@ -1469,12 +1470,12 @@ fn parse_avif(
         (Some(rot), Some(mir)) => Some(format!(
             "Rotate {}° CCW, mirror {}",
             rot.angle,
-            if mir.axis == 0 { "horizontal" } else { "vertical" }
+            if mir.axis == 0 { "vertical" } else { "horizontal" }
         )),
         (Some(rot), None) if rot.angle % 360 != 0 => Some(format!("Rotate {}° CCW", rot.angle)),
         (None, Some(mir)) => Some(format!(
             "Mirror {}",
-            if mir.axis == 0 { "horizontal" } else { "vertical" }
+            if mir.axis == 0 { "vertical" } else { "horizontal" }
         )),
         _ => None,
     };

@@ -94,14 +94,7 @@ impl ChatWindow {
         self.file_viewer_loading = None;
         self.file_viewer_error = None;
         self.file_viewer_untruncated = false;
-        self.preview_target = None;
-        self.preview_dismissed_auto = false;
-        self.preview_show_source = false;
-        self.preview_source_text = None;
-        self.preview_error = None;
-        if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
-            host.clear();
-        }
+        self.clear_preview_state(false);
         self.skill_editor = None;
         self.skill_notice = None;
         self.confirm_delete_skill = None;
@@ -759,22 +752,27 @@ impl ChatWindow {
                 {
                     this.reapply_pending_approvals(&active_sid);
                 }
-                let live_questions = this.backend.app.chats.all_pending_questions();
-                this.pending_user_questions_by_session.retain(|sid, cur| {
-                    live_questions
-                        .get(sid)
-                        .is_some_and(|live| live.request_id == cur.request_id)
+                let live_questions = this.backend.app.chats.all_pending_questions_list();
+                let live_ids: HashSet<String> = live_questions
+                    .iter()
+                    .map(|q| q.request_id.clone())
+                    .collect();
+                this.pending_user_questions_by_session.retain(|_, queue| {
+                    queue.retain(|cur| live_ids.contains(&cur.request_id));
+                    !queue.is_empty()
                 });
-                for (sid, req) in live_questions {
-                    this.pending_user_questions_by_session
-                        .entry(sid)
-                        .or_insert_with(|| {
-                            ask_user_card::PendingUserQuestion::new(
-                                req.chat,
-                                req.request_id,
-                                req.questions,
-                            )
-                        });
+                for req in live_questions {
+                    let queue = this
+                        .pending_user_questions_by_session
+                        .entry(req.chat.clone())
+                        .or_default();
+                    if !queue.iter().any(|cur| cur.request_id == req.request_id) {
+                        queue.push_back(ask_user_card::PendingUserQuestion::new(
+                            req.chat,
+                            req.request_id,
+                            req.questions,
+                        ));
+                    }
                 }
                 cx.notify();
             });
@@ -905,23 +903,33 @@ impl ChatWindow {
         self.transcript_find_idx = 0;
         self.last_esc_stop_prompt = None;
         self.active_session = session_id.clone();
+        if let Some(sid) = session_id.as_deref()
+            && self.split_thread_pane.as_ref().is_some_and(|pane| {
+                pane.session_id == sid
+                    && pane.engine == self.engine
+                    && self.selected_project.as_deref() == Some(pane.project_id.as_str())
+            })
+        {
+            self.split_thread_pane = None;
+        }
         if self.engine == ChatEngine::Builtin
             && let Some(sid) = session_id.as_deref()
-            && let Some(req) = self.backend.app.chats.pending_question(sid)
         {
-            let needs_insert = self
-                .pending_user_questions_by_session
-                .get(sid)
-                .is_none_or(|cur| cur.request_id != req.request_id);
-            if needs_insert {
-                self.pending_user_questions_by_session.insert(
-                    sid.to_string(),
-                    ask_user_card::PendingUserQuestion::new(
-                        req.chat,
-                        req.request_id,
-                        req.questions,
-                    ),
-                );
+            let live_for_chat = self.backend.app.chats.pending_questions_for_chat(sid);
+            if !live_for_chat.is_empty() {
+                let queue = self
+                    .pending_user_questions_by_session
+                    .entry(sid.to_string())
+                    .or_default();
+                for req in live_for_chat {
+                    if !queue.iter().any(|cur| cur.request_id == req.request_id) {
+                        queue.push_back(ask_user_card::PendingUserQuestion::new(
+                            req.chat,
+                            req.request_id,
+                            req.questions,
+                        ));
+                    }
+                }
             }
         }
         self.sync_ask_user_input_for_active(window, cx);
@@ -976,6 +984,7 @@ impl ChatWindow {
                 self.file_viewer_loading = None;
                 self.file_viewer_error = None;
                 self.file_viewer_untruncated = false;
+                self.clear_preview_state(false);
                 self.diff_confirm_discard = None;
                 self.diff_untruncated_files.clear();
                 self.diff_expanded_context.clear();
@@ -3192,7 +3201,8 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
-                        let run_worktree_setup = use_worktree && this.active_session.is_none();
+                        let run_worktree_setup =
+                            (use_worktree || auto_wt_eligible) && this.active_session.is_none();
                         if let Some(ov) = draft_shell_ov.or_else(|| this.draft_persistent_shell_override.take()) {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);

@@ -48,12 +48,27 @@ pub(super) fn is_allowed_local_preview_url(raw: &str) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
-    if url.port() == Some(0) {
+    if !url.port().is_some_and(|p| p > 0) {
         return false;
     }
     url.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
     })
+}
+
+fn is_custom_protocol_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    #[cfg(target_os = "windows")]
+    {
+        let win_http_prefix = format!("http://{PREVIEW_SCHEME}.localhost/");
+        let win_https_prefix = format!("https://{PREVIEW_SCHEME}.localhost/");
+        trimmed.starts_with(&win_http_prefix) || trimmed.starts_with(&win_https_prefix)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mac_prefix = format!("{PREVIEW_SCHEME}://localhost/");
+        trimmed.starts_with(&mac_prefix)
+    }
 }
 
 /// Returns `true` when `url` is safe for the embedded preview WebView to navigate to:
@@ -63,13 +78,7 @@ pub(super) fn is_allowed_webview_navigation(raw: &str) -> bool {
     if trimmed == "about:blank" {
         return true;
     }
-    let mac_prefix = format!("{PREVIEW_SCHEME}://localhost/");
-    let win_http_prefix = format!("http://{PREVIEW_SCHEME}.localhost/");
-    let win_https_prefix = format!("https://{PREVIEW_SCHEME}.localhost/");
-    if trimmed.starts_with(&mac_prefix)
-        || trimmed.starts_with(&win_http_prefix)
-        || trimmed.starts_with(&win_https_prefix)
-    {
+    if is_custom_protocol_url(trimmed) {
         return true;
     }
     is_allowed_local_preview_url(trimmed)
@@ -362,14 +371,30 @@ mod wry_host {
                 let _ = std::fs::create_dir_all(dir);
             }
             let mut web_context = WebContext::new(data_dir);
+            let nav_scope = Arc::clone(&scope);
             let builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_visible(false)
+                .with_incognito(true)
                 .with_devtools(true)
                 .with_bounds(Rect {
                     position: LogicalPosition::new(0.0, 0.0).into(),
                     size: LogicalSize::new(100.0, 100.0).into(),
                 })
-                .with_navigation_handler(|url| is_allowed_webview_navigation(&url))
+                .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+                .with_navigation_handler(move |url| {
+                    if !is_allowed_webview_navigation(&url) {
+                        return false;
+                    }
+                    // Disarm the custom-protocol workspace scope whenever navigating away from
+                    // the custom protocol so localhost pages navigated via JS cannot fetch
+                    // local workspace files through `aspreview`.
+                    if !is_custom_protocol_url(&url) {
+                        let mut guard = nav_scope.write().unwrap_or_else(|e| e.into_inner());
+                        guard.root = None;
+                        guard.hidden_paths.clear();
+                    }
+                    true
+                })
                 .with_asynchronous_custom_protocol(
                     PREVIEW_SCHEME.to_string(),
                     move |_id, request, responder| {

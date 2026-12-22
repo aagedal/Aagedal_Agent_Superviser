@@ -1137,8 +1137,8 @@ impl ChatWindow {
                                             )
                                     },
                                 ))
-                                .when(line_count > MAX_RENDER_LINES && !show_all, |col| {
-                                    let rem = line_count - MAX_RENDER_LINES;
+                                .when(line_count > visible_count, |col| {
+                                    let rem = line_count - visible_count;
                                     col.child(
                                         h_flex()
                                             .w_full()
@@ -1183,12 +1183,15 @@ impl ChatWindow {
         }
 
         // File browser tree/list view
-        let matches: Vec<&String> = self
-            .workspace_files
-            .iter()
-            .filter(|f| query.is_empty() || f.to_lowercase().contains(&query))
-            .take(300)
-            .collect();
+        let matches: Vec<&String> = if query.is_empty() {
+            self.workspace_files.iter().take(300).collect()
+        } else {
+            self.workspace_files
+                .iter()
+                .filter(|f| f.to_lowercase().contains(&query))
+                .take(300)
+                .collect()
+        };
         let total = self.workspace_files.len();
         let mono_font = crate::design::font::mono();
 

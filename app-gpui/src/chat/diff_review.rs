@@ -365,7 +365,8 @@ pub(super) fn format_batched_review_prompt(comments: &[DiffReviewComment]) -> St
         "Please address the following inline diff review comments:\n",
     );
     for (idx, c) in comments.iter().enumerate() {
-        out.push_str(&format!("\n{}. @{}:{}", idx + 1, c.path, c.line_no));
+        let side = if c.is_old { " (removed line)" } else { "" };
+        out.push_str(&format!("\n{}. @{}:{}{}", idx + 1, c.path, c.line_no, side));
         let snippet = c.line_preview.trim();
         if !snippet.is_empty() {
             let clamped: String = snippet.chars().take(90).collect();
@@ -439,8 +440,14 @@ impl ChatWindow {
                     .diff_expanded_context
                     .entry((path, hunk_index))
                     .or_default();
-                let mut merged = extracted;
+                let existing: std::collections::HashSet<usize> =
+                    entry.iter().map(|(lno, _)| *lno).collect();
+                let mut merged: Vec<(usize, String)> = extracted
+                    .into_iter()
+                    .filter(|(lno, _)| !existing.contains(lno))
+                    .collect();
                 merged.append(entry);
+                merged.sort_by_key(|(lno, _)| *lno);
                 *entry = merged;
                 cx.notify();
             });

@@ -137,19 +137,19 @@ impl CheckpointStore {
 
     /// Lists all captured checkpoints for `(project_id, chat_id)`, ordered by `msg_index`.
     pub fn list(&self, project_id: &str, chat_id: &str) -> Vec<TurnCheckpoint> {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.load_unlocked(project_id, chat_id).checkpoints
     }
 
     /// Returns `true` when `/redo` has at least one inverse snapshot to re-apply.
     pub fn can_redo(&self, project_id: &str, chat_id: &str) -> bool {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         !self.load_unlocked(project_id, chat_id).redo_stack.is_empty()
     }
 
     /// Returns `true` when `/undo` can step back to an earlier workspace snapshot.
     pub fn can_undo(&self, project_id: &str, chat_id: &str) -> bool {
-        let _guard = self.lock.lock().unwrap();
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.load_unlocked(project_id, chat_id);
         if !data.undo_stack.is_empty() {
             return true;
@@ -169,7 +169,7 @@ impl CheckpointStore {
         chat_id: &str,
         msg_index: usize,
     ) -> anyhow::Result<Option<TurnCheckpoint>> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tree_sha) = snapshot_git_tree_in(project_root, Some(&self.root))? else {
             return Ok(None);
         };
@@ -180,7 +180,7 @@ impl CheckpointStore {
             created_ms: now_ms(),
         };
         let (stale_redo, stale_undo): (Vec<u64>, Vec<u64>) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut data = self.load_unlocked(project_id, chat_id);
             data.checkpoints.retain(|c| c.msg_index != msg_index);
             data.checkpoints.push(cp.clone());
@@ -223,9 +223,9 @@ impl CheckpointStore {
         to_chat: &str,
         up_to_msg_index: usize,
     ) {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let kept = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let src = self.load_unlocked(project_id, from_chat);
             let kept: Vec<TurnCheckpoint> = src
                 .checkpoints
@@ -263,9 +263,9 @@ impl CheckpointStore {
         chat_id: &str,
         msg_index: usize,
     ) -> anyhow::Result<TurnCheckpoint> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cp = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let data = self.load_unlocked(project_id, chat_id);
             data.checkpoints
                 .into_iter()
@@ -275,7 +275,7 @@ impl CheckpointStore {
         let pre_restore_tree = snapshot_git_tree_in(project_root, Some(&self.root))?;
         restore_git_tree_in(project_root, &cp.tree_sha, Some(&self.root))?;
         let (dropped, dropped_undo, pinned_redo): (Vec<usize>, Vec<u64>, Option<(u64, String)>) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut data = self.load_unlocked(project_id, chat_id);
             let prev_cursor = data.undo_cursor;
             let pinned_redo = if let Some(tree_sha) = pre_restore_tree {
@@ -325,7 +325,7 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<Option<usize>> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         enum UndoTarget {
             FromUndoStack(UndoRedoSnapshot),
             FromCheckpoint {
@@ -335,7 +335,7 @@ impl CheckpointStore {
         }
 
         let target = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let data = self.load_unlocked(project_id, chat_id);
             if let Some(snap) = data.undo_stack.last().cloned() {
                 UndoTarget::FromUndoStack(snap)
@@ -363,7 +363,7 @@ impl CheckpointStore {
         restore_git_tree_in(project_root, target_tree, Some(&self.root))?;
 
         let (redo_seq, popped_undo_seq, restored_msg_idx) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut data = self.load_unlocked(project_id, chat_id);
             let prev_cursor = data.undo_cursor;
             data.next_seq = data.next_seq.saturating_add(1);
@@ -405,9 +405,9 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<UndoRedoSnapshot> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let entry = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let data = self.load_unlocked(project_id, chat_id);
             data.redo_stack
                 .last()
@@ -419,7 +419,7 @@ impl CheckpointStore {
         restore_git_tree_in(project_root, &entry.tree_sha, Some(&self.root))?;
 
         let (undo_seq, popped_redo_seq) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut data = self.load_unlocked(project_id, chat_id);
             let prev_cursor = data.undo_cursor;
             let popped = data.redo_stack.pop().map(|s| s.seq);
@@ -446,9 +446,9 @@ impl CheckpointStore {
 
     /// Deletes persisted checkpoints and any pinned Git refs for a deleted chat.
     pub fn delete_chat(&self, project_root: Option<&Path>, project_id: &str, chat_id: &str) {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (indices, redo_seqs, undo_seqs): (Vec<usize>, Vec<u64>, Vec<u64>) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let data = self.load_unlocked(project_id, chat_id);
             let _ = std::fs::remove_file(self.path(project_id, chat_id));
             (
@@ -474,10 +474,10 @@ impl CheckpointStore {
 
     /// Deletes all persisted checkpoints and pinned Git refs for a deleted project.
     pub fn delete_project(&self, project_root: Option<&Path>, project_id: &str) {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.project_dir(project_id);
         {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = std::fs::remove_dir_all(&dir);
         }
         if let Some(root) = project_root
@@ -504,6 +504,21 @@ impl CheckpointStore {
     }
 
     /// Computes a unified diff between this chat's earliest checkpoint tree and the current
+    /// working tree, excluding any paths matching `hidden_paths`.
+    pub fn diff_since_chat_start_filtered(
+        &self,
+        project_root: &Path,
+        project_id: &str,
+        chat_id: &str,
+        hidden_paths: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(diff) = self.diff_since_chat_start(project_root, project_id, chat_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(filter_checkpoint_diff(project_root, &diff, hidden_paths)))
+    }
+
+    /// Computes a unified diff between this chat's earliest checkpoint tree and the current
     /// working tree (including newly created untracked files) without writing orphan tree objects.
     pub fn diff_since_chat_start(
         &self,
@@ -511,9 +526,9 @@ impl CheckpointStore {
         project_id: &str,
         chat_id: &str,
     ) -> anyhow::Result<Option<String>> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let base_tree = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             self.load_unlocked(project_id, chat_id)
                 .checkpoints
                 .first()
@@ -576,6 +591,22 @@ impl CheckpointStore {
         Ok(Some(text))
     }
 
+    /// Computes a unified diff covering ONLY the turn starting at `turn_msg_index`, excluding any
+    /// paths matching `hidden_paths`.
+    pub fn diff_for_turn_filtered(
+        &self,
+        project_root: &Path,
+        project_id: &str,
+        chat_id: &str,
+        turn_msg_index: usize,
+        hidden_paths: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let Some(diff) = self.diff_for_turn(project_root, project_id, chat_id, turn_msg_index)? else {
+            return Ok(None);
+        };
+        Ok(Some(filter_checkpoint_diff(project_root, &diff, hidden_paths)))
+    }
+
     /// Computes a unified diff covering ONLY the turn starting at `turn_msg_index` (the checkpoint
     /// with greatest `msg_index <= turn_msg_index` up to the next checkpoint, or up to the live
     /// working tree if `turn_msg_index` is the latest recorded turn).
@@ -586,9 +617,9 @@ impl CheckpointStore {
         chat_id: &str,
         turn_msg_index: usize,
     ) -> anyhow::Result<Option<String>> {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (base_tree, next_tree) = {
-            let _guard = self.lock.lock().unwrap();
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let cps = self.load_unlocked(project_id, chat_id).checkpoints;
             let Some(pos) = cps.iter().rposition(|c| c.msg_index <= turn_msg_index) else {
                 return Ok(None);
@@ -698,6 +729,25 @@ impl CheckpointStore {
         }
         Ok(Some(text))
     }
+}
+
+fn filter_checkpoint_diff(project_root: &Path, diff: &str, hidden_paths: &[String]) -> String {
+    if hidden_paths.is_empty() || diff.is_empty() {
+        return diff.to_string();
+    }
+    let repo_prefix = git_cmd(project_root)
+        .args(["rev-parse", "--show-prefix"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .unwrap_or_default();
+    crate::agent::filter_diff_excluding_hidden_with_prefix(diff, hidden_paths, &repo_prefix)
 }
 
 fn sanitize_segment(raw: &str) -> String {

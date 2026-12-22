@@ -13,9 +13,9 @@ Entropy / Pi / OpenCode ──▶ guard 127.0.0.1:8787/v1 ──▶ llama-server
      (local API key)          (checks tool calls)          (private key, only the guard has it)
 ```
 
-## Status
+## Features
 
-Early. Working today:
+What Agent Superviser ships today:
 
 - **Catalog and memory filter** (`crates/core`). The curated list lives in `catalog/curated.json`. Each model is pinned to a Hub commit with SHA-256 checksums and its KV-cache size, which is read from the GGUF header. Sliding-window layers are counted at their window size; the estimates match llama.cpp's allocations exactly for Qwen3.5 (hybrid) and Gemma 4 (sliding window). Models are offered at 64k context, or 32k if 64k doesn't fit, and never below 32k: OpenCode's system prompt alone is about 24k tokens. The KV cache is 8-bit (`q8_0`), which takes 17/32 of the 16-bit size, so more models get the full context and more fit at once; reading a prompt is about 7% slower (Gemma 3 4B, 24k tokens). A model that won't load with it loads with a 16-bit cache, at the context that then fits. Files under 4 bits (Q1–Q3, IQ1–IQ3, TQ1) are never offered. Settings shows a short list first (`Catalog::picks`): the most capable model that fits, the most capable fast one, a lighter one and one for basic tasks, from hand-set ratings and each model's active parameters in `catalog/sources.json`. The rest are a click away.
 - **Downloads** from the Hub: resumable, checksum-verified, and gated by the same memory check for search results. A download that wouldn't fit on the disk is refused before it starts; on macOS free space counts what the system frees on demand, as Finder does.
@@ -33,9 +33,9 @@ Early. Working today:
 - **Offline Knowledge (Kiwix ZIM)** (`crates/core/src/knowledge/`, `crates/backend/src/knowledge.rs`, `app-gpui/src/settings/knowledge_tab.rs`): bundles `kiwix-serve` (GPL-3.0, pinned by SHA-256 in `app-gpui/sidecars.json`) so small local models can search and read offline Wikipedia, MDN, DevDocs, ArchWiki, or imported `.zim` archives completely offline and sandboxed with zero extra GPU memory. Settings → Knowledge offers curated starter picks, live Kiwix OPDS search, resumable SHA-256-verified downloads, configurable staleness/update reminders (default 3 months) and optional retention of older versions. Entropy exposes strictly read-only `knowledge_search` and `knowledge_read` tools (toggleable per project) with deterministic source tracking, inline `[1]` citation support, contextual excerpt previews, and one-click browser viewing via local `kiwix-serve`.
 - **External Harnesses (Connect tab)** (`crates/core/src/connect.rs`): Settings → Connect provides live local API credentials and copyable setup instructions for **Pi** (`~/.pi/agent/models.json`), **OpenCode** (`opencode.json`), **Codex CLI** (`~/.codex/config.toml`), and any OpenAI-compatible client—all routed through the guard.
 - **Menu bar app** (native GPUI in `app-gpui`): load and unload models, an HF token stored in the keychain, the local API key, a live list of tool calls, the chat window and the setup guide. While a model downloads, a chat's agent works, or for 5 minutes after any model call through the guard, the Mac doesn't go to sleep when left alone (`crates/core/src/awake.rs`; the display still may).
-- **Releases**: `scripts/release-gpui-macos.sh` builds, signs, and notarizes the native GPUI app with bundled `llama.cpp` for Apple silicon (Intel and other platforms wait for a stable release), packages a signed & notarized DMG + `SHA256SUMS.txt`, and drafts a GitHub release (automatically marked as a prerelease for `-alpha`/`-beta`/`-rc` tags). An optional manual `.github/workflows/release.yml` workflow is also available if CI secrets are configured.
+- **Releases & Auto-Updates**: `scripts/release-gpui-macos.sh` builds, signs (Developer ID + Hardened Runtime with audio-input entitlements), and notarizes the native GPUI app with bundled Apple Silicon sidecars (`llama.cpp`, `kiwix-serve`, `mlx`, `moeshift`, `whisper-server`), packages a signed & notarized DMG + `SHA256SUMS.txt`, and drafts a GitHub release (automatically marked as a prerelease for `-alpha`/`-beta`/`-rc` tags). Signed macOS builds also include a built-in SHA-256-, `codesign`-, and `Info.plist`-verified in-app updater (`crates/core/src/app_update.rs`). An optional manual `.github/workflows/release.yml` workflow is also available if CI secrets are configured.
 
-Not yet: auto-updates (planned via Sparkle after beta), Windows and Linux testing, and discrete-GPU VRAM detection.
+Platform notes: macOS (Apple Silicon) is the primary signed release target; Windows and Linux support (including NVIDIA Blackwell Basalt) is experimental and not yet packaged as signed installers.
 
 ## Develop
 
@@ -68,7 +68,7 @@ Local signing & notarization (recommended — keeps your Developer ID certificat
      --team-id "TEAMID" \
      --password "xxxx-xxxx-xxxx-xxxx"
    ```
-2. Set the version in `Cargo.toml` and `app-gpui/Info.plist` (`CFBundleShortVersionString` and `CFBundleVersion`), commit, merge to `main`, and push the tag (`git tag v0.9.0 && git push origin v0.9.0`).
+2. Set the version in `Cargo.toml` and `app-gpui/Info.plist` (`CFBundleShortVersionString` and `CFBundleVersion`), commit, merge to `main`, and push the tag (`git tag v1.0.0 && git push origin v1.0.0`).
 3. Build, sign, notarize, package the DMG + `SHA256SUMS.txt`, and create the draft GitHub release (automatically marked as a prerelease for tags containing `-`):
    ```sh
    ./scripts/release-gpui-macos.sh --notary-profile agent-superviser-notary --draft-release
@@ -83,7 +83,7 @@ App data lives in `~/Library/Application Support/me.aagedal.AgentSuperviser` on 
 
 | Path | What |
 |---|---|
-| `crates/core` | Catalog and memory fit, quant policy, GGUF header parsing, Hub client, installed models, llama-server/MLX/Splash/MoEShift, sandboxes, external harness guides, secrets |
+| `crates/core` | Catalog and memory fit, quant policy, GGUF header parsing, Hub client, installed models, llama-server/MLX/Splash/MoEShift/Basalt, app & runtime updaters, sandboxes, external harness guides, secrets |
 | `crates/guard` | The guard proxy (safeagents port; see `crates/guard/NOTICE.md`) |
 | `crates/scan` | The scanner (atif-scan port; see `crates/scan/NOTICE.md`) and its parity harness |
 | `crates/speech` | Local speech transcription (Whisper, Parakeet, Cohere Transcribe 2.0, Voxtral Mini 4B Realtime, Miskal), Silero VAD, mic/system capture, AEC, and diarization |

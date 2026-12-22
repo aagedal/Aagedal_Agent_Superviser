@@ -122,6 +122,11 @@ impl Drop for ChatWindow {
     fn drop(&mut self) {
         stop_child_process(&mut self.tts_child);
         stop_child_process(&mut self.voice_play_child);
+        for tab in &mut self.terminal_tabs {
+            if let Some(tx) = tab.kill_tx.take() {
+                let _ = tx.send(());
+            }
+        }
     }
 }
 

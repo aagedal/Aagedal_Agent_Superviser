@@ -58,10 +58,32 @@ impl ChatWindow {
         self.workspace_files_project = Some(pid.clone());
         self.workspace_files_root = Some(main_root.clone());
         let expected_root = main_root.clone();
+        let proj_hidden = self
+            .backend
+            .app
+            .project(&pid)
+            .map(|p| p.hidden_paths)
+            .unwrap_or_default();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let indexed = tokio::task::spawn_blocking(move || {
-                entropy::files::index_workspace_files(&main_root)
+                let mut hidden_paths =
+                    superviser_backend::agent::load_project_entropy_config(&main_root)
+                        .config
+                        .permissions
+                        .hidden_paths;
+                for rule in proj_hidden {
+                    if !hidden_paths.contains(&rule) {
+                        hidden_paths.push(rule);
+                    }
+                }
+                let mut files = entropy::files::index_workspace_files(&main_root);
+                if !hidden_paths.is_empty() {
+                    files.retain(|rel| {
+                        superviser_core::project::matching_path_rule(rel, &hidden_paths).is_none()
+                    });
+                }
+                files
             })
             .await
             .unwrap_or_default();
@@ -968,6 +990,11 @@ impl ChatWindow {
         let pid = self.selected_project.clone();
         let sid = self.active_session.clone();
         let checkpoints = self.backend.app.checkpoints.clone();
+        let proj_hidden = pid
+            .as_deref()
+            .and_then(|id| self.backend.app.project(id))
+            .map(|p| p.hidden_paths)
+            .unwrap_or_default();
         self.diff_gen += 1;
         let mine = self.diff_gen;
         self.diff_loading = true;
@@ -976,14 +1003,42 @@ impl ChatWindow {
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
+            let root_for_cfg = root.clone();
+            let hidden_paths = tokio::task::spawn_blocking(move || {
+                let mut rules =
+                    superviser_backend::agent::load_project_entropy_config(&root_for_cfg)
+                        .config
+                        .permissions
+                        .hidden_paths;
+                for rule in proj_hidden {
+                    if !rules.contains(&rule) {
+                        rules.push(rule);
+                    }
+                }
+                rules
+            })
+            .await
+            .unwrap_or_default();
+
             let res: Result<DiffReport, String> = match scope {
                 DiffScope::WorkingTree => git::working_tree_diff(&root)
                     .await
+                    .map(|mut report| {
+                        if !hidden_paths.is_empty() {
+                            report.files.retain(|f| {
+                                superviser_core::project::matching_path_rule(&f.path, &hidden_paths)
+                                    .is_none()
+                            });
+                            report.total_added = report.files.iter().map(|f| f.added).sum();
+                            report.total_removed = report.files.iter().map(|f| f.removed).sum();
+                        }
+                        report
+                    })
                     .map_err(|e| format!("{e:#}")),
                 DiffScope::ThisChat => match (pid, sid) {
                     (Some(p), Some(s)) => {
                         tokio::task::spawn_blocking(move || {
-                            checkpoints.diff_since_chat_start(&root, &p, &s)
+                            checkpoints.diff_since_chat_start_filtered(&root, &p, &s, &hidden_paths)
                         })
                         .await
                         .map_err(|e| format!("{e}"))
@@ -998,7 +1053,13 @@ impl ChatWindow {
                 DiffScope::Turn(turn_msg_idx) => match (pid, sid) {
                     (Some(p), Some(s)) => {
                         tokio::task::spawn_blocking(move || {
-                            checkpoints.diff_for_turn(&root, &p, &s, turn_msg_idx)
+                            checkpoints.diff_for_turn_filtered(
+                                &root,
+                                &p,
+                                &s,
+                                turn_msg_idx,
+                                &hidden_paths,
+                            )
                         })
                         .await
                         .map_err(|e| format!("{e}"))
@@ -1079,7 +1140,12 @@ impl ChatWindow {
         } else {
             self.sidebar_width
         };
-        Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w)
+        let split_w = if self.split_thread_pane.is_some() {
+            390.0
+        } else {
+            0.0
+        };
+        Self::diff_drawer_width_bounds_for(viewport_w, sidebar_w + split_w)
     }
 
     /// Renders the Diff Review tab content inside the unified right-hand Workspace Dock.

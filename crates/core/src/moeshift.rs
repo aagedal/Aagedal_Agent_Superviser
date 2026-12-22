@@ -343,7 +343,7 @@ fn pinned_moeshift_source() -> Option<(String, String, String)> {
     }
     let url = target.get("url")?.as_str()?.trim().to_string();
     let expected_archive = format!("{ARCHIVE_PREFIX}{tag}.tar.gz");
-    if url != expected_archive && !url.starts_with(DOWNLOAD_PREFIX) {
+    if url != expected_archive && !crate::app_update::is_trusted_url(&url, DOWNLOAD_PREFIX) {
         return None;
     }
     let sha256 = parse_sha256_hex(target.get("sha256")?.as_str()?)?;
@@ -473,11 +473,11 @@ async fn download_and_build_moeshift(
 
     on_progress(0.03, "Checking latest MoEShift release…");
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .user_agent("AgentSuperviser")
-        .build()
-        .context("building HTTP client for MoEShift download")?;
+    let client = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(600),
+        false,
+    )
+    .context("building HTTP client for MoEShift download")?;
 
     let releases: Vec<GitHubRelease> = client
         .get(RELEASES_API)
