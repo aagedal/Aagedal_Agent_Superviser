@@ -488,6 +488,9 @@ pub struct Settings {
     /// Optional global custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
+    /// Optional global quick-run shell commands shown in the Chat header `▶ Run` menu for every project.
+    #[serde(default)]
+    pub global_scripts: Vec<superviser_core::project::ProjectScript>,
     /// Default target thread when a watched PR triggers an automatic fix (`current_thread` or `new_thread`).
     #[serde(default)]
     pub pr_watch_default_fix_target: crate::pr_watch::PrFixTarget,
@@ -560,6 +563,7 @@ impl Default for Settings {
             project_defaults: superviser_core::project::ProjectDefaults::default(),
             agent_roles: crate::threads::AgentRolesConfig::default(),
             custom_system_prompt: String::new(),
+            global_scripts: Vec::new(),
             pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
@@ -6962,6 +6966,22 @@ impl App {
     pub fn set_custom_system_prompt(&self, prompt: String) -> anyhow::Result<()> {
         self.settings.lock().unwrap().custom_system_prompt = prompt.trim().to_string();
         self.save_settings()
+    }
+
+    /// Global quick-run shell commands shown in the Chat header `▶ Run` menu across all projects.
+    pub fn global_scripts(&self) -> Vec<superviser_core::project::ProjectScript> {
+        self.settings.lock().unwrap().global_scripts.clone()
+    }
+
+    /// Saves global quick-run shell commands after trimming and deduplicating.
+    pub fn set_global_scripts(
+        &self,
+        mut scripts: Vec<superviser_core::project::ProjectScript>,
+    ) -> anyhow::Result<Vec<superviser_core::project::ProjectScript>> {
+        superviser_core::project::normalize_project_scripts(&mut scripts);
+        self.settings.lock().unwrap().global_scripts = scripts.clone();
+        self.save_settings()?;
+        Ok(scripts)
     }
 
     /// Records (or with `None` forgets) a model server's pid in `run/`, for [`runtime::stop_leftovers`].
