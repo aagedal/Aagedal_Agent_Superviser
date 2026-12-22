@@ -341,13 +341,24 @@ ln -s /Applications "$STAGE/Applications"
 DMG_NAME="Agent-Superviser_${VERSION}_${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 echo "Creating $DMG_PATH..."
-hdiutil create \
-  -volname "Agent Superviser" \
-  -srcfolder "$STAGE" \
-  -ov \
-  -format UDZO \
-  -imagekey zlib-level=9 \
-  "$DMG_PATH"
+# macOS 27+ deprecates `hdiutil create` in favor of `diskutil image create from`;
+# fall back to `hdiutil create` on older macOS (e.g. macOS 15 CI runners).
+if [[ "$(diskutil image create from --help 2>&1 || true)" == *"--volumeName"* ]]; then
+  rm -f "$DMG_PATH"
+  diskutil image create from \
+    --format UDZO \
+    --volumeName "Agent Superviser" \
+    "$STAGE" \
+    "$DMG_PATH"
+else
+  hdiutil create \
+    -volname "Agent Superviser" \
+    -srcfolder "$STAGE" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$DMG_PATH"
+fi
 
 echo "Signing DMG..."
 codesign_retry --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
