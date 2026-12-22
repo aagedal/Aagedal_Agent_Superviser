@@ -943,6 +943,9 @@ fn sample_gpu_percent() -> Option<f32> {
 
 #[cfg(target_os = "linux")]
 fn sample_gpu_percent() -> Option<f32> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
+
     let mut max_pct: Option<f32> = None;
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
@@ -957,10 +960,21 @@ fn sample_gpu_percent() -> Option<f32> {
     if max_pct.is_some() {
         return max_pct;
     }
-    let out = std::process::Command::new("nvidia-smi")
+    if NVIDIA_SMI_MISSING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let out = match std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                NVIDIA_SMI_MISSING.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     if !out.status.success() {
         return None;
     }
@@ -970,12 +984,26 @@ fn sample_gpu_percent() -> Option<f32> {
 #[cfg(target_os = "windows")]
 fn sample_gpu_percent() -> Option<f32> {
     use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("nvidia-smi")
+
+    if NVIDIA_SMI_MISSING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let out = match std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .ok()?;
+    {
+        Ok(out) => out,
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                NVIDIA_SMI_MISSING.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+    };
     if !out.status.success() {
         return None;
     }
