@@ -1109,19 +1109,15 @@ fn parse_docx_document_xml_with_images(
                     }
                     "pStyle" => {
                         for attr in e.attributes().flatten() {
-                            if local_xml_name(attr.key.as_ref()) == "val"
-                                && let Ok(v) = std::str::from_utf8(&attr.value)
-                            {
-                                cur_style = Some(v.to_string());
+                            if local_xml_name(attr.key.as_ref()) == "val" {
+                                cur_style = Some(attr.value.into_owned());
                             }
                         }
                     }
                     "br" => {
                         let is_page = e.attributes().flatten().any(|a| {
                             local_xml_name(a.key.as_ref()) == "type"
-                                && std::str::from_utf8(&a.value)
-                                    .map(|v| v.eq_ignore_ascii_case("page"))
-                                    .unwrap_or(false)
+                                && a.value.eq_ignore_ascii_case("page")
                         });
                         if is_page {
                             if !cur_para.trim().is_empty() {
@@ -1176,19 +1172,15 @@ fn parse_docx_document_xml_with_images(
                     }
                     "pStyle" => {
                         for attr in e.attributes().flatten() {
-                            if local_xml_name(attr.key.as_ref()) == "val"
-                                && let Ok(v) = std::str::from_utf8(&attr.value)
-                            {
-                                cur_style = Some(v.to_string());
+                            if local_xml_name(attr.key.as_ref()) == "val" {
+                                cur_style = Some(attr.value.into_owned());
                             }
                         }
                     }
                     "br" => {
                         let is_page = e.attributes().flatten().any(|a| {
                             local_xml_name(a.key.as_ref()) == "type"
-                                && std::str::from_utf8(&a.value)
-                                    .map(|v| v.eq_ignore_ascii_case("page"))
-                                    .unwrap_or(false)
+                                && a.value.eq_ignore_ascii_case("page")
                         });
                         if is_page {
                             if !cur_para.trim().is_empty() {
@@ -1226,12 +1218,11 @@ fn parse_docx_document_xml_with_images(
                 }
             }
             Ok(Event::Text(e)) if in_text => {
-                if let Ok(t) = e.decode() {
-                    if in_cell {
-                        cur_cell.push_str(&t);
-                    } else {
-                        cur_para.push_str(&t);
-                    }
+                let t = e.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                if in_cell {
+                    cur_cell.push_str(&t);
+                } else {
+                    cur_para.push_str(&t);
                 }
             }
             Ok(Event::GeneralRef(e)) if in_text => {
@@ -1239,12 +1230,11 @@ fn parse_docx_document_xml_with_images(
                 append_xml_general_ref(&e, target);
             }
             Ok(Event::CData(e)) if in_text => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    if in_cell {
-                        cur_cell.push_str(t);
-                    } else {
-                        cur_para.push_str(t);
-                    }
+                let t = e.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                if in_cell {
+                    cur_cell.push_str(&t);
+                } else {
+                    cur_para.push_str(&t);
                 }
             }
             Ok(Event::End(e)) => {
@@ -1350,9 +1340,8 @@ fn extract_docx_footnotes(xml: &str) -> anyhow::Result<Vec<String>> {
                 if name == "footnote" {
                     let is_separator = e.attributes().flatten().any(|a| {
                         local_xml_name(a.key.as_ref()) == "type"
-                            && std::str::from_utf8(&a.value)
-                                .map(|v| v == "separator" || v == "continuationSeparator")
-                                .unwrap_or(false)
+                            && (a.value.as_ref() == "separator"
+                                || a.value.as_ref() == "continuationSeparator")
                     });
                     if !is_separator {
                         in_fn = true;
@@ -1363,17 +1352,13 @@ fn extract_docx_footnotes(xml: &str) -> anyhow::Result<Vec<String>> {
                 }
             }
             Ok(Event::Text(e)) if in_fn && in_t => {
-                if let Ok(t) = e.decode() {
-                    cur.push_str(&t);
-                }
+                cur.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::GeneralRef(e)) if in_fn && in_t => {
                 append_xml_general_ref(&e, &mut cur);
             }
             Ok(Event::CData(e)) if in_fn && in_t => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    cur.push_str(t);
-                }
+                cur.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::End(e)) => {
                 let name = local_xml_name(e.name().as_ref());
@@ -1681,10 +1666,9 @@ fn parse_pptx_slide_rids(xml: &str) -> Vec<String> {
                 } else if in_sld_id_lst && name == "sldId" {
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == "id"
-                            && attr.key.as_ref() != b"id"
-                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                            && attr.key.as_ref() != "id"
                         {
-                            out.push(val.to_string());
+                            out.push(attr.value.into_owned());
                         }
                     }
                 }
@@ -1693,10 +1677,9 @@ fn parse_pptx_slide_rids(xml: &str) -> Vec<String> {
                 if in_sld_id_lst && local_xml_name(e.name().as_ref()) == "sldId" {
                     for attr in e.attributes().flatten() {
                         if local_xml_name(attr.key.as_ref()) == "id"
-                            && attr.key.as_ref() != b"id"
-                            && let Ok(val) = std::str::from_utf8(&attr.value)
+                            && attr.key.as_ref() != "id"
                         {
-                            out.push(val.to_string());
+                            out.push(attr.value.into_owned());
                         }
                     }
                 }
@@ -1765,17 +1748,13 @@ fn extract_drawingml_content(
                 }
             }
             Ok(Event::Text(e)) if in_p && in_t => {
-                if let Ok(t) = e.decode() {
-                    cur.push_str(&t);
-                }
+                cur.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::GeneralRef(e)) if in_p && in_t => {
                 append_xml_general_ref(&e, &mut cur);
             }
             Ok(Event::CData(e)) if in_p && in_t => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    cur.push_str(t);
-                }
+                cur.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::End(e)) => {
                 let name = local_xml_name(e.name().as_ref());
@@ -2039,7 +2018,7 @@ fn parse_xlsx_workbook_sheets(xml: &str) -> Vec<(String, String)> {
                     };
                     if key_local == "name" {
                         name = Some(val.into_owned());
-                    } else if key_local == "id" && attr.key.as_ref() != b"id" {
+                    } else if key_local == "id" && attr.key.as_ref() != "id" {
                         rid = Some(val.into_owned());
                     }
                 }
@@ -2421,8 +2400,8 @@ fn read_zip_entry_string_budgeted(
 fn append_xml_general_ref(e: &quick_xml::events::BytesRef<'_>, out: &mut String) {
     if let Ok(Some(ch)) = e.resolve_char_ref() {
         out.push(ch);
-    } else if let Ok(name) = e.decode()
-        && let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&name)
+    } else if let Some(resolved) =
+        quick_xml::escape::resolve_predefined_entity(&e.xml_content(quick_xml::XmlVersion::Implicit1_0))
     {
         out.push_str(resolved);
     }
@@ -2675,9 +2654,8 @@ fn read_zip_entry_string(
     }
 }
 
-fn local_xml_name(raw: &[u8]) -> String {
-    let s = std::str::from_utf8(raw).unwrap_or("");
-    s.rsplit(':').next().unwrap_or(s).to_string()
+fn local_xml_name(raw: &str) -> String {
+    raw.rsplit(':').next().unwrap_or(raw).to_string()
 }
 
 fn normalize_extracted_text(raw: &str) -> String {

@@ -23,15 +23,15 @@ use entropy::{
     LspManager, LspServerConfig, MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome,
     McpManager, McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper,
     PendingMcpProvider, PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport,
-    RequestOverrides, RuntimeProfile, SandboxMode, SessionManager, SubagentBudget,
+    RequestOverrides, RuntimeProfile, SandboxMode, SecretMasker, SessionManager, SubagentBudget,
     SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
     SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
     WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace, WorkspaceFolder,
     WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config, authorize_mcp_oauth,
-    collect_config_direct_secrets, collect_config_secret_env_vars, compact_chat_with_config,
-    config_sha256_hex,
-    detect_post_edit_check, discover_agents, discover_imports, distill_project_memory,
-    execute_skill_import, handoff_chat, is_lsp_post_edit_mode, parse_skill_import_args,
+    collect_config_direct_secrets, collect_config_secret_env_vars,
+    collect_endpoint_direct_secrets, compact_chat_with_config, config_sha256_hex,
+    detect_post_edit_check, discover_agents, discover_imports,
+    distill_project_memory_with_masker, execute_skill_import, handoff_chat, is_lsp_post_edit_mode, parse_skill_import_args,
     probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
@@ -2455,7 +2455,16 @@ pub async fn learn_project_memory(
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let chat = store.load(&project.id, chat_id)?;
-    distill_project_memory(&endpoint, &chat, &effective_root, focus).await
+    let extra_secret_vars = collect_config_secret_env_vars(&loaded_cfg.config);
+    let mut direct_secrets = collect_config_direct_secrets(&loaded_cfg.config);
+    direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
+    let direct_pairs: Vec<(&str, &str)> = direct_secrets
+        .iter()
+        .map(|s| ("CONFIG_SECRET", s.as_str()))
+        .collect();
+    let masker = SecretMasker::from_provider_env(&extra_secret_vars, &direct_pairs);
+    let masker_ref = (!masker.is_empty()).then_some(&masker);
+    distill_project_memory_with_masker(&endpoint, &chat, &effective_root, focus, masker_ref).await
 }
 
 /// Filters configured MCP servers against a project's isolation, network, and `mcp_off` rules.
@@ -3372,7 +3381,8 @@ async fn run_project_turn(
     read_tracker.set_dedup_window(runtime_profile.read_dedup_window);
 
     let extra_secret_vars = collect_config_secret_env_vars(&entropy_cfg);
-    let extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
+    let mut extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
+    extra_direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
     let edit_mode = options
         .edit_mode
         .or(entropy_cfg.edit_mode)
@@ -5590,6 +5600,8 @@ pub async fn run_fresh_review(
             review_rules.write_protected_paths.push(rule.clone());
         }
     }
+    let mut review_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
+    review_direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
     let caps = SubagentCapabilities {
         runner: None,
         sandbox: SandboxMode::Off,
@@ -5597,7 +5609,7 @@ pub async fn run_fresh_review(
         allow_worktree: false,
         rules: review_rules,
         secret_env_vars: collect_config_secret_env_vars(&entropy_cfg),
-        direct_secrets: collect_config_direct_secrets(&entropy_cfg),
+        direct_secrets: review_direct_secrets,
         max_depth: 1,
     };
 
@@ -6207,9 +6219,12 @@ mod tests {
 
     #[test]
     fn apply_entropy_endpoint_config_wires_v0_7_options() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-Title".to_string(), "Agent Superviser".to_string());
         let cfg = EntropyConfig {
             reasoning_summary: Some(entropy::ReasoningSummary::Detailed),
             stream_idle_timeout_secs: Some(420),
+            headers,
             ..Default::default()
         };
 
@@ -6220,6 +6235,10 @@ mod tests {
         assert_eq!(ep.reasoning_summary, entropy::ReasoningSummary::Detailed);
         assert_eq!(ep.stream_idle_timeout_secs, Some(420));
         assert_eq!(ep.effective_idle_timeout(), Duration::from_secs(420));
+        assert_eq!(
+            ep.request_overrides.headers.get("X-Title").map(String::as_str),
+            Some("Agent Superviser")
+        );
     }
 
     #[test]

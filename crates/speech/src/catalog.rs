@@ -291,6 +291,8 @@ impl SpeechModelSpec {
             "parakeet-v3"
         } else if self.id.starts_with("cohere-transcribe-2") {
             "cohere-transcribe-2"
+        } else if self.id.starts_with("voxtral-mini-4b-realtime") {
+            "voxtral-mini-4b-realtime"
         } else if self.id.starts_with("miskal-") {
             "miskal-en"
         } else {
@@ -306,6 +308,7 @@ impl SpeechModelSpec {
             "kb-whisper" => "KB-Whisper (Swedish)",
             "parakeet-v3" => "Parakeet TDT 0.6B v3",
             "cohere-transcribe-2" => "Cohere Transcribe 2.0",
+            "voxtral-mini-4b-realtime" => "Voxtral Mini 4B Realtime",
             "miskal-en" => "Miskal English",
             _ => self.name,
         }
@@ -318,6 +321,9 @@ impl SpeechModelSpec {
             PARAKEET_V3_ID => "Int8 · Fast CPU (ONNX)",
             COHERE_TRANSCRIBE_2_ID => "2B · Q5_K_M",
             COHERE_TRANSCRIBE_2_NANO_ID => "Nano 450M · Q8_0",
+            VOXTRAL_MINI_4B_REALTIME_Q4_ID => "4B · Q4_K_M (Recommended)",
+            VOXTRAL_MINI_4B_REALTIME_Q5_ID => "4B · Q5_K_M",
+            VOXTRAL_MINI_4B_REALTIME_Q8_ID => "4B · Q8_0",
             MISKAL_EN_LM_ID => "English + LM · 7.7 MB CPU",
             WHISPER_TURBO_Q5_COREML_ID => "Large v3 Turbo · Q5_0 · Neural Engine",
             "whisper-large-v3-turbo-coreml" => "Large v3 Turbo · Full F16 · Neural Engine",
@@ -883,6 +889,14 @@ fn build_handy_gguf_discovered(
                 .map(|s| (*s).to_string())
                 .collect(),
         )
+    } else if lower.contains("voxtral") && lower.contains("realtime") {
+        (
+            false,
+            VOXTRAL_MINI_4B_REALTIME_LANGUAGES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        )
     } else if lower.contains("whisper") {
         let en_only = lower.contains("-en-") || lower.contains(".en");
         (
@@ -1374,6 +1388,11 @@ pub const COHERE_TRANSCRIBE_2_LANGUAGES: &[&str] = &[
     "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh",
 ];
 
+/// 13 languages supported natively by Mistral Voxtral Mini 4B Realtime (2602).
+pub const VOXTRAL_MINI_4B_REALTIME_LANGUAGES: &[&str] = &[
+    "ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "nl", "pt", "ru", "zh",
+];
+
 /// Full multilingual ISO-639-1 language set supported by OpenAI Whisper.
 pub const WHISPER_ALL_LANGUAGES: &[&str] = &[
     "en", "zh", "de", "es", "ru", "ko", "fr", "ja", "pt", "tr", "pl", "ca", "nl", "ar", "sv",
@@ -1449,6 +1468,9 @@ pub const KB_WHISPER_MEDIUM_Q5_ID: &str = "kb-whisper-medium-q5_0";
 pub const KB_WHISPER_SMALL_Q5_ID: &str = "kb-whisper-small-q5_0";
 pub const COHERE_TRANSCRIBE_2_ID: &str = "cohere-transcribe-2.0-q5_k_m";
 pub const COHERE_TRANSCRIBE_2_NANO_ID: &str = "cohere-transcribe-2.0-nano-q8_0";
+pub const VOXTRAL_MINI_4B_REALTIME_Q4_ID: &str = "voxtral-mini-4b-realtime-2602-q4_k_m";
+pub const VOXTRAL_MINI_4B_REALTIME_Q5_ID: &str = "voxtral-mini-4b-realtime-2602-q5_k_m";
+pub const VOXTRAL_MINI_4B_REALTIME_Q8_ID: &str = "voxtral-mini-4b-realtime-2602-q8_0";
 pub const MISKAL_EN_LM_ID: &str = "miskal-en-lm";
 
 pub const NB_WHISPER_LANGUAGES: &[&str] = &["no", "nb", "nn", "en"];
@@ -1671,6 +1693,57 @@ pub const SPEECH_MODELS: &[SpeechModelSpec] = &[
             "cohere-transcribe-2.0-nano-Q5_K_M.gguf",
             "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
         ],
+    },
+    SpeechModelSpec {
+        id: VOXTRAL_MINI_4B_REALTIME_Q4_ID,
+        name: "Voxtral Mini 4B Realtime (Q4_K_M)",
+        backend: SpeechBackend::TranscribeCpp,
+        summary: "Mistral's 4B streaming audio-LLM (Apache-2.0) for 13 languages with automatic language detection, unbounded clip length, and BF16-matching accuracy (2.08% WER) at Q4_K_M.",
+        approx_bytes: 2_830_493_984,
+        approx_ram_bytes: 3_800_000_000,
+        languages: VOXTRAL_MINI_4B_REALTIME_LANGUAGES,
+        supports_language_hint: false,
+        recommended: true,
+        files: &[ModelArtifact {
+            filename: "Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf",
+            urls: &["https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/main/Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf"],
+            approx_bytes: 2_830_493_984,
+        }],
+        external_aliases: &["Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf"],
+    },
+    SpeechModelSpec {
+        id: VOXTRAL_MINI_4B_REALTIME_Q5_ID,
+        name: "Voxtral Mini 4B Realtime (Q5_K_M)",
+        backend: SpeechBackend::TranscribeCpp,
+        summary: "Higher-precision Q5_K_M quantization of Mistral's Voxtral Mini 4B Realtime (Apache-2.0) for 13 languages with automatic language detection and Metal GPU acceleration.",
+        approx_bytes: 3_281_439_008,
+        approx_ram_bytes: 4_300_000_000,
+        languages: VOXTRAL_MINI_4B_REALTIME_LANGUAGES,
+        supports_language_hint: false,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "Voxtral-Mini-4B-Realtime-2602-Q5_K_M.gguf",
+            urls: &["https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/main/Voxtral-Mini-4B-Realtime-2602-Q5_K_M.gguf"],
+            approx_bytes: 3_281_439_008,
+        }],
+        external_aliases: &["Voxtral-Mini-4B-Realtime-2602-Q5_K_M.gguf"],
+    },
+    SpeechModelSpec {
+        id: VOXTRAL_MINI_4B_REALTIME_Q8_ID,
+        name: "Voxtral Mini 4B Realtime (Q8_0)",
+        backend: SpeechBackend::TranscribeCpp,
+        summary: "Near-lossless 8-bit quantization of Mistral's Voxtral Mini 4B Realtime (Apache-2.0) for 13 languages when you have extra memory headroom.",
+        approx_bytes: 4_731_791_648,
+        approx_ram_bytes: 5_800_000_000,
+        languages: VOXTRAL_MINI_4B_REALTIME_LANGUAGES,
+        supports_language_hint: false,
+        recommended: false,
+        files: &[ModelArtifact {
+            filename: "Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf",
+            urls: &["https://huggingface.co/handy-computer/Voxtral-Mini-4B-Realtime-2602-gguf/resolve/main/Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf"],
+            approx_bytes: 4_731_791_648,
+        }],
+        external_aliases: &["Voxtral-Mini-4B-Realtime-2602-Q8_0.gguf"],
     },
     SpeechModelSpec {
         id: MISKAL_EN_LM_ID,
@@ -3168,6 +3241,19 @@ mod tests {
         assert!(ja.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
         assert!(!no.iter().any(|m| m.id == COHERE_TRANSCRIBE_2_ID));
 
+        // Voxtral Mini 4B Realtime supports its 13 languages (including Hindi, Japanese, Arabic,
+        // English, French, etc.) and Auto-detect, not Norwegian or Swedish.
+        assert!(en.iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        assert!(ja.iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        assert!(ar.iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        assert!(models_for_language("hi").iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        assert!(!no.iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        assert!(!sv.iter().any(|m| m.id == VOXTRAL_MINI_4B_REALTIME_Q4_ID));
+        let voxtral = find_model(VOXTRAL_MINI_4B_REALTIME_Q4_ID).unwrap();
+        assert_eq!(voxtral.family_id(), "voxtral-mini-4b-realtime");
+        assert_eq!(voxtral.family_name(), "Voxtral Mini 4B Realtime");
+        assert!(!voxtral.supports_language_hint);
+
         // NB-Whisper is offered for Norwegian/English/Auto (not Swedish/Japanese);
         // KB-Whisper is offered for Swedish/Auto (not Norwegian/English/Japanese).
         assert!(no.iter().any(|m| m.id == NB_WHISPER_LARGE_Q5_ID));
@@ -3204,6 +3290,13 @@ mod tests {
         assert_eq!(
             find_model(COHERE_TRANSCRIBE_2_ID).unwrap().managed_load_path(root),
             root.join(COHERE_TRANSCRIBE_2_ID).join("cohere-transcribe-2.0-Q5_K_M.gguf")
+        );
+        assert_eq!(
+            find_model(VOXTRAL_MINI_4B_REALTIME_Q4_ID)
+                .unwrap()
+                .managed_load_path(root),
+            root.join(VOXTRAL_MINI_4B_REALTIME_Q4_ID)
+                .join("Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf")
         );
         assert_eq!(
             find_model(MISKAL_EN_LM_ID).unwrap().managed_load_path(root),
@@ -3308,6 +3401,16 @@ mod tests {
         std::fs::create_dir_all(&cohere_snap).unwrap();
         std::fs::write(cohere_snap.join("cohere-transcribe-2.0-Q5_K_M.gguf"), b"GGUF").unwrap();
 
+        let voxtral_snap = hf_hub
+            .join("models--handy-computer--Voxtral-Mini-4B-Realtime-2602-gguf")
+            .join("snapshots/rev1");
+        std::fs::create_dir_all(&voxtral_snap).unwrap();
+        std::fs::write(
+            voxtral_snap.join("Voxtral-Mini-4B-Realtime-2602-Q4_K_M.gguf"),
+            b"GGUF",
+        )
+        .unwrap();
+
         let miskal_snap = hf_hub
             .join("models--freyavoice--miskal-en")
             .join("snapshots/rev1");
@@ -3319,7 +3422,7 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         let mut hf_found = Vec::new();
         discover_hf_hub_speech_models_in(&hf_hub, &mut seen, &mut hf_found);
-        assert_eq!(hf_found.len(), 3);
+        assert_eq!(hf_found.len(), 4);
         assert!(hf_found.iter().any(|m| m.backend == SpeechBackend::TranscribeCpp && m.app == "Handy" && m.name.contains("Parakeet")));
         let cohere = hf_found
             .iter()
@@ -3327,6 +3430,14 @@ mod tests {
             .expect("should match curated Cohere Transcribe 2.0");
         assert!(cohere.supports_language("ar"));
         assert!(!cohere.supports_language("no"));
+        let voxtral = hf_found
+            .iter()
+            .find(|m| m.curated_id.as_deref() == Some(VOXTRAL_MINI_4B_REALTIME_Q4_ID))
+            .expect("should match curated Voxtral Mini 4B Realtime Q4_K_M");
+        assert_eq!(voxtral.backend, SpeechBackend::TranscribeCpp);
+        assert!(!voxtral.supports_language_hint);
+        assert!(voxtral.supports_language("hi"));
+        assert!(!voxtral.supports_language("no"));
         let miskal = hf_found
             .iter()
             .find(|m| m.curated_id.as_deref() == Some(MISKAL_EN_LM_ID))

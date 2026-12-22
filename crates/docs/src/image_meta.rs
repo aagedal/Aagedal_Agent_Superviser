@@ -160,22 +160,24 @@ fn decode_avif_to_dynamic(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
         bail!("AVIF image dimensions ({w}x{h}) are invalid or exceed safety limit.");
     }
 
-    let desc = buf.descriptor();
-    let channels = desc.channels();
-    let raw = buf.copy_to_contiguous_bytes();
-    let samples_u8: Vec<u8> = if desc.channel_type().is_u8() {
-        raw
-    } else if desc.channel_type().is_u16() {
-        raw.as_chunks::<2>()
+    let fmt = buf.format();
+    let channels = fmt.channels();
+    let sample_kind = format!("{:?}", fmt.sample());
+    let mut raw = Vec::with_capacity(buf.tight_byte_len());
+    for row in buf.rows() {
+        raw.extend_from_slice(row);
+    }
+    let samples_u8: Vec<u8> = match sample_kind.as_str() {
+        "U8" => raw,
+        "U16" => raw
+            .as_chunks::<2>()
             .0
             .iter()
             .map(|c| (u16::from_ne_bytes(*c) >> 8) as u8)
-            .collect()
-    } else {
-        bail!(
-            "Unsupported AVIF decoded channel type: {}",
-            desc.channel_type()
-        );
+            .collect(),
+        other => {
+            bail!("Unsupported AVIF decoded channel type: {other}");
+        }
     };
 
     let mut dyn_img = match channels {
@@ -2356,9 +2358,9 @@ fn parse_xmp_xml(bytes: &[u8], xmp: &mut BTreeMap<String, Vec<String>>) {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let qname = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let qname = e.name().as_ref().to_string();
                 for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let k = attr.key.as_ref().to_string();
                     if is_interesting_xmp_prop(&k)
                         && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     {
@@ -2370,7 +2372,7 @@ fn parse_xmp_xml(bytes: &[u8], xmp: &mut BTreeMap<String, Vec<String>>) {
             }
             Ok(Event::Empty(e)) => {
                 for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let k = attr.key.as_ref().to_string();
                     if is_interesting_xmp_prop(&k)
                         && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                     {
@@ -2379,23 +2381,19 @@ fn parse_xmp_xml(bytes: &[u8], xmp: &mut BTreeMap<String, Vec<String>>) {
                 }
             }
             Ok(Event::Text(e)) => {
-                if let Ok(t) = e.decode() {
-                    cur_text.push_str(&t);
-                }
+                cur_text.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::GeneralRef(e)) => {
                 if let Ok(Some(ch)) = e.resolve_char_ref() {
                     cur_text.push(ch);
-                } else if let Ok(name) = e.decode()
-                    && let Some(resolved) = quick_xml::escape::resolve_predefined_entity(&name)
-                {
+                } else if let Some(resolved) = quick_xml::escape::resolve_predefined_entity(
+                    &e.xml_content(quick_xml::XmlVersion::Implicit1_0),
+                ) {
                     cur_text.push_str(resolved);
                 }
             }
             Ok(Event::CData(e)) => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    cur_text.push_str(t);
-                }
+                cur_text.push_str(&e.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::End(_)) => {
                 if let Some(tag) = stack.pop() {

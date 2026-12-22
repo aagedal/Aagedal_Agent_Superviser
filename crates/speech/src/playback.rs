@@ -388,7 +388,7 @@ fn open_output_stream(
     let err_playing = playing.clone();
     let err_alive = stream_alive.clone();
     let err_tx = eof_tx.clone();
-    let err_fn = move |err: cpal::StreamError| {
+    let err_fn = move |err: cpal::Error| {
         tracing::warn!("Audio playback stream error: {err}");
         if err_alive.swap(false, Ordering::Relaxed) {
             err_playing.store(false, Ordering::Relaxed);
@@ -444,7 +444,7 @@ fn open_output_stream(
 
     let stream = match sample_format {
         cpal::SampleFormat::F32 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [f32], _| {
                 for frame in data.chunks_mut(channels.max(1)) {
                     let s = fill_next_sample();
@@ -457,7 +457,7 @@ fn open_output_stream(
             None,
         )?,
         cpal::SampleFormat::I16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [i16], _| {
                 for frame in data.chunks_mut(channels.max(1)) {
                     let s = (fill_next_sample().clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
@@ -470,7 +470,7 @@ fn open_output_stream(
             None,
         )?,
         cpal::SampleFormat::U16 => device.build_output_stream(
-            &config,
+            config,
             move |data: &mut [u16], _| {
                 for frame in data.chunks_mut(channels.max(1)) {
                     let s = (((fill_next_sample().clamp(-1.0, 1.0) + 1.0) * 0.5) * u16::MAX as f32)
