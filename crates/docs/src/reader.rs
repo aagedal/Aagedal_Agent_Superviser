@@ -687,7 +687,11 @@ fn decode_pdf_image_xobject(
         );
     }
 
-    let max_raw_bytes = (MAX_PDF_IMAGE_PIXELS as usize).saturating_mul(4);
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let max_raw_bytes = pixel_count
+        .saturating_mul(4)
+        .saturating_add(height as usize)
+        .min((MAX_PDF_IMAGE_PIXELS as usize).saturating_mul(4));
     let raw = if filters.is_empty() {
         if stream.content.len() > max_raw_bytes {
             bail!("PDF image stream exceeds safety size limit.");
@@ -699,7 +703,6 @@ fn decode_pdf_image_xobject(
     };
 
     let (channels, is_cmyk, palette) = resolve_pdf_colorspace(doc, stream);
-    let pixel_count = (width as usize).saturating_mul(height as usize);
     let smask = extract_pdf_smask_bytes(doc, stream, width, height);
 
     let mut rgba_buf = Vec::with_capacity(pixel_count * 4);
@@ -803,7 +806,9 @@ fn extract_pdf_smask_bytes(
     }
     let filters = pdf_stream_filters(smask_stream);
     let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
-    let max_smask_bytes = expected.max(MAX_PDF_IMAGE_PIXELS as usize);
+    let max_smask_bytes = expected
+        .saturating_add(expected_h as usize)
+        .min(MAX_PDF_IMAGE_PIXELS as usize);
     let data = if filters.is_empty() {
         if smask_stream.content.len() > max_smask_bytes {
             return None;
@@ -2118,15 +2123,19 @@ fn extract_xlsx_image(
 
     let mut valid_entries = Vec::new();
     let mut remaining_budget = MAX_ARCHIVE_TOTAL_BYTES;
+    let mut probe_cache = HashMap::new();
     for (media_path, alt) in entries {
-        if remaining_budget == 0 {
+        if remaining_budget == 0 && !probe_cache.contains_key(media_path.as_str()) {
             break;
         }
-        let cap = (remaining_budget as u64).min(MAX_IMAGE_ENTRY_BYTES);
-        let (probed, consumed) =
-            probe_zip_image_ref(&mut archive, valid_entries.len() + 1, media_path, alt.clone(), cap);
-        remaining_budget = remaining_budget.saturating_sub(consumed);
-        if let Some(info) = probed {
+        if let Some(info) = probe_zip_image_ref_cached(
+            &mut archive,
+            valid_entries.len() + 1,
+            media_path,
+            alt.clone(),
+            &mut probe_cache,
+            &mut remaining_budget,
+        ) {
             valid_entries.push((media_path.clone(), info));
         }
     }
@@ -2595,18 +2604,25 @@ fn extract_zip_image_at(
 ) -> anyhow::Result<ExtractedDocumentImage> {
     let mut resolved: Vec<(String, DocumentImageRef)> = Vec::new();
     let mut remaining_budget = MAX_ARCHIVE_TOTAL_BYTES;
+    let mut probe_cache = HashMap::new();
     for (rid, alt) in blips {
-        if resolved.len() >= 32 || remaining_budget == 0 {
+        if resolved.len() >= 32 {
             break;
         }
         let Some(media_path) = rels_map.get(rid) else {
             continue;
         };
-        let cap = (remaining_budget as u64).min(MAX_IMAGE_ENTRY_BYTES);
-        let (probed, consumed) =
-            probe_zip_image_ref(archive, resolved.len() + 1, media_path, alt.clone(), cap);
-        remaining_budget = remaining_budget.saturating_sub(consumed);
-        if let Some(info) = probed {
+        if remaining_budget == 0 && !probe_cache.contains_key(media_path.as_str()) {
+            continue;
+        }
+        if let Some(info) = probe_zip_image_ref_cached(
+            archive,
+            resolved.len() + 1,
+            media_path,
+            alt.clone(),
+            &mut probe_cache,
+            &mut remaining_budget,
+        ) {
             resolved.push((media_path.clone(), info));
         }
     }

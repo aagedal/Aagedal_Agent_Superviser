@@ -324,7 +324,21 @@ impl SpeechModel for TranscribeCppAdapter {
                 }
             }
         }
-        let res = recover_transcribe_cpp_run(self.session.run(samples, &opts))?;
+        let has_prompting =
+            opts.prompt.is_some() || opts.family.is_some() || !opts.vocabulary.is_empty();
+        let raw_res = match self.session.run(samples, &opts) {
+            Err(transcribe_cpp::Error::InvalidArgument(msg)) if has_prompting => {
+                tracing::warn!(
+                    "transcribe.cpp rejected prompt/vocabulary ({msg}); retrying chunk without context hint"
+                );
+                opts.prompt = None;
+                opts.family = None;
+                opts.vocabulary.clear();
+                self.session.run(samples, &opts)
+            }
+            other => other,
+        };
+        let res = recover_transcribe_cpp_run(raw_res)?;
         Ok(build_transcribe_cpp_result(res, samples.len()))
     }
 }
@@ -667,17 +681,57 @@ impl LoadedSpeechModel {
             return Ok((text, segments, vad_label));
         }
 
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            bail!("Transcription cancelled.");
+        // Even with VAD disabled, chunk long buffers into bounded windows so models with
+        // quadratic encoder attention (like Voxtral Mini 4B Realtime) or 30s limits (Whisper)
+        // never OOM or become uncancellable on multi-minute recordings.
+        let max_window_samples =
+            ((config.max_chunk_secs.clamp(8.0, 30.0)) * 16_000.0).round() as usize;
+        if samples_16k.len() <= max_window_samples {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("Transcription cancelled.");
+            }
+            let result = self
+                .model
+                .transcribe(samples_16k, &opts)
+                .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+            on_progress(1.0);
+            let segments = convert_segments(&result, speaker);
+            let text = clean_transcript_text(&result.text);
+            return Ok((text, segments, "disabled".to_string()));
         }
-        let result = self
-            .model
-            .transcribe(samples_16k, &opts)
-            .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+
+        let total_len = samples_16k.len();
+        let mut all_segments = Vec::new();
+        let mut full_text = String::new();
+        let mut pos = 0usize;
+        while pos < total_len {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("Transcription cancelled.");
+            }
+            let end = (pos + max_window_samples).min(total_len);
+            let offset_secs = pos as f32 / 16_000.0;
+            let result = self
+                .model
+                .transcribe(&samples_16k[pos..end], &opts)
+                .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
+            let mut chunk_segs = convert_segments(&result, speaker);
+            for seg in &mut chunk_segs {
+                seg.start_secs += offset_secs;
+                seg.end_secs += offset_secs;
+            }
+            all_segments.extend(chunk_segs);
+            let chunk_text = clean_transcript_text(&result.text);
+            if !chunk_text.is_empty() {
+                if !full_text.is_empty() {
+                    full_text.push(' ');
+                }
+                full_text.push_str(&chunk_text);
+            }
+            pos = end;
+            on_progress((pos as f32 / total_len as f32).clamp(0.0, 1.0));
+        }
         on_progress(1.0);
-        let segments = convert_segments(&result, speaker);
-        let text = clean_transcript_text(&result.text);
-        Ok((text, segments, "disabled".to_string()))
+        Ok((full_text, all_segments, "disabled".to_string()))
     }
 
     /// Transcribes a decoded 16 kHz mono `f32` buffer using bundled Silero VAD (when enabled)
@@ -1103,6 +1157,7 @@ pub fn clean_transcript_text(raw: &str) -> String {
 /// token budget.
 pub(crate) fn compact_context_prompt(raw: &str) -> Option<String> {
     let cleaned = raw
+        .replace('\0', "")
         .lines()
         .map(|l| l.trim().trim_start_matches(['-', '*', '•', '#']).trim())
         .filter(|l| !l.is_empty())
@@ -1121,7 +1176,8 @@ pub(crate) fn compact_context_prompt(raw: &str) -> Option<String> {
 fn extract_vocabulary_terms(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for part in raw.split(['\n', ',', ';']) {
+    let sanitized = raw.replace('\0', "");
+    for part in sanitized.split(['\n', ',', ';']) {
         let term = part
             .trim()
             .trim_start_matches(['-', '*', '•', '#'])

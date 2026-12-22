@@ -124,8 +124,10 @@ impl MicCapture {
                             if stop_cb.load(Ordering::Relaxed) {
                                 return;
                             }
-                            let f32s: Vec<f32> =
-                                data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                            let f32s: Vec<f32> = data
+                                .iter()
+                                .map(|&s| (s as f32 / 32768.0).clamp(-1.0, 1.0))
+                                .collect();
                             emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
                         },
                         err_fn,
@@ -141,6 +143,33 @@ impl MicCapture {
                                 .iter()
                                 .map(|&s| (s as f32 - 32768.0) / 32768.0)
                                 .collect();
+                            emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
+                        },
+                        err_fn,
+                        None,
+                    ),
+                    SampleFormat::I32 => device.build_input_stream(
+                        stream_cfg,
+                        move |data: &[i32], _| {
+                            if stop_cb.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let f32s: Vec<f32> = data
+                                .iter()
+                                .map(|&s| (s as f64 / 2_147_483_648.0).clamp(-1.0, 1.0) as f32)
+                                .collect();
+                            emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
+                        },
+                        err_fn,
+                        None,
+                    ),
+                    SampleFormat::F64 => device.build_input_stream(
+                        stream_cfg,
+                        move |data: &[f64], _| {
+                            if stop_cb.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let f32s: Vec<f32> = data.iter().map(|&s| s as f32).collect();
                             emit_mic_chunk(&f32s, channels, &mut resampler, &tx_cb, &meters_cb);
                         },
                         err_fn,

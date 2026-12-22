@@ -483,6 +483,32 @@ fn open_output_stream(
             err_fn,
             None,
         )?,
+        cpal::SampleFormat::I32 => device.build_output_stream(
+            config,
+            move |data: &mut [i32], _| {
+                for frame in data.chunks_mut(channels.max(1)) {
+                    let s = (fill_next_sample().clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32;
+                    for ch in frame.iter_mut() {
+                        *ch = s;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::F64 => device.build_output_stream(
+            config,
+            move |data: &mut [f64], _| {
+                for frame in data.chunks_mut(channels.max(1)) {
+                    let s = fill_next_sample().clamp(-1.0, 1.0) as f64;
+                    for ch in frame.iter_mut() {
+                        *ch = s;
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )?,
         other => bail!("Unsupported audio output sample format: {other:?}"),
     };
 
