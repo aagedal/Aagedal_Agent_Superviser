@@ -78,7 +78,7 @@ if [ "$DO_BUILD" -eq 1 ]; then
   if [ -n "$TARGET" ]; then
     BUILD_ARGS+=(--target "$TARGET")
   fi
-  (cd "$ROOT" && cargo build "${BUILD_ARGS[@]}")
+  (cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}" cargo build "${BUILD_ARGS[@]}")
 fi
 
 if [ -n "$TARGET" ]; then
@@ -181,6 +181,16 @@ if [ "$BUNDLE_WHISPER" -eq 1 ] && [ "$RESOLVED_TARGET" = "aarch64-apple-darwin" 
     chmod +x "$RESOURCES/whisper.cpp/whisper-server"
   fi
 fi
+
+# Bundle project and third-party license/notice files required for binary distribution.
+LICENSES_DIR="$RESOURCES/licenses"
+mkdir -p "$LICENSES_DIR"
+cp "$ROOT/LICENSE" "$LICENSES_DIR/LICENSE"
+cp "$ROOT/app-gpui/NOTICE.md" "$LICENSES_DIR/NOTICE.md"
+cp "$ROOT/crates/guard/NOTICE.md" "$LICENSES_DIR/NOTICE-guard.md"
+cp "$ROOT/crates/guard/LICENSE-safeagents" "$LICENSES_DIR/LICENSE-safeagents"
+cp "$ROOT/crates/scan/NOTICE.md" "$LICENSES_DIR/NOTICE-scan.md"
+cp "$ROOT/crates/scan/LICENSE-atif-scan" "$LICENSES_DIR/LICENSE-atif-scan"
 
 touch "$APP"
 

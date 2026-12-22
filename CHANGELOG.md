@@ -2,6 +2,30 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.0.0] - 2026-12-22
+
+### Workspace Dock, Code & Diff Review, Live Preview, Terminal & Split View
+- **Unified right-hand Workspace Dock & Files/Code Viewer**: Consolidates Workspace, Files, Diff, Preview, and Desk tools into a unified right-hand dock with an in-app Files & Code Viewer featuring tree-sitter/syntax highlighting and quick line referencing (#105, #106).
+- **Upgraded Diff Review**: Adds syntax-highlighted unified and side-by-side split diffs, intraline token highlights, incremental context expansion, turn-level checkpoint diffs, and batched line-level inline review comments (#105, #106).
+- **Embedded Live HTML/Web Preview (`wry`)**: Renders workspace HTML, SVG, Markdown, and localhost dev-server pages natively inside the Preview tab via an isolated `aspreview` custom protocol with CSP, ephemeral incognito WebView storage, popup blocking, and `hidden_paths` containment (#105, #106).
+- **Integrated Bottom Terminal Drawer & Project Scripts**: Adds a multi-tab bottom terminal drawer (`⌘J`) with auto-discovered and custom project scripts, worktree setup hooks, ANSI color rendering, localhost URL auto-detection, bounded output streaming, and full process-tree cleanup on quit (#105, #106).
+- **Side-by-Side Split Thread View (`⌘\`)**: Adds a secondary thread pane right inside the main chat window with responsive dock width budgeting and quick swap/close controls (#105, #106).
+
+### Clarification Cards, Sidebar Virtualization & Telemetry
+- **Interactive `ask_user` Clarification Cards**: Adds structured single-select, multi-select, and custom-input clarification cards for built-in agent turns with per-session FIFO queuing for parallel tool calls and cross-window resolution sync (#105, #106).
+- **Sidebar & Chat Ergonomics**: Virtualizes the sidebar thread list with isolated scroll state, restores always-visible search and contextual thread rows, moves Settings and Learn into the sidebar footer with an adaptive 5-mode switcher, adds configurable monospace typography, and adds live GPU usage telemetry (#105, #106).
+
+### Built-in Entropy (`v0.16.0`), Voxtral Mini 4B Realtime & Dependency Refresh
+- **Upgraded Entropy harness (`v0.15.1` → `v0.16.0`)**: Updates the embedded `entropy` crate and `EMBEDDED_VERSION` to `0.16.0`, wiring endpoint direct-secret redaction across turns, `/review`, and `distill_project_memory_with_masker` (#107).
+- **Voxtral Mini 4B Realtime speech transcription**: Adds Mistral's Apache-2.0 4B streaming audio-LLM (`Q4_K_M`, `Q5_K_M`, `Q8_0`) across 13 languages via `transcribe.cpp` with synthesized chunk-span timestamps for VAD seeking and diarization (#107).
+- **Bundled sidecar & workspace dependency updates**: Updates bundled `llama.cpp` (`b13468` → `b13604`), `kiwix-serve` (`3.8.2` → `4.0.0`), `gpui-kit` (`1.1`), `wry` (`0.58`), `tray-icon` (`0.28`), `muda` (`0.22`), `lopdf`, `quick-xml`, `zenavif`, `cpal`, `sysinfo`, `fancy-regex`, and `miskal` (#107).
+
+### 1.0 Release Packaging, Security & Reliability Hardening
+- **Signed macOS release & packaging compliance**: Adds `app-gpui/Entitlements.plist` granting `com.apple.security.device.audio-input` so Hardened Runtime signed/notarized builds retain microphone access for Chat dictation and Desk meeting capture; adds hash-pinned `app-gpui/mlx-requirements.lock` for reproducible, SHA-256-verified bundled MLX runtimes; enforces `MACOSX_DEPLOYMENT_TARGET=13.0` in bundle/CI builds; scans all Mach-O files in bundled MLX runtimes for codesigning; scopes `SHA256SUMS.txt` strictly to the current release version; and bundles GPL-3.0, Apache-2.0 (`safeagents`), and MIT (`atif-scan`) notices in `Contents/Resources/licenses/`.
+- **App & runtime auto-updater hardening**: Verifies `codesign`, Team ID, and sealed `Info.plist` version parity (preventing downgrade/rollback attacks and update loops) on both in-place and DMG fallback macOS update paths; prunes stale staged bundles and cached DMGs; raises swap-helper shutdown timeout and bounds `stop_meeting()` on quit; and enforces HTTPS-only redirect allowlists and normalized URL checks across all runtime updaters (`llama.cpp`, `entropy`, `splash`, `basalt`, `moeshift`, `mlx`).
+- **Workspace privacy (`hidden_paths`) & sandbox parity**: Passes merged `.entropy/config.toml` + project `hidden_paths`/`write_protected_paths` into macOS Seatbelt and Linux VM sandboxes; enforces `hidden_paths` across `files.rs`, workspace file indexing, checkpoint/working-tree diffs, and subdirectory `@diff`/`@staged`/`@git:<ref>`/`/review` (peeling annotated tags to commits); and eliminates mutex poison panics in `CheckpointStore`.
+- **UI, Speech & Document polish**: Fixes Desk Mode "Meeting notes & terms" and slide bullets multi-line `Textarea` sizing (`rows(6).auto_grow(6, 16)`); fixes async `open_window` duplicate/orphan races in main, setup, and external presentation stage windows; hardens `wry` preview against `window.open` exfiltration, JS navigation scope leaks, stale worktree previews, and modal/presentation z-order overlap; fixes AVIF `imir` mirror axis inversion, PDF image/SMask decompression caps, ZIP image budget cache parity, `transcribe.cpp` control-token prompt fallback, non-VAD audio chunking, non-ASR GGUF filtering, and `I32`/`F64` audio stream support.
+
 ## [0.9.0] - 2026-12-20
 
 ### Built-in Entropy (`v0.15.1`) Harness Upgrade
