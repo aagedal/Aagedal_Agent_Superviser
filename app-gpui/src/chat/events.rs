@@ -987,16 +987,17 @@ impl ChatWindow {
                 request_id,
                 questions,
             } => {
-                if self.engine == ChatEngine::Builtin
-                    && self.active_session.as_deref() == Some(chat.as_str())
-                {
-                    self.pending_user_question = Some(
-                        ask_user_card::PendingUserQuestion::new(chat, request_id, questions),
-                    );
+                let is_active = self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str());
+                self.pending_user_questions_by_session.insert(
+                    chat.clone(),
+                    ask_user_card::PendingUserQuestion::new(chat, request_id, questions),
+                );
+                if is_active {
                     self.ask_user_other_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
-                    cx.notify();
                 }
+                cx.notify();
             }
             ChatEvent::Tasks { chat, tasks } => {
                 if self.engine == ChatEngine::Builtin
@@ -1033,13 +1034,15 @@ impl ChatWindow {
                 }
             }
             ChatEvent::State { chat, busy, error } => {
-                if !busy
-                    && self
-                        .pending_user_question
-                        .as_ref()
-                        .is_some_and(|q| q.chat_id == chat)
-                {
-                    self.pending_user_question = None;
+                if !busy {
+                    let removed = self.pending_user_questions_by_session.remove(&chat);
+                    if removed.is_some()
+                        && self.engine == ChatEngine::Builtin
+                        && self.active_session.as_deref() == Some(chat.as_str())
+                    {
+                        self.ask_user_other_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                    }
                 }
                 if busy {
                     self.done_sessions.remove(&chat);

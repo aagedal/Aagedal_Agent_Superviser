@@ -84,6 +84,50 @@ impl PendingUserQuestion {
 }
 
 impl ChatWindow {
+    /// Returns the pending `ask_user` question belonging to the currently visible Builtin thread.
+    pub(super) fn active_pending_user_question(&self) -> Option<&PendingUserQuestion> {
+        if self.engine != ChatEngine::Builtin {
+            return None;
+        }
+        let sid = self.active_session.as_deref()?;
+        self.pending_user_questions_by_session
+            .get(sid)
+            .filter(|q| q.chat_id == sid)
+    }
+
+    /// Saves the current text of `ask_user_other_input` back onto the active thread's pending
+    /// question before switching away so in-progress custom answers aren't lost or leaked.
+    pub(super) fn save_active_ask_user_input(&mut self, cx: &App) {
+        if self.engine != ChatEngine::Builtin {
+            return;
+        }
+        let Some(sid) = self.active_session.as_deref() else {
+            return;
+        };
+        if let Some(pending) = self.pending_user_questions_by_session.get_mut(sid)
+            && pending.active_idx < pending.custom_answers.len()
+        {
+            pending.custom_answers[pending.active_idx] =
+                self.ask_user_other_input.read(cx).value().to_string();
+        }
+    }
+
+    /// Synchronizes `ask_user_other_input` with the newly active session's pending question (or
+    /// clears it when no question is pending for this session).
+    pub(super) fn sync_ask_user_input_for_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = self
+            .active_pending_user_question()
+            .and_then(|p| p.custom_answers.get(p.active_idx))
+            .cloned()
+            .unwrap_or_default();
+        self.ask_user_other_input
+            .update(cx, |s, cx| s.set_value(val, window, cx));
+    }
+
     /// Submits the active structured `ask_user` answers back to the waiting built-in agent turn.
     pub(super) fn submit_pending_user_question(
         &mut self,
@@ -91,13 +135,24 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut pending) = self.pending_user_question.take() else {
+        if self.engine != ChatEngine::Builtin {
+            return;
+        }
+        let Some(sid) = self.active_session.clone() else {
+            return;
+        };
+        let Some(mut pending) = self.pending_user_questions_by_session.remove(&sid) else {
             return;
         };
         let active_q = pending.active_idx;
         let custom_now = self.ask_user_other_input.read(cx).value().trim().to_string();
-        if !custom_now.is_empty() && active_q < pending.custom_answers.len() {
+        if active_q < pending.custom_answers.len() {
             pending.custom_answers[active_q] = custom_now;
+        }
+        if !skipped && !pending.has_any_answer() {
+            self.pending_user_questions_by_session.insert(sid, pending);
+            cx.notify();
+            return;
         }
         self.ask_user_other_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -121,16 +176,27 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self.pending_user_question.as_mut() else {
-            return;
-        };
-        if next_idx >= pending.questions.len() || next_idx == pending.active_idx {
+        if self.engine != ChatEngine::Builtin {
             return;
         }
-        let cur_idx = pending.active_idx;
-        pending.custom_answers[cur_idx] = self.ask_user_other_input.read(cx).value().to_string();
-        pending.active_idx = next_idx;
-        let next_custom = pending.custom_answers[next_idx].clone();
+        let Some(sid) = self.active_session.as_deref() else {
+            return;
+        };
+        let cur_text = self.ask_user_other_input.read(cx).value().to_string();
+        let next_custom = {
+            let Some(pending) = self.pending_user_questions_by_session.get_mut(sid) else {
+                return;
+            };
+            if next_idx >= pending.questions.len() || next_idx == pending.active_idx {
+                return;
+            }
+            let cur_idx = pending.active_idx;
+            if cur_idx < pending.custom_answers.len() {
+                pending.custom_answers[cur_idx] = cur_text;
+            }
+            pending.active_idx = next_idx;
+            pending.custom_answers[next_idx].clone()
+        };
         self.ask_user_other_input
             .update(cx, |s, cx| s.set_value(next_custom, window, cx));
         cx.notify();
@@ -143,6 +209,22 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            self.show_toast(
+                "Stop the active agent turn before cleaning up this worktree.".into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        if self.git_busy.is_some() {
+            self.show_toast(
+                "Wait for the current Git operation to finish first.".into(),
+                None,
+                cx,
+            );
+            return;
+        }
         let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
         else {
             return;
@@ -174,11 +256,11 @@ impl ChatWindow {
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(res) = rx.await else { return };
+            let res = rx.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.git_busy = None;
                 match res {
-                    Ok(()) => {
+                    Ok(Ok(())) => {
                         this.archive_chat(pid.clone(), sid.clone(), true, window, cx);
                         this.show_toast(
                             format!("Archived thread and removed worktree `{wt_branch}`."),
@@ -186,9 +268,16 @@ impl ChatWindow {
                             cx,
                         );
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         this.show_toast(
                             format!("Worktree not removed (commit or discard edits first): {err}"),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        this.show_toast(
+                            "Worktree cleanup task ended unexpectedly.".into(),
                             None,
                             cx,
                         );
@@ -357,15 +446,27 @@ impl ChatWindow {
                             .hover(move |d| d.bg(p.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let mut advance_to = None;
-                                if let Some(pend) = this.pending_user_question.as_mut() {
+                                let mut clear_other_input = false;
+                                if this.engine == ChatEngine::Builtin
+                                    && let Some(sid) = this.active_session.as_deref()
+                                    && let Some(pend) =
+                                        this.pending_user_questions_by_session.get_mut(sid)
+                                {
                                     let multi = pend
                                         .questions
                                         .get(qi)
                                         .is_some_and(|item| item.multi_select);
                                     pend.toggle_option(qi, oi);
-                                    if !multi && qi + 1 < pend.questions.len() {
-                                        advance_to = Some(qi + 1);
+                                    if !multi {
+                                        clear_other_input = true;
+                                        if qi + 1 < pend.questions.len() {
+                                            advance_to = Some(qi + 1);
+                                        }
                                     }
+                                }
+                                if clear_other_input {
+                                    this.ask_user_other_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
                                 }
                                 if let Some(next_q) = advance_to {
                                     this.select_user_question_tab(next_q, window, cx);

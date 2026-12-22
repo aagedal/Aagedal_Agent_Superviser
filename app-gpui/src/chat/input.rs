@@ -132,6 +132,7 @@ impl ChatWindow {
         self.pending_approvals_by_session
             .get(&s.id)
             .is_some_and(|v| !v.is_empty())
+            || self.pending_user_questions_by_session.contains_key(&s.id)
             || self.errored_sessions.contains(&s.id)
             || self.done_sessions.contains(&s.id)
     }
@@ -142,6 +143,7 @@ impl ChatWindow {
                 .pending_approvals_by_session
                 .get(&s.id)
                 .is_some_and(|v| !v.is_empty())
+            || self.pending_user_questions_by_session.contains_key(&s.id)
             || (self.active_session.as_deref() == Some(s.id.as_str())
                 && self.selected_project.as_deref() == Some(s.project_id.as_str()))
     }

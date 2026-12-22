@@ -482,7 +482,7 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
-    pending_user_question: Option<ask_user_card::PendingUserQuestion>,
+    pending_user_questions_by_session: HashMap<String, ask_user_card::PendingUserQuestion>,
     ask_user_other_input: Entity<InputState>,
     _ask_user_other_sub: Subscription,
     // Single-window side-by-side Split Thread View (⌘\)
@@ -1667,7 +1667,7 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
-            pending_user_question: None,
+            pending_user_questions_by_session: HashMap::new(),
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
             split_thread_pane: None,
@@ -4659,7 +4659,7 @@ impl ChatWindow {
 
         // Structured interactive clarification card (`ask_user`) directly above the composer.
         if !centered
-            && let Some(pending_q) = self.pending_user_question.as_ref()
+            && let Some(pending_q) = self.active_pending_user_question()
         {
             dock = dock.child(self.render_ask_user_card(pending_q, p, is_dark, cx));
         }
@@ -7400,6 +7400,7 @@ impl Render for ChatWindow {
                     self.pending_approvals_by_session
                         .get(&s.id)
                         .is_some_and(|list| !list.is_empty())
+                        || self.pending_user_questions_by_session.contains_key(&s.id)
                 });
                 let has_busy = group_items
                     .iter()

@@ -88,7 +88,8 @@ impl SidebarListView {
                     && chat.engine == s.engine,
                 chat.pending_approvals_by_session
                     .get(&s.id)
-                    .is_some_and(|list| !list.is_empty()),
+                    .is_some_and(|list| !list.is_empty())
+                    || chat.pending_user_questions_by_session.contains_key(&s.id),
                 chat.working_since_by_session
                     .get(&s.id)
                     .map(|since| format_working_compact(since.elapsed().as_secs())),

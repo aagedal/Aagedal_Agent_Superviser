@@ -331,6 +331,7 @@ impl ChatWindow {
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
             self.pending_approvals_by_session.clear();
+            self.pending_user_questions_by_session.clear();
             self.starting_note = None;
             self.sessions_error = None;
             cx.notify();
@@ -726,6 +727,23 @@ impl ChatWindow {
                 {
                     this.reapply_pending_approvals(&active_sid);
                 }
+                let live_questions = this.backend.app.chats.all_pending_questions();
+                this.pending_user_questions_by_session.retain(|sid, cur| {
+                    live_questions
+                        .get(sid)
+                        .is_some_and(|live| live.request_id == cur.request_id)
+                });
+                for (sid, req) in live_questions {
+                    this.pending_user_questions_by_session
+                        .entry(sid)
+                        .or_insert_with(|| {
+                            ask_user_card::PendingUserQuestion::new(
+                                req.chat,
+                                req.request_id,
+                                req.questions,
+                            )
+                        });
+                }
                 cx.notify();
             });
         })
@@ -753,6 +771,7 @@ impl ChatWindow {
     }
 
     pub(super) fn save_current_thread_ui_state(&mut self, cx: &App) {
+        self.save_active_ask_user_input(cx);
         // Snapshot the loaded transcript into our bounded LRU cache so switching back to this
         // thread renders instantaneously instead of blanking and reloading from disk/ACP.
         if self.loading_chat_gen.is_none()
@@ -842,6 +861,26 @@ impl ChatWindow {
         self.transcript_find_idx = 0;
         self.last_esc_stop_prompt = None;
         self.active_session = session_id.clone();
+        if self.engine == ChatEngine::Builtin
+            && let Some(sid) = session_id.as_deref()
+            && let Some(req) = self.backend.app.chats.pending_question(sid)
+        {
+            let needs_insert = self
+                .pending_user_questions_by_session
+                .get(sid)
+                .is_none_or(|cur| cur.request_id != req.request_id);
+            if needs_insert {
+                self.pending_user_questions_by_session.insert(
+                    sid.to_string(),
+                    ask_user_card::PendingUserQuestion::new(
+                        req.chat,
+                        req.request_id,
+                        req.questions,
+                    ),
+                );
+            }
+        }
+        self.sync_ask_user_input_for_active(window, cx);
         if let Some(sid) = session_id.as_deref() {
             self.done_sessions.remove(sid);
             self.errored_sessions.remove(sid);
@@ -1643,6 +1682,7 @@ impl ChatWindow {
         self.working_since_by_session.remove(&chat_id_for_cleanup);
         self.working_phase_by_session.remove(&chat_id_for_cleanup);
         self.pending_approvals_by_session.remove(&chat_id_for_cleanup);
+        self.pending_user_questions_by_session.remove(&chat_id_for_cleanup);
         self.done_sessions.remove(&chat_id_for_cleanup);
         self.errored_sessions.remove(&chat_id_for_cleanup);
         self.thread_ui_states
@@ -3072,9 +3112,7 @@ impl ChatWindow {
                             return;
                         }
                         this.archived.remove(&(pid.clone(), target_session.clone()));
-                        if use_worktree && this.active_session.is_none() {
-                            this.maybe_run_worktree_setup_script(cx);
-                        }
+                        let run_worktree_setup = use_worktree && this.active_session.is_none();
                         if let Some(ov) = draft_shell_ov.or_else(|| this.draft_persistent_shell_override.take()) {
                             this.persistent_shell_overrides
                                 .insert(target_session.clone(), ov);
@@ -3096,6 +3134,9 @@ impl ChatWindow {
                                 .insert(target_session.clone(), prov);
                         }
                         this.active_session = Some(target_session.clone());
+                        if run_worktree_setup {
+                            this.maybe_run_worktree_setup_script(cx);
+                        }
                         this.draft_open = false;
                         this.draft_worktree_mode = WorktreeMode::Auto;
                         if use_worktree || auto_wt_eligible {

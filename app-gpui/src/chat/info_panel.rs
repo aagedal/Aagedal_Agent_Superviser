@@ -1117,6 +1117,7 @@ impl ChatWindow {
             "Working tree clean · Open Diff Review (⌘⇧D)".into()
         };
 
+        let chat_busy = self.busy;
         let entity_git_menu = cx.entity().clone();
         let st_has_remote = st.has_remote;
         let st_behind = st.behind;
@@ -1378,7 +1379,7 @@ impl ChatWindow {
                                         "info-ga-cleanup-wt",
                                         IconName::Archive,
                                         "Finish & clean up worktree".into(),
-                                        !git_busy,
+                                        !git_busy && !chat_busy,
                                         Box::new(|this, w, cx| {
                                             this.finish_and_cleanup_worktree_thread(w, cx);
                                         }),
