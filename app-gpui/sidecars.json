@@ -1,13 +1,13 @@
 {
   "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh and scripts/fetch-kiwix-tools.sh download the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
   "llama-server": {
-    "version": "b13468",
+    "version": "b13604",
     "release": "v1.2.0",
     "folder": "llama.cpp",
     "aarch64-apple-darwin": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13468/llama-b13468-bin-macos-arm64.tar.gz",
-      "sha256": "933d0ac3a2725b55c5a672f616f2169a35ef071d559323f1de818e7eaeb99b3e",
-      "member": "llama-b13468/llama-server"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13604/llama-b13604-bin-macos-arm64.tar.gz",
+      "sha256": "6f1b5a131eb41899f116b56f26fb7d41853b9eafc8d960d6f9e5231b8c109b9a",
+      "member": "llama-b13604/llama-server"
     },
     "x86_64-apple-darwin": {
       "_comment": "Upstream llama.cpp removed macOS x64 binary builds in PR #34402 (v1.2.0); pinned to the last Intel macOS release.",
@@ -18,17 +18,17 @@
     }
   },
   "kiwix-serve": {
-    "version": "3.8.2",
+    "version": "4.0.0",
     "folder": "kiwix",
     "aarch64-apple-darwin": {
-      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-arm64-3.8.2.tar.gz",
-      "sha256": "5c64d43176627e558a117146b02ea36b7da2b0cd3a332cbff075cde05d9585f9",
-      "member": "kiwix-tools_macos-arm64-3.8.2/kiwix-serve"
+      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-arm64-4.0.0.tar.gz",
+      "sha256": "05517a349f61a4166e8311ed2c7dff067e9055d6c91016c8e10918e4be1f4af9",
+      "member": "kiwix-tools_macos-arm64-4.0.0/kiwix-serve"
     },
     "x86_64-apple-darwin": {
-      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-x86_64-3.8.2.tar.gz",
-      "sha256": "ae341280e97ad5902e7a4282a24340eac7d7061c267661c0ef2a88a34547f247",
-      "member": "kiwix-tools_macos-x86_64-3.8.2/kiwix-serve"
+      "url": "https://download.kiwix.org/release/kiwix-tools/kiwix-tools_macos-x86_64-4.0.0.tar.gz",
+      "sha256": "ee5cc55bbfc19e53de363f7522d766327e2ffe7ce1c51a5dfa780dd7268c0fa4",
+      "member": "kiwix-tools_macos-x86_64-4.0.0/kiwix-serve"
     }
   },
   "moeshift": {

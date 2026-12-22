@@ -6207,9 +6207,12 @@ mod tests {
 
     #[test]
     fn apply_entropy_endpoint_config_wires_v0_7_options() {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("X-Title".to_string(), "Agent Superviser".to_string());
         let cfg = EntropyConfig {
             reasoning_summary: Some(entropy::ReasoningSummary::Detailed),
             stream_idle_timeout_secs: Some(420),
+            headers,
             ..Default::default()
         };
 
@@ -6220,6 +6223,10 @@ mod tests {
         assert_eq!(ep.reasoning_summary, entropy::ReasoningSummary::Detailed);
         assert_eq!(ep.stream_idle_timeout_secs, Some(420));
         assert_eq!(ep.effective_idle_timeout(), Duration::from_secs(420));
+        assert_eq!(
+            ep.request_overrides.headers.get("X-Title").map(String::as_str),
+            Some("Agent Superviser")
+        );
     }
 
     #[test]

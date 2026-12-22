@@ -17,10 +17,10 @@ tracing.workspace = true
 symphonia = { version = "0.5", features = ["all"] }
 rubato = "0.16"
 hound = "3.5"
-cpal = "0.17"
+cpal = "0.18"
 transcribe-rs = { version = "0.3", features = ["onnx", "vad-silero"] }
 transcribe-cpp = "0.6"
-lct-engine = { git = "https://github.com/freyavoiceai/miskal", rev = "91d6a8cc290b52134d835a4ad88821b62d5ebfc5" }
+lct-engine = { git = "https://github.com/freyavoiceai/miskal", rev = "4380a4438006080ba117961f0b25981996866f14" }
 ort = "=2.0.0-rc.12"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
@@ -36,4 +36,4 @@ objc2-core-audio = { version = "0.3", features = ["AudioHardware", "objc2", "obj
 objc2-core-audio-types = { version = "0.3", features = ["CoreAudioBaseTypes"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.9"
+pipewire = "0.10"

@@ -437,7 +437,23 @@ fn spawn_main_window(
     open_settings_view: bool,
     initial_settings_tab: SettingsTab,
     cx: &mut App,
-) -> Option<(AnyWindowHandle, Entity<MainWindow>)> {
+) {
+    spawn_main_window_then(
+        initial_project,
+        open_settings_view,
+        initial_settings_tab,
+        cx,
+        |_, _, _| {},
+    );
+}
+
+fn spawn_main_window_then(
+    initial_project: Option<String>,
+    open_settings_view: bool,
+    initial_settings_tab: SettingsTab,
+    cx: &mut App,
+    on_opened: impl FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App) + 'static,
+) {
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
     let options = unified_main_options(mode, cx);
@@ -449,7 +465,7 @@ fn spawn_main_window(
         crate::settings::SettingsSurface::Settings
     };
     let tab = initial_settings_tab.coerce_for_surface(surface);
-    match gpui_kit::open_window(options, cx, |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         apply_theme(Some(window), cx);
         window
             .observe_window_appearance(|window, cx| {
@@ -458,18 +474,21 @@ fn spawn_main_window(
             })
             .detach();
         cx.new(|cx| MainWindow::new(backend, initial_project, open_settings_view, tab, window, cx))
-    }) {
+    });
+    cx.spawn(async move |cx| match open_task.await {
         Ok((handle, entity)) => {
-            cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            activate_regular(cx);
-            Some((handle, entity))
+            let _ = cx.update(|cx| {
+                cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                activate_regular(cx);
+                on_opened(handle, entity, cx);
+            });
         }
         Err(e) => {
             tracing::warn!("opening main window: {e:#}");
-            None
         }
-    }
+    })
+    .detach();
 }
 
 /// Opens a dedicated pop-out desktop window focused directly on a single thread (with sidebar
@@ -500,7 +519,7 @@ pub fn open_popout_chat(
         ..Default::default()
     };
     cx.defer(move |cx| {
-        match gpui_kit::open_window(options, cx, |window, cx| {
+        let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
             apply_theme(Some(window), cx);
             window
                 .observe_window_appearance(|window, cx| {
@@ -519,18 +538,22 @@ pub fn open_popout_chat(
                 chat.configure_popout_thread(project_id, session_id, harness, window, cx);
                 chat
             })
-        }) {
+        });
+        cx.spawn(async move |cx| match open_task.await {
             Ok((handle, entity)) => {
-                cx.global_mut::<AppGlobals>()
-                    .popout_windows
-                    .push((handle, entity));
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                activate_regular(cx);
+                let _ = cx.update(|cx| {
+                    cx.global_mut::<AppGlobals>()
+                        .popout_windows
+                        .push((handle, entity));
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    activate_regular(cx);
+                });
             }
             Err(e) => {
                 tracing::warn!("opening pop-out thread window: {e:#}");
             }
-        }
+        })
+        .detach();
     });
 }
 
@@ -548,6 +571,14 @@ fn refocus_main_window_now(cx: &mut App) {
 }
 
 pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
+    open_chat_now_then(project_id, cx, |_, _, _| {});
+}
+
+fn open_chat_now_then(
+    project_id: Option<String>,
+    cx: &mut App,
+    on_ready: impl FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App) + 'static,
+) {
     let backend = cx.global::<AppGlobals>().backend.clone();
     if backend.app.mode() != AppMode::Chat {
         if let Err(e) = backend.app.set_mode(AppMode::Chat) {
@@ -567,13 +598,22 @@ pub fn open_chat_now(project_id: Option<String>, cx: &mut App) {
         });
         if ok.is_ok() {
             activate_regular(cx);
+            on_ready(handle, entity, cx);
             return;
         }
     }
-    spawn_main_window(project_id, false, SettingsTab::Models, cx);
+    spawn_main_window_then(project_id, false, SettingsTab::Models, cx, on_ready);
 }
 
 pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
+    open_settings_now_then(initial_tab, cx, |_, _, _| {});
+}
+
+fn open_settings_now_then(
+    initial_tab: Option<SettingsTab>,
+    cx: &mut App,
+    on_ready: impl FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App) + 'static,
+) {
     let wants_server_surface = initial_tab
         .is_some_and(|t| t.surface() == crate::settings::SettingsSurface::Server);
     let backend = cx.global::<AppGlobals>().backend.clone();
@@ -595,6 +635,7 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
         });
         if ok.is_ok() {
             activate_regular(cx);
+            on_ready(handle, entity, cx);
             return;
         }
     }
@@ -603,11 +644,12 @@ pub fn open_settings_now(initial_tab: Option<SettingsTab>, cx: &mut App) {
     } else {
         SettingsTab::Models
     };
-    spawn_main_window(
+    spawn_main_window_then(
         None,
         !wants_server_surface,
         initial_tab.unwrap_or(default_tab),
         cx,
+        on_ready,
     );
 }
 
@@ -619,14 +661,13 @@ pub fn open_settings_with_notice(
     cx: &mut App,
 ) {
     cx.defer(move |cx| {
-        open_settings_now(Some(tab), cx);
-        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        open_settings_now_then(Some(tab), cx, move |handle, entity, cx| {
             let _ = handle.update(cx, |_, _window, cx| {
                 entity.update(cx, |view, cx| {
                     view.show_settings_notice(message, is_error, cx);
                 });
             });
-        }
+        });
     });
 }
 
@@ -656,13 +697,12 @@ pub fn open_settings_models_search(cx: &mut App) {
                 return;
             }
         }
-        open_settings_now(Some(SettingsTab::Models), cx);
-        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        open_settings_now_then(Some(SettingsTab::Models), cx, |handle, entity, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| view.open_settings_models_search(window, cx));
                 window.activate_window();
             });
-        }
+        });
     });
 }
 
@@ -683,15 +723,14 @@ pub fn open_settings_logs(log_path: Option<String>, cx: &mut App) {
                 return;
             }
         }
-        open_settings_now(Some(SettingsTab::Logs), cx);
-        if let Some((handle, entity)) = cx.global::<AppGlobals>().main_window.clone() {
+        open_settings_now_then(Some(SettingsTab::Logs), cx, move |handle, entity, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
                     view.open_settings_logs_for(log_path, window, cx)
                 });
                 window.activate_window();
             });
-        }
+        });
     });
 }
 
@@ -713,11 +752,11 @@ pub fn open_automations(cx: &mut App) {
         } else {
             SettingsTab::Models
         };
-        if let Some((handle, entity)) = spawn_main_window(None, false, default_tab, cx) {
+        spawn_main_window_then(None, false, default_tab, cx, |handle, entity, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| view.open_automations_view(window, cx));
             });
-        }
+        });
     });
 }
 
@@ -756,15 +795,19 @@ pub fn open_chat_thread(
                 return;
             }
         }
-        if let Some((handle, entity)) =
-            spawn_main_window(Some(project_id.clone()), false, SettingsTab::Models, cx)
-        {
-            let _ = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| {
-                    view.open_chat_thread(project_id, session_id, harness, window, cx);
+        spawn_main_window_then(
+            Some(project_id.clone()),
+            false,
+            SettingsTab::Models,
+            cx,
+            move |handle, entity, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    entity.update(cx, |view, cx| {
+                        view.open_chat_thread(project_id, session_id, harness, window, cx);
+                    });
                 });
-            });
-        }
+            },
+        );
     });
 }
 
@@ -786,11 +829,11 @@ pub fn open_learn(cx: &mut App) {
         } else {
             SettingsTab::Models
         };
-        if let Some((handle, entity)) = spawn_main_window(None, false, default_tab, cx) {
+        spawn_main_window_then(None, false, default_tab, cx, |handle, entity, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| view.open_learn_view(window, cx));
             });
-        }
+        });
     });
 }
 
@@ -798,9 +841,10 @@ pub fn open_learn(cx: &mut App) {
 /// to `ActivationPolicy::Accessory` during the handoff.
 pub fn open_chat_and_close_setup(project_id: Option<String>, cx: &mut App) {
     cx.defer(move |cx| {
-        open_chat_now(project_id, cx);
-        close_setup_window_now(cx);
-        refocus_main_window_now(cx);
+        open_chat_now_then(project_id, cx, |_, _, cx| {
+            close_setup_window_now(cx);
+            refocus_main_window_now(cx);
+        });
     });
 }
 
@@ -808,9 +852,10 @@ pub fn open_chat_and_close_setup(project_id: Option<String>, cx: &mut App) {
 /// never drops to `ActivationPolicy::Accessory` during the handoff.
 pub fn open_settings_and_close_setup(initial_tab: Option<SettingsTab>, cx: &mut App) {
     cx.defer(move |cx| {
-        open_settings_now(initial_tab, cx);
-        close_setup_window_now(cx);
-        refocus_main_window_now(cx);
+        open_settings_now_then(initial_tab, cx, |_, _, cx| {
+            close_setup_window_now(cx);
+            refocus_main_window_now(cx);
+        });
     });
 }
 
@@ -866,13 +911,19 @@ pub fn open_chat_subscription(provider: SubscriptionProvider, cx: &mut App) {
                 return;
             }
         }
-        if let Some((handle, entity)) = spawn_main_window(None, false, SettingsTab::Models, cx) {
-            let _ = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| {
-                    view.open_chat_subscription(provider, window, cx);
+        spawn_main_window_then(
+            None,
+            false,
+            SettingsTab::Models,
+            cx,
+            move |handle, entity, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    entity.update(cx, |view, cx| {
+                        view.open_chat_subscription(provider, window, cx);
+                    });
                 });
-            });
-        }
+            },
+        );
     });
 }
 
@@ -890,15 +941,13 @@ pub fn open_settings_subscriptions(cx: &mut App) {
                 return;
             }
         }
-        if let Some((handle, entity)) =
-            spawn_main_window(None, true, SettingsTab::Models, cx)
-        {
+        spawn_main_window_then(None, true, SettingsTab::Models, cx, |handle, entity, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 entity.update(cx, |view, cx| {
                     view.open_settings_subscriptions(window, cx);
                 });
             });
-        }
+        });
     });
 }
 
@@ -946,15 +995,19 @@ pub fn open_project_settings(
                 return;
             }
         }
-        if let Some((handle, entity)) =
-            spawn_main_window(None, true, SettingsTab::Projects, cx)
-        {
-            let _ = handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| {
-                    view.open_project_settings(&project_id, tab, window, cx);
+        spawn_main_window_then(
+            None,
+            true,
+            SettingsTab::Projects,
+            cx,
+            move |handle, entity, cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    entity.update(cx, |view, cx| {
+                        view.open_project_settings(&project_id, tab, window, cx);
+                    });
                 });
-            });
-        }
+            },
+        );
     });
 }
 
@@ -976,7 +1029,7 @@ pub fn open_setup(cx: &mut App) {
             "Welcome to Agent Superviser"
         };
         let options = centered_options(title, 820.0, 680.0, cx);
-        match gpui_kit::open_window(options, cx, |window, cx| {
+        let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
             apply_theme(Some(window), cx);
             window
                 .observe_window_appearance(|window, cx| {
@@ -985,14 +1038,18 @@ pub fn open_setup(cx: &mut App) {
                 })
                 .detach();
             cx.new(|cx| SetupWindow::new(backend, window, cx))
-        }) {
+        });
+        cx.spawn(async move |cx| match open_task.await {
             Ok((handle, entity)) => {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                activate_regular(cx);
-                cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
+                let _ = cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    activate_regular(cx);
+                    cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
+                });
             }
             Err(e) => tracing::warn!("opening setup window: {e:#}"),
-        }
+        })
+        .detach();
     });
 }
 

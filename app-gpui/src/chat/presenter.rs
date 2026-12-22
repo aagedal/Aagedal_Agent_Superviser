@@ -1459,7 +1459,7 @@ impl ChatWindow {
             ..Default::default()
         };
         let parent_for_close = parent_weak.clone();
-        match cx.open_window(options, |ext_window, cx| {
+        let open_task = cx.open_window(options, move |ext_window, cx| {
             let closed_parent = parent_for_close.clone();
             ext_window.on_window_should_close(cx, move |_, cx| {
                 if let Some(p) = closed_parent.upgrade() {
@@ -1474,77 +1474,88 @@ impl ChatWindow {
                 true
             });
             cx.new(|cx| AudienceStageWindow::new(deck, images, slide_idx, parent_weak, cx))
-        }) {
+        });
+        cx.spawn(async move |this, cx| match open_task.await {
             Ok(win_handle) => {
-                let entity = win_handle.entity(cx).ok();
-                if let Some(entity) = entity {
-                    let any_handle: AnyWindowHandle = win_handle.into();
-                    let next_timer_gen = self
-                        .active_presentation
-                        .as_mut()
-                        .map(|p| {
-                            p.external_timer_gen = p.external_timer_gen.wrapping_add(1).max(1);
-                            p.external_timer_gen
-                        })
-                        .unwrap_or(1);
-                    if let Some(pres) = self.active_presentation.as_mut() {
-                        pres.external_stage = Some(ExternalStageHandle {
-                            window: any_handle,
-                            entity,
-                            display_id,
-                            started_at: Instant::now(),
-                            timer_gen: next_timer_gen,
-                        });
-                        pres.show_grid = false;
-                        pres.hud_visible = false;
-                        pres.status_msg = Some("Presenting full screen on external display".into());
-                    }
-                    // Start 1-second presenter clock ticker while external stage is live.
-                    cx.spawn(async move |this, cx| {
-                        loop {
-                            cx.background_executor()
-                                .timer(Duration::from_secs(1))
-                                .await;
-                            let keep_going = this
-                                .update(cx, |this, cx| {
-                                    let active_display = this
-                                        .active_presentation
-                                        .as_ref()
-                                        .and_then(|p| p.external_stage.as_ref())
-                                        .filter(|s| s.timer_gen == next_timer_gen)
-                                        .map(|s| s.display_id);
-                                    let Some(ext_id) = active_display else {
-                                        return false;
-                                    };
-                                    let still_connected =
-                                        cx.displays().iter().any(|d| d.id() == ext_id);
-                                    if !still_connected {
-                                        this.close_external_presentation_stage(cx);
-                                        if let Some(pres) = this.active_presentation.as_mut() {
-                                            pres.status_msg =
-                                                Some("External display disconnected".into());
-                                        }
-                                        cx.notify();
-                                        return false;
-                                    }
-                                    cx.notify();
-                                    true
-                                })
-                                .unwrap_or(false);
-                            if !keep_going {
-                                break;
-                            }
+                let next_timer_gen = this
+                    .update(cx, |this, cx| {
+                        let entity = win_handle.entity(cx).ok()?;
+                        let any_handle: AnyWindowHandle = win_handle.into();
+                        let next_timer_gen = this
+                            .active_presentation
+                            .as_mut()
+                            .map(|p| {
+                                p.external_timer_gen =
+                                    p.external_timer_gen.wrapping_add(1).max(1);
+                                p.external_timer_gen
+                            })
+                            .unwrap_or(1);
+                        if let Some(pres) = this.active_presentation.as_mut() {
+                            pres.external_stage = Some(ExternalStageHandle {
+                                window: any_handle,
+                                entity,
+                                display_id,
+                                started_at: Instant::now(),
+                                timer_gen: next_timer_gen,
+                            });
+                            pres.show_grid = false;
+                            pres.hud_visible = false;
+                            pres.status_msg =
+                                Some("Presenting full screen on external display".into());
                         }
+                        cx.notify();
+                        Some(next_timer_gen)
                     })
-                    .detach();
+                    .ok()
+                    .flatten();
+                let Some(next_timer_gen) = next_timer_gen else {
+                    return;
+                };
+                // Start 1-second presenter clock ticker while external stage is live.
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(1))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |this, cx| {
+                            let active_display = this
+                                .active_presentation
+                                .as_ref()
+                                .and_then(|p| p.external_stage.as_ref())
+                                .filter(|s| s.timer_gen == next_timer_gen)
+                                .map(|s| s.display_id);
+                            let Some(ext_id) = active_display else {
+                                return false;
+                            };
+                            let still_connected = cx.displays().iter().any(|d| d.id() == ext_id);
+                            if !still_connected {
+                                this.close_external_presentation_stage(cx);
+                                if let Some(pres) = this.active_presentation.as_mut() {
+                                    pres.status_msg = Some("External display disconnected".into());
+                                }
+                                cx.notify();
+                                return false;
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
                 }
             }
             Err(e) => {
-                if let Some(pres) = self.active_presentation.as_mut() {
-                    pres.status_msg = Some(format!("Could not open external display: {e:#}"));
-                }
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(pres) = this.active_presentation.as_mut() {
+                        pres.status_msg =
+                            Some(format!("Could not open external display: {e:#}"));
+                    }
+                    cx.notify();
+                });
             }
-        }
+        })
+        .detach();
         self.focus_handle.focus(window, cx);
         cx.notify();
     }

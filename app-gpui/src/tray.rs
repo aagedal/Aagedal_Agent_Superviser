@@ -41,8 +41,7 @@ impl TrayController {
         let icon = load_tray_icon()?;
         let menu = build_menu(&backend.app)?;
         let tray = TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_icon_as_template(true)
+            .with_icon_templated(icon)
             .with_tooltip("Agent Superviser")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(true)

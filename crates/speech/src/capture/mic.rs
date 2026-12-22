@@ -108,7 +108,7 @@ impl MicCapture {
 
                 let build_res = match sample_format {
                     SampleFormat::F32 => device.build_input_stream(
-                        &stream_cfg,
+                        stream_cfg,
                         move |data: &[f32], _| {
                             if stop_cb.load(Ordering::Relaxed) {
                                 return;
@@ -119,7 +119,7 @@ impl MicCapture {
                         None,
                     ),
                     SampleFormat::I16 => device.build_input_stream(
-                        &stream_cfg,
+                        stream_cfg,
                         move |data: &[i16], _| {
                             if stop_cb.load(Ordering::Relaxed) {
                                 return;
@@ -132,7 +132,7 @@ impl MicCapture {
                         None,
                     ),
                     SampleFormat::U16 => device.build_input_stream(
-                        &stream_cfg,
+                        stream_cfg,
                         move |data: &[u16], _| {
                             if stop_cb.load(Ordering::Relaxed) {
                                 return;
