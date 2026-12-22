@@ -99,6 +99,15 @@ pub fn project_file(app: &App, project: &str, path: &str) -> Option<FileInfo> {
     project_file_for_chat(app, project, None, path)
 }
 
+fn is_hidden_in_project(project: &superviser_core::project::Project, file: &Path) -> bool {
+    if project.hidden_paths.is_empty() {
+        return false;
+    }
+    let roots: Vec<PathBuf> = project.folders.iter().map(|f| f.path.clone()).collect();
+    superviser_core::project::matching_path_rule_for_roots(file, &roots, &project.hidden_paths)
+        .is_some()
+}
+
 /// Like [`project_file`], resolving relative paths against `chat_id`'s linked worktree when present.
 pub fn project_file_for_chat(
     app: &App,
@@ -106,7 +115,11 @@ pub fn project_file_for_chat(
     chat_id: Option<&str>,
     path: &str,
 ) -> Option<FileInfo> {
-    let found = project_with_chat_root(app, project, chat_id)?.find(path)?;
+    let proj = project_with_chat_root(app, project, chat_id)?;
+    let found = proj.find(path)?;
+    if is_hidden_in_project(&proj, &found) {
+        return None;
+    }
     Some(FileInfo {
         runs_code: runs_code(&found),
         is_dir: found.is_dir(),
@@ -199,6 +212,9 @@ pub fn extract_project_files_for_chat(
             continue;
         }
         if let Some(found) = project.find(candidate) {
+            if is_hidden_in_project(&project, &found) {
+                continue;
+            }
             let is_dir = found.is_dir();
             let path_str = found.display().to_string();
             if !is_dir && seen_paths.insert(path_str.clone()) {
@@ -284,13 +300,13 @@ pub fn read_file_in_project(
             project.name
         );
     }
-    let meta = std::fs::metadata(&file)?;
+    use std::io::Read as _;
+    let mut handle = std::fs::File::open(&file)?;
+    let meta = handle.metadata()?;
     if !meta.is_file() {
         anyhow::bail!("{clean} is not a regular file");
     }
     let byte_len = meta.len();
-    use std::io::Read as _;
-    let mut handle = std::fs::File::open(&file)?;
     let mut buf = Vec::with_capacity((byte_len as usize).min(MAX_FILE_PREVIEW_BYTES + 1));
     handle
         .by_ref()
@@ -387,6 +403,17 @@ pub fn open_file_for_chat(
     let file = project
         .find(path)
         .ok_or_else(|| anyhow::anyhow!("{path} isn't in this project's folders"))?;
+    let roots: Vec<PathBuf> = project.folders.iter().map(|f| f.path.clone()).collect();
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        &file,
+        &roots,
+        &project.hidden_paths,
+    ) {
+        anyhow::bail!(
+            "Blocked by project {}: `{path}` matches hidden path rule `{rule}`.",
+            project.name
+        );
+    }
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("/usr/bin/open")
     } else if cfg!(windows) {

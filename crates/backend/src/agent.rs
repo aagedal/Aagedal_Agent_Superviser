@@ -337,8 +337,14 @@ fn run_bounded_git_mention_cmd_raw(workspace_root: &Path, args: &[&str]) -> Opti
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn format_filtered_git_diff_mention(raw: &str, hidden_paths: &[String]) -> String {
-    let filtered = filter_diff_excluding_hidden(raw, hidden_paths);
+fn git_repo_prefix(workspace_root: &Path) -> String {
+    let raw = run_bounded_git_mention_cmd_raw(workspace_root, &["rev-parse", "--show-prefix"])
+        .unwrap_or_default();
+    raw.trim().trim_start_matches('/').to_string()
+}
+
+fn format_filtered_git_diff_mention(raw: &str, hidden_paths: &[String], repo_prefix: &str) -> String {
+    let filtered = filter_diff_excluding_hidden_with_prefix(raw, hidden_paths, repo_prefix);
     let trimmed = filtered.trim();
     if trimmed.is_empty() {
         "(empty)".to_string()
@@ -351,11 +357,14 @@ fn run_filtered_git_show_mention(
     workspace_root: &Path,
     git_ref: &str,
     hidden_paths: &[String],
+    repo_prefix: &str,
 ) -> Option<String> {
-    // Reject non-commit/non-tag objects (e.g. raw blob/tree OIDs) so `@git:<blob>` can never
-    // dump hidden file contents bypassing diff path filtering.
-    let obj_type = run_bounded_git_mention_cmd_raw(workspace_root, &["cat-file", "-t", git_ref])?;
-    if !matches!(obj_type.trim(), "commit" | "tag") {
+    // Peel annotated tags (`<ref>^{}`) and require a commit so neither raw blob/tree OIDs
+    // nor annotated tags targeting a hidden file's blob can dump raw contents bypassing diff
+    // path filtering.
+    let peeled_ref = format!("{git_ref}^{{}}");
+    let obj_type = run_bounded_git_mention_cmd_raw(workspace_root, &["cat-file", "-t", &peeled_ref])?;
+    if obj_type.trim() != "commit" {
         return None;
     }
     if hidden_paths.is_empty() {
@@ -386,7 +395,7 @@ fn run_filtered_git_show_mention(
             git_ref,
         ],
     )?;
-    let filtered_patch = filter_diff_excluding_hidden(&patch_raw, hidden_paths);
+    let filtered_patch = filter_diff_excluding_hidden_with_prefix(&patch_raw, hidden_paths, repo_prefix);
     let mut combined = header.trim().to_string();
     if !filtered_patch.trim().is_empty() {
         if !combined.is_empty() {
@@ -457,6 +466,7 @@ pub fn expand_special_at_mentions(
     }
     let path_rules = entropy::PathBoundaryRules::new(hidden_paths.clone(), Vec::new());
     let lsp = app.chats.cached_lsp_manager(project_id, &canon_root);
+    let mut cached_repo_prefix: Option<String> = None;
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut blocks: Vec<(String, String)> = Vec::new();
@@ -475,19 +485,25 @@ pub fn expand_special_at_mentions(
             if !seen.insert("diff".into()) {
                 continue;
             }
+            let prefix = cached_repo_prefix
+                .get_or_insert_with(|| git_repo_prefix(&canon_root))
+                .as_str();
             let body = run_bounded_git_mention_cmd_raw(&canon_root, &["diff", "--no-color"])
-                .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths))
+                .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths, prefix))
                 .unwrap_or_else(|| "(git diff unavailable)".into());
             Some(("@diff (git diff)".into(), body))
         } else if lower == "staged" {
             if !seen.insert("staged".into()) {
                 continue;
             }
+            let prefix = cached_repo_prefix
+                .get_or_insert_with(|| git_repo_prefix(&canon_root))
+                .as_str();
             let body = run_bounded_git_mention_cmd_raw(
                 &canon_root,
                 &["diff", "--cached", "--no-color"],
             )
-            .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths))
+            .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths, prefix))
             .unwrap_or_else(|| "(git diff --cached unavailable)".into());
             Some(("@staged (git diff --cached)".into(), body))
         } else if lower == "problems" {
@@ -510,7 +526,10 @@ pub fn expand_special_at_mentions(
             if !seen.insert(key) {
                 continue;
             }
-            let body = run_filtered_git_show_mention(&canon_root, git_ref, &hidden_paths)
+            let prefix = cached_repo_prefix
+                .get_or_insert_with(|| git_repo_prefix(&canon_root))
+                .as_str();
+            let body = run_filtered_git_show_mention(&canon_root, git_ref, &hidden_paths, prefix)
                 .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
             Some((format!("@git:{git_ref}"), body))
         } else {
@@ -861,6 +880,13 @@ pub fn estimate_prompt_context_breakdown(
         ));
         system_prompt.push_str(&automation_provider.prompt_guidance());
         extra_tools.push(automation_provider as Arc<dyn ToolProvider>);
+
+        let ask_user_provider = Arc::new(AskUserToolProvider {
+            chat_id: chat_id.unwrap_or_default().to_string(),
+            bus: app.bus.clone(),
+            pending_questions: app.chats.pending_questions.clone(),
+        });
+        extra_tools.push(ask_user_provider as Arc<dyn ToolProvider>);
     }
 
     let global_custom_prompt = app.custom_system_prompt();
@@ -1338,6 +1364,7 @@ pub struct PendingUserQuestionRequest {
 struct PendingQuestionEntry {
     request: PendingUserQuestionRequest,
     responder: tokio::sync::oneshot::Sender<String>,
+    bus: EventBus,
 }
 
 type PendingQuestionMap = Arc<Mutex<HashMap<String, PendingQuestionEntry>>>;
@@ -1394,7 +1421,14 @@ impl Chats {
             .unwrap_or_else(|e| e.into_inner())
             .remove(request_id);
         if let Some(entry) = entry {
+            let chat = entry.request.chat.clone();
+            let req_id = entry.request.request_id.clone();
+            let bus = entry.bus.clone();
             let _ = entry.responder.send(answer_json);
+            bus.emit(AppEvent::Chat(ChatEvent::UserQuestionResolved {
+                chat,
+                request_id: req_id,
+            }));
             true
         } else {
             false
@@ -1403,12 +1437,22 @@ impl Chats {
 
     /// Pending `ask_user` interactive question currently awaiting an answer for `chat`, if any.
     pub fn pending_question(&self, chat: &str) -> Option<PendingUserQuestionRequest> {
-        self.pending_questions
+        self.pending_questions_for_chat(chat).into_iter().next()
+    }
+
+    /// All pending `ask_user` interactive questions currently awaiting an answer for `chat`,
+    /// sorted deterministically by `request_id`.
+    pub fn pending_questions_for_chat(&self, chat: &str) -> Vec<PendingUserQuestionRequest> {
+        let mut out: Vec<PendingUserQuestionRequest> = self
+            .pending_questions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .find(|e| e.request.chat == chat)
+            .filter(|e| e.request.chat == chat)
             .map(|e| e.request.clone())
+            .collect();
+        out.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        out
     }
 
     /// All currently pending `ask_user` interactive questions, keyed by chat id.
@@ -1419,6 +1463,19 @@ impl Chats {
             .values()
             .map(|e| (e.request.chat.clone(), e.request.clone()))
             .collect()
+    }
+
+    /// All currently pending `ask_user` interactive questions across all chats, sorted by `request_id`.
+    pub fn all_pending_questions_list(&self) -> Vec<PendingUserQuestionRequest> {
+        let mut out: Vec<PendingUserQuestionRequest> = self
+            .pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|e| e.request.clone())
+            .collect();
+        out.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        out
     }
 
     fn clear_questions_for_chat(&self, chat: &str) {
@@ -1825,6 +1882,10 @@ impl Chats {
                 .lock()
                 .unwrap()
                 .retain(|(c, _), _| !chats_for_project.contains(c));
+            self.pending_questions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, entry| !chats_for_project.contains(&entry.request.chat));
             self.persistent_shells
                 .lock()
                 .unwrap()
@@ -1855,6 +1916,10 @@ impl Chats {
     /// Stops every active turn (when the app quits).
     pub fn stop_all(&self) {
         self.pending_approvals.lock().unwrap().clear();
+        self.pending_questions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.active_turns.lock().unwrap().clear();
         self.chat_projects.lock().unwrap().clear();
         self.lsp_managers.lock().unwrap().clear();
@@ -3191,6 +3256,25 @@ async fn run_project_turn(
         .persistent_shell
         .unwrap_or(entropy_cfg.persistent_shell == Some(true));
 
+    // Merge `.entropy/config.toml` / global Entropy path boundaries with project settings BEFORE
+    // constructing Seatbelt / Linux VM sandboxes so bash cannot bypass `.entropy` path rules.
+    let mut approval_rules = entropy_cfg.permissions.clone();
+    for cmd in &project.allowed_commands {
+        if !approval_rules.allow_commands.contains(cmd) {
+            approval_rules.allow_commands.push(cmd.clone());
+        }
+    }
+    for rule in &project.hidden_paths {
+        if !approval_rules.hidden_paths.contains(rule) {
+            approval_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !approval_rules.write_protected_paths.contains(rule) {
+            approval_rules.write_protected_paths.push(rule.clone());
+        }
+    }
+
     let IsolationRuntime {
         runner,
         stateless_runner,
@@ -3211,8 +3295,8 @@ async fn run_project_turn(
                     project.network,
                     &project.blocked_programs,
                     seatbelt::ProjectPathRules {
-                        hidden: &project.hidden_paths,
-                        write_protected: &project.write_protected_paths,
+                        hidden: &approval_rules.hidden_paths,
+                        write_protected: &approval_rules.write_protected_paths,
                     },
                     project.allow_common_dirs,
                     &[],
@@ -3267,8 +3351,8 @@ async fn run_project_turn(
                 let main_c = main.clone();
                 let rel_c = related.clone();
                 let net = project.network;
-                let hidden_paths = project.hidden_paths.clone();
-                let write_protected_paths = project.write_protected_paths.clone();
+                let hidden_paths = approval_rules.hidden_paths.clone();
+                let write_protected_paths = approval_rules.write_protected_paths.clone();
                 let bus = app.bus.clone();
                 let cid = chat.id.clone();
                 let vm = tokio::task::spawn_blocking(move || -> anyhow::Result<ShellVm> {
@@ -3389,22 +3473,6 @@ async fn run_project_turn(
         .unwrap_or(EditMode::Replace);
     let runner_for_extras = stateless_runner.clone();
     let runner_for_subagents = stateless_runner;
-    let mut approval_rules = entropy_cfg.permissions.clone();
-    for cmd in &project.allowed_commands {
-        if !approval_rules.allow_commands.contains(cmd) {
-            approval_rules.allow_commands.push(cmd.clone());
-        }
-    }
-    for rule in &project.hidden_paths {
-        if !approval_rules.hidden_paths.contains(rule) {
-            approval_rules.hidden_paths.push(rule.clone());
-        }
-    }
-    for rule in &project.write_protected_paths {
-        if !approval_rules.write_protected_paths.contains(rule) {
-            approval_rules.write_protected_paths.push(rule.clone());
-        }
-    }
 
     let mut workspace = Workspace::new(&ws_folders, runner, edits)?
         .with_bash_only(minimal_context)
@@ -3422,13 +3490,13 @@ async fn run_project_turn(
     if let Some(mapper) = path_mapper {
         workspace = workspace.with_path_mapper(mapper);
     }
-    if !project.hidden_paths.is_empty() || !project.write_protected_paths.is_empty() {
+    if !approval_rules.hidden_paths.is_empty() || !approval_rules.write_protected_paths.is_empty() {
         let roots: Vec<PathBuf> = ws_folders.iter().map(|f| f.path.clone()).collect();
         workspace = workspace.with_host_fs(Arc::new(ProjectPathPolicyFs {
             project_name: project.name.clone(),
             roots,
-            hidden_paths: project.hidden_paths.clone(),
-            write_protected_paths: project.write_protected_paths.clone(),
+            hidden_paths: approval_rules.hidden_paths.clone(),
+            write_protected_paths: approval_rules.write_protected_paths.clone(),
         }));
     }
 
@@ -3992,6 +4060,7 @@ impl ToolProvider for AskUserToolProvider {
                     PendingQuestionEntry {
                         request,
                         responder: tx,
+                        bus: self.bus.clone(),
                     },
                 );
             let _cleanup_guard = PendingQuestionGuard {
@@ -5168,16 +5237,39 @@ fn build_fresh_review_prompt(
     prompt
 }
 
-fn diff_section_touches_hidden(section: &str, hidden_paths: &[String]) -> bool {
+fn path_matches_hidden_with_prefix(
+    clean: &str,
+    hidden_paths: &[String],
+    repo_prefix: &str,
+) -> bool {
+    if clean.is_empty() || clean == "/dev/null" {
+        return false;
+    }
+    if superviser_core::project::matching_path_rule(clean, hidden_paths).is_some() {
+        return true;
+    }
+    if !repo_prefix.is_empty()
+        && let Some(rel) = clean.strip_prefix(repo_prefix)
+        && !rel.is_empty()
+        && superviser_core::project::matching_path_rule(rel, hidden_paths).is_some()
+    {
+        return true;
+    }
+    false
+}
+
+fn diff_section_touches_hidden(
+    section: &str,
+    hidden_paths: &[String],
+    repo_prefix: &str,
+) -> bool {
     let matches_hidden = |raw_path: &str| {
         let unescaped = crate::git::unescape_git_c_path(raw_path);
         let clean = unescaped
             .strip_prefix("a/")
             .or_else(|| unescaped.strip_prefix("b/"))
             .unwrap_or(&unescaped);
-        !clean.is_empty()
-            && clean != "/dev/null"
-            && superviser_core::project::matching_path_rule(clean, hidden_paths).is_some()
+        path_matches_hidden_with_prefix(clean, hidden_paths, repo_prefix)
     };
 
     for line in section.lines() {
@@ -5250,7 +5342,11 @@ fn diff_section_touches_hidden(section: &str, hidden_paths: &[String]) -> bool {
     false
 }
 
-fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
+pub(crate) fn filter_diff_excluding_hidden_with_prefix(
+    diff: &str,
+    hidden_paths: &[String],
+    repo_prefix: &str,
+) -> String {
     if hidden_paths.is_empty() || diff.is_empty() {
         return diff.to_string();
     }
@@ -5260,7 +5356,7 @@ fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
     for line in diff.split_inclusive('\n') {
         if pos > section_start && line.starts_with("diff --git ") {
             let section = &diff[section_start..pos];
-            if !diff_section_touches_hidden(section, hidden_paths) {
+            if !diff_section_touches_hidden(section, hidden_paths, repo_prefix) {
                 out.push_str(section);
             }
             section_start = pos;
@@ -5269,14 +5365,19 @@ fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
     }
     if section_start < diff.len() {
         let section = &diff[section_start..];
-        if !diff_section_touches_hidden(section, hidden_paths) {
+        if !diff_section_touches_hidden(section, hidden_paths, repo_prefix) {
             out.push_str(section);
         }
     }
     out
 }
 
-fn format_filtered_numstat(numstat_z: &[u8], hidden_paths: &[String]) -> String {
+#[cfg(test)]
+fn filter_diff_excluding_hidden(diff: &str, hidden_paths: &[String]) -> String {
+    filter_diff_excluding_hidden_with_prefix(diff, hidden_paths, "")
+}
+
+fn format_filtered_numstat(numstat_z: &[u8], hidden_paths: &[String], repo_prefix: &str) -> String {
     let mut lines = Vec::new();
     let mut recs = numstat_z.split(|&b| b == 0);
     while let Some(rec) = recs.next() {
@@ -5297,14 +5398,14 @@ fn format_filtered_numstat(numstat_z: &[u8], hidden_paths: &[String]) -> String 
                 .next()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
-            if superviser_core::project::matching_path_rule(&old_p, hidden_paths).is_some()
-                || superviser_core::project::matching_path_rule(&new_p, hidden_paths).is_some()
+            if path_matches_hidden_with_prefix(&old_p, hidden_paths, repo_prefix)
+                || path_matches_hidden_with_prefix(&new_p, hidden_paths, repo_prefix)
             {
                 continue;
             }
             lines.push(format!(" {old_p} => {new_p} | +{added} -{deleted}"));
         } else {
-            if superviser_core::project::matching_path_rule(path, hidden_paths).is_some() {
+            if path_matches_hidden_with_prefix(path, hidden_paths, repo_prefix) {
                 continue;
             }
             lines.push(format!(" {path} | +{added} -{deleted}"));
@@ -5313,7 +5414,7 @@ fn format_filtered_numstat(numstat_z: &[u8], hidden_paths: &[String]) -> String 
     lines.join("\n")
 }
 
-fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String]) -> String {
+fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String], repo_prefix: &str) -> String {
     if hidden_paths.is_empty() || status.is_empty() {
         return status.to_string();
     }
@@ -5323,7 +5424,7 @@ fn filter_status_excluding_hidden(status: &str, hidden_paths: &[String]) -> Stri
             let path_part = line.get(3..).unwrap_or(line).trim();
             !path_part.split(" -> ").any(|p| {
                 let clean = crate::git::unescape_git_c_path(p);
-                superviser_core::project::matching_path_rule(&clean, hidden_paths).is_some()
+                path_matches_hidden_with_prefix(&clean, hidden_paths, repo_prefix)
             })
         })
         .collect::<Vec<_>>()
@@ -5371,10 +5472,22 @@ fn collect_git_review_snapshot(
         }
     }
 
+    let repo_prefix = run_git(&["rev-parse", "--show-prefix"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .trim_start_matches('/')
+                .to_string()
+        })
+        .unwrap_or_default();
+
     let status_out = run_git(&["status", "--short"])?;
     let status_short = filter_status_excluding_hidden(
         &String::from_utf8_lossy(&status_out.stdout),
         hidden_paths,
+        &repo_prefix,
     );
 
     let run_filtered_stat = |diff_target: Option<&str>| -> anyhow::Result<String> {
@@ -5391,7 +5504,11 @@ fn collect_git_review_snapshot(
                 }
                 None => run_git(&["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z"])?,
             };
-            Ok(format_filtered_numstat(&numstat_out.stdout, hidden_paths))
+            Ok(format_filtered_numstat(
+                &numstat_out.stdout,
+                hidden_paths,
+                &repo_prefix,
+            ))
         }
     };
 
@@ -5401,7 +5518,11 @@ fn collect_git_review_snapshot(
         (
             format!("Diff against `{base}`"),
             diff_stat,
-            filter_diff_excluding_hidden(&String::from_utf8_lossy(&diff_out.stdout), hidden_paths),
+            filter_diff_excluding_hidden_with_prefix(
+                &String::from_utf8_lossy(&diff_out.stdout),
+                hidden_paths,
+                &repo_prefix,
+            ),
         )
     } else {
         let has_head = run_git(&["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -5414,9 +5535,10 @@ fn collect_git_review_snapshot(
             (
                 "Working tree + staged changes vs `HEAD`".to_string(),
                 diff_stat,
-                filter_diff_excluding_hidden(
+                filter_diff_excluding_hidden_with_prefix(
                     &String::from_utf8_lossy(&diff_out.stdout),
                     hidden_paths,
+                    &repo_prefix,
                 ),
             )
         } else {
@@ -5425,9 +5547,10 @@ fn collect_git_review_snapshot(
             (
                 "Uncommitted working tree changes".to_string(),
                 diff_stat,
-                filter_diff_excluding_hidden(
+                filter_diff_excluding_hidden_with_prefix(
                     &String::from_utf8_lossy(&diff_out.stdout),
                     hidden_paths,
+                    &repo_prefix,
                 ),
             )
         }
@@ -7011,9 +7134,31 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(filtered.contains("fn b() {}"));
 
         let numstat_z = b"1\t1\tmy secrets/token.txt\x002\t0\tsrc/lib.rs\x00";
-        let stat = format_filtered_numstat(numstat_z, &hidden);
+        let stat = format_filtered_numstat(numstat_z, &hidden, "");
         assert!(!stat.contains("my secrets"));
         assert!(stat.contains("src/lib.rs"));
+
+        // Subdirectory workspace: repo-root diff path `apps/web/config/secret.key` must match
+        // workspace-anchored hidden rule `config/secret.key` when repo_prefix is `apps/web/`.
+        let subdir_hidden = vec!["config/secret.key".to_string()];
+        let subdir_diff = "\
+diff --git a/apps/web/config/secret.key b/apps/web/config/secret.key
+--- a/apps/web/config/secret.key
++++ b/apps/web/config/secret.key
+@@ -1 +1 @@
+-old
++SUBDIR_SECRET
+diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
+--- a/apps/web/src/app.ts
++++ b/apps/web/src/app.ts
+@@ -1 +1 @@
+-a
++b
+";
+        let subdir_filtered =
+            filter_diff_excluding_hidden_with_prefix(subdir_diff, &subdir_hidden, "apps/web/");
+        assert!(!subdir_filtered.contains("SUBDIR_SECRET"));
+        assert!(subdir_filtered.contains("+b"));
     }
 
     #[test]
