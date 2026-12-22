@@ -59,13 +59,22 @@ impl PendingUserQuestion {
             .iter()
             .enumerate()
             .map(|(qi, q)| {
-                let chosen: Vec<&str> = self.selected[qi]
-                    .iter()
-                    .filter_map(|&oi| q.options.get(oi).map(String::as_str))
-                    .collect();
                 let custom = self.custom_answers[qi].trim();
-                let mut combined: Vec<String> = chosen.into_iter().map(str::to_string).collect();
-                if !custom.is_empty() {
+                let mut combined: Vec<String> = if !q.multi_select && !custom.is_empty() {
+                    // For single-select questions, an explicit custom "Other…" answer overrides
+                    // any previously highlighted preset option so we never send conflicting answers.
+                    vec![custom.to_string()]
+                } else {
+                    let mut out: Vec<String> = self.selected[qi]
+                        .iter()
+                        .filter_map(|&oi| q.options.get(oi).map(|s| s.to_string()))
+                        .collect();
+                    if !custom.is_empty() {
+                        out.push(custom.to_string());
+                    }
+                    out
+                };
+                if combined.is_empty() && !custom.is_empty() {
                     combined.push(custom.to_string());
                 }
                 serde_json::json!({
@@ -84,7 +93,7 @@ impl PendingUserQuestion {
 }
 
 impl ChatWindow {
-    /// Returns the pending `ask_user` question belonging to the currently visible Builtin thread.
+    /// Returns the front pending `ask_user` question belonging to the currently visible Builtin thread.
     pub(super) fn active_pending_user_question(&self) -> Option<&PendingUserQuestion> {
         if self.engine != ChatEngine::Builtin {
             return None;
@@ -92,6 +101,7 @@ impl ChatWindow {
         let sid = self.active_session.as_deref()?;
         self.pending_user_questions_by_session
             .get(sid)
+            .and_then(|q| q.front())
             .filter(|q| q.chat_id == sid)
     }
 
@@ -104,7 +114,10 @@ impl ChatWindow {
         let Some(sid) = self.active_session.as_deref() else {
             return;
         };
-        if let Some(pending) = self.pending_user_questions_by_session.get_mut(sid)
+        if let Some(pending) = self
+            .pending_user_questions_by_session
+            .get_mut(sid)
+            .and_then(|q| q.front_mut())
             && pending.active_idx < pending.custom_answers.len()
         {
             pending.custom_answers[pending.active_idx] =
@@ -141,21 +154,42 @@ impl ChatWindow {
         let Some(sid) = self.active_session.clone() else {
             return;
         };
-        let Some(mut pending) = self.pending_user_questions_by_session.remove(&sid) else {
+        let Some(mut pending) = self
+            .pending_user_questions_by_session
+            .get_mut(&sid)
+            .and_then(|q| q.pop_front())
+        else {
             return;
         };
         let active_q = pending.active_idx;
         let custom_now = self.ask_user_other_input.read(cx).value().trim().to_string();
         if active_q < pending.custom_answers.len() {
             pending.custom_answers[active_q] = custom_now;
+            if !pending.custom_answers[active_q].is_empty()
+                && pending
+                    .questions
+                    .get(active_q)
+                    .is_some_and(|q| !q.multi_select)
+            {
+                pending.selected[active_q].clear();
+            }
         }
         if !skipped && !pending.has_any_answer() {
-            self.pending_user_questions_by_session.insert(sid, pending);
+            self.pending_user_questions_by_session
+                .entry(sid)
+                .or_default()
+                .push_front(pending);
             cx.notify();
             return;
         }
-        self.ask_user_other_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if self
+            .pending_user_questions_by_session
+            .get(&sid)
+            .is_some_and(|q| q.is_empty())
+        {
+            self.pending_user_questions_by_session.remove(&sid);
+        }
+        self.sync_ask_user_input_for_active(window, cx);
         let payload = if skipped {
             r#"{"skipped":true,"note":"User skipped the clarifying questions; proceed with reasonable defaults."}"#.to_string()
         } else {
@@ -184,7 +218,11 @@ impl ChatWindow {
         };
         let cur_text = self.ask_user_other_input.read(cx).value().to_string();
         let next_custom = {
-            let Some(pending) = self.pending_user_questions_by_session.get_mut(sid) else {
+            let Some(pending) = self
+                .pending_user_questions_by_session
+                .get_mut(sid)
+                .and_then(|q| q.front_mut())
+            else {
                 return;
             };
             if next_idx >= pending.questions.len() || next_idx == pending.active_idx {
@@ -362,7 +400,11 @@ impl ChatWindow {
                                 row.children((0..total).map(|ti| {
                                     let active = ti == qi;
                                     let answered = !pending.selected[ti].is_empty()
-                                        || !pending.custom_answers[ti].trim().is_empty();
+                                        || if active {
+                                            custom_non_empty
+                                        } else {
+                                            !pending.custom_answers[ti].trim().is_empty()
+                                        };
                                     h_flex()
                                         .id(("ask-q-tab", ti))
                                         .cursor_pointer()
@@ -449,8 +491,10 @@ impl ChatWindow {
                                 let mut clear_other_input = false;
                                 if this.engine == ChatEngine::Builtin
                                     && let Some(sid) = this.active_session.as_deref()
-                                    && let Some(pend) =
-                                        this.pending_user_questions_by_session.get_mut(sid)
+                                    && let Some(pend) = this
+                                        .pending_user_questions_by_session
+                                        .get_mut(sid)
+                                        .and_then(|q| q.front_mut())
                                 {
                                     let multi = pend
                                         .questions

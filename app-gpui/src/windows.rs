@@ -18,12 +18,17 @@ use crate::setup::SetupWindow;
 use crate::theme::apply_theme;
 use crate::tray::TrayController;
 
+pub type MainWindowReadyCallback = Box<dyn FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App)>;
+
 pub struct AppGlobals {
     pub backend: Arc<Backend>,
     pub tray: Option<TrayController>,
     pub main_window: Option<(AnyWindowHandle, Entity<MainWindow>)>,
+    pub main_window_opening: bool,
+    pub main_window_waiters: Vec<MainWindowReadyCallback>,
     pub popout_windows: Vec<(AnyWindowHandle, Entity<crate::chat::ChatWindow>)>,
     pub setup: Option<(AnyWindowHandle, Entity<SetupWindow>)>,
+    pub setup_opening: bool,
     pub icon_refresh_gen: u64,
 }
 
@@ -454,6 +459,15 @@ fn spawn_main_window_then(
     cx: &mut App,
     on_opened: impl FnOnce(AnyWindowHandle, Entity<MainWindow>, &mut App) + 'static,
 ) {
+    {
+        let globals = cx.global_mut::<AppGlobals>();
+        if globals.main_window_opening {
+            globals.main_window_waiters.push(Box::new(on_opened));
+            return;
+        }
+        globals.main_window_opening = true;
+    }
+
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
     let options = unified_main_options(mode, cx);
@@ -478,14 +492,39 @@ fn spawn_main_window_then(
     cx.spawn(async move |cx| match open_task.await {
         Ok((handle, entity)) => {
             cx.update(|cx| {
-                cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let (existing_main, waiters) = {
+                    let globals = cx.global_mut::<AppGlobals>();
+                    globals.main_window_opening = false;
+                    (
+                        globals.main_window.clone(),
+                        std::mem::take(&mut globals.main_window_waiters),
+                    )
+                };
+                let (active_handle, active_entity) = if let Some((existing_h, existing_e)) =
+                    existing_main
+                    && existing_h.update(cx, |_, _, _| {}).is_ok()
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    (existing_h, existing_e)
+                } else {
+                    cx.global_mut::<AppGlobals>().main_window = Some((handle, entity.clone()));
+                    (handle, entity)
+                };
+                let _ = active_handle.update(cx, |_, window, _| window.activate_window());
                 activate_regular(cx);
-                on_opened(handle, entity, cx);
+                on_opened(active_handle, active_entity.clone(), cx);
+                for waiter in waiters {
+                    waiter(active_handle, active_entity.clone(), cx);
+                }
             });
         }
         Err(e) => {
             tracing::warn!("opening main window: {e:#}");
+            cx.update(|cx| {
+                let globals = cx.global_mut::<AppGlobals>();
+                globals.main_window_opening = false;
+                globals.main_window_waiters.clear();
+            });
         }
     })
     .detach();
@@ -1021,6 +1060,13 @@ pub fn open_setup(cx: &mut App) {
             activate_regular(cx);
             return;
         }
+        {
+            let globals = cx.global_mut::<AppGlobals>();
+            if globals.setup_opening {
+                return;
+            }
+            globals.setup_opening = true;
+        }
 
         let backend = cx.global::<AppGlobals>().backend.clone();
         let title = if backend.app.mode_chosen() {
@@ -1042,12 +1088,29 @@ pub fn open_setup(cx: &mut App) {
         cx.spawn(async move |cx| match open_task.await {
             Ok((handle, entity)) => {
                 cx.update(|cx| {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    let existing_setup = {
+                        let globals = cx.global_mut::<AppGlobals>();
+                        globals.setup_opening = false;
+                        globals.setup.clone()
+                    };
+                    if let Some((existing_h, _)) = existing_setup
+                        && existing_h.update(cx, |_, _, _| {}).is_ok()
+                    {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        let _ = existing_h.update(cx, |_, window, _| window.activate_window());
+                    } else {
+                        cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
+                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    }
                     activate_regular(cx);
-                    cx.global_mut::<AppGlobals>().setup = Some((handle, entity));
                 });
             }
-            Err(e) => tracing::warn!("opening setup window: {e:#}"),
+            Err(e) => {
+                tracing::warn!("opening setup window: {e:#}");
+                cx.update(|cx| {
+                    cx.global_mut::<AppGlobals>().setup_opening = false;
+                });
+            }
         })
         .detach();
     });

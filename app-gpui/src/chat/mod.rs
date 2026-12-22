@@ -79,6 +79,7 @@ mod file_viewer;
 mod html_preview;
 mod split_pane;
 mod terminal_drawer;
+pub use terminal_drawer::terminate_all_active_terminal_trees;
 mod context_popovers;
 mod desk_drawer;
 mod events;
@@ -483,7 +484,8 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
-    pending_user_questions_by_session: HashMap<String, ask_user_card::PendingUserQuestion>,
+    pending_user_questions_by_session:
+        HashMap<String, std::collections::VecDeque<ask_user_card::PendingUserQuestion>>,
     ask_user_other_input: Entity<InputState>,
     _ask_user_other_sub: Subscription,
     // Single-window side-by-side Split Thread View (⌘\)
@@ -734,9 +736,12 @@ impl ChatWindow {
             },
         );
         let desk_meeting_notes_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(
-                "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
-            )
+            TextareaState::new(window, cx)
+                .placeholder(
+                    "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
+                )
+                .rows(6)
+                .auto_grow(6, 16)
         });
         let desk_meeting_notes_sub = cx.subscribe_in(
             &desk_meeting_notes_input,
@@ -781,9 +786,12 @@ impl ChatWindow {
             },
         );
         let desk_detail_notes_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(
-                "Add attendee names, acronyms, terms, or context — used by Summarize and Re-transcribe to self-correct spelling…",
-            )
+            TextareaState::new(window, cx)
+                .placeholder(
+                    "Add attendee names, acronyms, terms, or context — used by Summarize and Re-transcribe to self-correct spelling…",
+                )
+                .rows(6)
+                .auto_grow(6, 16)
         });
         let desk_detail_notes_sub = cx.subscribe_in(
             &desk_detail_notes_input,
@@ -861,8 +869,12 @@ impl ChatWindow {
         );
         let pres_edit_title_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Slide title"));
-        let pres_edit_bullets_input =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("One bullet per line…"));
+        let pres_edit_bullets_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("One bullet per line…")
+                .rows(4)
+                .auto_grow(4, 12)
+        });
         let pres_edit_notes_input =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("Click to type speaker notes for this slide…"));
         let pres_edit_notes_sub = cx.subscribe_in(
@@ -7088,8 +7100,11 @@ impl Render for ChatWindow {
         let p = palette(is_dark);
 
         // Short-circuit building the hidden chat workspace when the opaque fullscreen
-        // presentation overlay is active.
+        // presentation overlay is active (and ensure any native WebView is hidden beneath it).
         if let Some(pres) = self.active_presentation.as_ref() {
+            if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+                host.hide();
+            }
             return h_flex()
                 .id("chat-window-root")
                 .relative()
@@ -8020,6 +8035,9 @@ impl Render for ChatWindow {
             || self.show_shortcuts_help
             || self.show_projects_popout
             || self.show_skills_panel
+            || self.show_new_chat_modal
+            || self.show_new_project_modal
+            || self.show_recent_switcher
             || self.git_panel.is_some()
             || self.inspected_image.is_some()
             || self.pending_handoff.is_some()

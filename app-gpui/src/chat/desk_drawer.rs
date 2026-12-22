@@ -3621,11 +3621,7 @@ impl ChatWindow {
                         "Names, acronyms, and notes written here are fed live into the speech & summary models to self-correct spelling.",
                     ),
                 )
-                .child(
-                    div()
-                        .h(px(160.0))
-                        .child(Textarea::new(&self.desk_meeting_notes_input)),
-                );
+                .child(Textarea::new(&self.desk_meeting_notes_input).w_full());
             body = body.child(notes_card);
 
             let mut seg_list = v_flex()
@@ -6046,11 +6042,7 @@ impl ChatWindow {
                         "Add attendee names, acronyms, or notes — Re-transcribe and Summarize use them to self-correct spelling.",
                     ),
                 )
-                .child(
-                    div()
-                        .h(px(150.0))
-                        .child(Textarea::new(&self.desk_detail_notes_input)),
-                ),
+                .child(Textarea::new(&self.desk_detail_notes_input).w_full()),
         );
 
         // 4. Inline Timestamped Transcript Viewer (with search, copy, speaker rename & line edit)

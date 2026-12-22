@@ -148,10 +148,18 @@ impl Render for AudienceStageWindow {
             .bg(backdrop)
             .items_center()
             .justify_center()
-            .on_key_down(move |ev: &KeyDownEvent, _window, cx| {
+            .on_key_down(move |ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 let mods = &ev.keystroke.modifiers;
                 if mods.platform || mods.control || mods.alt {
+                    return;
+                }
+                if matches!(key, "escape" | "f") {
+                    if let Some(parent_ent) = parent.upgrade() {
+                        parent_ent.update(cx, |this, cx| this.stop_external_presentation(cx));
+                    } else {
+                        window.remove_window();
+                    }
                     return;
                 }
                 let Some(parent_ent) = parent.upgrade() else {
@@ -163,9 +171,6 @@ impl Render for AudienceStageWindow {
                     }
                     "left" | "up" | "pageup" => {
                         parent_ent.update(cx, |this, cx| this.presentation_step(-1, cx));
-                    }
-                    "escape" | "f" => {
-                        parent_ent.update(cx, |this, cx| this.stop_external_presentation(cx));
                     }
                     _ => {}
                 }
@@ -269,6 +274,7 @@ pub(super) struct ActivePresentation {
     pub last_cursor_pos: Option<Point<Pixels>>,
     pub external_stage: Option<ExternalStageHandle>,
     pub external_timer_gen: u64,
+    pub external_stage_opening_gen: u64,
     pub hydrating_inputs: bool,
     pub needs_edit_hydration: bool,
     pub notes_dirty: bool,
@@ -1245,6 +1251,7 @@ impl ChatWindow {
                             last_cursor_pos: None,
                             external_stage: None,
                             external_timer_gen: 0,
+                            external_stage_opening_gen: 0,
                             hydrating_inputs: false,
                             needs_edit_hydration: false,
                             notes_dirty: false,
@@ -1406,6 +1413,9 @@ impl ChatWindow {
 
     /// Closes any dedicated external-monitor audience stage window without touching local state.
     pub(super) fn close_external_presentation_stage(&mut self, cx: &mut Context<Self>) {
+        if let Some(pres) = self.active_presentation.as_mut() {
+            pres.external_stage_opening_gen = pres.external_stage_opening_gen.wrapping_add(1);
+        }
         let ext = self
             .active_presentation
             .as_mut()
@@ -1439,10 +1449,18 @@ impl ChatWindow {
                 pres.entered_fullscreen = false;
             }
         }
-        let Some((deck, images, slide_idx)) = self
+        let Some((deck, images, slide_idx, open_gen)) = self
             .active_presentation
-            .as_ref()
-            .map(|p| (p.deck.clone(), p.slide_images.clone(), p.slide_idx))
+            .as_mut()
+            .map(|p| {
+                p.external_stage_opening_gen = p.external_stage_opening_gen.wrapping_add(1).max(1);
+                (
+                    p.deck.clone(),
+                    p.slide_images.clone(),
+                    p.slide_idx,
+                    p.external_stage_opening_gen,
+                )
+            })
         else {
             return;
         };
@@ -1477,37 +1495,48 @@ impl ChatWindow {
         });
         cx.spawn(async move |this, cx| match open_task.await {
             Ok(win_handle) => {
+                let any_handle: AnyWindowHandle = win_handle.into();
                 let next_timer_gen = this
                     .update(cx, |this, cx| {
-                        let entity = win_handle.entity(cx).ok()?;
-                        let any_handle: AnyWindowHandle = win_handle.into();
-                        let next_timer_gen = this
-                            .active_presentation
-                            .as_mut()
-                            .map(|p| {
-                                p.external_timer_gen =
-                                    p.external_timer_gen.wrapping_add(1).max(1);
-                                p.external_timer_gen
-                            })
-                            .unwrap_or(1);
-                        if let Some(pres) = this.active_presentation.as_mut() {
-                            pres.external_stage = Some(ExternalStageHandle {
-                                window: any_handle,
-                                entity,
-                                display_id,
-                                started_at: Instant::now(),
-                                timer_gen: next_timer_gen,
-                            });
-                            pres.show_grid = false;
-                            pres.hud_visible = false;
-                            pres.status_msg =
-                                Some("Presenting full screen on external display".into());
+                        let Some(pres) = this.active_presentation.as_mut() else {
+                            let _ = any_handle.update(cx, |_, w, _| w.remove_window());
+                            return None;
+                        };
+                        if pres.external_stage_opening_gen != open_gen {
+                            let _ = any_handle.update(cx, |_, w, _| w.remove_window());
+                            return None;
                         }
+                        let Some(entity) = win_handle.entity(cx).ok() else {
+                            let _ = any_handle.update(cx, |_, w, _| w.remove_window());
+                            return None;
+                        };
+                        if let Some(old) = pres.external_stage.take() {
+                            let _ = old.window.update(cx, |_, w, _| w.remove_window());
+                        }
+                        pres.external_timer_gen = pres.external_timer_gen.wrapping_add(1).max(1);
+                        let next_timer_gen = pres.external_timer_gen;
+                        pres.external_stage = Some(ExternalStageHandle {
+                            window: any_handle,
+                            entity,
+                            display_id,
+                            started_at: Instant::now(),
+                            timer_gen: next_timer_gen,
+                        });
+                        pres.show_grid = false;
+                        pres.hud_visible = false;
+                        pres.status_msg =
+                            Some("Presenting full screen on external display".into());
                         cx.notify();
                         Some(next_timer_gen)
                     })
-                    .ok()
-                    .flatten();
+                    .unwrap_or_else(|_| {
+                        // Parent entity was dropped while the external stage was opening; close it
+                        // immediately so a borderless fullscreen window is never stranded.
+                        cx.update(|cx| {
+                            let _ = any_handle.update(cx, |_, w, _| w.remove_window());
+                        });
+                        None
+                    });
                 let Some(next_timer_gen) = next_timer_gen else {
                     return;
                 };
@@ -5333,7 +5362,11 @@ impl ChatWindow {
                             div()
                                 .flex_1()
                                 .min_h(px(90.0))
-                                .child(Textarea::new(&self.pres_edit_bullets_input)),
+                                .child(
+                                    Textarea::new(&self.pres_edit_bullets_input)
+                                        .h_full()
+                                        .w_full(),
+                                ),
                         ),
                 )
                 .child(if show_inline_notes_field {

@@ -37,6 +37,7 @@ impl ChatWindow {
                     | ChatEvent::ToolOutput { chat, .. }
                     | ChatEvent::Approval { chat, .. }
                     | ChatEvent::UserQuestion { chat, .. }
+                    | ChatEvent::UserQuestionResolved { chat, .. }
                     | ChatEvent::Usage { chat, .. }
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Notice { chat, .. }
@@ -69,6 +70,7 @@ impl ChatWindow {
                     | ChatEvent::Metrics { chat, .. }
                     | ChatEvent::Approval { chat, .. }
                     | ChatEvent::UserQuestion { chat, .. }
+                    | ChatEvent::UserQuestionResolved { chat, .. }
                     | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Goal { chat, .. }
@@ -1024,13 +1026,37 @@ impl ChatWindow {
             } => {
                 let is_active = self.engine == ChatEngine::Builtin
                     && self.active_session.as_deref() == Some(chat.as_str());
-                self.pending_user_questions_by_session.insert(
-                    chat.clone(),
-                    ask_user_card::PendingUserQuestion::new(chat, request_id, questions),
-                );
-                if is_active {
+                let queue = self
+                    .pending_user_questions_by_session
+                    .entry(chat.clone())
+                    .or_default();
+                let was_empty = queue.is_empty();
+                if !queue.iter().any(|q| q.request_id == request_id) {
+                    queue.push_back(ask_user_card::PendingUserQuestion::new(
+                        chat, request_id, questions,
+                    ));
+                }
+                if is_active && was_empty {
                     self.ask_user_other_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                cx.notify();
+            }
+            ChatEvent::UserQuestionResolved { chat, request_id } => {
+                let is_active = self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str());
+                let mut front_changed = false;
+                if let Some(queue) = self.pending_user_questions_by_session.get_mut(&chat) {
+                    let was_front = queue.front().is_some_and(|q| q.request_id == request_id);
+                    let before_len = queue.len();
+                    queue.retain(|q| q.request_id != request_id);
+                    front_changed = was_front && queue.len() != before_len;
+                    if queue.is_empty() {
+                        self.pending_user_questions_by_session.remove(&chat);
+                    }
+                }
+                if is_active && front_changed {
+                    self.sync_ask_user_input_for_active(window, cx);
                 }
                 cx.notify();
             }

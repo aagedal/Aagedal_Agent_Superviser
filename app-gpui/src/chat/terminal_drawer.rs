@@ -285,10 +285,18 @@ pub(super) fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {
     spans
 }
 
-/// Extracts unique `http://localhost:<port>...` or `http://127.0.0.1:<port>...` URLs from text.
+/// Extracts unique `http(s)://localhost:<port>...`, `127.0.0.1:<port>...`, or `[::1]:<port>...`
+/// URLs from terminal output, validated against [`super::html_preview::is_allowed_local_preview_url`].
 pub(super) fn extract_local_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
-    for prefix in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
+    for prefix in [
+        "http://localhost:",
+        "https://localhost:",
+        "http://127.0.0.1:",
+        "https://127.0.0.1:",
+        "http://[::1]:",
+        "https://[::1]:",
+    ] {
         let mut rest = text;
         while let Some(pos) = rest.find(prefix) {
             let slice = &rest[pos..];
@@ -300,7 +308,10 @@ pub(super) fn extract_local_urls(text: &str) -> Vec<String> {
                 })
                 .unwrap_or(slice.len());
             let candidate = slice[..end].trim_end_matches('.');
-            if candidate.len() > prefix.len() && !urls.iter().any(|u| u == candidate) {
+            if candidate.len() > prefix.len()
+                && super::html_preview::is_allowed_local_preview_url(candidate)
+                && !urls.iter().any(|u| u == candidate)
+            {
                 urls.push(candidate.to_string());
             }
             rest = &slice[end..];
@@ -470,7 +481,8 @@ impl ChatWindow {
         }
         cx.notify();
 
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool, Option<Option<i32>>)>();
+        let (line_tx, mut line_rx) =
+            tokio::sync::mpsc::channel::<(String, bool, Option<Option<i32>>)>(512);
         let cmd_run = cmd_trimmed.clone();
         let cwd_run = cwd.clone();
         self.backend.tokio.spawn(async move {
@@ -513,11 +525,14 @@ impl ChatWindow {
             let mut child = match proc_cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = line_tx.send((format!("Failed to launch shell: {e}"), true, Some(Some(127))));
+                    let _ = line_tx
+                        .send((format!("Failed to launch shell: {e}"), true, Some(Some(127))))
+                        .await;
                     return;
                 }
             };
             let child_pid = child.id();
+            let _pid_guard = ActiveTerminalPidGuard::register(child_pid);
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -526,22 +541,10 @@ impl ChatWindow {
                 if let Some(out) = stdout {
                     let mut reader = BufReader::new(out);
                     let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if buf.len() > 16 * 1024 {
-                                    buf.truncate(16 * 1024);
-                                }
-                                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                                    buf.pop();
-                                }
-                                let line = String::from_utf8_lossy(&buf).into_owned();
-                                if tx_out.send((line, false, None)).is_err() {
-                                    break;
-                                }
-                            }
+                    while read_line_bounded(&mut reader, &mut buf, 16 * 1024).await {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx_out.send((line, false, None)).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -551,22 +554,10 @@ impl ChatWindow {
                 if let Some(err) = stderr {
                     let mut reader = BufReader::new(err);
                     let mut buf = Vec::new();
-                    loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                if buf.len() > 16 * 1024 {
-                                    buf.truncate(16 * 1024);
-                                }
-                                while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                                    buf.pop();
-                                }
-                                let line = String::from_utf8_lossy(&buf).into_owned();
-                                if tx_err.send((line, true, None)).is_err() {
-                                    break;
-                                }
-                            }
+                    while read_line_bounded(&mut reader, &mut buf, 16 * 1024).await {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if tx_err.send((line, true, None)).await.is_err() {
+                            break;
                         }
                     }
                 }
@@ -593,34 +584,47 @@ impl ChatWindow {
             {
                 err_task.abort();
             }
-            let _ = line_tx.send((String::new(), false, Some(exit_code)));
+            let _ = line_tx.send((String::new(), false, Some(exit_code))).await;
         });
 
         cx.spawn(async move |this, cx| {
-            while let Some((line, is_stderr, finished)) = line_rx.recv().await {
+            while let Some(first) = line_rx.recv().await {
+                // Coalesce bursty output lines into a single UI update so verbose logs never
+                // starve the GPUI main thread with per-line full-window re-renders.
+                let mut batch = Vec::with_capacity(32);
+                batch.push(first);
+                while batch.len() < 128 {
+                    match line_rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(_) => break,
+                    }
+                }
+                let had_burst = batch.len() >= 16;
                 let updated = this.update(cx, |this, cx| {
                     if let Some(tab) = this.terminal_tabs.iter_mut().find(|t| t.id == target_id) {
                         if tab.run_gen != my_run_gen {
                             return;
                         }
-                        if !line.is_empty() {
-                            let plain = tab.push_line(&line, is_stderr, false);
-                            for url in extract_local_urls(&plain) {
-                                if !this.detected_preview_urls.contains(&url) {
-                                    this.detected_preview_urls.insert(0, url.clone());
-                                    if this.detected_preview_urls.len() > 8 {
-                                        this.detected_preview_urls.truncate(8);
-                                    }
-                                    if this.active_preview_url.is_none() {
-                                        this.active_preview_url = Some(url);
+                        for (line, is_stderr, finished) in batch {
+                            if !line.is_empty() {
+                                let plain = tab.push_line(&line, is_stderr, false);
+                                for url in extract_local_urls(&plain) {
+                                    if !this.detected_preview_urls.contains(&url) {
+                                        this.detected_preview_urls.insert(0, url.clone());
+                                        if this.detected_preview_urls.len() > 8 {
+                                            this.detected_preview_urls.truncate(8);
+                                        }
+                                        if this.active_preview_url.is_none() {
+                                            this.active_preview_url = Some(url);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if let Some(code) = finished {
-                            tab.running = false;
-                            tab.exit_code = code;
-                            tab.kill_tx = None;
+                            if let Some(code) = finished {
+                                tab.running = false;
+                                tab.exit_code = code;
+                                tab.kill_tx = None;
+                            }
                         }
                     }
                     cx.notify();
@@ -628,9 +632,30 @@ impl ChatWindow {
                 if updated.is_err() {
                     break;
                 }
+                if had_burst {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                }
             }
         })
         .detach();
+    }
+
+    /// Cancels any in-flight preview load/probe, clears preview target state, and disarms/clears
+    /// the native WebView so stale project/worktree content can never reappear.
+    pub(super) fn clear_preview_state(&mut self, dismissed_auto: bool) {
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.preview_target = None;
+        self.preview_dismissed_auto = dismissed_auto;
+        self.preview_show_source = false;
+        self.preview_source_text = None;
+        self.preview_probe = None;
+        self.preview_loading = false;
+        self.preview_error = None;
+        if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+            host.clear();
+        }
     }
 
     pub(super) fn submit_terminal_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1618,16 +1643,7 @@ impl ChatWindow {
                                         .icon(IconName::ArrowLeft)
                                         .tooltip("Back to Preview list")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.preview_target = None;
-                                            this.preview_dismissed_auto = true;
-                                            this.preview_show_source = false;
-                                            this.preview_source_text = None;
-                                            this.preview_error = None;
-                                            if let Ok(mut host) =
-                                                this.html_preview_host.try_borrow_mut()
-                                            {
-                                                host.clear();
-                                            }
+                                            this.clear_preview_state(true);
                                             cx.notify();
                                         })),
                                 )
@@ -2244,6 +2260,121 @@ impl ChatWindow {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Reads up to `max_bytes` of a line from `reader`, discarding any trailing bytes beyond
+/// `max_bytes` until `\n` or EOF so binary/unbroken output can never allocate unbounded RAM.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> bool {
+    buf.clear();
+    let mut read_any = false;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(slice) => slice,
+            Err(_) => return false,
+        };
+        if available.is_empty() {
+            break;
+        }
+        read_any = true;
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = nl_pos.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(nl_pos + 1);
+            break;
+        }
+        let take = available.len().min(max_bytes.saturating_sub(buf.len()));
+        buf.extend_from_slice(&available[..take]);
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    read_any
+}
+
+fn active_terminal_pids() -> &'static std::sync::Mutex<std::collections::HashSet<u32>> {
+    static PIDS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u32>>> =
+        std::sync::OnceLock::new();
+    PIDS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ActiveTerminalPidGuard(Option<u32>);
+
+impl ActiveTerminalPidGuard {
+    fn register(pid: Option<u32>) -> Self {
+        if let Some(p) = pid {
+            active_terminal_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p);
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for ActiveTerminalPidGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            active_terminal_pids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p);
+        }
+    }
+}
+
+/// Synchronously terminates every active terminal drawer process group (called on app quit and
+/// window drop so detached dev servers never linger holding ports).
+pub fn terminate_all_active_terminal_trees() {
+    let pids: Vec<u32> = active_terminal_pids()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .collect();
+    if pids.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        for pid in &pids {
+            let pgid_arg = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-TERM", "--", &pgid_arg])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        for pid in &pids {
+            let pgid_arg = format!("-{pid}");
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &pgid_arg])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for pid in &pids {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
 }
 
