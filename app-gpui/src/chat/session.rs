@@ -231,7 +231,15 @@ impl ChatWindow {
             if self.active_presentation.is_some() {
                 self.close_presentation(window, cx);
             }
-            self.reset_for_project_switch(Some(project_id), cx);
+            self.reset_for_project_switch(Some(project_id.clone()), cx);
+        }
+        if self.split_thread_pane.as_ref().is_some_and(|pane| {
+            pane.project_id == project_id
+                && pane.session_id == session_id
+                && pane.engine == session_engine
+        }) {
+            self.split_pane_gen = self.split_pane_gen.wrapping_add(1);
+            self.split_thread_pane = None;
         }
         self.show_chat_after_save(Some(session_id), false, window, cx);
     }
@@ -250,6 +258,14 @@ impl ChatWindow {
         };
         let app = self.backend.app.clone();
         let baseline_gen = self.list_gen;
+        let proj_gen = {
+            let entry = self
+                .builtin_refresh_gen
+                .entry(project_id.clone())
+                .or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let installed_names: HashMap<String, String> = app
@@ -297,8 +313,11 @@ impl ChatWindow {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                // If a full `refresh_sessions` superseded this incremental update, drop it.
-                if this.list_gen != baseline_gen {
+                // If a full `refresh_sessions` or a newer per-project refresh / archive superseded
+                // this incremental update, drop it so stale state cannot overwrite newer rows.
+                if this.list_gen != baseline_gen
+                    || this.builtin_refresh_gen.get(&pid).copied() != Some(proj_gen)
+                {
                     return;
                 }
                 this.sessions
@@ -776,12 +795,21 @@ impl ChatWindow {
         self.save_active_ask_user_input(cx);
         // Snapshot the loaded transcript into our bounded LRU cache so switching back to this
         // thread renders instantaneously instead of blanking and reloading from disk/ACP.
+        // Never cache while loading, busy, compacting, checkpointing, or when the transcript
+        // consists solely of error/status notes (e.g. a failed load).
+        let has_real_content = self
+            .blocks
+            .iter()
+            .any(|b| !matches!(b, ChatBlock::StatusNote { .. }));
         if self.loading_chat_gen.is_none()
             && !self.busy
-            && !self.blocks.is_empty()
+            && !self.compacting
+            && !self.checkpoint_busy
+            && has_real_content
             && let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
         {
             let key = (pid.clone(), sid.clone(), self.engine.harness_key());
+            let now = Instant::now();
             insert_bounded_session_snapshot(
                 &mut self.session_snapshot_cache,
                 key,
@@ -793,11 +821,14 @@ impl ChatWindow {
                     tasks: self.tasks.clone(),
                     tasks_expanded: self.tasks_expanded,
                     usage: self.usage,
+                    last_turn_metrics: self.last_turn_metrics.clone(),
+                    session_metrics: self.session_metrics.clone(),
                     subagents: self.subagents.clone(),
                     checkpoints: self.checkpoints.clone(),
                     can_redo: self.can_redo,
                     citations_by_msg: self.citations_by_msg.clone(),
-                    cached_at: Instant::now(),
+                    cached_at: now,
+                    last_accessed: now,
                 },
                 MAX_CACHED_SESSION_SNAPSHOTS,
             );
@@ -1067,10 +1098,19 @@ impl ChatWindow {
         if !live_busy
             && let Some(snap) = self
                 .session_snapshot_cache
-                .get(&cache_key)
+                .get_mut(&cache_key)
                 .filter(|s| s.cached_at.elapsed() < max_age)
-                .cloned()
+                .map(|s| {
+                    s.last_accessed = Instant::now();
+                    s.clone()
+                })
         {
+            // Backend confirms this session is not busy; clear any stale optimistic spinner state.
+            self.busy = false;
+            self.working_since = None;
+            self.working_phase = WorkingPhase::ReadingPrompt;
+            self.working_since_by_session.remove(&sid);
+            self.working_phase_by_session.remove(&sid);
             self.blocks = snap.blocks;
             self.builtin_msg_count = snap.builtin_msg_count;
             self.active_parent_id = snap.active_parent_id;
@@ -1078,6 +1118,8 @@ impl ChatWindow {
             self.tasks = snap.tasks;
             self.tasks_expanded = snap.tasks_expanded;
             self.usage = snap.usage;
+            self.last_turn_metrics = snap.last_turn_metrics;
+            self.session_metrics = snap.session_metrics;
             self.subagents = snap.subagents;
             self.checkpoints = snap.checkpoints;
             self.can_redo = snap.can_redo;
@@ -1587,6 +1629,11 @@ impl ChatWindow {
             return;
         }
         let key = (project_id.clone(), chat_id.clone());
+        let entry = self
+            .builtin_refresh_gen
+            .entry(project_id.clone())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
         if archive {
             let title = self
                 .sessions
@@ -1667,11 +1714,19 @@ impl ChatWindow {
         self.invalidate_session_snapshot(&chat_id);
         let pid = project_id;
         self.confirm_delete_chat = None;
+        if self.split_thread_pane.as_ref().is_some_and(|pane| {
+            pane.project_id == pid && pane.session_id == chat_id && pane.engine == engine
+        }) {
+            self.split_pane_gen = self.split_pane_gen.wrapping_add(1);
+            self.split_thread_pane = None;
+        }
         let was_active = self.active_session.as_deref() == Some(chat_id.as_str())
             && self.engine == engine;
         if was_active {
-            self.show_chat(None, window, cx);
+            // Skip saving the deleted thread back into `session_snapshot_cache` / `thread_ui_states`.
+            self.show_chat_after_save(None, false, window, cx);
         }
+        self.invalidate_session_snapshot(&chat_id);
         let app = self.backend.app.clone();
         let wt_to_remove = app.chat_worktree(&pid, &chat_id);
         let main_root_for_wt = app.project(&pid).map(|p| p.main().to_path_buf());
@@ -3146,11 +3201,26 @@ impl ChatWindow {
                             this.image_rel_cache.borrow_mut().clear();
                             this.refresh_workspace_files(cx);
                         }
-                        this.subagents = this
-                            .backend
-                            .app
-                            .subagents
-                            .for_session(&pid, &target_session);
+                        {
+                            let app_sa = this.backend.app.clone();
+                            let pid_sa = pid.clone();
+                            let sid_sa = target_session.clone();
+                            let mine_sa = this.chat_gen;
+                            let (tx_sa, rx_sa) = tokio::sync::oneshot::channel();
+                            this.backend.tokio.spawn_blocking(move || {
+                                let _ = tx_sa.send(app_sa.subagents.for_session(&pid_sa, &sid_sa));
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let Ok(subagents) = rx_sa.await else { return };
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.chat_gen == mine_sa {
+                                        this.subagents = subagents;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                         let still_busy = this.is_backend_session_busy(engine, &target_session);
                         if still_busy {
                             this.working_since_by_session
@@ -3537,12 +3607,14 @@ impl ChatWindow {
         });
 
         cx.notify();
+        let sid_done = sid;
         cx.spawn_in(window, async move |this, cx| {
             let result = match rx.await {
                 Ok(res) => res,
                 Err(_) => Err("Context compaction was interrupted unexpectedly.".into()),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                this.invalidate_session_snapshot(&sid_done);
                 if this.chat_gen != my_chat {
                     return;
                 }
@@ -5018,6 +5090,7 @@ impl ChatWindow {
         {
             let app = self.backend.app.clone();
             let origin_chat_gen = self.chat_gen;
+            let sid_done = sid.clone();
             let rx = self.backend.tokio.spawn(async move {
                 tokio::task::spawn_blocking(move || {
                     superviser_backend::agent::set_chat_goal(&app, &pid, &sid, None)
@@ -5028,6 +5101,7 @@ impl ChatWindow {
             cx.spawn(async move |this, cx| {
                 let res = rx.await;
                 let _ = this.update(cx, |this, cx| {
+                    this.invalidate_session_snapshot(&sid_done);
                     if this.chat_gen != origin_chat_gen {
                         return;
                     }

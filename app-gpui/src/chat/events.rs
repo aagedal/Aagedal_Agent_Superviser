@@ -133,10 +133,7 @@ impl ChatWindow {
             AppEvent::Projects => {
                 self.cached_discovered_scripts.clear();
                 self.rebuild_project_select(window, cx);
-                self.refresh_post_edit_check();
-                self.refresh_persistent_shell();
-                self.refresh_minimal_context();
-                self.refresh_web_search();
+                self.refresh_project_config_async(cx);
                 self.refresh_project_scripts(cx);
                 self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
@@ -179,30 +176,50 @@ impl ChatWindow {
                 }
             }
             AppEvent::Acp(ev) => {
-                match &ev {
+                let split_hit = match &ev {
                     AcpEvent::Update { session, .. }
                     | AcpEvent::State { session, .. }
-                    | AcpEvent::GuardBlocked { session, .. } => {
+                    | AcpEvent::GuardBlocked { session, .. }
+                    | AcpEvent::Usage { session, .. }
+                    | AcpEvent::Permission { session, .. } => {
                         self.invalidate_session_snapshot(session);
+                        matches!(&ev, AcpEvent::Update { .. } | AcpEvent::State { .. })
+                            && self
+                                .split_thread_pane
+                                .as_ref()
+                                .is_some_and(|p| p.session_id == *session)
                     }
-                    _ => {}
-                }
+                    _ => false,
+                };
                 self.handle_acp_event(ev, window, cx);
+                if split_hit {
+                    self.refresh_split_thread_pane(cx);
+                }
             }
             AppEvent::Chat(ev) => {
-                match &ev {
+                let split_hit = match &ev {
                     ChatEvent::Message { chat, .. }
                     | ChatEvent::Delta { chat, .. }
                     | ChatEvent::ToolOutput { chat, .. }
+                    | ChatEvent::Approval { chat, .. }
+                    | ChatEvent::Usage { chat, .. }
+                    | ChatEvent::Notice { chat, .. }
                     | ChatEvent::Tasks { chat, .. }
                     | ChatEvent::Goal { chat, .. }
                     | ChatEvent::Sources { chat, .. }
                     | ChatEvent::State { chat, .. } => {
                         self.invalidate_session_snapshot(chat);
+                        matches!(&ev, ChatEvent::Message { .. } | ChatEvent::State { .. })
+                            && self.split_thread_pane.as_ref().is_some_and(|p| {
+                                p.engine == ChatEngine::Builtin && p.session_id == *chat
+                            })
                     }
-                    _ => {}
-                }
+                    _ => false,
+                };
                 self.handle_chat_event(ev, window, cx);
+                if split_hit {
+                    self.refresh_split_thread_pane(cx);
+                }
             }
             AppEvent::Subagent(rec) => {
                 self.invalidate_session_snapshot(&rec.parent_session);
@@ -737,17 +754,35 @@ impl ChatWindow {
                 let msg_idx = self.builtin_msg_count;
                 self.builtin_msg_count += 1;
                 if message["role"].as_str() == Some("user")
-                    && let (Some(pid), Some(sid)) = (&self.selected_project, &self.active_session)
+                    && let (Some(pid), Some(sid)) =
+                        (self.selected_project.clone(), self.active_session.clone())
                 {
-                    self.checkpoints = self
-                        .backend
-                        .app
-                        .checkpoints
-                        .list(pid, sid)
-                        .into_iter()
-                        .map(|c| c.msg_index)
-                        .collect();
-                    self.can_redo = self.backend.app.checkpoints.can_redo(pid, sid);
+                    let app_cp = self.backend.app.clone();
+                    let mine_cp = self.chat_gen;
+                    let (tx_cp, rx_cp) = tokio::sync::oneshot::channel();
+                    self.backend.tokio.spawn_blocking(move || {
+                        let cps: HashSet<usize> = app_cp
+                            .checkpoints
+                            .list(&pid, &sid)
+                            .into_iter()
+                            .map(|c| c.msg_index)
+                            .collect();
+                        let can_redo = app_cp.checkpoints.can_redo(&pid, &sid);
+                        let _ = tx_cp.send((cps, can_redo));
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let Ok((cps, can_redo)) = rx_cp.await else {
+                            return;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            if this.chat_gen == mine_cp {
+                                this.checkpoints = cps;
+                                this.can_redo = can_redo;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 self.apply_builtin_message(&message, None, false, Some(msg_idx));
                 if message["role"].as_str() == Some("assistant")

@@ -627,6 +627,7 @@ impl ChatWindow {
         cx.notify();
         let mine = self.chat_gen;
         let app = self.backend.app.clone();
+        let sid_done = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -643,6 +644,7 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.checkpoint_busy = false;
+                this.invalidate_session_snapshot(&sid_done);
                 if this.chat_gen != mine {
                     cx.notify();
                     return;
@@ -711,6 +713,7 @@ impl ChatWindow {
         cx.notify();
         let mine = self.chat_gen;
         let app = self.backend.app.clone();
+        let sid_done = sid.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
@@ -727,6 +730,7 @@ impl ChatWindow {
             let res = rx.await;
             let _ = this.update(cx, |this, cx| {
                 this.checkpoint_busy = false;
+                this.invalidate_session_snapshot(&sid_done);
                 if this.chat_gen != mine {
                     cx.notify();
                     return;
@@ -804,6 +808,7 @@ impl ChatWindow {
             cx.notify();
             let mine = self.chat_gen;
             let app = self.backend.app.clone();
+            let sid_done = sid.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.backend.tokio.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
@@ -820,6 +825,7 @@ impl ChatWindow {
                 let res = rx.await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.checkpoint_busy = false;
+                    this.invalidate_session_snapshot(&sid_done);
                     if this.chat_gen != mine {
                         cx.notify();
                         return;

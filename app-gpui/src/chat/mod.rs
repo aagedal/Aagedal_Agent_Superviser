@@ -357,6 +357,7 @@ pub struct ChatWindow {
     acp_bg_updates: HashMap<(String, String), Vec<Value>>,
     chat_gen: u64,
     list_gen: u64,
+    builtin_refresh_gen: HashMap<String, u64>,
     send_gen: u64,
     last_dispatch_gen: u64,
     /// Per-dispatch cancellation flag for the currently viewed chat's pre-turn send so sending
@@ -1554,6 +1555,7 @@ impl ChatWindow {
             acp_bg_updates: HashMap::new(),
             chat_gen: 0,
             list_gen: 0,
+            builtin_refresh_gen: HashMap::new(),
             send_gen: 0,
             last_dispatch_gen: 0,
             active_send_cancel: None,
