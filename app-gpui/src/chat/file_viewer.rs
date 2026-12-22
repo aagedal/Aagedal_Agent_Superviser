@@ -546,6 +546,7 @@ impl ChatWindow {
         &self,
         proj: Option<&Project>,
         inspected_rec: Option<&SubagentRecord>,
+        preview_webview_active: bool,
         p: crate::theme::Palette,
         is_dark: bool,
         window: &mut Window,
@@ -604,7 +605,7 @@ impl ChatWindow {
                 .render_files_viewer_body(p, is_dark, cx)
                 .into_any_element(),
             RightDockTab::Preview => self
-                .render_live_preview_body(p, is_dark, window, cx)
+                .render_live_preview_body(preview_webview_active, p, is_dark, window, cx)
                 .into_any_element(),
             RightDockTab::SideChat => self
                 .render_side_chat_drawer(p, is_dark, cx)

@@ -51,6 +51,7 @@ pub(super) struct TerminalTab {
     pub(super) history: Vec<String>,
     pub(super) history_cursor: Option<usize>,
     pub(super) kill_tx: Option<oneshot::Sender<()>>,
+    pub(super) run_gen: u64,
 }
 
 impl TerminalTab {
@@ -65,12 +66,14 @@ impl TerminalTab {
             history: Vec::new(),
             history_cursor: None,
             kill_tx: None,
+            run_gen: 0,
         }
     }
 
-    pub(super) fn push_line(&mut self, text: &str, is_stderr: bool, is_cmd: bool) {
+    pub(super) fn push_line(&mut self, text: &str, is_stderr: bool, is_cmd: bool) -> String {
         let spans = parse_ansi_spans(text);
         let raw = spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        let ret = raw.clone();
         self.lines.push_back(TerminalLine {
             spans,
             raw,
@@ -80,6 +83,7 @@ impl TerminalTab {
         while self.lines.len() > MAX_TERMINAL_LINES {
             self.lines.pop_front();
         }
+        ret
     }
 
     pub(super) fn plain_text_tail(&self, max_lines: usize) -> String {
@@ -206,6 +210,22 @@ pub(super) fn parse_ansi_spans(input: &str) -> Vec<AnsiSpan> {
     };
 
     while i < len {
+        if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b']' {
+            // Strip OSC sequences (`\x1b]...\x07` or `\x1b]...\x1b\\`) such as terminal titles/hyperlinks.
+            i += 2;
+            while i < len {
+                if bytes[i] == 0x07 {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'[' {
             flush(&mut spans, &mut buf, color, bold);
             i += 2;
@@ -275,6 +295,7 @@ pub(super) fn extract_local_urls(text: &str) -> Vec<String> {
             let end = slice
                 .find(|c: char| {
                     c.is_whitespace()
+                        || c.is_control()
                         || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';')
                 })
                 .unwrap_or(slice.len());
@@ -391,6 +412,7 @@ impl ChatWindow {
 
     pub(super) fn stop_terminal_tab(&mut self, tab_id: usize, cx: &mut Context<Self>) {
         if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.run_gen = tab.run_gen.wrapping_add(1);
             if let Some(kill) = tab.kill_tx.take() {
                 let _ = kill.send(());
             }
@@ -429,7 +451,10 @@ impl ChatWindow {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
         let (kill_tx, mut kill_rx) = oneshot::channel::<()>();
+        let mut my_run_gen = 0u64;
         if let Some(tab) = self.terminal_tabs.iter_mut().find(|t| t.id == target_id) {
+            tab.run_gen = tab.run_gen.wrapping_add(1);
+            my_run_gen = tab.run_gen;
             if let Some(prev_kill) = tab.kill_tx.take() {
                 let _ = prev_kill.send(());
             }
@@ -449,14 +474,31 @@ impl ChatWindow {
         let cmd_run = cmd_trimmed.clone();
         let cwd_run = cwd.clone();
         self.backend.tokio.spawn(async move {
-            let mut proc_cmd = if cfg!(windows) {
+            #[cfg(windows)]
+            let mut proc_cmd = {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let mut c = tokio::process::Command::new("cmd");
-                c.args(["/C", &cmd_run]);
+                c.arg("/C").raw_arg(&cmd_run).creation_flags(CREATE_NO_WINDOW);
                 c
-            } else {
-                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+            };
+            #[cfg(not(windows))]
+            let mut proc_cmd = {
+                let shell = std::env::var("SHELL")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if cfg!(target_os = "macos") {
+                            "/bin/zsh".into()
+                        } else {
+                            "/bin/sh".into()
+                        }
+                    });
                 let mut c = tokio::process::Command::new(shell);
                 c.args(["-lc", &cmd_run]);
+                #[cfg(unix)]
+                c.process_group(0);
                 c
             };
             proc_cmd
@@ -475,27 +517,56 @@ impl ChatWindow {
                     return;
                 }
             };
+            let child_pid = child.id();
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let tx_out = line_tx.clone();
-            let out_task = tokio::spawn(async move {
+            let mut out_task = tokio::spawn(async move {
                 if let Some(out) = stdout {
-                    let mut lines = BufReader::new(out).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if tx_out.send((line, false, None)).is_err() {
-                            break;
+                    let mut reader = BufReader::new(out);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if buf.len() > 16 * 1024 {
+                                    buf.truncate(16 * 1024);
+                                }
+                                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                                    buf.pop();
+                                }
+                                let line = String::from_utf8_lossy(&buf).into_owned();
+                                if tx_out.send((line, false, None)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             });
             let tx_err = line_tx.clone();
-            let err_task = tokio::spawn(async move {
+            let mut err_task = tokio::spawn(async move {
                 if let Some(err) = stderr {
-                    let mut lines = BufReader::new(err).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        if tx_err.send((line, true, None)).is_err() {
-                            break;
+                    let mut reader = BufReader::new(err);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if buf.len() > 16 * 1024 {
+                                    buf.truncate(16 * 1024);
+                                }
+                                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                                    buf.pop();
+                                }
+                                let line = String::from_utf8_lossy(&buf).into_owned();
+                                if tx_err.send((line, true, None)).is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -504,12 +575,24 @@ impl ChatWindow {
             let exit_code = tokio::select! {
                 status = child.wait() => status.ok().and_then(|s| s.code()),
                 _ = &mut kill_rx => {
+                    terminate_process_tree(child_pid).await;
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
                     None
                 }
             };
-            let _ = tokio::time::timeout(Duration::from_millis(300), out_task).await;
-            let _ = tokio::time::timeout(Duration::from_millis(300), err_task).await;
+            if tokio::time::timeout(Duration::from_millis(300), &mut out_task)
+                .await
+                .is_err()
+            {
+                out_task.abort();
+            }
+            if tokio::time::timeout(Duration::from_millis(300), &mut err_task)
+                .await
+                .is_err()
+            {
+                err_task.abort();
+            }
             let _ = line_tx.send((String::new(), false, Some(exit_code)));
         });
 
@@ -517,9 +600,12 @@ impl ChatWindow {
             while let Some((line, is_stderr, finished)) = line_rx.recv().await {
                 let updated = this.update(cx, |this, cx| {
                     if let Some(tab) = this.terminal_tabs.iter_mut().find(|t| t.id == target_id) {
+                        if tab.run_gen != my_run_gen {
+                            return;
+                        }
                         if !line.is_empty() {
-                            tab.push_line(&line, is_stderr, false);
-                            for url in extract_local_urls(&line) {
+                            let plain = tab.push_line(&line, is_stderr, false);
+                            for url in extract_local_urls(&plain) {
                                 if !this.detected_preview_urls.contains(&url) {
                                     this.detected_preview_urls.insert(0, url.clone());
                                     if this.detected_preview_urls.len() > 8 {
@@ -669,7 +755,9 @@ impl ChatWindow {
         let is_md = low.ends_with(".md") || low.ends_with(".markdown");
 
         if is_md {
-            self.html_preview_host.borrow_mut().hide();
+            if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+                host.hide();
+            }
             let pid = proj.id.clone();
             let sid = self.active_session.clone();
             let rel_req = rel_path.clone();
@@ -712,50 +800,59 @@ impl ChatWindow {
             return;
         }
 
-        // Local HTML / SVG preview: validate canonical containment, then let the wry WebView
-        // load it via the `aspreview` custom protocol (enforcing `hidden_paths` for all assets)
-        // while reading the source off-thread so the Preview | Source toggle is instant.
-        match html_preview::resolve_local_html_preview_path(&root, &rel_path) {
-            Ok((_abs_path, canonical_root)) => {
-                let target = PreviewTarget::Html {
-                    rel_path: rel_path.clone(),
-                    root: canonical_root,
-                    hidden_paths: proj.hidden_paths.clone(),
-                };
-                self.preview_target = Some(target);
-                let pid = proj.id.clone();
-                let sid = self.active_session.clone();
-                let app = self.backend.app.clone();
-                let (tx, rx) = oneshot::channel();
-                self.backend.tokio.spawn_blocking(move || {
-                    let res = files::read_project_file_for_chat(
+        // Local HTML / SVG preview: validate canonical containment off the UI thread, then let
+        // the wry WebView load it via the `aspreview` custom protocol (enforcing `hidden_paths`
+        // for all assets) while reading the source so the Preview | Source toggle is instant.
+        let pid = proj.id.clone();
+        let hidden_paths = proj.hidden_paths.clone();
+        let sid = self.active_session.clone();
+        let app = self.backend.app.clone();
+        let rel_bg = rel_path.clone();
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let resolved = html_preview::resolve_local_html_preview_path(&root, &rel_bg)
+                .map(|(_abs, canonical_root)| canonical_root)
+                .map_err(|e| format!("{e}"));
+            let res = match resolved {
+                Ok(canonical_root) => {
+                    let src_text = files::read_project_file_for_chat(
                         &app,
                         &pid,
                         sid.as_deref(),
-                        &rel_path,
+                        &rel_bg,
                     )
                     .ok()
                     .map(|r| r.content);
-                    let _ = tx.send(res);
-                });
-                cx.spawn(async move |this, cx| {
-                    let Ok(src_text) = rx.await else { return };
-                    let _ = this.update(cx, |this, cx| {
-                        if this.preview_gen != gen_id {
-                            return;
-                        }
-                        this.preview_loading = false;
+                    Ok((canonical_root, src_text))
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_gen != gen_id {
+                    return;
+                }
+                this.preview_loading = false;
+                match res {
+                    Ok((canonical_root, src_text)) => {
+                        this.preview_target = Some(PreviewTarget::Html {
+                            rel_path,
+                            root: canonical_root,
+                            hidden_paths,
+                        });
                         this.preview_source_text = src_text;
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            Err(err) => {
-                self.preview_loading = false;
-                self.preview_error = Some(format!("{err}"));
-            }
-        }
+                    }
+                    Err(err) => {
+                        this.preview_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -778,14 +875,18 @@ impl ChatWindow {
     pub(super) fn reload_active_preview(&mut self, cx: &mut Context<Self>) {
         match self.preview_target.clone() {
             Some(PreviewTarget::Html { rel_path, .. }) => {
-                self.html_preview_host.borrow_mut().reload();
+                if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+                    host.reload();
+                }
                 self.open_preview_file(rel_path, cx);
             }
             Some(PreviewTarget::Markdown { rel_path, .. }) => {
                 self.open_preview_file(rel_path, cx);
             }
             Some(PreviewTarget::Url(url)) => {
-                self.html_preview_host.borrow_mut().reload();
+                if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+                    host.reload();
+                }
                 self.probe_preview_url(url, cx);
             }
             None => {}
@@ -804,17 +905,37 @@ impl ChatWindow {
         self.backend.tokio.spawn(async move {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(4))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() >= 5
+                        || !html_preview::is_allowed_local_preview_url(attempt.url().as_str())
+                    {
+                        attempt.stop()
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .build();
             let probe = match client {
                 Ok(c) => match c.get(&url_req).send().await {
-                    Ok(resp) => {
+                    Ok(mut resp) => {
                         let status = Some(resp.status().as_u16());
                         let content_type = resp
                             .headers()
                             .get(reqwest::header::CONTENT_TYPE)
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
-                        let body = resp.text().await.unwrap_or_default();
+                        const MAX_PROBE_BYTES: usize = 64 * 1024;
+                        let mut raw_body = Vec::new();
+                        while raw_body.len() < MAX_PROBE_BYTES {
+                            match resp.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    let take = (MAX_PROBE_BYTES - raw_body.len()).min(chunk.len());
+                                    raw_body.extend_from_slice(&chunk[..take]);
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                        let body = String::from_utf8_lossy(&raw_body);
                         let title = extract_html_title(&body);
                         let body_snippet: String = body.chars().take(4000).collect();
                         PreviewProbe {
@@ -1445,6 +1566,7 @@ impl ChatWindow {
     /// Markdown files via GPUI TextView, and includes a `Preview | Source` toggle + Reload + Open.
     pub(super) fn render_live_preview_body(
         &self,
+        preview_webview_active: bool,
         p: crate::theme::Palette,
         is_dark: bool,
         _window: &mut Window,
@@ -1501,7 +1623,11 @@ impl ChatWindow {
                                             this.preview_show_source = false;
                                             this.preview_source_text = None;
                                             this.preview_error = None;
-                                            this.html_preview_host.borrow_mut().hide();
+                                            if let Ok(mut host) =
+                                                this.html_preview_host.try_borrow_mut()
+                                            {
+                                                host.clear();
+                                            }
                                             cx.notify();
                                         })),
                                 )
@@ -1598,7 +1724,11 @@ impl ChatWindow {
                                                 .text_color(if show_source { p.text } else { p.muted })
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.preview_show_source = true;
-                                                    this.html_preview_host.borrow_mut().hide();
+                                                    if let Ok(mut host) =
+                                                        this.html_preview_host.try_borrow_mut()
+                                                    {
+                                                        host.hide();
+                                                    }
                                                     cx.notify();
                                                 }))
                                                 .child("Source"),
@@ -1622,7 +1752,11 @@ impl ChatWindow {
                                             .icon(IconName::FileCode)
                                             .tooltip("Open in Files viewer")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.html_preview_host.borrow_mut().hide();
+                                                if let Ok(mut host) =
+                                                    this.html_preview_host.try_borrow_mut()
+                                                {
+                                                    host.hide();
+                                                }
                                                 this.open_file_in_viewer(rel.clone(), None, cx);
                                             })),
                                     )
@@ -1648,12 +1782,20 @@ impl ChatWindow {
                                                         this.selected_project.as_deref()
                                                     {
                                                         let sid = this.active_session.as_deref();
+                                                        let how = if matches!(
+                                                            target_for_external,
+                                                            PreviewTarget::Html { .. }
+                                                        ) {
+                                                            "default_force"
+                                                        } else {
+                                                            "default"
+                                                        };
                                                         if let Err(e) = files::open_file_for_chat(
                                                             &this.backend.app,
                                                             pid,
                                                             sid,
                                                             rel_path,
-                                                            "default",
+                                                            how,
                                                             None,
                                                         ) {
                                                             this.show_toast(
@@ -1686,23 +1828,44 @@ impl ChatWindow {
                     (_, false) if web_source.is_some() => {
                         let source = web_source.unwrap();
                         if html_preview::NativeHtmlPreview::is_supported() {
-                            let host = self.html_preview_host.clone();
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .bg(p.bg)
-                                .child(
-                                    canvas(
-                                        move |bounds, _, _| bounds,
-                                        move |bounds, _, window, _| {
-                                            host.borrow_mut().sync_and_show(window, bounds, &source);
-                                        },
+                            if !preview_webview_active {
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .bg(p.bg)
+                                    .into_any_element()
+                            } else {
+                                let host = self.html_preview_host.clone();
+                                let tokio_handle = self.backend.tokio.handle().clone();
+                                let webview_data_dir =
+                                    Some(self.backend.app.paths.data.join("webview"));
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .bg(p.bg)
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| bounds,
+                                            move |bounds, _, window, cx| {
+                                                html_preview::NativeHtmlPreview::sync_or_defer(
+                                                    &host,
+                                                    window,
+                                                    cx,
+                                                    bounds,
+                                                    &source,
+                                                    tokio_handle.clone(),
+                                                    webview_data_dir.clone(),
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
                                     )
-                                    .size_full(),
-                                )
-                                .into_any_element()
+                                    .into_any_element()
+                            }
                         } else {
                             let fallback_text = self
                                 .preview_probe
@@ -2081,6 +2244,46 @@ impl ChatWindow {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Terminates a spawned shell and its entire process tree (e.g. dev-server grandchildren)
+/// so Stop / tab close never leaves orphaned servers holding listening ports.
+async fn terminate_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        let pgid_arg = format!("-{pid}");
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-TERM", "--", &pgid_arg])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = tokio::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &pgid_arg])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
     }
 }
 

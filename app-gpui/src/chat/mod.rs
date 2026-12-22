@@ -1763,7 +1763,9 @@ impl ChatWindow {
 
     /// Hides the native embedded HTML preview view (called when leaving Chat mode or closing Preview).
     pub fn hide_native_preview(&self) {
-        self.html_preview_host.borrow_mut().hide();
+        if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+            host.hide();
+        }
     }
 
     /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
@@ -8031,8 +8033,10 @@ impl Render for ChatWindow {
             && self.preview_target.as_ref().is_some_and(|t| t.is_web())
             && !self.preview_show_source
             && !any_modal_over_preview;
-        if !preview_webview_active {
-            self.html_preview_host.borrow_mut().hide();
+        if !preview_webview_active
+            && let Ok(mut host) = self.html_preview_host.try_borrow_mut()
+        {
+            host.hide();
         }
 
         h_flex()
@@ -11280,6 +11284,7 @@ impl Render for ChatWindow {
                                 row.child(self.render_right_workspace_dock(
                                     proj.as_ref(),
                                     inspected_rec.as_ref(),
+                                    preview_webview_active,
                                     p,
                                     is_dark,
                                     window,

@@ -88,7 +88,9 @@ impl ChatWindow {
         self.preview_show_source = false;
         self.preview_source_text = None;
         self.preview_error = None;
-        self.html_preview_host.borrow_mut().clear();
+        if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
+            host.clear();
+        }
         self.skill_editor = None;
         self.skill_notice = None;
         self.confirm_delete_skill = None;

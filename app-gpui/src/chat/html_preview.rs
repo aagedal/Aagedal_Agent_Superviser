@@ -36,25 +36,24 @@ pub(super) enum WebPreviewSource {
 /// Validates that a URL is an `http://` or `https://` loopback address suitable for live preview.
 pub(super) fn is_allowed_local_preview_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"));
-    let Some(after_scheme) = rest else {
-        return false;
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return false;
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port() == Some(0) {
+        return false;
+    }
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+    })
 }
 
 /// Returns `true` when `url` is safe for the embedded preview WebView to navigate to:
@@ -211,14 +210,25 @@ pub(super) fn mime_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-/// Pure file resolver backing the `aspreview` custom protocol: enforces canonical root containment
-/// and `hidden_paths` rules for both the entry HTML file and every subresource (`style.css`,
-/// `game.js`, images, JSON, etc.).
+fn has_git_dir_component(rel: &str) -> bool {
+    Path::new(rel).components().any(|c| match c {
+        std::path::Component::Normal(s) => s
+            .to_str()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(".git")),
+        _ => false,
+    })
+}
+
+/// Pure file resolver backing the `aspreview` custom protocol: enforces canonical root containment,
+/// `.git/` blocking, and `hidden_paths` rules for both the entry HTML file and every subresource
+/// (`style.css`, `game.js`, images, JSON, etc.).
 pub(super) fn read_preview_asset(
     root: &Path,
     hidden_paths: &[String],
     uri_path: &str,
 ) -> Result<(Vec<u8>, &'static str), u16> {
+    use std::io::Read as _;
+
     let decoded = percent_decode_path(uri_path).ok_or(400u16)?;
     let trimmed = decoded.trim_start_matches('/');
     let rel_req = if trimmed.is_empty() {
@@ -236,6 +246,13 @@ pub(super) fn read_preview_asset(
     }) {
         return Err(403);
     }
+    if has_git_dir_component(rel_req)
+        || hidden_paths
+            .iter()
+            .any(|rule| superviser_core::project::path_matches_rule(rel_req, rule))
+    {
+        return Err(403);
+    }
     let canonical_root = std::fs::canonicalize(root).map_err(|_| 404u16)?;
     let candidate = canonical_root.join(rel_req);
     let canonical_file = std::fs::canonicalize(&candidate).map_err(|_| 404u16)?;
@@ -250,18 +267,29 @@ pub(super) fn read_preview_asset(
         .map_err(|_| 403u16)?
         .to_string_lossy()
         .replace('\\', "/");
-    if hidden_paths
-        .iter()
-        .any(|rule| superviser_core::project::path_matches_rule(&rel_canonical, rule))
+    if has_git_dir_component(&rel_canonical)
+        || hidden_paths
+            .iter()
+            .any(|rule| superviser_core::project::path_matches_rule(&rel_canonical, rule))
     {
         return Err(403);
     }
     const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
-    let meta = std::fs::metadata(&canonical_file).map_err(|_| 404u16)?;
+    let file = std::fs::File::open(&canonical_file).map_err(|_| 404u16)?;
+    let meta = file.metadata().map_err(|_| 404u16)?;
+    if !meta.is_file() {
+        return Err(404);
+    }
     if meta.len() > MAX_ASSET_BYTES {
         return Err(413);
     }
-    let bytes = std::fs::read(&canonical_file).map_err(|_| 500u16)?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_ASSET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| 500u16)?;
+    if bytes.len() as u64 > MAX_ASSET_BYTES {
+        return Err(413);
+    }
     Ok((bytes, mime_type_for_path(&canonical_file)))
 }
 
@@ -269,10 +297,20 @@ pub(super) fn read_preview_asset(
 mod wry_host {
     use super::*;
     use std::borrow::Cow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::{Arc, RwLock};
     use wry::dpi::{LogicalPosition, LogicalSize};
     use wry::http::{Response, header};
-    use wry::{Rect, WebView, WebViewBuilder};
+    use wry::{Rect, WebContext, WebView, WebViewBuilder};
+
+    /// Restricts embedded workspace HTML/SVG previews so untrusted scripts cannot exfiltrate
+    /// local workspace assets to remote internet origins while still permitting local assets,
+    /// inline scripts/styles, Canvas/WebGL, and localhost dev-server APIs.
+    const PREVIEW_CSP: &str = "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; \
+        connect-src 'self' data: blob: http://localhost:* https://localhost:* http://127.0.0.1:* https://127.0.0.1:* http://[::1]:* https://[::1]:* ws://localhost:* ws://127.0.0.1:* ws://[::1]:*; \
+        form-action 'self'; \
+        frame-ancestors 'self'";
 
     #[derive(Default)]
     struct ProtocolScope {
@@ -282,20 +320,29 @@ mod wry_host {
 
     pub(in super::super) struct NativeHtmlPreview {
         webview: Option<WebView>,
+        #[allow(dead_code)]
+        web_context: Option<WebContext>,
         scope: Arc<RwLock<ProtocolScope>>,
         loaded: Option<WebPreviewSource>,
-        last_frame: Option<(i32, i32, i32, i32)>,
+        last_frame: Option<(i32, i32, i32, i32, u32)>,
         visible: bool,
+        initializing: bool,
+        init_failed: bool,
+        pending_sync: Option<(Bounds<Pixels>, WebPreviewSource)>,
     }
 
     impl Default for NativeHtmlPreview {
         fn default() -> Self {
             Self {
                 webview: None,
+                web_context: None,
                 scope: Arc::new(RwLock::new(ProtocolScope::default())),
                 loaded: None,
                 last_frame: None,
                 visible: false,
+                initializing: false,
+                init_failed: false,
+                pending_sync: None,
             }
         }
     }
@@ -305,57 +352,64 @@ mod wry_host {
             true
         }
 
-        fn ensure_webview(&mut self, window: &Window) -> Option<&WebView> {
-            if self.webview.is_none() {
-                let scope = self.scope.clone();
-                let builder = WebViewBuilder::new()
-                    .with_visible(false)
-                    .with_devtools(true)
-                    .with_bounds(Rect {
-                        position: LogicalPosition::new(0.0, 0.0).into(),
-                        size: LogicalSize::new(100.0, 100.0).into(),
-                    })
-                    .with_navigation_handler(|url| is_allowed_webview_navigation(&url))
-                    .with_custom_protocol(PREVIEW_SCHEME.to_string(), move |_id, request| {
-                        let uri_path = request.uri().path();
+        fn build_webview(
+            window: &Window,
+            scope: Arc<RwLock<ProtocolScope>>,
+            tokio_handle: tokio::runtime::Handle,
+            data_dir: Option<PathBuf>,
+        ) -> wry::Result<(WebView, WebContext)> {
+            if let Some(ref dir) = data_dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let mut web_context = WebContext::new(data_dir);
+            let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+                .with_visible(false)
+                .with_devtools(true)
+                .with_bounds(Rect {
+                    position: LogicalPosition::new(0.0, 0.0).into(),
+                    size: LogicalSize::new(100.0, 100.0).into(),
+                })
+                .with_navigation_handler(|url| is_allowed_webview_navigation(&url))
+                .with_asynchronous_custom_protocol(
+                    PREVIEW_SCHEME.to_string(),
+                    move |_id, request, responder| {
+                        let uri_path = request.uri().path().to_string();
                         let (root, hidden) = {
                             let guard = scope.read().unwrap_or_else(|e| e.into_inner());
                             (guard.root.clone(), guard.hidden_paths.clone())
                         };
                         let Some(root) = root else {
-                            return Response::builder()
+                            let resp = Response::builder()
                                 .status(404)
                                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                                 .body(Cow::Borrowed(b"No active preview project." as &[u8]))
                                 .unwrap();
+                            responder.respond(resp);
+                            return;
                         };
-                        match read_preview_asset(&root, &hidden, uri_path) {
-                            Ok((bytes, mime)) => Response::builder()
-                                .status(200)
-                                .header(header::CONTENT_TYPE, mime)
-                                .header(header::CACHE_CONTROL, "no-store")
-                                .body(Cow::Owned(bytes))
-                                .unwrap(),
-                            Err(status) => Response::builder()
-                                .status(status)
-                                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                                .body(Cow::Owned(format!("Preview error ({status})").into_bytes()))
-                                .unwrap(),
-                        }
-                    });
-                match builder.build_as_child(window) {
-                    Ok(wv) => {
-                        self.webview = Some(wv);
-                        self.visible = false;
-                        self.last_frame = None;
-                    }
-                    Err(e) => {
-                        tracing::warn!("failed to create wry embedded preview webview: {e:#}");
-                        return None;
-                    }
-                }
-            }
-            self.webview.as_ref()
+                        tokio_handle.spawn_blocking(move || {
+                            let resp = match read_preview_asset(&root, &hidden, &uri_path) {
+                                Ok((bytes, mime)) => Response::builder()
+                                    .status(200)
+                                    .header(header::CONTENT_TYPE, mime)
+                                    .header(header::CACHE_CONTROL, "no-store")
+                                    .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+                                    .body(Cow::Owned(bytes))
+                                    .unwrap(),
+                                Err(status) => Response::builder()
+                                    .status(status)
+                                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                    .body(Cow::Owned(
+                                        format!("Preview error ({status})").into_bytes(),
+                                    ))
+                                    .unwrap(),
+                            };
+                            responder.respond(resp);
+                        });
+                    },
+                );
+            let wv = builder.build_as_child(window)?;
+            Ok((wv, web_context))
         }
 
         fn load_into_existing(&mut self, source: &WebPreviewSource) -> bool {
@@ -374,6 +428,11 @@ mod wry_host {
                     if !is_allowed_local_preview_url(url) {
                         return false;
                     }
+                    // Disarm the custom protocol whenever switching away from local files so
+                    // a localhost page cannot read files from the previously previewed project.
+                    let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+                    guard.root = None;
+                    guard.hidden_paths.clear();
                     url.clone()
                 }
             };
@@ -392,13 +451,7 @@ mod wry_host {
             }
         }
 
-        pub(in super::super) fn reload(&mut self) {
-            if let Some(wv) = self.webview.as_ref() {
-                let _ = wv.reload();
-            }
-        }
-
-        pub(in super::super) fn sync_and_show(
+        fn sync_existing(
             &mut self,
             window: &Window,
             bounds: Bounds<Pixels>,
@@ -410,15 +463,13 @@ mod wry_host {
                 self.hide();
                 return;
             }
-            if self.ensure_webview(window).is_none() {
-                return;
-            }
             if self.loaded.as_ref() != Some(source) && !self.load_into_existing(source) {
                 return;
             }
             let x = bounds.origin.x.as_f32().round() as i32;
             let y = bounds.origin.y.as_f32().round() as i32;
-            let frame_key = (x, y, w, h);
+            let scale_bits = window.scale_factor().to_bits();
+            let frame_key = (x, y, w, h, scale_bits);
             if let Some(wv) = self.webview.as_ref() {
                 if self.last_frame != Some(frame_key) {
                     let _ = wv.set_bounds(Rect {
@@ -434,7 +485,78 @@ mod wry_host {
             }
         }
 
+        pub(in super::super) fn reload(&mut self) {
+            if let Some(wv) = self.webview.as_ref() {
+                let _ = wv.reload();
+            }
+        }
+
+        /// Synchronizes bounds and source for an existing WebView, or defers one-time WebView
+        /// creation outside GPUI's `paint` callback so Windows WebView2's message pump cannot
+        /// re-enter `RefCell::borrow_mut()` or GPUI painting.
+        pub(in super::super) fn sync_or_defer(
+            host: &Rc<RefCell<Self>>,
+            window: &mut Window,
+            cx: &mut gpui_kit::App,
+            bounds: Bounds<Pixels>,
+            source: &WebPreviewSource,
+            tokio_handle: tokio::runtime::Handle,
+            data_dir: Option<PathBuf>,
+        ) {
+            let Ok(mut guard) = host.try_borrow_mut() else {
+                return;
+            };
+            let w = bounds.size.width.as_f32().round() as i32;
+            let h = bounds.size.height.as_f32().round() as i32;
+            if w < 16 || h < 16 {
+                guard.pending_sync = None;
+                guard.hide();
+                return;
+            }
+            if guard.webview.is_some() {
+                guard.sync_existing(window, bounds, source);
+                return;
+            }
+            if guard.init_failed {
+                return;
+            }
+            guard.pending_sync = Some((bounds, source.clone()));
+            if guard.initializing {
+                return;
+            }
+            guard.initializing = true;
+            let scope = guard.scope.clone();
+            drop(guard);
+
+            let host_deferred = Rc::clone(host);
+            window.defer(cx, move |window, _cx| {
+                // Build outside any `RefCell` borrow so synchronous Win32 message pumping in
+                // WebView2 cannot panic on re-entrant `render()` / `paint()`.
+                let built = Self::build_webview(window, scope, tokio_handle, data_dir);
+                if let Ok(mut guard) = host_deferred.try_borrow_mut() {
+                    guard.initializing = false;
+                    match built {
+                        Ok((wv, web_ctx)) => {
+                            guard.webview = Some(wv);
+                            guard.web_context = Some(web_ctx);
+                            guard.visible = false;
+                            guard.last_frame = None;
+                            if let Some((b, src)) = guard.pending_sync.take() {
+                                guard.sync_existing(window, b, &src);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("failed to create wry embedded preview webview: {e:#}");
+                            guard.init_failed = true;
+                            guard.pending_sync = None;
+                        }
+                    }
+                }
+            });
+        }
+
         pub(in super::super) fn hide(&mut self) {
+            self.pending_sync = None;
             if let Some(wv) = self.webview.as_ref()
                 && self.visible
             {
@@ -446,9 +568,14 @@ mod wry_host {
         pub(in super::super) fn clear(&mut self) {
             self.hide();
             self.loaded = None;
-            let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
-            guard.root = None;
-            guard.hidden_paths.clear();
+            {
+                let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
+                guard.root = None;
+                guard.hidden_paths.clear();
+            }
+            if let Some(wv) = self.webview.as_ref() {
+                let _ = wv.load_url("about:blank");
+            }
         }
     }
 }
@@ -456,6 +583,8 @@ mod wry_host {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback {
     use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     #[derive(Default)]
     pub(in super::super) struct NativeHtmlPreview;
@@ -467,11 +596,14 @@ mod fallback {
 
         pub(in super::super) fn reload(&mut self) {}
 
-        pub(in super::super) fn sync_and_show(
-            &mut self,
-            _window: &Window,
+        pub(in super::super) fn sync_or_defer(
+            _host: &Rc<RefCell<Self>>,
+            _window: &mut Window,
+            _cx: &mut gpui_kit::App,
             _bounds: Bounds<Pixels>,
             _source: &WebPreviewSource,
+            _tokio_handle: tokio::runtime::Handle,
+            _data_dir: Option<PathBuf>,
         ) {
         }
 
@@ -497,6 +629,9 @@ mod tests {
         assert!(is_allowed_local_preview_url("https://[::1]:8443/"));
         assert!(!is_allowed_local_preview_url("https://example.com"));
         assert!(!is_allowed_local_preview_url("http://localhost@evil.com"));
+        assert!(!is_allowed_local_preview_url("http://[::1]evil.com/"));
+        assert!(!is_allowed_local_preview_url("http://localhost:notaport"));
+        assert!(!is_allowed_local_preview_url("http://localhost:0/"));
         assert!(!is_allowed_local_preview_url("file:///etc/passwd"));
         assert_eq!(
             normalize_local_preview_url("localhost:5173/demo"),
@@ -538,6 +673,9 @@ mod tests {
         assert_eq!(js_mime, "application/javascript; charset=utf-8");
         assert_eq!(js_bytes, b"console.log('ok');");
 
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+        assert_eq!(read_preview_asset(&dir, &hidden, "/.git/config"), Err(403));
         assert_eq!(read_preview_asset(&dir, &hidden, "/.env"), Err(403));
         assert_eq!(
             read_preview_asset(&dir, &hidden, "/../etc/passwd"),
