@@ -136,7 +136,7 @@ impl ChatWindow {
                 break;
             }
             let hay = format!("{} {}", skill.name, skill.description).to_ascii_lowercase();
-            if q_lower.is_empty() || q_lower.starts_with("skill") || hay.contains(skill_q) {
+            if skill_q.is_empty() || hay.contains(skill_q) {
                 out.push(AtMentionItem::Skill(skill.clone()));
                 added_skills += 1;
             }
@@ -1110,11 +1110,6 @@ impl ChatWindow {
             .any(|f| self.diff_expanded_files.contains(&f.path));
         let visible_paths_for_toggle: Vec<String> =
             visible_files.iter().map(|f| f.path.clone()).collect();
-        let full_patch_for_copy: String = visible_files
-            .iter()
-            .map(|f| f.patch.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
         let modified_blue = p.info;
         let ed_lbl = self.effective_editor_label();
 
@@ -1321,7 +1316,6 @@ impl ChatWindow {
                                             .when(total_files > 0, |row| {
                                                 let filter_active =
                                                     self.diff_show_filter || !filter_query.is_empty();
-                                                let patch_copy = full_patch_for_copy.clone();
                                                 let is_split = self.diff_split_view;
                                                 row.child(
                                                     Button::new("diff-toggle-split")
@@ -1360,8 +1354,31 @@ impl ChatWindow {
                                                         .ghost()
                                                         .icon(IconName::Copy)
                                                         .tooltip("Copy full unified diff to clipboard")
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(ClipboardItem::new_string(patch_copy.clone()));
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let fq = this
+                                                                .diff_filter_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .trim()
+                                                                .to_lowercase();
+                                                            let patch_copy = this
+                                                                .diff_report
+                                                                .as_ref()
+                                                                .map(|r| {
+                                                                    r.files
+                                                                        .iter()
+                                                                        .filter(|f| {
+                                                                            fq.is_empty()
+                                                                                || f.path
+                                                                                    .to_lowercase()
+                                                                                    .contains(&fq)
+                                                                        })
+                                                                        .map(|f| f.patch.as_str())
+                                                                        .collect::<Vec<_>>()
+                                                                        .join("\n")
+                                                                })
+                                                                .unwrap_or_default();
+                                                            cx.write_to_clipboard(ClipboardItem::new_string(patch_copy));
                                                             this.show_toast("Copied unified diff to clipboard.".into(), None, cx);
                                                         })),
                                                 )
@@ -1859,21 +1876,21 @@ impl ChatWindow {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(
-                        Button::new(("diff-file-view", fi))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::FileCode)
-                            .label("View")
-                            .tooltip("Open file in built-in Files viewer")
-                            .on_click({
-                                let p_view = p_open.clone();
-                                cx.listener(move |this, _, _, cx| {
+                    .when(diff_runs_code, |row| {
+                        let p_view = p_open.clone();
+                        row.child(
+                            Button::new(("diff-file-view", fi))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::FileCode)
+                                .label("View")
+                                .tooltip("Open file in built-in Files viewer")
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.open_file_in_viewer(p_view.clone(), None, cx);
-                                })
-                            }),
-                    )
+                                })),
+                        )
+                    })
                     .child(self.render_open_file_button(
                         format!("diff-file-open-{fi}"),
                         p_open,
@@ -1911,12 +1928,7 @@ impl ChatWindow {
         const MAX_PATCH_LINES_PER_FILE: usize = 400;
         let show_all_lines = self.diff_untruncated_files.contains(&file.path);
         let parsed_rows = parse_file_patch(&file.patch);
-        let total_rows = parsed_rows.len();
-        let row_limit = if show_all_lines {
-            total_rows
-        } else {
-            MAX_PATCH_LINES_PER_FILE
-        };
+        let allow_context_expand = !matches!(self.diff_scope, DiffScope::Turn(_));
         let lang = super::file_viewer::detect_syntax_lang(&file.path);
         let mono_font = crate::design::font::mono();
         let added_bg = p.good.opacity(if is_dark { 0.13 } else { 0.11 });
@@ -1932,14 +1944,19 @@ impl ChatWindow {
 
         let render_inline_comments_for_line =
             |line_no: Option<usize>,
-             row_key: usize,
+             is_old: bool,
+             row_key: SharedString,
              cx: &mut Context<Self>|
              -> Vec<gpui_kit::AnyElement> {
                 let mut extras: Vec<gpui_kit::AnyElement> = Vec::new();
                 let Some(lno) = line_no else {
                     return extras;
                 };
-                for c in file_comments.iter().filter(|c| c.line_no == lno) {
+                let side_prefix = if is_old { "Old line" } else { "Line" };
+                for c in file_comments
+                    .iter()
+                    .filter(|c| c.line_no == lno && c.is_old == is_old)
+                {
                     let cid = c.id;
                     extras.push(
                         h_flex()
@@ -1959,7 +1976,7 @@ impl ChatWindow {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(p.text)
-                                    .child(format!("Line {lno}: {}", c.comment)),
+                                    .child(format!("{side_prefix} {lno}: {}", c.comment)),
                             )
                             .child(
                                 Button::new(("diff-rm-comment", cid))
@@ -1976,14 +1993,12 @@ impl ChatWindow {
                             .into_any_element(),
                     );
                 }
-                if self
-                    .diff_comment_draft_target
-                    .as_ref()
-                    .is_some_and(|(tp, tl, _)| tp == &file.path && *tl == lno)
-                {
+                if self.diff_comment_draft_target.as_ref().is_some_and(
+                    |(tp, tl, to, _)| tp == &file.path && *tl == lno && *to == is_old,
+                ) {
                     extras.push(
                         h_flex()
-                            .id(("diff-comment-draft-box", row_key))
+                            .id(SharedString::from(format!("diff-comment-draft-{row_key}")))
                             .w_full()
                             .px_3()
                             .py_1p5()
@@ -2001,27 +2016,31 @@ impl ChatWindow {
                                     .child(Input::new(&self.diff_comment_input).xsmall()),
                             )
                             .child(
-                                Button::new(("diff-comment-add", row_key))
-                                    .primary()
-                                    .xsmall()
-                                    .label("Add")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.commit_diff_line_comment(window, cx);
-                                    })),
+                                Button::new(SharedString::from(format!(
+                                    "diff-comment-add-{row_key}"
+                                )))
+                                .primary()
+                                .xsmall()
+                                .label("Add")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.commit_diff_line_comment(window, cx);
+                                })),
                             )
                             .child(
-                                Button::new(("diff-comment-cancel", row_key))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.diff_comment_draft_target = None;
-                                        this.diff_comment_input
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
-                                        cx.notify();
-                                    })),
+                                Button::new(SharedString::from(format!(
+                                    "diff-comment-cancel-{row_key}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.diff_comment_draft_target = None;
+                                    this.diff_comment_input
+                                        .update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })),
                             )
                             .into_any_element(),
                     );
@@ -2030,8 +2049,15 @@ impl ChatWindow {
             };
 
         let mut diff_lines: Vec<gpui_kit::AnyElement> = Vec::new();
+        let total_rows: usize;
         if self.diff_split_view {
             let split_rows = super::diff_review::build_split_diff_rows(&parsed_rows);
+            total_rows = split_rows.len();
+            let row_limit = if show_all_lines {
+                total_rows
+            } else {
+                MAX_PATCH_LINES_PER_FILE
+            };
             for (ri, srow) in split_rows.into_iter().take(row_limit).enumerate() {
                 match srow {
                     super::diff_review::SplitDiffRow::HunkSeparator {
@@ -2047,20 +2073,73 @@ impl ChatWindow {
                             .diff_expanded_context
                             .get(&(file.path.clone(), hunk_index));
                         if let Some(ctx_lines) = expanded_lines {
-                            for (lno, text) in ctx_lines {
+                            if allow_context_expand
+                                && let Some(gs) = gap_start_new
+                                && let Some(&(first_lno, _)) = ctx_lines.first()
+                                && first_lno > gs
+                            {
+                                let rem_n = first_lno - gs;
+                                let p_exp = file.path.clone();
                                 diff_lines.push(
                                     h_flex()
                                         .w_full()
-                                        .min_w_0()
-                                        .bg(p.panel)
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(hunk_bg)
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_color(p.line.opacity(0.45))
                                         .child(
                                             div()
-                                                .w(px(40.0))
-                                                .flex_shrink_0()
-                                                .pr_2()
-                                                .text_right()
                                                 .font_family(mono_font)
                                                 .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "⌃ {rem_n} earlier unmodified line{}",
+                                                    if rem_n == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "diff-split-expand-more-{fi}-{ri}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Expand")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.expand_diff_hunk_context(
+                                                    p_exp.clone(),
+                                                    hunk_index,
+                                                    gs,
+                                                    first_lno,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
+                            for (lno, text) in ctx_lines {
+                                let render_ctx_half = || {
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_stretch()
+                                        .bg(p.panel)
+                                        .child(div().w(px(2.0)).flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .w(px(34.0))
+                                                .flex_shrink_0()
+                                                .pr_1p5()
+                                                .py(px(0.5))
+                                                .text_right()
+                                                .font_family(mono_font)
+                                                .text_size(px(10.0))
                                                 .line_height(px(16.5))
                                                 .text_color(p.muted.opacity(0.65))
                                                 .child(lno.to_string()),
@@ -2069,19 +2148,37 @@ impl ChatWindow {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .pr_2()
+                                                .pr_1p5()
+                                                .py(px(0.5))
                                                 .font_family(mono_font)
-                                                .text_size(px(11.0))
+                                                .text_size(px(10.5))
                                                 .line_height(px(16.5))
-                                                .child(super::diff_review::render_highlighted_diff_line(
-                                                    text, None, lang, added_emph, p, is_dark,
-                                                )),
+                                                .child(
+                                                    super::diff_review::render_highlighted_diff_line(
+                                                        text, None, lang, added_emph, p, is_dark,
+                                                    ),
+                                                ),
                                         )
+                                };
+                                diff_lines.push(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_stretch()
+                                        .child(render_ctx_half())
+                                        .child(
+                                            div()
+                                                .w(px(1.0))
+                                                .flex_shrink_0()
+                                                .bg(p.line.opacity(0.5)),
+                                        )
+                                        .child(render_ctx_half())
                                         .into_any_element(),
                                 );
                             }
                         } else {
-                            let can_expand = matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
+                            let can_expand = allow_context_expand
+                                && matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
                             let label = match skipped_lines {
                                 Some(n) if n > 0 => format!(
                                     "{} {n} unmodified line{}",
@@ -2134,20 +2231,22 @@ impl ChatWindow {
                                         let gs = gap_start_new.unwrap_or(1);
                                         let ge = gap_end_new.unwrap_or(1);
                                         bar.child(
-                                            Button::new(("diff-split-expand", fi * 10_000 + ri))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Expand")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.expand_diff_hunk_context(
-                                                        p_exp.clone(),
-                                                        hunk_index,
-                                                        gs,
-                                                        ge,
-                                                        cx,
-                                                    );
-                                                })),
+                                            Button::new(SharedString::from(format!(
+                                                "diff-split-expand-{fi}-{ri}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Expand")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.expand_diff_hunk_context(
+                                                    p_exp.clone(),
+                                                    hunk_index,
+                                                    gs,
+                                                    ge,
+                                                    cx,
+                                                );
+                                            })),
                                         )
                                     })
                                     .into_any_element(),
@@ -2162,6 +2261,11 @@ impl ChatWindow {
                             ) => Some(super::diff_review::compute_intraline_diff(old_t, new_t)),
                             _ => None,
                         };
+                        let left_removed_lno = left
+                            .as_ref()
+                            .filter(|(_, k, _)| *k == PatchLineKind::Removed)
+                            .and_then(|(n, _, _)| *n);
+                        let right_lno = right.as_ref().and_then(|(n, _, _)| *n);
                         let render_half = |side: Option<(Option<usize>, PatchLineKind, String)>,
                                            spans: Option<&[(String, bool)]>,
                                            is_right: bool,
@@ -2182,7 +2286,12 @@ impl ChatWindow {
                             };
                             let p_c = file.path.clone();
                             let prev_c = text.clone();
-                            let gutter_id = fi * 200_000 + ri * 2 + usize::from(is_right);
+                            let comment_is_old = kind == PatchLineKind::Removed;
+                            let target_lno = if comment_is_old { lno } else { right_lno.or(lno) };
+                            let gutter_id = SharedString::from(format!(
+                                "diff-s-lno-{fi}-{ri}-{}",
+                                usize::from(is_right)
+                            ));
                             h_flex()
                                 .flex_1()
                                 .min_w_0()
@@ -2191,7 +2300,7 @@ impl ChatWindow {
                                 .child(div().w(px(2.0)).flex_shrink_0().bg(bar_col))
                                 .child(
                                     div()
-                                        .id(("diff-s-lno", gutter_id))
+                                        .id(gutter_id)
                                         .w(px(34.0))
                                         .flex_shrink_0()
                                         .pr_1p5()
@@ -2204,9 +2313,13 @@ impl ChatWindow {
                                         .text_color(gutter_col)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
-                                            if let Some(n) = lno {
-                                                this.diff_comment_draft_target =
-                                                    Some((p_c.clone(), n, prev_c.clone()));
+                                            if let Some(n) = target_lno {
+                                                this.diff_comment_draft_target = Some((
+                                                    p_c.clone(),
+                                                    n,
+                                                    comment_is_old,
+                                                    prev_c.clone(),
+                                                ));
                                                 this.diff_comment_input
                                                     .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
@@ -2228,7 +2341,6 @@ impl ChatWindow {
                                         )),
                                 )
                         };
-                        let right_lno = right.as_ref().and_then(|(n, _, _)| *n);
                         let left_half = render_half(
                             left,
                             intraline.as_ref().map(|(o, _)| o.as_slice()),
@@ -2251,9 +2363,18 @@ impl ChatWindow {
                                 .child(right_half)
                                 .into_any_element(),
                         );
+                        if left_removed_lno.is_some() {
+                            diff_lines.extend(render_inline_comments_for_line(
+                                left_removed_lno,
+                                true,
+                                SharedString::from(format!("s-{fi}-{ri}-old")),
+                                cx,
+                            ));
+                        }
                         diff_lines.extend(render_inline_comments_for_line(
                             right_lno,
-                            fi * 100_000 + ri,
+                            false,
+                            SharedString::from(format!("s-{fi}-{ri}-new")),
                             cx,
                         ));
                     }
@@ -2273,7 +2394,14 @@ impl ChatWindow {
                 }
             }
         } else {
-            let intraline_map = super::diff_review::compute_unified_intraline_map(&parsed_rows);
+            total_rows = parsed_rows.len();
+            let row_limit = if show_all_lines {
+                total_rows
+            } else {
+                MAX_PATCH_LINES_PER_FILE.min(total_rows)
+            };
+            let visible_rows = &parsed_rows[..row_limit];
+            let intraline_map = super::diff_review::compute_unified_intraline_map(visible_rows);
             let mut hunk_counter = 0usize;
             for (ri, row) in parsed_rows.into_iter().take(row_limit).enumerate() {
                 match row {
@@ -2292,6 +2420,56 @@ impl ChatWindow {
                         if let Some(ctx_lines) =
                             self.diff_expanded_context.get(&(file.path.clone(), this_hunk))
                         {
+                            if allow_context_expand
+                                && let Some(gs) = gap_start_new
+                                && let Some(&(first_lno, _)) = ctx_lines.first()
+                                && first_lno > gs
+                            {
+                                let rem_n = first_lno - gs;
+                                let p_exp = file.path.clone();
+                                diff_lines.push(
+                                    h_flex()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .bg(hunk_bg)
+                                        .border_t_1()
+                                        .border_b_1()
+                                        .border_color(p.line.opacity(0.45))
+                                        .child(
+                                            div()
+                                                .font_family(mono_font)
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .child(format!(
+                                                    "⌃ {rem_n} earlier unmodified line{}",
+                                                    if rem_n == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "diff-hunk-expand-more-{fi}-{ri}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Expand")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.expand_diff_hunk_context(
+                                                    p_exp.clone(),
+                                                    this_hunk,
+                                                    gs,
+                                                    first_lno,
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                        .into_any_element(),
+                                );
+                            }
                             for (lno, text) in ctx_lines {
                                 diff_lines.push(
                                     h_flex()
@@ -2331,7 +2509,8 @@ impl ChatWindow {
                             }
                             continue;
                         }
-                        let can_expand = matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
+                        let can_expand = allow_context_expand
+                            && matches!((gap_start_new, gap_end_new), (Some(s), Some(e)) if e > s);
                         let label = match skipped_lines {
                             Some(n) if n > 0 => format!(
                                 "{} {n} unmodified line{}",
@@ -2389,54 +2568,58 @@ impl ChatWindow {
                                             let gs = gap_start_new.unwrap_or(1);
                                             let ge = gap_end_new.unwrap_or(1);
                                             bar.child(
-                                                Button::new(("diff-hunk-expand", fi * 10_000 + ri))
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label("Expand")
-                                                    .tooltip("Expand unmodified context lines")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.expand_diff_hunk_context(
-                                                                p_exp.clone(),
-                                                                this_hunk,
-                                                                gs,
-                                                                ge,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                Button::new(SharedString::from(format!(
+                                                    "diff-hunk-expand-{fi}-{ri}"
+                                                )))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Expand")
+                                                .tooltip("Expand unmodified context lines")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.expand_diff_hunk_context(
+                                                            p_exp.clone(),
+                                                            this_hunk,
+                                                            gs,
+                                                            ge,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             )
                                         })
                                         .child(
-                                            Button::new(("diff-hunk-comment", fi * 10_000 + ri))
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Comment")
-                                                .tooltip("Comment on this hunk in chat")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        let snippet = format!(
-                                                            "Regarding @{path_for_comment} (`{hunk_header_for_comment}`): "
-                                                        );
-                                                        let cur = this
-                                                            .composer
-                                                            .read(cx)
-                                                            .value()
-                                                            .to_string();
-                                                        let next = if cur.trim().is_empty() {
-                                                            snippet
-                                                        } else {
-                                                            format!("{cur}\n{snippet}")
-                                                        };
-                                                        this.composer.update(cx, |s, cx| {
-                                                            s.set_value(next, window, cx);
-                                                            s.focus(window, cx);
-                                                        });
-                                                        cx.notify();
-                                                    },
-                                                )),
+                                            Button::new(SharedString::from(format!(
+                                                "diff-hunk-comment-{fi}-{ri}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Comment")
+                                            .tooltip("Comment on this hunk in chat")
+                                            .on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let snippet = format!(
+                                                        "Regarding @{path_for_comment} (`{hunk_header_for_comment}`): "
+                                                    );
+                                                    let cur = this
+                                                        .composer
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    let next = if cur.trim().is_empty() {
+                                                        snippet
+                                                    } else {
+                                                        format!("{cur}\n{snippet}")
+                                                    };
+                                                    this.composer.update(cx, |s, cx| {
+                                                        s.set_value(next, window, cx);
+                                                        s.focus(window, cx);
+                                                    });
+                                                    cx.notify();
+                                                },
+                                            )),
                                         ),
                                 )
                                 .into_any_element(),
@@ -2444,9 +2627,12 @@ impl ChatWindow {
                     }
                     ParsedDiffRow::Line {
                         kind,
-                        line_no,
+                        old_line_no,
+                        new_line_no,
                         text,
                     } => {
+                        let is_old = kind == PatchLineKind::Removed;
+                        let line_no = if is_old { old_line_no } else { new_line_no };
                         let (bar_col, row_bg, gutter_col, emph) = match kind {
                             PatchLineKind::Added => (p.good, added_bg, p.good, added_emph),
                             PatchLineKind::Removed => (p.bad, removed_bg, p.bad, removed_emph),
@@ -2470,7 +2656,7 @@ impl ChatWindow {
                                 .child(div().w(px(2.5)).flex_shrink_0().bg(bar_col))
                                 .child(
                                     div()
-                                        .id(("diff-u-lno", fi * 100_000 + ri))
+                                        .id(SharedString::from(format!("diff-u-lno-{fi}-{ri}")))
                                         .w(px(40.0))
                                         .flex_shrink_0()
                                         .pr_2()
@@ -2489,8 +2675,12 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             cx.stop_propagation();
                                             if let Some(n) = line_no {
-                                                this.diff_comment_draft_target =
-                                                    Some((p_c.clone(), n, prev_c.clone()));
+                                                this.diff_comment_draft_target = Some((
+                                                    p_c.clone(),
+                                                    n,
+                                                    is_old,
+                                                    prev_c.clone(),
+                                                ));
                                                 this.diff_comment_input
                                                     .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
@@ -2515,7 +2705,8 @@ impl ChatWindow {
                         );
                         diff_lines.extend(render_inline_comments_for_line(
                             line_no,
-                            fi * 100_000 + ri,
+                            is_old,
+                            SharedString::from(format!("u-{fi}-{ri}")),
                             cx,
                         ));
                     }
@@ -2593,6 +2784,7 @@ impl ChatWindow {
         let Some(root) = self.project_root() else {
             return;
         };
+        let root_check = root.clone();
         let path_for_task = rel_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
@@ -2607,10 +2799,19 @@ impl ChatWindow {
             };
             let _ = this.update(cx, |this, cx| match res {
                 Ok(()) => {
-                    this.diff_expanded_files.remove(&rel_path);
-                    this.diff_untruncated_files.remove(&rel_path);
-                    this.refresh_git(true, cx);
-                    this.refresh_diff_drawer(cx);
+                    if this.project_root().as_deref() == Some(root_check.as_path()) {
+                        this.diff_expanded_files.remove(&rel_path);
+                        this.diff_untruncated_files.remove(&rel_path);
+                        this.refresh_git(true, cx);
+                        this.refresh_diff_drawer(cx);
+                        if this
+                            .viewed_file
+                            .as_ref()
+                            .is_some_and(|vf| vf.path == rel_path)
+                        {
+                            this.open_file_in_viewer(rel_path.clone(), None, cx);
+                        }
+                    }
                     this.show_toast(format!("Reverted {rel_path}."), None, cx);
                 }
                 Err(err) => {
@@ -3020,11 +3221,15 @@ impl ChatWindow {
         if q.is_empty() {
             return Vec::new();
         }
-        let q_lower = q.to_ascii_lowercase();
+        let is_ascii = q.is_ascii();
+        let q_lower = if is_ascii {
+            q.to_ascii_lowercase()
+        } else {
+            q.to_lowercase()
+        };
         let needle = q_lower.as_bytes();
         // Zero-allocation ASCII case-insensitive substring check (falls back to UTF-8
         // lowercasing only when the query contains non-ASCII characters).
-        let is_ascii = q.is_ascii();
         let contains_ci = |haystack: &str| -> bool {
             if !is_ascii {
                 return haystack.to_lowercase().contains(&q_lower);
@@ -3252,13 +3457,14 @@ pub(super) enum ParsedDiffRow {
     },
     Line {
         kind: PatchLineKind,
-        line_no: Option<usize>,
+        old_line_no: Option<usize>,
+        new_line_no: Option<usize>,
         text: String,
     },
     Meta(String),
 }
 
-fn infer_diff_file_kind(patch: &str, added: usize, removed: usize) -> DiffFileKind {
+fn infer_diff_file_kind(patch: &str, _added: usize, _removed: usize) -> DiffFileKind {
     for line in patch.lines() {
         if line.starts_with("@@ ") {
             break;
@@ -3273,13 +3479,7 @@ fn infer_diff_file_kind(patch: &str, added: usize, removed: usize) -> DiffFileKi
             return DiffFileKind::Renamed;
         }
     }
-    if added > 0 && removed == 0 && patch.contains("--- /dev/null") {
-        DiffFileKind::Added
-    } else if removed > 0 && added == 0 && patch.contains("+++ /dev/null") {
-        DiffFileKind::Deleted
-    } else {
-        DiffFileKind::Modified
-    }
+    DiffFileKind::Modified
 }
 
 /// Parses `@@ -old_start[,old_count] +new_start[,new_count] @@[ context]` into
@@ -3343,6 +3543,9 @@ fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
                 }
                 old_line = old_s;
                 new_line = new_s;
+                if new_s > 0 {
+                    prev_new_end = Some(new_s);
+                }
                 hunk_index += 1;
             } else {
                 rows.push(ParsedDiffRow::HunkSeparator {
@@ -3368,7 +3571,8 @@ fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
         if let Some(rest) = line.strip_prefix('+') {
             rows.push(ParsedDiffRow::Line {
                 kind: PatchLineKind::Added,
-                line_no: Some(new_line),
+                old_line_no: None,
+                new_line_no: Some(new_line),
                 text: rest.to_string(),
             });
             new_line = new_line.saturating_add(1);
@@ -3376,15 +3580,27 @@ fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
         } else if let Some(rest) = line.strip_prefix('-') {
             rows.push(ParsedDiffRow::Line {
                 kind: PatchLineKind::Removed,
-                line_no: Some(old_line),
+                old_line_no: Some(old_line),
+                new_line_no: None,
                 text: rest.to_string(),
             });
             old_line = old_line.saturating_add(1);
         } else if let Some(rest) = line.strip_prefix(' ') {
             rows.push(ParsedDiffRow::Line {
                 kind: PatchLineKind::Context,
-                line_no: Some(new_line),
+                old_line_no: Some(old_line),
+                new_line_no: Some(new_line),
                 text: rest.to_string(),
+            });
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
+            prev_new_end = Some(new_line);
+        } else if line.is_empty() {
+            rows.push(ParsedDiffRow::Line {
+                kind: PatchLineKind::Context,
+                old_line_no: Some(old_line),
+                new_line_no: Some(new_line),
+                text: String::new(),
             });
             old_line = old_line.saturating_add(1);
             new_line = new_line.saturating_add(1);
@@ -3469,7 +3685,8 @@ index 111..222 100644
             rows[1],
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Context,
-                line_no: Some(10),
+                old_line_no: Some(10),
+                new_line_no: Some(10),
                 text: "context_10".into(),
             }
         );
@@ -3477,7 +3694,8 @@ index 111..222 100644
             rows[2],
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Removed,
-                line_no: Some(11),
+                old_line_no: Some(11),
+                new_line_no: None,
                 text: "old_11".into(),
             }
         );
@@ -3485,7 +3703,8 @@ index 111..222 100644
             rows[3],
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Added,
-                line_no: Some(11),
+                old_line_no: None,
+                new_line_no: Some(11),
                 text: "new_11".into(),
             }
         );

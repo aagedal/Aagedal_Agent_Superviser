@@ -462,7 +462,7 @@ pub struct ChatWindow {
     diff_split_view: bool,
     diff_expanded_context: HashMap<(String, usize), Vec<(usize, String)>>,
     diff_review_comments: Vec<diff_review::DiffReviewComment>,
-    diff_comment_draft_target: Option<(String, usize, String)>,
+    diff_comment_draft_target: Option<(String, usize, bool, String)>,
     diff_comment_input: Entity<InputState>,
     _diff_comment_sub: Subscription,
     diff_comment_next_id: usize,
@@ -7365,12 +7365,10 @@ impl Render for ChatWindow {
             .collect();
 
         // Use GPUI's `uniform_list` virtualization in flat mode whenever every active row has
-        // uniform height so scrolling stays 120 FPS even with hundreds of threads.
-        let use_virtual_active_list = !group_by_project
-            && search_empty
-            && self.confirm_delete_chat.is_none()
-            && self.renaming_session.is_none()
-            && !active_sessions.is_empty();
+        // uniform height so scrolling stays 120 FPS even with hundreds of threads. Keep it mounted
+        // during inline rename and delete confirmation so scroll position never jumps to the top.
+        let use_virtual_active_list =
+            !group_by_project && search_empty && !active_sessions.is_empty();
 
         let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if use_virtual_active_list {
             Vec::new()
@@ -9088,7 +9086,73 @@ impl Render for ChatWindow {
                                                             .child("PINNED"),
                                                     ),
                                             )
-                                            .children(rendered_pinned_sessions),
+                                            .child(
+                                                div()
+                                                    .id("sidebar-pinned-scroll")
+                                                    .w_full()
+                                                    .max_h(px(200.0))
+                                                    .overflow_y_scroll()
+                                                    .child(
+                                                        v_flex()
+                                                            .w_full()
+                                                            .gap_0p5()
+                                                            .children(rendered_pinned_sessions),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .when_some(self.confirm_delete_chat.clone(), |col, (pid_d, sid_d, title_d, eng_d)| {
+                                    col.child(
+                                        v_flex()
+                                            .flex_shrink_0()
+                                            .w_full()
+                                            .p_2()
+                                            .gap_1p5()
+                                            .rounded(crate::design::radius::MD)
+                                            .bg(p.bad.opacity(0.10))
+                                            .border_1()
+                                            .border_color(p.bad.opacity(0.4))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .truncate()
+                                                    .child(format!("Delete \"{title_d}\"?")),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .justify_end()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("vlist-confirm-del-no")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.confirm_delete_chat = None;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("vlist-confirm-del-yes")
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Delete")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.delete_chat(
+                                                                        pid_d.clone(),
+                                                                        sid_d.clone(),
+                                                                        eng_d,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
                                     )
                                 })
                                 .child(vlist)

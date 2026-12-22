@@ -66,6 +66,7 @@ impl ChatWindow {
         self.draft_edit_mode_override = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
+        self.git_gen += 1;
         self.git_panel = None;
         self.git_notice = None;
         self.git_status = None;
@@ -82,7 +83,17 @@ impl ChatWindow {
         self.diff_expanded_files.clear();
         self.expanded_full_diffs.clear();
         self.diff_copied_path = None;
+        self.diff_confirm_discard = None;
+        self.diff_untruncated_files.clear();
+        self.diff_expanded_context.clear();
+        self.diff_review_comments.clear();
+        self.diff_comment_draft_target = None;
         self.diff_show_filter = false;
+        self.file_viewer_gen = self.file_viewer_gen.wrapping_add(1);
+        self.viewed_file = None;
+        self.file_viewer_loading = None;
+        self.file_viewer_error = None;
+        self.file_viewer_untruncated = false;
         self.preview_target = None;
         self.preview_dismissed_auto = false;
         self.preview_show_source = false;
@@ -959,6 +970,18 @@ impl ChatWindow {
                     .as_ref()
                     .is_none_or(|(prev_r, _)| prev_r != r)
             });
+            if root_changed {
+                self.file_viewer_gen = self.file_viewer_gen.wrapping_add(1);
+                self.viewed_file = None;
+                self.file_viewer_loading = None;
+                self.file_viewer_error = None;
+                self.file_viewer_untruncated = false;
+                self.diff_confirm_discard = None;
+                self.diff_untruncated_files.clear();
+                self.diff_expanded_context.clear();
+                self.diff_review_comments.clear();
+                self.diff_comment_draft_target = None;
+            }
             if !same_root_fresh {
                 self.refresh_git(root_changed, cx);
             }

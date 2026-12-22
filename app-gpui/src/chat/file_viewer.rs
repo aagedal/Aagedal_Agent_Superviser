@@ -174,7 +174,8 @@ fn is_keyword(lang: SyntaxLang, word: &str) -> bool {
 
 /// Tokenizes a single line of code into `(text, SyntaxKind)` spans for fast GPUI rendering.
 pub(super) fn highlight_code_line(line: &str, lang: SyntaxLang) -> Vec<(String, SyntaxKind)> {
-    if line.is_empty() || lang == SyntaxLang::Plain {
+    const MAX_HIGHLIGHT_LINE_BYTES: usize = 2_000;
+    if line.is_empty() || lang == SyntaxLang::Plain || line.len() > MAX_HIGHLIGHT_LINE_BYTES {
         return vec![(line.to_string(), SyntaxKind::Plain)];
     }
     let bytes = line.as_bytes();
@@ -423,6 +424,12 @@ impl ChatWindow {
             self.pause_desk_audio();
         }
         self.right_dock_tab = tab;
+        // Keep `show_diff_drawer` aligned with the active tab so Workspace's Changes row, Esc
+        // filter handling, and background `git diff` refreshes don't stay stuck on when viewing
+        // another tab.
+        if tab != RightDockTab::Diff {
+            self.show_diff_drawer = false;
+        }
         match tab {
             RightDockTab::Workspace => {
                 self.show_info_panel = true;
@@ -433,7 +440,7 @@ impl ChatWindow {
             }
             RightDockTab::Files => {
                 self.show_files_viewer = true;
-                self.refresh_workspace_files(cx);
+                self.refresh_workspace_files_if_needed(cx);
             }
             RightDockTab::Preview => {
                 self.show_preview_panel = true;
@@ -493,9 +500,12 @@ impl ChatWindow {
         self.select_right_dock_tab(RightDockTab::Files, cx);
         self.file_viewer_loading = Some(clean_path.clone());
         self.file_viewer_error = None;
+        self.file_viewer_untruncated = false;
         self.file_viewer_gen = self.file_viewer_gen.wrapping_add(1);
         let req_gen = self.file_viewer_gen;
         let app = self.backend.app.clone();
+        let pid_check = pid.clone();
+        let sid_check = sid.clone();
         let path_bg = clean_path.clone();
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -513,7 +523,10 @@ impl ChatWindow {
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.await else { return };
             let _ = this.update(cx, |this, cx| {
-                if this.file_viewer_gen != req_gen {
+                if this.file_viewer_gen != req_gen
+                    || this.selected_project.as_deref() != Some(pid_check.as_str())
+                    || this.active_session != sid_check
+                {
                     return;
                 }
                 this.file_viewer_loading = None;
@@ -542,6 +555,7 @@ impl ChatWindow {
 
     /// Renders the single unified right-hand Workspace Dock hosting `Workspace`, `Diff`, `Files`,
     /// `Preview`, and contextual `Side Chat` / `Subagent` tabs without stacking separate drawers.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_right_workspace_dock(
         &self,
         proj: Option<&Project>,
@@ -857,10 +871,14 @@ impl ChatWindow {
             let highlight_line = viewed.highlight_line;
             const MAX_RENDER_LINES: usize = 600;
             let show_all = self.file_viewer_untruncated;
+            let min_needed = highlight_line
+                .unwrap_or(0)
+                .saturating_add(40)
+                .min(line_count);
             let visible_count = if show_all {
                 line_count
             } else {
-                line_count.min(MAX_RENDER_LINES)
+                line_count.min(MAX_RENDER_LINES.max(min_needed))
             };
             let path_for_lines = viewed.path.clone();
             let mono_font = crate::design::font::mono();
@@ -992,6 +1010,36 @@ impl ChatWindow {
                                 ),
                         ),
                 )
+                .when_some(self.file_viewer_loading.clone(), |col, loading_path| {
+                    col.child(
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .bg(p.surface_subtle)
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.5))
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("Loading `{loading_path}`…")),
+                    )
+                })
+                .when_some(self.file_viewer_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .bg(p.bad.opacity(0.10))
+                            .border_b_1()
+                            .border_color(p.bad.opacity(0.35))
+                            .text_xs()
+                            .text_color(p.bad)
+                            .child(err),
+                    )
+                })
                 .child(if viewed.is_binary {
                     div()
                         .p_4()

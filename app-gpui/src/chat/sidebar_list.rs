@@ -50,6 +50,21 @@ impl SidebarListView {
         }
     }
 
+    /// Scrolls the virtualized `uniform_list` to ensure `(project_id, session_id)` is mounted and
+    /// visible before keyboard navigation focuses its `FocusHandle`.
+    pub(super) fn scroll_to_session(&self, project_id: &str, session_id: &str) {
+        let idx = self
+            .snapshot
+            .borrow()
+            .active_sessions
+            .iter()
+            .position(|(s, _)| s.project_id == project_id && s.id == session_id);
+        if let Some(i) = idx {
+            self.scroll_handle
+                .scroll_to_item(i, gpui_kit::ScrollStrategy::Nearest);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_virtual_row(
         &self,
@@ -80,8 +95,14 @@ impl SidebarListView {
             is_pinned,
             has_unsent_draft,
             focus_handle,
+            is_renaming,
+            rename_input,
         ) = {
             let chat = chat_ent.read(cx);
+            let is_ren = chat
+                .renaming_session
+                .as_ref()
+                .is_some_and(|(rp, rs)| rp == &s.project_id && rs == &s.id);
             (
                 chat.active_session.as_deref() == Some(s.id.as_str())
                     && chat.selected_project.as_deref() == Some(s.project_id.as_str())
@@ -100,6 +121,8 @@ impl SidebarListView {
                 chat.session_focus_handles
                     .get(&(s.project_id.clone(), s.id.clone()))
                     .cloned(),
+                is_ren,
+                is_ren.then(|| chat.rename_session_input.clone()),
             )
         };
         let show_harness_badge = s.engine.is_subscription() || snap.any_subscription_session;
@@ -155,7 +178,6 @@ impl SidebarListView {
             .hovered_session
             .as_ref()
             .is_some_and(|(hp, hs)| hp == &s.project_id && hs == &s.id);
-        let show_row_actions = active || is_hovered;
         let row_opts = snap.theme_cfg.sidebar_rows;
         let compact_row = snap.theme_cfg.sidebar_density == crate::theme::SidebarDensity::Compact;
 
@@ -177,6 +199,8 @@ impl SidebarListView {
         let is_focused = focus_handle
             .as_ref()
             .is_some_and(|fh| fh.is_focused(window));
+        let show_row_actions = active || is_hovered || is_focused;
+        let title_key = display_title.clone();
 
         let drag_ref = ReferencedThread {
             project_id: s.project_id.clone(),
@@ -189,7 +213,7 @@ impl SidebarListView {
         let click_ref = drag_ref.clone();
         let drop_accent = p.accent;
 
-        let hover_tooltip = is_hovered.then(|| {
+        let hover_tooltip = (is_hovered && !is_renaming).then(|| {
             let title: SharedString = display_title.clone().into();
             let mut bits = vec![s.project_name.clone()];
             if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
@@ -363,6 +387,14 @@ impl SidebarListView {
                                 cx.stop_propagation();
                                 this.focus_adjacent_session_row(&pid_key, &sid_key, 1, window, cx);
                             }
+                            "home" => {
+                                cx.stop_propagation();
+                                this.focus_edge_session_row(true, window, cx);
+                            }
+                            "end" => {
+                                cx.stop_propagation();
+                                this.focus_edge_session_row(false, window, cx);
+                            }
                             "a" => {
                                 cx.stop_propagation();
                                 let archived = this.is_archived(&pid_key, &sid_key);
@@ -386,6 +418,16 @@ impl SidebarListView {
                             "p" => {
                                 cx.stop_propagation();
                                 this.toggle_pin_chat(pid_key.clone(), sid_key.clone(), cx);
+                            }
+                            "backspace" | "delete" => {
+                                cx.stop_propagation();
+                                this.confirm_delete_chat = Some((
+                                    pid_key.clone(),
+                                    sid_key.clone(),
+                                    title_key.clone(),
+                                    eng_key,
+                                ));
+                                cx.notify();
                             }
                             _ => {}
                         }
@@ -500,7 +542,15 @@ impl SidebarListView {
                                 .when(row_opts.show_isolation, |row| {
                                     row.child(render_isolation_icon(("vsession-iso-c", idx), s.isolation, p))
                                 })
-                                .child(
+                                .child(if let Some(ref ren) = rename_input {
+                                    div()
+                                        .id(("vsession-ren-c-wrap", idx))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(Input::new(ren).xsmall())
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -517,8 +567,9 @@ impl SidebarListView {
                                             gpui_kit::FontWeight::NORMAL
                                         })
                                         .truncate()
-                                        .child(display_title.clone()),
-                                )
+                                        .child(display_title.clone())
+                                        .into_any_element()
+                                })
                                 .when_some(wt_compact, |row, br| {
                                     let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
                                     row.child(
@@ -566,7 +617,7 @@ impl SidebarListView {
                         )
                         .child(compact_right),
                 )
-                .when(is_hovered || is_focused, |card| {
+                .when((is_hovered || is_focused) && !is_renaming, |card| {
                     let hover_bg = if active { p.selected } else { p.bg };
                     let pid_p = s.project_id.clone();
                     let sid_p = s.id.clone();
@@ -750,7 +801,14 @@ impl SidebarListView {
                         )
                         .child(status_right),
                 )
-                .child(
+                .child(if let Some(ref ren) = rename_input {
+                    div()
+                        .id(("vsession-ren-wrap", idx))
+                        .w_full()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(Input::new(ren).xsmall())
+                        .into_any_element()
+                } else {
                     div()
                         .w_full()
                         .text_sm()
@@ -762,8 +820,9 @@ impl SidebarListView {
                         } else {
                             gpui_kit::FontWeight::MEDIUM
                         })
-                        .child(display_title.clone()),
-                )
+                        .child(display_title.clone())
+                        .into_any_element()
+                })
                 .child(
                     h_flex()
                         .w_full()

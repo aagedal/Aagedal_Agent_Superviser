@@ -6,12 +6,14 @@ use super::file_viewer::{SyntaxLang, highlight_code_line, syntax_color};
 use super::workspace::{ParsedDiffRow, PatchLineKind};
 use super::*;
 
-/// A queued line-level review comment attached to a specific file & line in the Diff Review tab.
+/// A queued line-level review comment attached to a specific file, side, & line in the Diff Review tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DiffReviewComment {
     pub(super) id: usize,
     pub(super) path: String,
     pub(super) line_no: usize,
+    /// `true` for a removed (old-file) line; `false` for an added or context (new-file) line.
+    pub(super) is_old: bool,
     pub(super) line_preview: String,
     pub(super) comment: String,
 }
@@ -74,8 +76,14 @@ pub(super) fn compute_intraline_diff(old: &str, new: &str) -> IntralineDiffPair 
     if a.is_empty() && b.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    // Guard against quadratic blowup on minified single-line bundles.
-    if a.len().saturating_mul(b.len()) > 20_000 {
+    if a.is_empty() {
+        return (Vec::new(), vec![(new.to_string(), true)]);
+    }
+    if b.is_empty() {
+        return (vec![(old.to_string(), true)], Vec::new());
+    }
+    // Guard against quadratic blowup or huge DP allocations on minified single-line bundles.
+    if a.len().max(b.len()) > 400 || a.len().saturating_mul(b.len()) > 20_000 {
         return (
             vec![(old.to_string(), false)],
             vec![(new.to_string(), false)],
@@ -164,12 +172,13 @@ pub(super) fn build_split_diff_rows(rows: &[ParsedDiffRow]) -> Vec<SplitDiffRow>
             }
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Context,
-                line_no,
+                old_line_no,
+                new_line_no,
                 text,
             } => {
                 out.push(SplitDiffRow::Pair {
-                    left: Some((*line_no, PatchLineKind::Context, text.clone())),
-                    right: Some((*line_no, PatchLineKind::Context, text.clone())),
+                    left: Some((*old_line_no, PatchLineKind::Context, text.clone())),
+                    right: Some((*new_line_no, PatchLineKind::Context, text.clone())),
                 });
                 i += 1;
             }
@@ -183,18 +192,20 @@ pub(super) fn build_split_diff_rows(rows: &[ParsedDiffRow]) -> Vec<SplitDiffRow>
                     match &rows[i] {
                         ParsedDiffRow::Line {
                             kind: PatchLineKind::Removed,
-                            line_no,
+                            old_line_no,
                             text,
+                            ..
                         } => {
-                            removed.push((*line_no, PatchLineKind::Removed, text.clone()));
+                            removed.push((*old_line_no, PatchLineKind::Removed, text.clone()));
                             i += 1;
                         }
                         ParsedDiffRow::Line {
                             kind: PatchLineKind::Added,
-                            line_no,
+                            new_line_no,
                             text,
+                            ..
                         } => {
-                            added.push((*line_no, PatchLineKind::Added, text.clone()));
+                            added.push((*new_line_no, PatchLineKind::Added, text.clone()));
                             i += 1;
                         }
                         _ => break,
@@ -271,7 +282,8 @@ pub(super) fn compute_unified_intraline_map(
     map
 }
 
-/// Renders a single diff line with syntax highlighting and optional intraline emphasis pills.
+/// Renders a single diff line with full-line syntax highlighting intersected with optional
+/// intraline emphasis pills (preserving string/comment token context across intraline edits).
 pub(super) fn render_highlighted_diff_line(
     text: &str,
     intraline: Option<&[(String, bool)]>,
@@ -283,29 +295,60 @@ pub(super) fn render_highlighted_diff_line(
     if text.is_empty() {
         return div().child(" ");
     }
+    let full_tokens = highlight_code_line(text, lang);
     let mut row = h_flex().min_w_0().items_baseline().flex_wrap();
     match intraline {
         Some(spans) => {
+            // Convert full-line syntax tokens into `(start, end, kind)` byte ranges over `text`.
+            let mut tok_ranges: Vec<(usize, usize, super::file_viewer::SyntaxKind)> =
+                Vec::with_capacity(full_tokens.len());
+            let mut offset = 0usize;
+            for (tok, kind) in &full_tokens {
+                let end = offset + tok.len();
+                tok_ranges.push((offset, end, *kind));
+                offset = end;
+            }
+            let mut seg_start = 0usize;
+            let mut tok_idx = 0usize;
             for (seg, changed) in spans {
-                let tokens = highlight_code_line(seg, lang);
+                let seg_end = seg_start + seg.len();
+                while tok_idx < tok_ranges.len() && tok_ranges[tok_idx].1 <= seg_start {
+                    tok_idx += 1;
+                }
+                let mut parts: Vec<(String, super::file_viewer::SyntaxKind)> = Vec::new();
+                let mut cur_tok = tok_idx;
+                while cur_tok < tok_ranges.len() && tok_ranges[cur_tok].0 < seg_end {
+                    let (ts, te, kind) = tok_ranges[cur_tok];
+                    let lo = ts.max(seg_start);
+                    let hi = te.min(seg_end);
+                    if lo < hi && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi) {
+                        parts.push((text[lo..hi].to_string(), kind));
+                    }
+                    if te <= seg_end {
+                        cur_tok += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if parts.is_empty() && !seg.is_empty() {
+                    parts.push((seg.clone(), super::file_viewer::SyntaxKind::Plain));
+                }
                 if *changed {
-                    let mut pill = h_flex()
-                        .items_baseline()
-                        .rounded(px(2.5))
-                        .bg(emph_bg);
-                    for (tok, kind) in tokens {
+                    let mut pill = h_flex().items_baseline().rounded(px(2.5)).bg(emph_bg);
+                    for (tok, kind) in parts {
                         pill = pill.child(div().text_color(syntax_color(kind, p, is_dark)).child(tok));
                     }
                     row = row.child(pill);
                 } else {
-                    for (tok, kind) in tokens {
+                    for (tok, kind) in parts {
                         row = row.child(div().text_color(syntax_color(kind, p, is_dark)).child(tok));
                     }
                 }
+                seg_start = seg_end;
             }
         }
         None => {
-            for (tok, kind) in highlight_code_line(text, lang) {
+            for (tok, kind) in full_tokens {
                 row = row.child(div().text_color(syntax_color(kind, p, is_dark)).child(tok));
             }
         }
@@ -351,6 +394,9 @@ impl ChatWindow {
             return;
         }
         let sid = self.active_session.clone();
+        let expected_diff_gen = self.diff_gen;
+        let pid_check = pid.clone();
+        let sid_check = sid.clone();
         let app = self.backend.app.clone();
         let path_bg = path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -375,7 +421,7 @@ impl ChatWindow {
             if lo >= hi {
                 return;
             }
-            // Cap expansion to 80 lines per gap so giant gaps stay snappy.
+            // Cap expansion to 80 lines per click so giant gaps stay snappy and incrementally expandable.
             let slice_start = hi.saturating_sub(80).max(lo);
             let extracted: Vec<(usize, String)> = all_lines[slice_start..hi]
                 .iter()
@@ -383,8 +429,19 @@ impl ChatWindow {
                 .map(|(off, line)| (slice_start + off + 1, line.clone()))
                 .collect();
             let _ = this.update(cx, |this, cx| {
-                this.diff_expanded_context
-                    .insert((path, hunk_index), extracted);
+                if this.diff_gen != expected_diff_gen
+                    || this.selected_project.as_deref() != Some(pid_check.as_str())
+                    || this.active_session != sid_check
+                {
+                    return;
+                }
+                let entry = this
+                    .diff_expanded_context
+                    .entry((path, hunk_index))
+                    .or_default();
+                let mut merged = extracted;
+                merged.append(entry);
+                *entry = merged;
                 cx.notify();
             });
         })
@@ -393,7 +450,8 @@ impl ChatWindow {
 
     /// Commits the active inline diff comment input into `self.diff_review_comments`.
     pub(super) fn commit_diff_line_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, line_no, line_preview)) = self.diff_comment_draft_target.take() else {
+        let Some((path, line_no, is_old, line_preview)) = self.diff_comment_draft_target.take()
+        else {
             return;
         };
         let body = self.diff_comment_input.read(cx).value().trim().to_string();
@@ -408,6 +466,7 @@ impl ChatWindow {
             id: self.diff_comment_next_id,
             path,
             line_no,
+            is_old,
             line_preview,
             comment: body,
         });
@@ -423,8 +482,14 @@ impl ChatWindow {
         let count = self.diff_review_comments.len();
         self.diff_review_comments.clear();
         self.diff_comment_draft_target = None;
+        let existing = self.composer.read(cx).value().to_string();
+        let combined = if existing.trim().is_empty() {
+            prompt
+        } else {
+            format!("{existing}\n\n{prompt}")
+        };
         self.composer.update(cx, |s, cx| {
-            s.set_value(prompt, window, cx);
+            s.set_value(combined, window, cx);
             s.focus(window, cx);
         });
         self.show_toast(
@@ -460,22 +525,26 @@ mod tests {
         let rows = vec![
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Context,
-                line_no: Some(1),
+                old_line_no: Some(1),
+                new_line_no: Some(1),
                 text: "ctx".into(),
             },
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Removed,
-                line_no: Some(2),
+                old_line_no: Some(2),
+                new_line_no: None,
                 text: "old_a".into(),
             },
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Removed,
-                line_no: Some(3),
+                old_line_no: Some(3),
+                new_line_no: None,
                 text: "old_b".into(),
             },
             ParsedDiffRow::Line {
                 kind: PatchLineKind::Added,
-                line_no: Some(2),
+                old_line_no: None,
+                new_line_no: Some(2),
                 text: "new_a".into(),
             },
         ];
@@ -504,6 +573,7 @@ mod tests {
                 id: 1,
                 path: "src/main.rs".into(),
                 line_no: 42,
+                is_old: false,
                 line_preview: "let x = unwrap();".into(),
                 comment: "Handle this error instead of panicking.".into(),
             },
@@ -511,6 +581,7 @@ mod tests {
                 id: 2,
                 path: "src/lib.rs".into(),
                 line_no: 12,
+                is_old: false,
                 line_preview: "".into(),
                 comment: "Add a doc comment.".into(),
             },
