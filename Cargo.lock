@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "agent-superviser-gpui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9008,7 +9008,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superviser-backend"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9029,7 +9029,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -9060,7 +9060,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-docs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "calamine",
@@ -9078,7 +9078,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-guard"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -9095,7 +9095,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-scan"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "fancy-regex",
  "ruff_python_ast",
@@ -9107,7 +9107,7 @@ dependencies = [
 
 [[package]]
 name = "superviser-speech"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "cpal",
