@@ -214,42 +214,73 @@ MLX_DIR="$APP/Contents/Resources/mlx"
 MOESHIFT_DIR="$APP/Contents/Resources/moeshift"
 WHISPER_DIR="$APP/Contents/Resources/whisper.cpp"
 
+# Apple's timestamp authority (http://timestamp.apple.com/ts01) intermittently
+# rate-limits or drops connections when signing hundreds of bundled binaries
+# back-to-back (e.g. the MLX Python runtime), failing with:
+#   "A timestamp was expected but was not found."
+# Retry transient timestamp/network failures with exponential backoff.
+codesign_retry() {
+  local max_attempts="${CODESIGN_MAX_ATTEMPTS:-6}"
+  local delay=2
+  local attempt=1
+  local out rc
+
+  while true; do
+    rc=0
+    out="$(codesign "$@" 2>&1)" || rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" >&2
+    fi
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$attempt" -lt "$max_attempts" ] && printf '%s\n' "$out" | grep -qiE 'A timestamp was expected|timestamp service|timestamp authority|timed? ?out|temporarily unavailable|could not be reached|cannot reach'; then
+      echo "codesign timestamp error (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..." >&2
+      sleep "$delay"
+      delay=$((delay * 2))
+      attempt=$((attempt + 1))
+    else
+      return "$rc"
+    fi
+  done
+}
+
 shopt -s nullglob
 echo "Signing llama.cpp libraries and binary..."
 for file in "$LLAMA_DIR"/*.dylib; do
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+  codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$file"
 done
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$LLAMA_DIR/llama-server"
+codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$LLAMA_DIR/llama-server"
 
 if [ -d "$KIWIX_DIR" ]; then
   echo "Signing kiwix-serve binary..."
   for file in "$KIWIX_DIR"/*.dylib; do
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+    codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$file"
   done
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$KIWIX_DIR/kiwix-serve"
+  codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$KIWIX_DIR/kiwix-serve"
 fi
 
 if [ -d "$MOESHIFT_DIR" ] && [ -f "$MOESHIFT_DIR/moeshift" ]; then
   echo "Signing moeshift binary..."
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$MOESHIFT_DIR/moeshift"
+  codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$MOESHIFT_DIR/moeshift"
 fi
 
 if [ -d "$WHISPER_DIR" ] && [ -f "$WHISPER_DIR/whisper-server" ]; then
   echo "Signing whisper-server binary..."
-  codesign --force --options runtime --timestamp --sign "$IDENTITY" "$WHISPER_DIR/whisper-server"
+  codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$WHISPER_DIR/whisper-server"
 fi
 
 if [ -d "$MLX_DIR" ]; then
   echo "Signing bundled MLX runtime libraries and executables..."
   # Sign shared libraries and Python C extensions inside-out first.
   while IFS= read -r -d '' file; do
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+    codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$file"
   done < <(find "$MLX_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
 
   # Sign all remaining Mach-O files (standalone python, bundled uv, framework/bundle binaries
   # regardless of executable bit) by checking Mach-O magic headers directly.
   while IFS= read -r -d '' file; do
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$file"
+    codesign_retry --force --options runtime --timestamp --sign "$IDENTITY" "$file"
   done < <(python3 - "$MLX_DIR" <<'PY'
 import os, sys
 
@@ -284,7 +315,7 @@ PY
 fi
 
 echo "Signing Agent Superviser.app..."
-codesign --force --options runtime --timestamp --entitlements "$ROOT/app-gpui/Entitlements.plist" --sign "$IDENTITY" "$APP"
+codesign_retry --force --options runtime --timestamp --entitlements "$ROOT/app-gpui/Entitlements.plist" --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 
 TMP_DIR="$(mktemp -d)"
@@ -319,7 +350,7 @@ hdiutil create \
   "$DMG_PATH"
 
 echo "Signing DMG..."
-codesign --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
+codesign_retry --force --timestamp --sign "$IDENTITY" "$DMG_PATH"
 
 if [ "$NO_NOTARIZE" -eq 0 ]; then
   notarize "$DMG_PATH"
