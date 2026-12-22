@@ -480,10 +480,10 @@ impl Project {
         resolve_git_dir(self.main()).is_some()
     }
 
-    /// Returns `true` when this project should default to `Desk` mode (`Office` projects or
-    /// folders that are not Git repositories).
+    /// Returns `true` when this project should default to `Desk` mode (`Office` projects).
+    /// `Develop` projects default to `Build` mode even before Git is initialized.
     pub fn prefers_desk_mode(&self) -> bool {
-        self.kind == ProjectKind::Office || !self.is_git_repo()
+        self.kind == ProjectKind::Office
     }
 
     /// Whether a group of [`TOOL_GROUPS`] is on.
@@ -1557,6 +1557,9 @@ mod tests {
 
         let office = Project::new_with_kind(isolated.clone(), ProjectKind::Office, ProjectDefaults::default());
         assert!(office.prefers_desk_mode());
+        let dev_non_git = Project::new_with_kind(isolated.clone(), ProjectKind::Develop, ProjectDefaults::default());
+        assert!(!dev_non_git.is_git_repo());
+        assert!(!dev_non_git.prefers_desk_mode());
         let dev_git = Project::new_with_kind(root.clone(), ProjectKind::Develop, ProjectDefaults::default());
         assert!(dev_git.is_git_repo());
         assert!(!dev_git.prefers_desk_mode());

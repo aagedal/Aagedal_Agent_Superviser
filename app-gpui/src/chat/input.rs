@@ -2947,7 +2947,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let app = self.backend.app.clone();
-        match app.project_for_folder(&folder) {
+        match app.project_for_folder_with_kind(&folder, self.new_project_kind) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
                 self.show_new_project_modal = false;
