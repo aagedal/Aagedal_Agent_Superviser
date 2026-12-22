@@ -105,27 +105,25 @@ cp "$ROOT/app-gpui/Info.plist" "$CONTENTS/Info.plist"
 cp "$BIN" "$MACOS/agent-superviser-gpui"
 chmod +x "$MACOS/agent-superviser-gpui"
 
-# Generate AppIcon.icns from app-gpui/icons/*.png.
-python3 - "$ROOT/app-gpui/icons" "$ICNS" <<'PY'
-import os, struct, sys
-
-icons_dir, out_path = sys.argv[1], sys.argv[2]
-entries = [
-    (b"ic09", os.path.join(icons_dir, "icon.png")),     # 512x512 PNG
-    (b"ic07", os.path.join(icons_dir, "128x128.png")),  # 128x128 PNG
-    (b"icp5", os.path.join(icons_dir, "32x32.png")),    # 32x32 PNG
-]
-chunks = []
-for ostype, path in entries:
-    if os.path.isfile(path):
-        with open(path, "rb") as f:
-            data = f.read()
-        chunks.append(ostype + struct.pack(">I", 8 + len(data)) + data)
-
-body = b"".join(chunks)
-with open(out_path, "wb") as f:
-    f.write(b"icns" + struct.pack(">I", 8 + len(body)) + body)
-PY
+# Generate AppIcon.icns from app-gpui/icons/icon.png via Apple's iconutil so all
+# 1x and Retina sizes (including 16x16/32x32 ARGB representations) are properly encoded.
+(
+  ICONSET_TMP="$(mktemp -d)"
+  trap 'rm -rf "$ICONSET_TMP"' EXIT
+  ICONSET_DIR="$ICONSET_TMP/AppIcon.iconset"
+  mkdir -p "$ICONSET_DIR"
+  SRC_ICON="$ROOT/app-gpui/icons/icon.png"
+  sips -z 16 16 "$SRC_ICON" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+  sips -z 32 32 "$SRC_ICON" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+  sips -z 32 32 "$SRC_ICON" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+  sips -z 64 64 "$SRC_ICON" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+  sips -z 128 128 "$SRC_ICON" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+  sips -z 256 256 "$SRC_ICON" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256 "$SRC_ICON" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+  sips -z 512 512 "$SRC_ICON" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+  cp "$SRC_ICON" "$ICONSET_DIR/icon_512x512.png"
+  iconutil -c icns "$ICONSET_DIR" -o "$ICNS"
+)
 
 if [ "$BUNDLE_LLAMA" -eq 1 ]; then
   if [ -n "$TARGET" ]; then
@@ -200,13 +198,24 @@ if [ -n "$DMG_PATH" ]; then
   ditto "$APP" "$STAGE/Agent Superviser.app"
   ln -s /Applications "$STAGE/Applications"
   mkdir -p "$(dirname "$DMG_PATH")"
-  hdiutil create \
-    -volname "Agent Superviser" \
-    -srcfolder "$STAGE" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "$DMG_PATH"
+  # macOS 27+ deprecates `hdiutil create` in favor of `diskutil image create from`;
+  # fall back to `hdiutil create` on older macOS (e.g. macOS 15 CI runners).
+  if [[ "$(diskutil image create from --help 2>&1 || true)" == *"--volumeName"* ]]; then
+    rm -f "$DMG_PATH"
+    diskutil image create from \
+      --format UDZO \
+      --volumeName "Agent Superviser" \
+      "$STAGE" \
+      "$DMG_PATH"
+  else
+    hdiutil create \
+      -volname "Agent Superviser" \
+      -srcfolder "$STAGE" \
+      -ov \
+      -format UDZO \
+      -imagekey zlib-level=9 \
+      "$DMG_PATH"
+  fi
 fi
 
 echo "$APP"

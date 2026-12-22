@@ -987,6 +987,19 @@ pub fn parse_codesign_bundle_id(output: &str) -> Option<String> {
     None
 }
 
+/// Builds the literal `codesign --verify -R <req>` argument for Apple Developer ID trust
+/// verification. The leading `=` instructs `codesign` to compile the string as requirement
+/// source text instead of treating it as a path to a requirements file.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn developer_id_codesign_requirement(expected_team: Option<&str>) -> String {
+    match expected_team {
+        Some(team) => format!(
+            "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\""
+        ),
+        None => "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]".to_string(),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn verify_macos_app_bundle_signature_and_version(
     new_app: &Path,
@@ -1051,9 +1064,7 @@ fn verify_macos_app_bundle_signature_and_version(
                 );
             }
             // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
-            let designated_req = format!(
-                "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{expected_team}\""
-            );
+            let designated_req = developer_id_codesign_requirement(Some(&expected_team));
             let req_verify = Command::new("/usr/bin/codesign")
                 .args(["--verify", "--deep", "--strict", "-R"])
                 .arg(&designated_req)
@@ -1071,11 +1082,10 @@ fn verify_macos_app_bundle_signature_and_version(
     } else {
         // Without a running .app bundle (e.g. App Translocation), still require a valid Apple
         // Developer ID Application certificate chain.
-        let designated_req =
-            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]";
+        let designated_req = developer_id_codesign_requirement(None);
         let req_verify = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict", "-R"])
-            .arg(designated_req)
+            .arg(&designated_req)
             .arg(new_app)
             .output()
             .context("verifying Developer ID trust chain on update bundle")?;
@@ -1531,6 +1541,17 @@ TeamIdentifier=ABC1234567
 
         let adhoc = "Identifier=me.aagedal.AgentSuperviser\nTeamIdentifier=not set\n";
         assert!(parse_codesign_team_id(adhoc).is_none());
+    }
+
+    #[test]
+    fn builds_literal_codesign_requirement_with_equals_prefix() {
+        let with_team = developer_id_codesign_requirement(Some("3R5QGG9DW6"));
+        assert!(with_team.starts_with("=anchor apple generic "));
+        assert!(with_team.contains("certificate leaf[subject.OU] = \"3R5QGG9DW6\""));
+
+        let without_team = developer_id_codesign_requirement(None);
+        assert!(without_team.starts_with("=anchor apple generic "));
+        assert!(!without_team.contains("subject.OU"));
     }
 
     #[test]

@@ -2,6 +2,13 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.0.1] - 2026-12-22
+
+### macOS Updater, App Icon & Release Script Fixes
+- **Fix macOS in-app updater trust verification**: Prefixes the literal Apple Developer ID designated requirement passed to `codesign --verify -R` with `=` (`=anchor apple generic ...`) so `codesign` compiles it as requirement source text instead of failing with `No such file or directory / invalid requirement specification` (#109).
+- **Fix garbled small macOS app icon**: Builds `AppIcon.icns` from `app-gpui/icons/icon.png` using Apple's `sips` + `iconutil -c icns` (1x and `@2x` sizes from `16x16` through `512x512`) instead of hand-packing PNG bytes into `icp5`, eliminating the corrupted 32x32 Finder icon (#109).
+- **Resilient notarization signing & modern DMG packaging**: Adds exponential-backoff retries (`codesign_retry`) around `--timestamp` signing calls in `scripts/release-gpui-macos.sh` to ride out transient Apple Timestamp Authority drops, and prefers `diskutil image create from` on macOS 27+ (falling back to `hdiutil create` on macOS 15) to avoid `hdiutil` deprecation warnings (#109).
+
 ## [1.0.0] - 2026-12-22
 
 ### Workspace Dock, Code & Diff Review, Live Preview, Terminal & Split View
