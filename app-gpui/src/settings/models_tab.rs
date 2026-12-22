@@ -545,6 +545,7 @@ impl SettingsWindow {
                         v_flex()
                             .w_full()
                             .max_w(px(820.0))
+                            .mx_auto()
                             .p_5()
                             .gap_4()
                             .child(if self.models_show_engine {
@@ -2457,6 +2458,7 @@ impl SettingsWindow {
                         v_flex()
                             .w_full()
                             .max_w(px(820.0))
+                            .mx_auto()
                             .p_5()
                             .gap_4()
                             .child(if self.models_show_engine {
@@ -4976,6 +4978,7 @@ impl SettingsWindow {
                         v_flex()
                             .w_full()
                             .max_w(px(820.0))
+                            .mx_auto()
                             .p_5()
                             .gap_4()
                             .child(if self.models_show_engine {

@@ -4207,9 +4207,16 @@ impl ChatWindow {
     ) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let query = self.new_chat_search.read(cx).value().to_string();
+        let trimmed_query = query.trim().to_string();
         let projects = self.ordered_projects(&query);
-        let selected = self.new_chat_selected;
         let add_idx = projects.len();
+        let selected = self.new_chat_selected.min(add_idx);
+        let create_label = if trimmed_query.is_empty() {
+            "Add new project…".to_string()
+        } else {
+            format!("Create project \"{trimmed_query}\"…")
+        };
+        let create_prefill = trimmed_query.clone();
 
         let view_close_nc = cx.entity().downgrade();
         crate::ui::modal_backdrop("new-chat-modal-backdrop", is_dark, move |window, cx| {
@@ -4317,8 +4324,8 @@ impl ChatWindow {
                                             .py_2()
                                             .rounded(px(8.0))
                                             .cursor_pointer()
-                                            .when(selected == i, |d| d.bg(p.chip))
-                                            .hover(|d| d.bg(p.chip))
+                                            .when(selected == i, |d| d.bg(p.selected))
+                                            .hover(|d| d.bg(p.hover))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.start_new_chat_in_project(
                                                     pid.clone(),
@@ -4398,22 +4405,30 @@ impl ChatWindow {
                                             .cursor_pointer()
                                             .border_t_1()
                                             .border_color(p.line)
-                                            .when(selected == add_idx, |d| d.bg(p.chip))
-                                            .hover(|d| d.bg(p.chip))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_new_project_modal(window, cx);
+                                            .when(selected == add_idx, |d| d.bg(p.selected))
+                                            .hover(|d| d.bg(p.hover))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_new_project_modal_with_initial_name(
+                                                    &create_prefill,
+                                                    window,
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 h_flex()
                                                     .items_center()
                                                     .justify_between()
+                                                    .gap_2()
                                                     .child(
                                                         h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
                                                             .items_center()
                                                             .gap_2p5()
                                                             .child(
                                                                 h_flex()
                                                                     .size(px(24.0))
+                                                                    .flex_shrink_0()
                                                                     .rounded(px(5.0))
                                                                     .items_center()
                                                                     .justify_center()
@@ -4426,12 +4441,16 @@ impl ChatWindow {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
                                                                     .text_sm()
-                                                                    .child("Add new project…"),
+                                                                    .truncate()
+                                                                    .child(create_label),
                                                             ),
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .text_xs()
                                                             .font_family(crate::design::font::MONO)
                                                             .text_color(p.muted)
@@ -4446,16 +4465,17 @@ impl ChatWindow {
                             .w_full()
                             .px_3()
                             .py_2()
-                            .gap_4()
+                            .gap_3()
                             .items_center()
                             .bg(p.bg)
                             .border_t_1()
                             .border_color(p.line)
                             .text_xs()
                             .text_color(p.muted)
-                            .child("↑ ↓ Navigate")
-                            .child("Enter Select")
+                            .child("↑ ↓ / Tab Navigate")
+                            .child("↵ Select")
                             .child("⌘1–9 Quick pick")
+                            .child("⌘⇧O New project")
                             .child("Esc Close"),
                     ),
             )
@@ -4595,11 +4615,25 @@ impl ChatWindow {
                                                 cx.notify();
                                             }))
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child("Develop  ·  ~/Developer"),
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.text)
+                                                            .child("Develop  ·  ~/Developer"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(crate::design::font::MONO)
+                                                            .text_color(p.muted)
+                                                            .child("⌘1"),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -4637,11 +4671,25 @@ impl ChatWindow {
                                                 cx.notify();
                                             }))
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .text_color(p.text)
-                                                    .child("Office  ·  ~/Documents"),
+                                                h_flex()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                            .text_color(p.text)
+                                                            .child("Office  ·  ~/Documents"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_family(crate::design::font::MONO)
+                                                            .text_color(p.muted)
+                                                            .child("⌘2"),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -4809,7 +4857,7 @@ impl ChatWindow {
                                             .ghost()
                                             .small()
                                             .icon(IconName::FolderOpen)
-                                            .label("Choose existing folder…")
+                                            .label("Choose existing folder… (⌘O)")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.choose_existing_project_folder_in_modal(
                                                     window, cx,
@@ -4817,6 +4865,24 @@ impl ChatWindow {
                                             })),
                                     ),
                             ),
+                    )
+                    // Keyboard hints footer
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .px_4()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .bg(p.bg)
+                            .border_t_1()
+                            .border_color(p.line)
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Tab Develop / Office")
+                            .child("↵ Create")
+                            .child("⌘O Existing folder")
+                            .child("Esc Close"),
                     ),
             )
     }
@@ -4834,7 +4900,7 @@ impl ChatWindow {
                     ("⌘K", "Command Palette (> commands, # threads, @ projects, ! models)"),
                     ("Ctrl+Tab / Ctrl+⇧Tab", "MRU quick-switch between recent threads"),
                     ("⌘1–⌘9", "Jump directly to visible sidebar thread 1–9"),
-                    ("⌘N / ⌘⇧N", "Quick new chat in current project / choose project"),
+                    ("⌘N / ⌘⇧N", "New chat (pick or create project) / quick in current project"),
                     ("⌘B", "Show or hide sidebar (drag edge to resize)"),
                     ("⌘F", "Search threads in sidebar"),
                     ("⌘L", "Focus message composer"),

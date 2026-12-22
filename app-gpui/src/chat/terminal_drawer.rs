@@ -1007,7 +1007,7 @@ impl ChatWindow {
         cx.notify();
     }
 
-    /// Renders the header `▶ Run` project scripts menu popover.
+    /// Renders the header `▶ Run` project & global run commands menu popover.
     pub(super) fn render_scripts_header_popover(
         &self,
         proj: &Project,
@@ -1015,6 +1015,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let scripts = self.active_project_scripts(proj);
+        let global_scripts = self.backend.app.global_scripts();
         let setup_cmd = proj.worktree_setup_command.trim().to_string();
         let ent = cx.entity().downgrade();
         let proj_id = proj.id.clone();
@@ -1028,7 +1029,7 @@ impl ChatWindow {
                     .xsmall()
                     .icon(IconName::Play)
                     .label("Run")
-                    .tooltip("Run project scripts in integrated Terminal (⌘J)"),
+                    .tooltip("Run project & global commands in integrated Terminal (⌘J)"),
             )
             .content(move |_, _, cx| {
                 let pop_state = cx.entity().downgrade();
@@ -1036,92 +1037,132 @@ impl ChatWindow {
                 let ent_cfg = proj_id.clone();
                 let pop_term = pop_state.clone();
                 let pop_cfg = pop_state.clone();
+                let has_project_scripts = !scripts.is_empty();
+                let has_global_scripts = !global_scripts.is_empty();
+                let render_script_row = |id_prefix: &'static str,
+                                         si: usize,
+                                         script: &superviser_core::project::ProjectScript| {
+                    let ent_run = ent.clone();
+                    let pop_run = pop_state.clone();
+                    let s_name = script.name.clone();
+                    let s_cmd = script.command.clone();
+                    let kind_lbl = script.kind.label();
+                    h_flex()
+                        .id((id_prefix, si))
+                        .w_full()
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(crate::design::radius::SM)
+                        .hover(move |d| d.bg(p.hover))
+                        .on_click(move |_, window, cx| {
+                            if let Some(pop) = pop_run.upgrade() {
+                                pop.update(cx, |s, cx| s.dismiss(window, cx));
+                            }
+                            if let Some(v) = ent_run.upgrade() {
+                                v.update(cx, |this, cx| {
+                                    this.run_in_terminal_tab(
+                                        None,
+                                        Some(s_name.clone()),
+                                        s_cmd.clone(),
+                                        cx,
+                                    );
+                                });
+                            }
+                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(script.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::design::font::mono())
+                                        .text_size(px(10.0))
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(script.command.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(crate::design::radius::XS)
+                                .bg(p.chip)
+                                .text_size(px(9.5))
+                                .text_color(p.muted)
+                                .child(kind_lbl),
+                        )
+                };
+
                 v_flex()
-                    .w(px(260.0))
+                    .w(px(280.0))
                     .gap_1()
                     .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .text_size(px(10.0))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(p.muted)
-                            .child("PROJECT SCRIPTS"),
-                    )
-                    .when(scripts.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .px_2()
-                                .py_1p5()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child("No scripts detected (package.json, Cargo.toml, Makefile)."),
-                        )
-                    })
-                    .children(scripts.iter().enumerate().map(|(si, script)| {
-                        let ent_run = ent.clone();
-                        let pop_run = pop_state.clone();
-                        let s_name = script.name.clone();
-                        let s_cmd = script.command.clone();
-                        let kind_lbl = script.kind.label();
-                        h_flex()
-                            .id(("hdr-script-item", si))
+                        v_flex()
+                            .id("hdr-scripts-scroll")
                             .w_full()
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1p5()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .rounded(crate::design::radius::SM)
-                            .hover(move |d| d.bg(p.hover))
-                            .on_click(move |_, window, cx| {
-                                if let Some(pop) = pop_run.upgrade() {
-                                    pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                }
-                                if let Some(v) = ent_run.upgrade() {
-                                    v.update(cx, |this, cx| {
-                                        this.run_in_terminal_tab(
-                                            None,
-                                            Some(s_name.clone()),
-                                            s_cmd.clone(),
-                                            cx,
-                                        );
-                                    });
-                                }
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .when(has_project_scripts || !has_global_scripts, |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child("PROJECT RUN COMMANDS"),
+                                )
                             })
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(p.text)
-                                            .truncate()
-                                            .child(script.name.clone()),
+                            .when(!has_project_scripts && !has_global_scripts, |col| {
+                                col.child(
+                                    div()
+                                        .px_2()
+                                        .py_1p5()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("No commands configured or detected (package.json, Cargo.toml, Makefile)."),
+                                )
+                            })
+                            .children(
+                                scripts
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(si, script)| render_script_row("hdr-script-item", si, script)),
+                            )
+                            .when(has_global_scripts, |col| {
+                                col.when(has_project_scripts, |col| {
+                                    col.child(
+                                        div().w_full().h(px(1.0)).my_0p5().bg(p.line.opacity(0.6)),
                                     )
-                                    .child(
-                                        div()
-                                            .font_family(crate::design::font::mono())
-                                            .text_size(px(10.0))
-                                            .text_color(p.muted)
-                                            .truncate()
-                                            .child(script.command.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .rounded(crate::design::radius::XS)
-                                    .bg(p.chip)
-                                    .text_size(px(9.5))
-                                    .text_color(p.muted)
-                                    .child(kind_lbl),
-                            )
-                    }))
+                                })
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.muted)
+                                        .child("GLOBAL RUN COMMANDS"),
+                                )
+                                .children(global_scripts.iter().enumerate().map(|(si, script)| {
+                                    render_script_row("hdr-global-script-item", si, script)
+                                }))
+                            }),
+                    )
                     .when(!setup_cmd.is_empty(), |col| {
                         let ent_setup = ent.clone();
                         let pop_setup = pop_state.clone();
@@ -1224,7 +1265,11 @@ impl ChatWindow {
                                 if let Some(pop) = pop_cfg.upgrade() {
                                     pop.update(cx, |s, cx| s.dismiss(window, cx));
                                 }
-                                open_project_settings(ent_cfg.clone(), None, cx);
+                                open_project_settings(
+                                    ent_cfg.clone(),
+                                    Some(ProjectEditorTab::Capabilities),
+                                    cx,
+                                );
                             })
                             .child(
                                 Icon::new(IconName::Settings2)
@@ -1235,7 +1280,7 @@ impl ChatWindow {
                                 div()
                                     .text_xs()
                                     .text_color(p.muted)
-                                    .child("Configure worktree setup…"),
+                                    .child("Configure run commands…"),
                             ),
                     )
             })

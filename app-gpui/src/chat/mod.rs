@@ -65,7 +65,7 @@ use crate::windows::{
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, CopyLastReply, Dismiss, FocusChatSearch,
     FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
-    NewChatPickProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
+    NewChatInCurrentProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
     ToggleDeskDrawer, ToggleDictation, ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel,
     ToggleShortcutsHelp, ToggleSidebar, ToggleSplitThread, ToggleTerminal,
 };
@@ -632,8 +632,9 @@ impl ChatWindow {
             },
         );
 
-        let new_chat_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search projects…"));
+        let new_chat_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search projects or type a new project name…")
+        });
         let new_chat_sub = cx.subscribe_in(
             &new_chat_search,
             window,
@@ -737,9 +738,7 @@ impl ChatWindow {
         );
         let desk_meeting_notes_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(
-                    "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
-                )
+                .placeholder("")
                 .rows(6)
                 .auto_grow(6, 16)
         });
@@ -787,9 +786,7 @@ impl ChatWindow {
         );
         let desk_detail_notes_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder(
-                    "Add attendee names, acronyms, terms, or context — used by Summarize and Re-transcribe to self-correct spelling…",
-                )
+                .placeholder("")
                 .rows(6)
                 .auto_grow(6, 16)
         });
@@ -8175,16 +8172,20 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                if this.show_new_chat_modal {
+                    this.close_new_chat_modal(window, cx);
+                    return;
+                }
+                if this.has_blocking_modal() && !this.show_new_project_modal {
+                    return;
+                }
+                this.open_new_chat_modal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewChatInCurrentProject, window, cx| {
                 if this.has_blocking_modal() {
                     return;
                 }
                 this.start_quick_new_chat(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &NewChatPickProject, window, cx| {
-                if this.has_blocking_modal() {
-                    return;
-                }
-                this.open_new_chat_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 if this.has_blocking_modal() {
@@ -8246,6 +8247,15 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| {
+                if this.show_new_chat_modal {
+                    let query = this.new_chat_search.read(cx).value().trim().to_string();
+                    this.open_new_project_modal_with_initial_name(&query, window, cx);
+                    return;
+                }
+                if this.show_new_project_modal {
+                    this.choose_existing_project_folder_in_modal(window, cx);
+                    return;
+                }
                 if this.has_blocking_modal() {
                     return;
                 }
@@ -8770,9 +8780,9 @@ impl Render for ChatWindow {
                                                     .xsmall()
                                                     .ghost()
                                                     .icon(IconName::SquarePen)
-                                                    .tooltip("New thread (⌘N · ⌘⇧N to pick project)")
+                                                    .tooltip("New thread (⌘N · ⌘⇧N quick in current project)")
                                                     .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.start_quick_new_chat(window, cx);
+                                                        this.open_new_chat_modal(window, cx);
                                                     })),
                                             ),
                                     ),
@@ -8931,7 +8941,7 @@ impl Render for ChatWindow {
                                                         .ghost()
                                                         .xsmall()
                                                         .icon(IconName::Plus)
-                                                        .tooltip("New chat — pick project (⌘⇧N)")
+                                                        .tooltip("New chat — pick project (⌘N)")
                                                         .on_click(cx.listener(|this, _, window, cx| {
                                                             this.open_new_chat_modal(window, cx);
                                                         })),
@@ -9115,60 +9125,6 @@ impl Render for ChatWindow {
                                                             .w_full()
                                                             .gap_0p5()
                                                             .children(rendered_pinned_sessions),
-                                                    ),
-                                            ),
-                                    )
-                                })
-                                .when_some(self.confirm_delete_chat.clone(), |col, (pid_d, sid_d, title_d, eng_d)| {
-                                    col.child(
-                                        v_flex()
-                                            .flex_shrink_0()
-                                            .w_full()
-                                            .p_2()
-                                            .gap_1p5()
-                                            .rounded(crate::design::radius::MD)
-                                            .bg(p.bad.opacity(0.10))
-                                            .border_1()
-                                            .border_color(p.bad.opacity(0.4))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(p.text)
-                                                    .truncate()
-                                                    .child(format!("Delete \"{title_d}\"?")),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .justify_end()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new("vlist-confirm-del-no")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Cancel")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.confirm_delete_chat = None;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        Button::new("vlist-confirm-del-yes")
-                                                            .danger()
-                                                            .xsmall()
-                                                            .label("Delete")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.delete_chat(
-                                                                        pid_d.clone(),
-                                                                        sid_d.clone(),
-                                                                        eng_d,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
                                                     ),
                                             ),
                                     )

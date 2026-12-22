@@ -1644,15 +1644,88 @@ impl ChatWindow {
             return true;
         }
 
-        // -2.5. New Project modal traps global shortcuts (Cmd+Enter/Cmd+Backspace) while open.
+        // -2.5. New Project modal keyboard-only controls & global shortcut trapping.
         if self.show_new_project_modal {
-            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                if self.pending_core_folder_warning.take().is_some() {
-                    cx.notify();
-                } else {
-                    self.close_new_project_modal(window, cx);
+            if let Some((folder, _)) = self.pending_core_folder_warning.clone() {
+                if !mods.platform && !mods.control && !mods.alt {
+                    match key {
+                        "escape" => {
+                            self.pending_core_folder_warning = None;
+                            cx.notify();
+                            return true;
+                        }
+                        "enter" => {
+                            self.confirm_add_project_folder(folder, window, cx);
+                            return true;
+                        }
+                        _ => {}
+                    }
                 }
-                return true;
+                if (mods.platform || mods.control) && !mods.alt && key == "o" {
+                    self.choose_existing_project_folder_in_modal(window, cx);
+                    return true;
+                }
+                return false;
+            }
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "escape" => {
+                        self.close_new_project_modal(window, cx);
+                        return true;
+                    }
+                    "tab" => {
+                        self.new_project_kind = match self.new_project_kind {
+                            superviser_core::project::ProjectKind::Develop => {
+                                superviser_core::project::ProjectKind::Office
+                            }
+                            superviser_core::project::ProjectKind::Office => {
+                                superviser_core::project::ProjectKind::Develop
+                            }
+                        };
+                        self.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                        return true;
+                    }
+                    "enter" => {
+                        self.submit_new_project_in_developer(window, cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if (mods.platform || mods.control) && !mods.alt {
+                match key {
+                    "1" if !mods.shift => {
+                        self.new_project_kind = superviser_core::project::ProjectKind::Develop;
+                        self.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                        return true;
+                    }
+                    "2" if !mods.shift => {
+                        self.new_project_kind = superviser_core::project::ProjectKind::Office;
+                        self.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                        return true;
+                    }
+                    "o" => {
+                        self.choose_existing_project_folder_in_modal(window, cx);
+                        return true;
+                    }
+                    "n" if !mods.shift => {
+                        let has_projects =
+                            !self.backend.app.settings.lock_or_recover().projects.is_empty();
+                        if has_projects {
+                            self.open_new_chat_modal(window, cx);
+                        } else {
+                            self.close_new_project_modal(window, cx);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                }
             }
             return false;
         }
@@ -1662,15 +1735,53 @@ impl ChatWindow {
             let query = self.new_chat_search.read(cx).value().to_string();
             let projects = self.ordered_projects(&query);
             let total = projects.len() + 1; // +1 for "+ Add new project…"
-            if (mods.platform || mods.control)
-                && !mods.shift
-                && !mods.alt
-                && let Some(digit) = key.chars().next().filter(|c| key.len() == 1 && ('1'..='9').contains(c))
-            {
-                let idx = (digit as usize) - ('1' as usize);
-                if let Some(proj) = projects.get(idx) {
-                    self.start_new_chat_in_project(proj.id.clone(), window, cx);
-                    return true;
+            if (mods.platform || mods.control) && !mods.alt {
+                if !mods.shift
+                    && let Some(digit) = key
+                        .chars()
+                        .next()
+                        .filter(|c| key.len() == 1 && ('1'..='9').contains(c))
+                {
+                    let idx = (digit as usize) - ('1' as usize);
+                    if let Some(proj) = projects.get(idx) {
+                        self.start_new_chat_in_project(proj.id.clone(), window, cx);
+                        return true;
+                    }
+                }
+                match key {
+                    "n" if !mods.shift && mods.platform => {
+                        self.close_new_chat_modal(window, cx);
+                        return true;
+                    }
+                    "o" => {
+                        let trimmed = query.trim().to_string();
+                        self.open_new_project_modal_with_initial_name(&trimmed, window, cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            if mods.control && !mods.platform && !mods.alt && !mods.shift {
+                match key {
+                    "n" if total > 0 => {
+                        self.new_chat_selected = (self.new_chat_selected + 1) % total;
+                        self.new_chat_modal_scroll
+                            .scroll_to_item(self.new_chat_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "p" if total > 0 => {
+                        self.new_chat_selected = if self.new_chat_selected == 0 {
+                            total - 1
+                        } else {
+                            self.new_chat_selected - 1
+                        };
+                        self.new_chat_modal_scroll
+                            .scroll_to_item(self.new_chat_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
                 }
             }
             if !mods.platform && !mods.control && !mods.alt {
@@ -1686,6 +1797,20 @@ impl ChatWindow {
                             total - 1
                         } else {
                             self.new_chat_selected - 1
+                        };
+                        self.new_chat_modal_scroll.scroll_to_item(self.new_chat_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "tab" if total > 0 => {
+                        self.new_chat_selected = if mods.shift {
+                            if self.new_chat_selected == 0 {
+                                total - 1
+                            } else {
+                                self.new_chat_selected - 1
+                            }
+                        } else {
+                            (self.new_chat_selected + 1) % total
                         };
                         self.new_chat_modal_scroll.scroll_to_item(self.new_chat_selected);
                         cx.notify();
@@ -2700,18 +2825,28 @@ impl ChatWindow {
         if let Some(proj) = projects.get(self.new_chat_selected) {
             self.start_new_chat_in_project(proj.id.clone(), window, cx);
         } else {
+            let initial_name = query.trim().to_string();
             self.show_new_chat_modal = false;
-            self.open_new_project_modal(window, cx);
+            self.open_new_project_modal_with_initial_name(&initial_name, window, cx);
         }
     }
 
     pub(super) fn open_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_project_modal_with_initial_name("", window, cx);
+    }
+
+    pub(super) fn open_new_project_modal_with_initial_name(
+        &mut self,
+        initial_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let default_kind = if self.chat_mode.is_desk() {
             superviser_core::project::ProjectKind::Office
         } else {
             superviser_core::project::ProjectKind::Develop
         };
-        self.open_new_project_modal_with_kind(default_kind, window, cx);
+        self.open_new_project_modal_with_kind_and_name(default_kind, initial_name, window, cx);
     }
 
     pub(super) fn open_new_project_modal_with_kind(
@@ -2720,12 +2855,23 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_new_project_modal_with_kind_and_name(kind, "", window, cx);
+    }
+
+    pub(super) fn open_new_project_modal_with_kind_and_name(
+        &mut self,
+        kind: superviser_core::project::ProjectKind,
+        initial_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.new_project_kind = kind;
         self.close_all_modals();
         self.close_all_header_popovers();
         self.show_new_project_modal = true;
+        let prefill = initial_name.to_string();
         self.new_project_name_input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(prefill, window, cx);
             s.focus(window, cx);
         });
         cx.notify();

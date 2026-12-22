@@ -219,21 +219,21 @@ impl ChatWindow {
         };
 
         push_action(
-            "New chat in current project",
-            Some("Start a fresh draft thread immediately"),
+            "New chat (pick or create project)…",
+            Some("Choose an existing project or create a new one"),
             Some("⌘N"),
-            IconName::Plus,
-            "new thread draft create",
-            PaletteAction::NewChatQuick,
+            IconName::FolderOpen,
+            "new thread project picker create",
+            PaletteAction::NewChatPickProject,
             950,
         );
         push_action(
-            "New chat (choose project)…",
-            Some("Pick which project to start a thread in"),
+            "New chat in current project",
+            Some("Start a fresh draft thread immediately"),
             Some("⌘⇧N"),
-            IconName::FolderOpen,
-            "new thread project picker",
-            PaletteAction::NewChatPickProject,
+            IconName::Plus,
+            "new thread draft create quick",
+            PaletteAction::NewChatQuick,
             940,
         );
         push_action(

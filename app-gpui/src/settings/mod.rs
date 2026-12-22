@@ -221,6 +221,9 @@ pub(super) struct ProjectEditor {
     pub(super) write_protected_paths_input: Entity<InputState>,
     pub(super) done_check_input: Entity<InputState>,
     pub(super) worktree_setup_input: Entity<InputState>,
+    pub(super) script_name_input: Entity<InputState>,
+    pub(super) script_cmd_input: Entity<InputState>,
+    pub(super) script_kind: superviser_core::project::ProjectScriptKind,
     pub(super) detected_check_cmd: Option<String>,
     pub(super) custom_prompt_input: Entity<TextareaState>,
     pub(super) memory_notes: Vec<String>,
@@ -249,6 +252,7 @@ impl ProjectEditor {
             || self.project.mcp_off != self.original.mcp_off
             || self.project.approvals != self.original.approvals
             || self.project.include_global_memory != self.original.include_global_memory
+            || self.project.scripts != self.original.scripts
             || self.name_input.read(cx).value().trim() != self.original.name.trim()
             || split_tokens(&self.hosts_input.read(cx).value())
                 != split_tokens(&self.original.allowed_hosts.join(", "))
@@ -494,6 +498,9 @@ pub struct SettingsWindow {
     show_memory_reserve_popover: bool,
     live_free_memory_bytes: Option<u64>,
     global_prompt_input: Entity<TextareaState>,
+    global_script_name_input: Entity<InputState>,
+    global_script_cmd_input: Entity<InputState>,
+    global_script_kind: superviser_core::project::ProjectScriptKind,
     knowledge_search_input: Entity<InputState>,
     weather_location_input: Entity<InputState>,
     custom_feed_name_input: Entity<InputState>,
@@ -726,9 +733,7 @@ impl SettingsWindow {
         let initial_global_prompt = backend.app.custom_system_prompt();
         let global_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
-                .placeholder(
-                    "Optional instructions appended to every built-in chat (e.g. \"Prefer concise answers\", \"Always explain trade-offs before refactoring\")…",
-                )
+                .placeholder("")
                 .rows(3)
                 .auto_grow(3, 8);
             s.set_value(initial_global_prompt, window, cx);
@@ -741,6 +746,31 @@ impl SettingsWindow {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+
+        let global_script_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Label (e.g. Git status)")
+        });
+        let global_script_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Shell command (e.g. git status -sb)")
+        });
+        let global_script_name_sub = cx.subscribe_in(
+            &global_script_name_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let global_script_cmd_sub = cx.subscribe_in(
+            &global_script_cmd_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_global_script(window, cx),
+                _ => {}
             },
         );
 
@@ -1123,6 +1153,9 @@ impl SettingsWindow {
             show_memory_reserve_popover: false,
             live_free_memory_bytes: None,
             global_prompt_input,
+            global_script_name_input,
+            global_script_cmd_input,
+            global_script_kind: superviser_core::project::ProjectScriptKind::Custom,
             knowledge_search_input,
             weather_location_input,
             custom_feed_name_input,
@@ -1190,6 +1223,8 @@ impl SettingsWindow {
                 custom_feed_url_sub,
                 speech_vocab_sub,
                 global_prompt_sub,
+                global_script_name_sub,
+                global_script_cmd_sub,
                 skill_name_sub,
                 skill_desc_sub,
                 skill_instructions_sub,
@@ -2524,6 +2559,16 @@ impl SettingsWindow {
                 .focus_handle(cx)
                 .is_focused(window)
             || self
+                .global_script_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .global_script_cmd_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
                 .new_project_name_input
                 .read(cx)
                 .focus_handle(cx)
@@ -2586,6 +2631,26 @@ impl SettingsWindow {
                     .is_focused(window)
                 || ed
                     .custom_prompt_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .done_check_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .worktree_setup_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .script_name_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                || ed
+                    .script_cmd_input
                     .read(cx)
                     .focus_handle(cx)
                     .is_focused(window)
@@ -3309,9 +3374,15 @@ impl SettingsWindow {
             s.set_value(worktree_setup_val, window, cx);
             s
         });
+        let script_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Label (e.g. Dev server)")
+        });
+        let script_cmd_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Shell command (e.g. pnpm dev)")
+        });
         let custom_prompt_input = cx.new(|cx| {
             let mut s = TextareaState::new(window, cx)
-                .placeholder("Optional instructions appended to built-in chats in this project…")
+                .placeholder("")
                 .rows(3)
                 .auto_grow(3, 8);
             s.set_value(custom_prompt_val, window, cx);
@@ -3406,6 +3477,24 @@ impl SettingsWindow {
                 _ => {}
             },
         );
+        let script_name_sub = cx.subscribe_in(
+            &script_name_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let script_cmd_sub = cx.subscribe_in(
+            &script_cmd_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_project_editor_script(window, cx),
+                _ => {}
+            },
+        );
         let custom_prompt_sub = cx.subscribe_in(
             &custom_prompt_input,
             window,
@@ -3480,6 +3569,9 @@ impl SettingsWindow {
             write_protected_paths_input,
             done_check_input,
             worktree_setup_input,
+            script_name_input,
+            script_cmd_input,
+            script_kind: superviser_core::project::ProjectScriptKind::Custom,
             detected_check_cmd: None,
             custom_prompt_input,
             memory_notes: proj_mem_notes,
@@ -3501,6 +3593,8 @@ impl SettingsWindow {
                 protected_paths_sub,
                 done_check_sub,
                 worktree_setup_sub,
+                script_name_sub,
+                script_cmd_sub,
                 custom_prompt_sub,
                 memory_add_sub,
                 memory_edit_sub,
@@ -3581,6 +3675,103 @@ impl SettingsWindow {
         }
         if save_project_fields || !save_raw_mem {
             self.save_editing_project(window, cx);
+        }
+    }
+
+    pub(super) fn add_project_editor_script(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ed) = self.editing_project.as_mut() else {
+            return;
+        };
+        let command = ed.script_cmd_input.read(cx).value().trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        let raw_name = ed.script_name_input.read(cx).value().trim().to_string();
+        let name = if raw_name.is_empty() {
+            command.clone()
+        } else {
+            raw_name
+        };
+        let kind = ed.script_kind;
+        ed.project.scripts.push(superviser_core::project::ProjectScript {
+            name,
+            command,
+            kind,
+        });
+        superviser_core::project::normalize_project_scripts(&mut ed.project.scripts);
+        ed.script_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        ed.script_cmd_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn add_global_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let command = self
+            .global_script_cmd_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if command.is_empty() {
+            return;
+        }
+        let raw_name = self
+            .global_script_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let name = if raw_name.is_empty() {
+            command.clone()
+        } else {
+            raw_name
+        };
+        let kind = self.global_script_kind;
+        let mut scripts = self.backend.app.global_scripts();
+        scripts.push(superviser_core::project::ProjectScript {
+            name,
+            command,
+            kind,
+        });
+        match self.backend.app.set_global_scripts(scripts) {
+            Ok(_) => {
+                self.global_script_name_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.global_script_cmd_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.set_notice("Added global run command.", false, cx);
+            }
+            Err(e) => self.set_notice(format!("{e:#}"), true, cx),
+        }
+    }
+
+    pub(super) fn remove_global_script(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut scripts = self.backend.app.global_scripts();
+        if idx >= scripts.len() {
+            return;
+        }
+        scripts.remove(idx);
+        match self.backend.app.set_global_scripts(scripts) {
+            Ok(_) => self.set_notice("Removed global run command.", false, cx),
+            Err(e) => self.set_notice(format!("{e:#}"), true, cx),
+        }
+    }
+
+    pub(super) fn cycle_global_script_kind(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let mut scripts = self.backend.app.global_scripts();
+        let Some(script) = scripts.get_mut(idx) else {
+            return;
+        };
+        script.kind = script.kind.next();
+        if let Err(e) = self.backend.app.set_global_scripts(scripts) {
+            self.set_notice(format!("{e:#}"), true, cx);
+        } else {
+            cx.notify();
         }
     }
 
