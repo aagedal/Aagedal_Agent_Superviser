@@ -7,7 +7,6 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::input::Textarea;
 use superviser_backend::{
     MeetingDetail, MeetingSummaryTemplate, VocabularyScope, delete_project_presentation,
     export_project_presentation_pdf, list_project_audio_files, list_project_documents,
@@ -3621,7 +3620,13 @@ impl ChatWindow {
                         "Names, acronyms, and notes written here are fed live into the speech & summary models to self-correct spelling.",
                     ),
                 )
-                .child(Textarea::new(&self.desk_meeting_notes_input).w_full());
+                .child(crate::ui::textarea_with_wrapped_placeholder(
+                    "desk-meeting-notes-placeholder",
+                    &self.desk_meeting_notes_input,
+                    "Jot down attendee names, acronyms, technical terms, or highlights — guides speech spelling and summaries…",
+                    p,
+                    cx,
+                ));
             body = body.child(notes_card);
 
             let mut seg_list = v_flex()
@@ -6042,7 +6047,13 @@ impl ChatWindow {
                         "Add attendee names, acronyms, or notes — Re-transcribe and Summarize use them to self-correct spelling.",
                     ),
                 )
-                .child(Textarea::new(&self.desk_detail_notes_input).w_full()),
+                .child(crate::ui::textarea_with_wrapped_placeholder(
+                    "desk-detail-notes-placeholder",
+                    &self.desk_detail_notes_input,
+                    "Add attendee names, acronyms, terms, or context — used by Summarize and Re-transcribe to self-correct spelling…",
+                    p,
+                    cx,
+                )),
         );
 
         // 4. Inline Timestamped Transcript Viewer (with search, copy, speaker rename & line edit)

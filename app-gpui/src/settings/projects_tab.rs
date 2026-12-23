@@ -440,6 +440,7 @@ impl SettingsWindow {
                         v_flex()
                             .w_full()
                             .max_w(px(740.0))
+                            .mx_auto()
                             .px_6()
                             .py_5()
                             .gap_5()
@@ -964,6 +965,166 @@ impl SettingsWindow {
                                         )
                                     }),
                             )
+                            // Global run commands
+                            .child({
+                                let global_scripts = self.backend.app.global_scripts();
+                                let selected_kind = self.global_script_kind;
+                                let can_add_global_script = !self
+                                    .global_script_cmd_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .is_empty();
+                                v_flex()
+                                    .p_4()
+                                    .gap_2p5()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Global run commands"),
+                                            )
+                                            .when(!global_scripts.is_empty(), |row| {
+                                                row.child(Tag::secondary().small().child(format!(
+                                                    "{}",
+                                                    global_scripts.len()
+                                                )))
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Shell commands shown in the ▶ Run menu in Chat across every project. Each command runs in the active project's folder inside the integrated Terminal."),
+                                    )
+                                    .when(!global_scripts.is_empty(), |card| {
+                                        card.child(
+                                            v_flex()
+                                                .gap_1()
+                                                .children(global_scripts.into_iter().enumerate().map(|(si, script)| {
+                                                    let kind_lbl = script.kind.label();
+                                                    h_flex()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(crate::design::radius::MD)
+                                                        .bg(p.bg)
+                                                        .border_1()
+                                                        .border_color(p.line.opacity(0.7))
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    Button::new(("global-script-kind", si))
+                                                                        .ghost()
+                                                                        .xsmall()
+                                                                        .label(kind_lbl)
+                                                                        .tooltip("Click to change category")
+                                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                                            this.cycle_global_script_kind(si, cx);
+                                                                        })),
+                                                                )
+                                                                .child(
+                                                                    v_flex()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                .text_color(p.text)
+                                                                                .truncate()
+                                                                                .child(script.name),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .font_family(crate::design::font::MONO)
+                                                                                .text_size(px(11.0))
+                                                                                .text_color(p.muted)
+                                                                                .truncate()
+                                                                                .child(script.command),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Button::new(("global-script-rm", si))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .icon(IconName::Trash)
+                                                                .tooltip("Remove global run command")
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.remove_global_script(si, cx);
+                                                                })),
+                                                        )
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .gap_1()
+                                            .items_center()
+                                            .children(
+                                                superviser_core::project::ProjectScriptKind::ALL
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(ki, &kind)| {
+                                                        let active = selected_kind == kind;
+                                                        Button::new(("global-script-new-kind", ki))
+                                                            .xsmall()
+                                                            .when(active, |b| b.primary())
+                                                            .when(!active, |b| b.ghost())
+                                                            .label(kind.label())
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.global_script_kind = kind;
+                                                                cx.notify();
+                                                            }))
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(170.0))
+                                                    .flex_shrink_0()
+                                                    .child(Input::new(&self.global_script_name_input).small()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.global_script_cmd_input).small()),
+                                            )
+                                            .child(
+                                                Button::new("global-script-add")
+                                                    .small()
+                                                    .when(can_add_global_script, |b| b.primary())
+                                                    .disabled(!can_add_global_script)
+                                                    .label("Add")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.add_global_script(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                            })
                             // Global custom instructions
                             .child(
                                 v_flex()
@@ -994,7 +1155,13 @@ impl SettingsWindow {
                                             .text_color(p.muted)
                                             .child("Appended to the system prompt for all built-in chats across every project without replacing tool or safety rules. Use this for your style and workflow preferences (use /memory for repo-specific facts)."),
                                     )
-                                    .child(Textarea::new(&self.global_prompt_input))
+                                    .child(crate::ui::textarea_with_wrapped_placeholder(
+                                        "global-prompt-placeholder",
+                                        &self.global_prompt_input,
+                                        "Optional instructions appended to every built-in chat (e.g. \"Prefer concise answers\", \"Always explain trade-offs before refactoring\")…",
+                                        p,
+                                        cx,
+                                    ))
                                     .child(
                                         h_flex()
                                             .justify_between()
@@ -1117,6 +1284,7 @@ impl SettingsWindow {
                         v_flex()
                             .w_full()
                             .max_w(px(640.0))
+                            .mx_auto()
                             .px_6()
                             .py_5()
                             .gap_4()
@@ -1442,6 +1610,9 @@ impl SettingsWindow {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .w_full()
+                    .max_w(px(740.0))
+                    .mx_auto()
                     .px_6()
                     .pt_4()
                     .pb_3()
@@ -1555,41 +1726,47 @@ impl SettingsWindow {
             // Core / personal folder safety warning banner
             .when_some(core_warn, |root, warn| {
                 root.child(
-                    h_flex()
+                    div()
                         .flex_shrink_0()
-                        .mx_6()
+                        .w_full()
+                        .max_w(px(740.0))
+                        .mx_auto()
+                        .px_6()
                         .mb_2()
-                        .p_2p5()
-                        .gap_2()
-                        .items_start()
-                        .rounded(crate::design::radius::MD)
-                        .bg(p.warn.opacity(0.11))
-                        .border_1()
-                        .border_color(p.warn.opacity(0.45))
                         .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(14.0))
-                                .flex_shrink_0()
-                                .mt(px(1.0))
-                                .text_color(p.warn),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
+                            h_flex()
+                                .p_2p5()
+                                .gap_2()
+                                .items_start()
+                                .rounded(crate::design::radius::MD)
+                                .bg(p.warn.opacity(0.11))
+                                .border_1()
+                                .border_color(p.warn.opacity(0.45))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .child("Broad folder access warning"),
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .mt(px(1.0))
+                                        .text_color(p.warn),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.text.opacity(0.88))
-                                        .child(warn),
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .child("Broad folder access warning"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text.opacity(0.88))
+                                                .child(warn),
+                                        ),
                                 ),
                         ),
                 )
@@ -1599,62 +1776,68 @@ impl SettingsWindow {
                 let pid_confirm = pid.clone();
                 let pname = display_name.clone();
                 root.child(
-                    h_flex()
+                    div()
                         .flex_shrink_0()
-                        .min_w_0()
-                        .mx_6()
+                        .w_full()
+                        .max_w(px(740.0))
+                        .mx_auto()
+                        .px_6()
                         .mb_2()
-                        .p_2p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .rounded(crate::design::radius::MD)
-                        .bg(p.bad.opacity(0.12))
-                        .border_1()
-                        .border_color(p.bad.opacity(0.45))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(180.0))
-                                .text_xs()
-                                .text_color(p.text)
-                                .child(format!(
-                                    "Remove project \"{pname}\" from Agent Superviser? This deletes its saved chats, checkpoints, PR watches, and automations. (Your source files on disk are not touched.)"
-                                )),
-                        )
                         .child(
                             h_flex()
-                                .flex_shrink_0()
+                                .min_w_0()
+                                .p_2p5()
                                 .gap_2()
                                 .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .rounded(crate::design::radius::MD)
+                                .bg(p.bad.opacity(0.12))
+                                .border_1()
+                                .border_color(p.bad.opacity(0.45))
                                 .child(
-                                    Button::new("confirm-del-proj-inline")
-                                        .danger()
-                                        .small()
-                                        .disabled(self.deleting_project.is_some())
-                                        .label(if self.deleting_project.is_some() {
-                                            "Removing…"
-                                        } else {
-                                            "Remove"
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_project_async(
-                                                pid_confirm.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .text_xs()
+                                        .text_color(p.text)
+                                        .child(format!(
+                                            "Remove project \"{pname}\" from Agent Superviser? This deletes its saved chats, checkpoints, PR watches, and automations. (Your source files on disk are not touched.)"
+                                        )),
                                 )
                                 .child(
-                                    Button::new("cancel-del-proj-inline")
-                                        .small()
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_delete_project = None;
-                                            cx.notify();
-                                        })),
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Button::new("confirm-del-proj-inline")
+                                                .danger()
+                                                .small()
+                                                .disabled(self.deleting_project.is_some())
+                                                .label(if self.deleting_project.is_some() {
+                                                    "Removing…"
+                                                } else {
+                                                    "Remove"
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.delete_project_async(
+                                                        pid_confirm.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cancel-del-proj-inline")
+                                                .small()
+                                                .ghost()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_project = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
@@ -1663,10 +1846,17 @@ impl SettingsWindow {
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_5()
+                    .w_full()
                     .border_b_1()
                     .border_color(p.line)
-                    .child(tab_bar),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(740.0))
+                            .mx_auto()
+                            .px_5()
+                            .child(tab_bar),
+                    ),
             )
             // Scrollable section content
             .child(
@@ -1687,6 +1877,7 @@ impl SettingsWindow {
                                 v_flex()
                                     .w_full()
                                     .max_w(px(740.0))
+                                    .mx_auto()
                                     .px_6()
                                     .py_5()
                                     .gap_4()
@@ -1710,56 +1901,63 @@ impl SettingsWindow {
             )
             // Sticky footer
             .child(
-                h_flex()
+                div()
                     .flex_shrink_0()
-                    .px_6()
-                    .py_3()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
+                    .w_full()
                     .border_t_1()
                     .border_color(p.line)
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(if is_dirty {
-                                "Unsaved changes · ⌘S to save"
-                            } else {
-                                "All changes saved"
-                            }),
-                    )
-                    .child(
                         h_flex()
+                            .w_full()
+                            .max_w(px(740.0))
+                            .mx_auto()
+                            .px_6()
+                            .py_3()
                             .gap_2()
+                            .items_center()
+                            .justify_between()
                             .child(
-                                Button::new("reset-edit-proj")
-                                    .ghost()
-                                    .small()
-                                    .disabled(!is_dirty)
-                                    .label("Reset")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let tab = this
-                                            .editing_project
-                                            .as_ref()
-                                            .map(|e| e.tab)
-                                            .unwrap_or(ProjectEditorTab::Folders);
-                                        if let Some(fresh) =
-                                            this.backend.app.project(&pid_reset)
-                                        {
-                                            this.start_editing_project(fresh, tab, window, cx);
-                                        }
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(if is_dirty {
+                                        "Unsaved changes · ⌘S to save"
+                                    } else {
+                                        "All changes saved"
+                                    }),
                             )
                             .child(
-                                Button::new("save-edit-proj")
-                                    .small()
-                                    .when(is_dirty, |b| b.primary())
-                                    .disabled(!is_dirty)
-                                    .label("Save changes")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.save_editing_project_with_memory(window, cx);
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("reset-edit-proj")
+                                            .ghost()
+                                            .small()
+                                            .disabled(!is_dirty)
+                                            .label("Reset")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let tab = this
+                                                    .editing_project
+                                                    .as_ref()
+                                                    .map(|e| e.tab)
+                                                    .unwrap_or(ProjectEditorTab::Folders);
+                                                if let Some(fresh) =
+                                                    this.backend.app.project(&pid_reset)
+                                                {
+                                                    this.start_editing_project(fresh, tab, window, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("save-edit-proj")
+                                            .small()
+                                            .when(is_dirty, |b| b.primary())
+                                            .disabled(!is_dirty)
+                                            .label("Save changes")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_editing_project_with_memory(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -2639,7 +2837,13 @@ impl SettingsWindow {
                             .text_color(p.muted)
                             .child("Appended to the system prompt for built-in chats in this project (after any global instructions) without replacing tool or safety rules."),
                     )
-                    .child(Textarea::new(&editor.custom_prompt_input)),
+                    .child(crate::ui::textarea_with_wrapped_placeholder(
+                        "project-custom-prompt-placeholder",
+                        &editor.custom_prompt_input,
+                        "Optional instructions appended to built-in chats in this project…",
+                        p,
+                        cx,
+                    )),
             )
             // Done check (blocking Stop gate) card
             .child({
@@ -2715,6 +2919,173 @@ impl SettingsWindow {
                             .child("Runs automatically in the integrated Terminal whenever a new thread creates an isolated Git worktree (e.g. copying `.env` or installing dependencies)."),
                     )
                     .child(Input::new(&editor.worktree_setup_input))
+            })
+            // Manual per-project Run commands card
+            .child({
+                let scripts = proj.scripts.clone();
+                let selected_kind = editor.script_kind;
+                let can_add_script = !editor.script_cmd_input.read(cx).value().trim().is_empty();
+                v_flex()
+                    .p_3()
+                    .gap_2p5()
+                    .rounded(px(10.0))
+                    .bg(p.surface_subtle)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Run commands (optional)"),
+                            )
+                            .when(!scripts.is_empty(), |row| {
+                                row.child(Tag::secondary().small().child(format!(
+                                    "{} custom",
+                                    scripts.len()
+                                )))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Custom shell commands shown at the top of the ▶ Run menu in Chat for this project, alongside auto-detected scripts (package.json, Cargo.toml, Makefile) and any global run commands configured under All Projects."),
+                    )
+                    .when(!scripts.is_empty(), |card| {
+                        card.child(
+                            v_flex()
+                                .gap_1()
+                                .children(scripts.into_iter().enumerate().map(|(si, script)| {
+                                    let kind_lbl = script.kind.label();
+                                    h_flex()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(crate::design::radius::MD)
+                                        .bg(p.bg)
+                                        .border_1()
+                                        .border_color(p.line.opacity(0.7))
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(
+                                                    Button::new(("proj-script-kind", si))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(kind_lbl)
+                                                        .tooltip("Click to change category")
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if let Some(ed) = &mut this.editing_project
+                                                                && let Some(item) = ed.project.scripts.get_mut(si)
+                                                            {
+                                                                item.kind = item.kind.next();
+                                                                cx.notify();
+                                                            }
+                                                        })),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                .text_color(p.text)
+                                                                .truncate()
+                                                                .child(script.name),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(crate::design::font::MONO)
+                                                                .text_size(px(11.0))
+                                                                .text_color(p.muted)
+                                                                .truncate()
+                                                                .child(script.command),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(("proj-script-rm", si))
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Trash)
+                                                .tooltip("Remove run command")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(ed) = &mut this.editing_project
+                                                        && si < ed.project.scripts.len()
+                                                    {
+                                                        ed.project.scripts.remove(si);
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                })),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .children(
+                                superviser_core::project::ProjectScriptKind::ALL
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ki, &kind)| {
+                                        let active = selected_kind == kind;
+                                        Button::new(("proj-script-new-kind", ki))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(ed) = &mut this.editing_project {
+                                                    ed.script_kind = kind;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(170.0))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&editor.script_name_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&editor.script_cmd_input).small()),
+                            )
+                            .child(
+                                Button::new("proj-script-add")
+                                    .small()
+                                    .when(can_add_script, |b| b.primary())
+                                    .disabled(!can_add_script)
+                                    .label("Add")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_project_editor_script(window, cx);
+                                    })),
+                            ),
+                    )
             })
     }
 

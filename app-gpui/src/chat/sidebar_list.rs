@@ -97,12 +97,18 @@ impl SidebarListView {
             focus_handle,
             is_renaming,
             rename_input,
+            confirming_del,
         ) = {
             let chat = chat_ent.read(cx);
             let is_ren = chat
                 .renaming_session
                 .as_ref()
                 .is_some_and(|(rp, rs)| rp == &s.project_id && rs == &s.id);
+            let confirming_del = chat.confirm_delete_chat.as_ref().is_some_and(
+                |(cpid, cid, _, ceng)| {
+                    cpid == &s.project_id && cid == &s.id && *ceng == s.engine
+                },
+            );
             (
                 chat.active_session.as_deref() == Some(s.id.as_str())
                     && chat.selected_project.as_deref() == Some(s.project_id.as_str())
@@ -123,6 +129,7 @@ impl SidebarListView {
                     .cloned(),
                 is_ren,
                 is_ren.then(|| chat.rename_session_input.clone()),
+                confirming_del,
             )
         };
         let show_harness_badge = s.engine.is_subscription() || snap.any_subscription_session;
@@ -168,6 +175,7 @@ impl SidebarListView {
             ));
         }
 
+        let has_worktree = s.worktree_branch.is_some();
         let worktree_badge = s.worktree_branch.clone();
         let pr_watch_badge = snap
             .active_pr_watches
@@ -213,7 +221,7 @@ impl SidebarListView {
         let click_ref = drag_ref.clone();
         let drop_accent = p.accent;
 
-        let hover_tooltip = (is_hovered && !is_renaming).then(|| {
+        let hover_tooltip = (is_hovered && !is_renaming && !confirming_del).then(|| {
             let title: SharedString = display_title.clone().into();
             let mut bits = vec![s.project_name.clone()];
             if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
@@ -268,9 +276,11 @@ impl SidebarListView {
                     cx.notify();
                 }
             }))
-            .on_drag(drag_ref, |drag, _, _, cx| {
-                cx.new(|_| DraggedThreadChip {
-                    thread: drag.clone(),
+            .when(!is_renaming && !confirming_del, |card| {
+                card.on_drag(drag_ref, |drag, _, _, cx| {
+                    cx.new(|_| DraggedThreadChip {
+                        thread: drag.clone(),
+                    })
                 })
             })
             .can_drop(|value, _, _| {
@@ -317,7 +327,9 @@ impl SidebarListView {
             .when(!compact_row, |d| d.px_2p5().py_2().gap_1())
             .rounded(crate::design::radius::MD)
             .border_1()
-            .border_color(if is_focused {
+            .border_color(if confirming_del {
+                p.bad.opacity(0.8)
+            } else if is_focused {
                 p.accent
             } else if active && !compact_row {
                 p.line.opacity(0.65)
@@ -326,11 +338,14 @@ impl SidebarListView {
             } else {
                 hsla(0.0, 0.0, 0.0, 0.0)
             })
-            .when(active || is_focused, |d| d.bg(p.selected))
-            .when(!active && !is_focused && has_unsent_draft, |d| {
+            .when(confirming_del, |d| d.bg(p.bad.opacity(0.08)))
+            .when(!confirming_del && (active || is_focused), |d| {
+                d.bg(p.selected)
+            })
+            .when(!confirming_del && !active && !is_focused && has_unsent_draft, |d| {
                 d.bg(p.warn.opacity(0.06))
             })
-            .hover(|d| d.bg(p.hover))
+            .when(!confirming_del, |d| d.hover(|d| d.bg(p.hover)))
             .when_some(hover_tooltip, |d, (title, body, points, hint)| {
                 d.tooltip(move |w, cx| {
                     build_info_tooltip(
@@ -344,6 +359,9 @@ impl SidebarListView {
                 })
             })
             .on_click(move |_, window, cx| {
+                if confirming_del {
+                    return;
+                }
                 chat_open.update(cx, |this, cx| {
                     if this.sidebar_click_guarded() {
                         return;
@@ -421,13 +439,29 @@ impl SidebarListView {
                             }
                             "backspace" | "delete" => {
                                 cx.stop_propagation();
-                                this.confirm_delete_chat = Some((
-                                    pid_key.clone(),
-                                    sid_key.clone(),
-                                    title_key.clone(),
-                                    eng_key,
-                                ));
-                                cx.notify();
+                                let already_armed = this
+                                    .confirm_delete_chat
+                                    .as_ref()
+                                    .is_some_and(|(p, s, _, e)| {
+                                        p == &pid_key && s == &sid_key && *e == eng_key
+                                    });
+                                if already_armed {
+                                    this.delete_chat(
+                                        pid_key.clone(),
+                                        sid_key.clone(),
+                                        eng_key,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.confirm_delete_chat = Some((
+                                        pid_key.clone(),
+                                        sid_key.clone(),
+                                        title_key.clone(),
+                                        eng_key,
+                                    ));
+                                    cx.notify();
+                                }
                             }
                             _ => {}
                         }
@@ -526,7 +560,29 @@ impl SidebarListView {
                 .filter(|m| !m.is_empty());
 
             card = card
-                .child(
+                .child(if confirming_del {
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .pr(px(116.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.bad)
+                                .truncate()
+                                .child(if has_worktree {
+                                    "Delete + worktree?"
+                                } else {
+                                    "Delete this chat?"
+                                }),
+                        )
+                        .into_any_element()
+                } else {
                     h_flex()
                         .w_full()
                         .items_center()
@@ -615,9 +671,59 @@ impl SidebarListView {
                                     )
                                 }),
                         )
-                        .child(compact_right),
-                )
-                .when((is_hovered || is_focused) && !is_renaming, |card| {
+                        .child(compact_right)
+                        .into_any_element()
+                })
+                .when(confirming_del, |card| {
+                    let pid_confirm = s.project_id.clone();
+                    let sid_confirm = s.id.clone();
+                    let eng_confirm = s.engine;
+                    let ce_confirm = chat_ent.clone();
+                    let ce_cancel = chat_ent.clone();
+                    card.child(
+                        h_flex()
+                            .id(("vsession-c-del-bar", idx))
+                            .absolute()
+                            .right_1()
+                            .top(px(2.0))
+                            .bottom(px(2.0))
+                            .gap_1()
+                            .items_center()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(("vsession-c-confirm-del", idx))
+                                    .danger()
+                                    .xsmall()
+                                    .label("Delete")
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        ce_confirm.update(cx, |this, cx| {
+                                            this.delete_chat(
+                                                pid_confirm.clone(),
+                                                sid_confirm.clone(),
+                                                eng_confirm,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("vsession-c-cancel-del", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ce_cancel.update(cx, |this, cx| {
+                                            this.confirm_delete_chat = None;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .when((is_hovered || is_focused) && !is_renaming && !confirming_del, |card| {
                     let hover_bg = if active { p.selected } else { p.bg };
                     let pid_p = s.project_id.clone();
                     let sid_p = s.id.clone();
@@ -823,7 +929,73 @@ impl SidebarListView {
                         .child(display_title.clone())
                         .into_any_element()
                 })
-                .child(
+                .child(if confirming_del {
+                    let pid_confirm = s.project_id.clone();
+                    let sid_confirm = s.id.clone();
+                    let eng_confirm = s.engine;
+                    let ce_confirm = chat_ent.clone();
+                    let ce_cancel = chat_ent.clone();
+                    h_flex()
+                        .id(("vsession-del-bar", idx))
+                        .w_full()
+                        .h(px(20.0))
+                        .items_center()
+                        .justify_between()
+                        .gap_1p5()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.bad)
+                                .truncate()
+                                .child(if has_worktree {
+                                    "Delete + worktree?"
+                                } else {
+                                    "Delete this chat?"
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new(("vsession-confirm-del", idx))
+                                        .danger()
+                                        .xsmall()
+                                        .label("Delete")
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            ce_confirm.update(cx, |this, cx| {
+                                                this.delete_chat(
+                                                    pid_confirm.clone(),
+                                                    sid_confirm.clone(),
+                                                    eng_confirm,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("vsession-cancel-del", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Cancel")
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            ce_cancel.update(cx, |this, cx| {
+                                                this.confirm_delete_chat = None;
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
                     h_flex()
                         .w_full()
                         .h(px(20.0))
@@ -1080,8 +1252,9 @@ impl SidebarListView {
                                             }),
                                     ),
                             )
-                        }),
-                );
+                        })
+                        .into_any_element()
+                });
         }
 
         let indent = (depth.min(3) as f32) * 14.0;

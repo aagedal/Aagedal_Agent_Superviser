@@ -171,6 +171,15 @@ pub enum ProjectScriptKind {
 }
 
 impl ProjectScriptKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Dev,
+        Self::Test,
+        Self::Build,
+        Self::Lint,
+        Self::Setup,
+        Self::Custom,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Dev => "Dev",
@@ -181,6 +190,27 @@ impl ProjectScriptKind {
             Self::Custom => "Script",
         }
     }
+
+    pub fn next(self) -> Self {
+        let ix = Self::ALL.iter().position(|&k| k == self).unwrap_or(0);
+        Self::ALL[(ix + 1) % Self::ALL.len()]
+    }
+}
+
+/// Trims, fills blank names from commands, drops empty commands, and deduplicates quick-run scripts.
+pub fn normalize_project_scripts(scripts: &mut Vec<ProjectScript>) {
+    let mut seen_scripts = std::collections::HashSet::new();
+    scripts.retain_mut(|s| {
+        s.name = s.name.trim().to_string();
+        s.command = s.command.trim().to_string();
+        if s.command.is_empty() {
+            return false;
+        }
+        if s.name.is_empty() {
+            s.name = s.command.clone();
+        }
+        seen_scripts.insert((s.name.to_ascii_lowercase(), s.command.clone()))
+    });
 }
 
 /// A named shell script configured on (or auto-discovered for) a project, runnable in 1 click
@@ -450,10 +480,10 @@ impl Project {
         resolve_git_dir(self.main()).is_some()
     }
 
-    /// Returns `true` when this project should default to `Desk` mode (`Office` projects or
-    /// folders that are not Git repositories).
+    /// Returns `true` when this project should default to `Desk` mode (`Office` projects).
+    /// `Develop` projects default to `Build` mode even before Git is initialized.
     pub fn prefers_desk_mode(&self) -> bool {
-        self.kind == ProjectKind::Office || !self.is_git_repo()
+        self.kind == ProjectKind::Office
     }
 
     /// Whether a group of [`TOOL_GROUPS`] is on.
@@ -508,18 +538,7 @@ impl Project {
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut seen_scripts = std::collections::HashSet::new();
-        self.scripts.retain_mut(|s| {
-            s.name = s.name.trim().to_string();
-            s.command = s.command.trim().to_string();
-            if s.command.is_empty() {
-                return false;
-            }
-            if s.name.is_empty() {
-                s.name = s.command.clone();
-            }
-            seen_scripts.insert((s.name.to_ascii_lowercase(), s.command.clone()))
-        });
+        normalize_project_scripts(&mut self.scripts);
         Ok(self)
     }
 
@@ -1538,6 +1557,9 @@ mod tests {
 
         let office = Project::new_with_kind(isolated.clone(), ProjectKind::Office, ProjectDefaults::default());
         assert!(office.prefers_desk_mode());
+        let dev_non_git = Project::new_with_kind(isolated.clone(), ProjectKind::Develop, ProjectDefaults::default());
+        assert!(!dev_non_git.is_git_repo());
+        assert!(!dev_non_git.prefers_desk_mode());
         let dev_git = Project::new_with_kind(root.clone(), ProjectKind::Develop, ProjectDefaults::default());
         assert!(dev_git.is_git_repo());
         assert!(!dev_git.prefers_desk_mode());
@@ -1730,5 +1752,38 @@ mod tests {
         assert!(scripts.iter().any(|s| s.command == "cargo test" && s.kind == ProjectScriptKind::Test));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_and_deduplicates_project_scripts() {
+        let mut scripts = vec![
+            ProjectScript {
+                name: "  Dev  ".into(),
+                command: "  pnpm dev  ".into(),
+                kind: ProjectScriptKind::Dev,
+            },
+            ProjectScript {
+                name: "dev".into(),
+                command: "pnpm dev".into(),
+                kind: ProjectScriptKind::Custom,
+            },
+            ProjectScript {
+                name: "   ".into(),
+                command: "git status -sb".into(),
+                kind: ProjectScriptKind::Custom,
+            },
+            ProjectScript {
+                name: "Empty".into(),
+                command: "   ".into(),
+                kind: ProjectScriptKind::Test,
+            },
+        ];
+        normalize_project_scripts(&mut scripts);
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts[0].name, "Dev");
+        assert_eq!(scripts[0].command, "pnpm dev");
+        assert_eq!(scripts[0].kind, ProjectScriptKind::Dev);
+        assert_eq!(scripts[1].name, "git status -sb");
+        assert_eq!(scripts[1].command, "git status -sb");
     }
 }

@@ -2,6 +2,16 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.0.2] - 2026-12-22
+
+### Chat, Settings & Project UX Polish
+- **Inline thread delete confirmation**: Moves thread delete confirmation in the virtualized sidebar list directly onto the deleting row (for both comfortable and compact densities, preserving uniform row height and scroll position) instead of showing a detached banner at the top of the list (#110).
+- **Keyboard-only `⌘N` project picker & project creation**: Makes `⌘N` open (or toggle) the project-picker overlay (`⌘⇧N` for quick new chat in the current project) with full keyboard navigation (`↑`/`↓`, `Tab`/`Shift+Tab`, `Ctrl+N`/`Ctrl+P`, `⌘1–9`, `⌘⇧O`), search-to-create pre-fill, and keyboard-only New Project controls (`Tab` or `⌘1`/`⌘2` for Develop/Office, `↵` to create, `⌘O` for existing folder) (#110).
+- **Per-project & global Run commands**: Adds manual **Run commands** configuration in Project Settings → **Capabilities** and **Global run commands** in **Projects → All Projects**, surfaced together with auto-detected scripts in the Chat header `▶ Run` menu (#110).
+- **Centered Model & Project settings panes**: Horizontally centers detail panes in Settings → **Models** and Settings → **Projects** to match the rest of Settings on wide displays (#110).
+- **Wrapped multiline note & prompt placeholders**: Wraps empty-state placeholder text inside the Desk Meeting notes editors and global/project custom instruction editors instead of clipping horizontally (#110).
+- **Default mode by project kind**: Defaults **Develop** projects to **Build** mode (even before Git is initialized) and **Office** projects to **Desk** mode, and preserves the selected project kind when adding an existing folder from the New Project modal (#110).
+
 ## [1.0.1] - 2026-12-22
 
 ### macOS Updater, App Icon & Release Script Fixes
