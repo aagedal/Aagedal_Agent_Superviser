@@ -911,7 +911,13 @@ fn prune_old_update_cache_dirs(cache_root: &Path, keep_ver: &str) {
 
 /// Parses `CFBundleShortVersionString` and `CFBundleVersion` from an XML `Info.plist`.
 pub fn parse_info_plist_versions(xml: &str) -> (Option<String>, Option<String>) {
-    let Ok(doc) = roxmltree::Document::parse(xml) else {
+    // Apple's `plutil -convert xml1` always emits a `<!DOCTYPE plist ...>` header, which
+    // `roxmltree::Document::parse` rejects unless `allow_dtd` is enabled.
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..roxmltree::ParsingOptions::default()
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(xml, opts) else {
         return (None, None);
     };
     let Some(dict) = doc
@@ -1726,18 +1732,24 @@ TeamIdentifier=ABC1234567
     #[test]
     fn parses_info_plist_bundle_versions_and_blocks_url_traversal() {
         let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
-    <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.2</string>
+	<key>CFBundleVersion</key>
+	<string>1.0.2</string>
 </dict>
 </plist>"#;
         assert_eq!(
             parse_info_plist_versions(plist),
-            (Some("1.0.0".into()), Some("1.0.0".into()))
+            (Some("1.0.2".into()), Some("1.0.2".into()))
         );
+        // Also verify against the real workspace Info.plist file.
+        let repo_plist = include_str!("../../../app-gpui/Info.plist");
+        let (short_ver, bundle_ver) = parse_info_plist_versions(repo_plist);
+        assert_eq!(short_ver.as_deref(), Some(CURRENT_VERSION));
+        assert_eq!(bundle_ver.as_deref(), Some(CURRENT_VERSION));
         assert!(is_trusted_url(
             "https://github.com/aagedal/Aagedal_Agent_Superviser/releases/download/v1.0.0/Agent-Superviser_1.0.0_aarch64.dmg",
             APP_DOWNLOAD_PREFIX
