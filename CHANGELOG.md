@@ -2,6 +2,11 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.0.3] - 2026-12-23
+
+### macOS In-App Updater Fix
+- **Fix `Info.plist` version parsing during macOS in-app updates**: Enables `allow_dtd: true` when parsing the XML output of `/usr/bin/plutil -convert xml1` in `parse_info_plist_versions` so Apple's `<!DOCTYPE plist ...>` header is no longer rejected by `roxmltree`, fixing `update bundle Info.plist missing CFBundleShortVersionString` during update verification (#111).
+
 ## [1.0.2] - 2026-12-22
 
 ### Chat, Settings & Project UX Polish
