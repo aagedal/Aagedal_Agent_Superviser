@@ -42,11 +42,23 @@ static FIRST_SHARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)-0*1-of-
 /// the same repo need its own llama.cpp build (`Mainline_Support/*.gguf_file`).
 const MAINLINE_SUFFIX: &str = ".gguf_file";
 
+/// Whether `path` lives inside a legacy-compatibility subfolder (e.g. Unsloth's `Old_Support/`
+/// published beside `Mainline_Support/` for older llama.cpp builds).
+pub fn is_legacy_support(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    normalized
+        .split('/')
+        .any(|seg| matches!(seg, "old_support" | "legacy_support" | "old_llama"))
+}
+
 /// Whether `path` is a GGUF in mainline llama.cpp's layout, published beside files that need
 /// another build; see [`MAINLINE_SUFFIX`]. Excludes auxiliary files such as standalone `engram/`
-/// lookup tables that also use the `.gguf_file` extension so they never mask the model's `.gguf` quants.
+/// lookup tables and `Old_Support/` legacy duplicates that also use `.gguf_file`.
 pub fn is_mainline(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(MAINLINE_SUFFIX) && !is_auxiliary(path) && !is_draft_file(path)
+    path.to_ascii_lowercase().ends_with(MAINLINE_SUFFIX)
+        && !is_auxiliary(path)
+        && !is_draft_file(path)
+        && !is_legacy_support(path)
 }
 
 /// Where a repo file is saved: the same path, with `.gguf_file` renamed to `.gguf` so llama.cpp

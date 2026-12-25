@@ -292,12 +292,40 @@ impl GgufInfo {
         })?;
         let embd = self.int("embedding_length")?;
 
-        // Multi-head latent attention (DeepSeek-style): the compressed latent plus the rope
-        // part as K, and the latent again as V (counted in case it is kept separately).
+        // Looped models (`inkling2_loop`, `glm-loop` / GLM-5.4) run layers `loop.start..loop.end`
+        // `loop.count` times, and llama.cpp keeps a KV cache slot for each pass.
+        let loop_extra_layers: u64 = match (self.int("loop.start"), self.int("loop.end"), self.int("loop.count")) {
+            (Some(start), Some(end), Some(count)) => {
+                if count > MAX_LOOP_COUNT {
+                    return None;
+                }
+                let end_clamped = end.min(layers);
+                if start < end_clamped && count > 1 {
+                    (end_clamped - start).checked_mul(count - 1)?
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        let indexer_kv_heads = self.int("attention.indexer.head_count_kv").unwrap_or(1);
+        let indexer_per_token = self
+            .int("attention.indexer.key_length")
+            .and_then(|dim| indexer_kv_heads.checked_mul(dim)?.checked_mul(2)?.checked_mul(F16))
+            .unwrap_or(0);
+
+        // Multi-head latent attention (DeepSeek / GLM-DSA / GLM-5.4 `glm-loop`): the compressed
+        // latent plus the rope part as K, the latent again as V, plus any DSA indexer cache,
+        // counted across all physical + looped KV passes.
         if let Some(rank) = self.int("attention.kv_lora_rank") {
             let rope = self.int("rope.dimension_count").unwrap_or(64);
-            let per_layer = rank.checked_mul(2)?.checked_add(rope)?.checked_mul(F16)?;
-            return Some(KvCache { per_token: layers.checked_mul(per_layer)?, fixed: 0 });
+            let per_layer = rank
+                .checked_mul(2)?
+                .checked_add(rope)?
+                .checked_mul(F16)?
+                .checked_add(indexer_per_token)?;
+            let total_slots = layers.checked_add(loop_extra_layers)?;
+            return Some(KvCache { per_token: total_slots.checked_mul(per_layer)?, fixed: 0 });
         }
 
         let head_dim = embd / heads.max(1);
@@ -319,8 +347,6 @@ impl GgufInfo {
             }
             None => vec![self.int("attention.head_count_kv").unwrap_or(heads); layers as usize],
         };
-        // Looped models (inkling2_loop) run layers `loop.start..loop.end` `loop.count` times,
-        // and llama.cpp keeps a cache for each pass.
         let mut slots: Vec<usize> = (0..per_layer_heads.len()).collect();
         if let (Some(start), Some(end), Some(count)) = (self.int("loop.start"), self.int("loop.end"), self.int("loop.count")) {
             if count > MAX_LOOP_COUNT {
@@ -336,13 +362,6 @@ impl GgufInfo {
             }
         }
         let interval = self.int("full_attention_interval");
-        // Sparse-attention block indexer cache per full-attention layer (e.g. Qwen4 QSA keeps
-        // raw and pooled indexer keys alongside the main KV cache, matching `mlx.rs`).
-        let indexer_kv_heads = self.int("attention.indexer.head_count_kv").unwrap_or(1);
-        let indexer_per_token = self
-            .int("attention.indexer.key_length")
-            .and_then(|dim| indexer_kv_heads.checked_mul(dim)?.checked_mul(2)?.checked_mul(F16))
-            .unwrap_or(0);
         let mut cache = KvCache::default();
         for index in slots {
             let kv_heads = per_layer_heads[index];
@@ -733,5 +752,29 @@ pub(crate) mod tests {
         let kv_oss = parse(&gpt_oss).unwrap().kv_cache().unwrap();
         assert_eq!(kv_oss.fixed, 0);
         assert_eq!(kv_oss.per_token, 4 * 4 * 256 * 2);
+    }
+
+    #[test]
+    fn mla_looped_glm_loop_counts_extra_passes_and_dsa_indexer() {
+        let data = header(
+            "glm-loop",
+            &[
+                ("block_count", 20),
+                ("embedding_length", 4096),
+                ("attention.head_count", 32),
+                ("attention.kv_lora_rank", 512),
+                ("rope.dimension_count", 64),
+                ("attention.indexer.key_length", 128),
+                ("attention.indexer.head_count_kv", 1),
+                ("loop.start", 2),
+                ("loop.end", 18),
+                ("loop.count", 2),
+            ],
+            &[],
+        );
+        let kv = parse(&data).unwrap().kv_cache().unwrap();
+        // 20 physical layers + 16 looped layers = 36 KV slots; per slot = (512*2 + 64)*2 + 128*2*2 = 2176 + 512 = 2688
+        assert_eq!(kv.fixed, 0);
+        assert_eq!(kv.per_token, 36 * ((512 * 2 + 64) * 2 + 128 * 2 * 2));
     }
 }

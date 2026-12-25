@@ -838,7 +838,12 @@ fn group_quants(entries: Vec<TreeEntry>) -> Vec<QuantGroup> {
     let mut groups: Vec<QuantGroup> = Vec::new();
     for entry in entries {
         let gguf = if mainline { quant::is_mainline(&entry.path) } else { entry.path.to_ascii_lowercase().ends_with(".gguf") };
-        if entry.kind != "file" || !gguf || quant::is_auxiliary(&entry.path) || quant::is_draft_file(&entry.path) {
+        if entry.kind != "file"
+            || !gguf
+            || quant::is_auxiliary(&entry.path)
+            || quant::is_draft_file(&entry.path)
+            || quant::is_legacy_support(&entry.path)
+        {
             continue;
         }
         let Some(label) = quant::label(&entry.path) else { continue };
@@ -1052,10 +1057,13 @@ mod tests {
             entry("m-UD-Q4_K_M.gguf", 10),
             entry("m-UD-Q8_K_XL.gguf", 20),
             entry("Mainline_Support/m-UD-Q4_K_M.gguf_file", 11),
+            entry("Old_Support/m-UD-Q4_K_M.gguf_file", 11),
             entry("mmproj-F16.gguf", 1),
         ]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].label, "UD-Q4_K_M");
+        assert_eq!(groups[0].size, 11);
+        assert_eq!(groups[0].files.len(), 1);
         assert_eq!(groups[0].entry_file().unwrap().path, "Mainline_Support/m-UD-Q4_K_M.gguf_file");
     }
 
