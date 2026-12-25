@@ -1,13 +1,13 @@
 {
   "_comment": "Programs bundled with the app, pinned by SHA-256. scripts/fetch-llama-cpp.sh, fetch-kiwix-tools.sh, fetch-moeshift.sh, and fetch-whisper-cpp.sh download or build the ones for the build target into binaries/ when missing, and scripts/bundle-gpui-macos.sh copies them into Contents/Resources/. See NOTICE.md for licenses.",
   "llama-server": {
-    "version": "b13604",
+    "version": "b13714",
     "release": "v1.2.0",
     "folder": "llama.cpp",
     "aarch64-apple-darwin": {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13604/llama-b13604-bin-macos-arm64.tar.gz",
-      "sha256": "6f1b5a131eb41899f116b56f26fb7d41853b9eafc8d960d6f9e5231b8c109b9a",
-      "member": "llama-b13604/llama-server"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13714/llama-b13714-bin-macos-arm64.tar.gz",
+      "sha256": "f5464a9d940358a7a8eb4dadb1eadcfd63af488b5f40b0dde49f20b4b6d64ca6",
+      "member": "llama-b13714/llama-server"
     },
     "x86_64-apple-darwin": {
       "_comment": "Upstream llama.cpp removed macOS x64 binary builds in PR #34402 (v1.2.0); pinned to the last Intel macOS release.",

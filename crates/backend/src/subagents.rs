@@ -617,6 +617,34 @@ impl SubagentTracker {
         }
     }
 
+    /// Cancels all running app-managed sub-agents belonging to `(project, parent_session)` and
+    /// returns how many were actually cancelled.
+    pub fn cancel_all_scoped(
+        &self,
+        project: &str,
+        parent_session: &str,
+        bus: &EventBus,
+    ) -> usize {
+        let keys: Vec<SubagentKey> = self
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .iter()
+            .filter(|((p, s, _), r)| {
+                p == project && s == parent_session && r.state == SubagentState::Running
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut cancelled = 0usize;
+        for (p, s, id) in keys {
+            if self.cancel_scoped(&p, &s, &id, bus) {
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Sub-agents triggered in `(project, parent_session)`, in creation order (hydrating from disk on first read).
     pub fn for_session(&self, project: &str, parent_session: &str) -> Vec<SubagentRecord> {
         self.hydrate_session(project, parent_session);

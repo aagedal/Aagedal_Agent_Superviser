@@ -18,8 +18,8 @@ use superviser_core::secrets;
 use entropy::{
     ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner, CustomAgent,
     CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EditMode, EntropyConfig, EventSink,
-    HandoffResult, HarnessEvent, HookConfig, HookEvent, HookRunner, HostFileSystem, ImportSource,
-    LearnMemoryResult, LoadedConfig,
+    ExportFormat, HandoffResult, HarnessEvent, HookConfig, HookEvent, HookRunner, HostFileSystem,
+    ImportSource, LearnMemoryResult, LoadedConfig,
     LspManager, LspServerConfig, MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome,
     McpManager, McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper,
     PendingMcpProvider, PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport,
@@ -31,8 +31,9 @@ use entropy::{
     collect_config_direct_secrets, collect_config_secret_env_vars,
     collect_endpoint_direct_secrets, compact_chat_with_config, config_sha256_hex,
     detect_post_edit_check, discover_agents, discover_imports,
-    distill_project_memory_with_masker, execute_skill_import, handoff_chat, is_lsp_post_edit_mode, parse_skill_import_args,
-    probe_host_memory, resolve_post_edit_check, run_process, run_process_streaming,
+    distill_project_memory_with_masker, execute_skill_import, handoff_chat, is_lsp_post_edit_mode,
+    parse_skill_import_args, probe_host_memory, register_process_stripped_env_vars,
+    resolve_post_edit_check, resolve_real_path, run_process, run_process_streaming,
     run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
@@ -42,7 +43,8 @@ use crate::state::{App, ReasoningLevel};
 use crate::subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep, now_ms};
 
 pub use entropy::{
-    LearnMemoryResult as ProjectLearnResult, LoadedConfig as ProjectEntropyConfig,
+    ExportFormat as ChatExportFormat, LearnMemoryResult as ProjectLearnResult,
+    LoadedConfig as ProjectEntropyConfig,
     MCP_STATELESS_PROTOCOL_VERSION as ENTROPY_MCP_STATELESS_PROTOCOL_VERSION,
     McpAuthOutcome as ProjectMcpAuthOutcome, McpServerStatus as ProjectMcpServerStatus,
     WorkspaceTrustStatus as ProjectWorkspaceTrustStatus, append_project_memory,
@@ -703,7 +705,26 @@ pub fn estimate_prompt_context_breakdown(
         .map(str::trim)
         .filter(|m| !m.is_empty())
         .map(str::to_string);
+    let mut approval_rules = entropy_cfg.permissions.clone();
+    for rule in &project.hidden_paths {
+        if !approval_rules.hidden_paths.contains(rule) {
+            approval_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !approval_rules.write_protected_paths.contains(rule) {
+            approval_rules.write_protected_paths.push(rule.clone());
+        }
+    }
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.idle_background_secs = entropy_cfg
+        .effective_idle_background_timeout()
+        .map(|d| d.as_secs());
+    prompt_cfg.foreground_background_secs = entropy_cfg
+        .effective_foreground_background_timeout()
+        .map(|d| d.as_secs());
+    prompt_cfg.resource_meter = entropy_cfg.resource_meter_enabled();
+    prompt_cfg.path_rules = approval_rules.path_boundary_rules();
     // Superviser manages its own `<data_dir>/MEMORY.md` per project; prevent Entropy v0.15's
     // default `~/.config/entropy/MEMORY.md` loader from double-injecting global memory.
     prompt_cfg.include_global_memory = false;
@@ -717,17 +738,6 @@ pub fn estimate_prompt_context_breakdown(
         }
     };
     let mut system_prompt = pb.system_prompt;
-    let mut approval_rules = entropy_cfg.permissions.clone();
-    for rule in &project.hidden_paths {
-        if !approval_rules.hidden_paths.contains(rule) {
-            approval_rules.hidden_paths.push(rule.clone());
-        }
-    }
-    for rule in &project.write_protected_paths {
-        if !approval_rules.write_protected_paths.contains(rule) {
-            approval_rules.write_protected_paths.push(rule.clone());
-        }
-    }
     let dummy_runner: Option<Arc<dyn CommandRunner>> = commands
         .then(|| Arc::new(entropy::LocalShellRunner::new(&main)) as Arc<dyn CommandRunner>);
     let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), edits)
@@ -2136,13 +2146,39 @@ pub fn send_with_options(
         bail!("Enter a message or attach an image.");
     }
     let project = app.project(project).context("that project no longer exists")?;
+    let effective_images: Vec<crate::attachments::ImageAttachment> = if images.is_empty() {
+        Vec::new()
+    } else {
+        let img_root = app
+            .effective_chat_root(&project.id, chat)
+            .unwrap_or_else(|| project.main().to_path_buf());
+        let max_dim = load_project_entropy_config(&img_root)
+            .config
+            .effective_image_max_dimension();
+        let mut out = Vec::with_capacity(images.len());
+        for img in images {
+            let (processed, resized_from) = img.maybe_resize(max_dim)?;
+            if let Some((orig_w, orig_h)) = resized_from {
+                tracing::debug!(
+                    "auto-resized attached image `{}` from {}x{} (max_dim={:?}, {} bytes)",
+                    processed.name,
+                    orig_w,
+                    orig_h,
+                    max_dim,
+                    processed.size_bytes
+                );
+            }
+            out.push(processed);
+        }
+        out
+    };
     let include_paths = app.settings.lock().unwrap().include_image_paths;
     let path_note = crate::attachments::format_image_paths_note_with_policy(
-        images,
+        &effective_images,
         Some(&project),
         include_paths,
     );
-    let message = user_message(text, images, path_note.as_deref());
+    let message = user_message(text, &effective_images, path_note.as_deref());
 
     // Pi-style mid-turn steering: if this chat is already busy, inject the guidance mid-loop!
     if let Some(id) = chat
@@ -2310,6 +2346,17 @@ pub fn send_with_options(
 
 /// Explicitly compacts older turns of an idle chat (`/compact`).
 pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) -> anyhow::Result<Option<String>> {
+    compact_with_focus(app, project_id, chat_id, model, None).await
+}
+
+/// Explicitly compacts older turns of an idle chat with optional focus guidance (`/compact [focus]`).
+pub async fn compact_with_focus(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+    model: &str,
+    focus: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let project = app.project(project_id).context("that project no longer exists")?;
     let (loaded_model, context_window) = app.loaded(model).context("Load a model first to compact this chat.")?;
     let guard = app.guard_url().context("the guard is not running")?;
@@ -2368,13 +2415,14 @@ pub async fn compact(app: &App, project_id: &str, chat_id: &str, model: &str) ->
     );
     let store = ChatStore::in_data_dir(&app.paths.data);
     let mut chat = store.load(&project.id, chat_id)?;
+    let focus_trimmed = focus.map(str::trim).filter(|s| !s.is_empty());
     let summary = tokio::select! {
         res = compact_chat_with_config(
             &store,
             &endpoint,
             &mut chat,
             4,
-            None,
+            focus_trimmed,
             &loaded_cfg.config.compaction,
         ) => res?,
         _ = stopped.wait_for(|&s| s) => {
@@ -2521,6 +2569,7 @@ pub async fn learn_project_memory(
     let store = ChatStore::in_data_dir(&app.paths.data);
     let chat = store.load(&project.id, chat_id)?;
     let extra_secret_vars = collect_config_secret_env_vars(&loaded_cfg.config);
+    register_process_stripped_env_vars(&extra_secret_vars);
     let mut direct_secrets = collect_config_direct_secrets(&loaded_cfg.config);
     direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
     let direct_pairs: Vec<(&str, &str)> = direct_secrets
@@ -2530,6 +2579,149 @@ pub async fn learn_project_memory(
     let masker = SecretMasker::from_provider_env(&extra_secret_vars, &direct_pairs);
     let masker_ref = (!masker.is_empty()).then_some(&masker);
     distill_project_memory_with_masker(&endpoint, &chat, &effective_root, focus, masker_ref).await
+}
+
+/// Exports a built-in chat transcript as secret-masked Markdown or JSON (`/export [md|json] [path]`),
+/// safely confined to the chat's effective project folder and respecting `hidden_paths` /
+/// `write_protected_paths`.
+pub fn export_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: &str,
+    format: ExportFormat,
+    target_path: Option<&str>,
+) -> anyhow::Result<(PathBuf, usize)> {
+    let project = app
+        .project(project_id)
+        .context("that project no longer exists")?;
+    let effective_root = app
+        .effective_chat_root(&project.id, Some(chat_id))
+        .unwrap_or_else(|| project.main().to_path_buf());
+    let canon_root = std::fs::canonicalize(&effective_root)
+        .with_context(|| format!("{} is gone", effective_root.display()))?;
+    let loaded_cfg = load_project_entropy_config(&canon_root);
+
+    let mut approval_rules = loaded_cfg.config.permissions.clone();
+    for rule in &project.hidden_paths {
+        if !approval_rules.hidden_paths.contains(rule) {
+            approval_rules.hidden_paths.push(rule.clone());
+        }
+    }
+    for rule in &project.write_protected_paths {
+        if !approval_rules.write_protected_paths.contains(rule) {
+            approval_rules.write_protected_paths.push(rule.clone());
+        }
+    }
+    let path_rules = approval_rules.path_boundary_rules();
+
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let chat = store.load(&project.id, chat_id)?;
+
+    let extra_secret_vars = collect_config_secret_env_vars(&loaded_cfg.config);
+    register_process_stripped_env_vars(&extra_secret_vars);
+    let mut direct_secrets = collect_config_direct_secrets(&loaded_cfg.config);
+    if let Some(proj_cfg) = loaded_cfg.project.as_ref() {
+        direct_secrets.extend(collect_config_direct_secrets(proj_cfg));
+    }
+    if let Ok(local_key) = secrets::local_api_key(&app.paths)
+        && local_key.len() >= entropy::MIN_MASKABLE_SECRET_LEN
+    {
+        direct_secrets.push(local_key);
+    }
+    let direct_pairs: Vec<(&str, &str)> = direct_secrets
+        .iter()
+        .map(|s| ("CONFIG_SECRET", s.as_str()))
+        .collect();
+    let masker = SecretMasker::from_provider_env(&extra_secret_vars, &direct_pairs);
+    let masker_ref = (!masker.is_empty()).then_some(&masker);
+
+    let dest = match target_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let candidate = Path::new(raw);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                canon_root.join(candidate)
+            };
+            let resolved = resolve_real_path(&joined)
+                .context("Export path could not be resolved safely.")?;
+            if !resolved.starts_with(&canon_root) || resolved == canon_root {
+                bail!("Export path must stay inside the project folder.");
+            }
+            if resolved.is_dir() {
+                bail!("Export path `{raw}` is a directory; include a filename.");
+            }
+            resolved
+        }
+        None => {
+            let exports_dir = canon_root.join("exports");
+            if let Ok(meta) = std::fs::symlink_metadata(&exports_dir)
+                && meta.file_type().is_symlink()
+            {
+                bail!("Refusing to export through symlinked `exports/` directory.");
+            }
+            let slug_source = if chat.title.trim().is_empty() {
+                "chat"
+            } else {
+                chat.title.trim()
+            };
+            let slug: String = slug_source
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+                .split('-')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            let slug: String = if slug.is_empty() {
+                "chat".into()
+            } else {
+                slug.chars().take(40).collect()
+            };
+            let short_id: String = chat.id.chars().take(8).collect();
+            let ext = format.extension();
+            let mut candidate = exports_dir.join(format!("{slug}-{short_id}.{ext}"));
+            let mut suffix = 2u32;
+            while candidate.exists() {
+                candidate = exports_dir.join(format!("{slug}-{short_id}-{suffix}.{ext}"));
+                suffix += 1;
+            }
+            resolve_real_path(&candidate)
+                .context("Export destination could not be resolved safely.")?
+        }
+    };
+
+    if !dest.starts_with(&canon_root) {
+        bail!("Export path must stay inside the project folder.");
+    }
+    let roots = [canon_root.clone()];
+    if path_rules.is_hidden(&dest, &roots)
+        || superviser_core::project::matching_path_rule_for_roots(
+            &dest,
+            &roots,
+            &approval_rules.write_protected_paths,
+        )
+        .is_some()
+    {
+        bail!("Refusing to export to hidden or write-protected path.");
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        bail!("Refusing to overwrite symlink at export destination.");
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating export directory {}", parent.display()))?;
+    }
+    let written = chat.export_to_file(&dest, format, masker_ref)?;
+    Ok((dest, written))
 }
 
 /// Filters configured MCP servers against a project's isolation, network, and `mcp_off` rules.
@@ -3436,6 +3628,14 @@ async fn run_project_turn(
     prompt_cfg.goal = chat.goal.clone();
     prompt_cfg.model = Some(model_alias.to_string());
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.idle_background_secs = entropy_cfg
+        .effective_idle_background_timeout()
+        .map(|d| d.as_secs());
+    prompt_cfg.foreground_background_secs = entropy_cfg
+        .effective_foreground_background_timeout()
+        .map(|d| d.as_secs());
+    prompt_cfg.resource_meter = entropy_cfg.resource_meter_enabled();
+    prompt_cfg.path_rules = approval_rules.path_boundary_rules();
     // Superviser injects `<data_dir>/MEMORY.md` directly below when `project.include_global_memory`
     // is enabled; disable Entropy v0.15's default `~/.config/entropy/MEMORY.md` read to avoid double injection.
     prompt_cfg.include_global_memory = false;
@@ -3465,6 +3665,7 @@ async fn run_project_turn(
     read_tracker.set_dedup_window(runtime_profile.read_dedup_window);
 
     let extra_secret_vars = collect_config_secret_env_vars(&entropy_cfg);
+    register_process_stripped_env_vars(&extra_secret_vars);
     let mut extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
     extra_direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
     let edit_mode = options
@@ -3479,6 +3680,7 @@ async fn run_project_turn(
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode)
+        .with_image_max_dimension(entropy_cfg.effective_image_max_dimension())
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
         .with_idle_background_timeout(entropy_cfg.effective_idle_background_timeout())
@@ -7243,6 +7445,118 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
             expand_special_at_mentions(&app, &saved.id, None, &format!("Check @git:{blob_oid}"));
         assert!(!blob_out.contains("leak_commit"), "{blob_out}");
         assert!(blob_out.contains("unavailable"), "{blob_out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_breakdown_hides_hidden_instruction_and_memory_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-prompt-hidden-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        let proj_dir = dir.join("repo");
+        std::fs::create_dir_all(proj_dir.join(".entropy")).unwrap();
+        std::fs::write(proj_dir.join("AGENTS.md"), "SECRET_AGENTS_SENTINEL ".repeat(80)).unwrap();
+        std::fs::write(
+            proj_dir.join(".entropy/MEMORY.md"),
+            "- SECRET_MEMORY_SENTINEL\n".repeat(40),
+        )
+        .unwrap();
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(&data_dir), false).unwrap(),
+        );
+        let mut proj = Project::new(proj_dir.clone());
+        proj.hidden_paths = vec!["AGENTS.md".into(), ".entropy/MEMORY.md".into()];
+        let saved = proj.normalized().unwrap();
+        app.settings.lock().unwrap().projects.push(saved.clone());
+
+        let breakdown = estimate_prompt_context_breakdown(
+            &app,
+            &saved.id,
+            None,
+            None,
+            &TurnOptions::default(),
+            None,
+        )
+        .expect("breakdown should succeed");
+        assert_eq!(breakdown.instructions_tokens, 0);
+        assert_eq!(breakdown.memory_tokens, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_chat_masks_secrets_and_enforces_workspace_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-export-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let data_dir = dir.join("data");
+        let proj_dir = dir.join("repo");
+        std::fs::create_dir_all(proj_dir.join(".entropy")).unwrap();
+        std::fs::write(
+            proj_dir.join(".entropy/config.toml"),
+            "api_key = \"sk-super-secret-export-token-123456\"\n",
+        )
+        .unwrap();
+
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(&data_dir), false).unwrap();
+        let mut proj = Project::new(proj_dir.clone());
+        proj.hidden_paths = vec![".env".into()];
+        proj.write_protected_paths = vec!["locked/".into()];
+        let saved = proj.normalized().unwrap();
+        app.settings.lock().unwrap().projects.push(saved.clone());
+
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut chat = Chat::new(&saved.id);
+        chat.title = "Export Demo".into();
+        chat.messages.push(json!({
+            "role": "user",
+            "content": "Here is my key sk-super-secret-export-token-123456"
+        }));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": "Received."
+        }));
+        store.save(&mut chat).unwrap();
+
+        // Default Markdown export writes under `exports/` and masks configured secrets.
+        let (md_path, md_bytes) =
+            export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, None).unwrap();
+        assert!(md_bytes > 0);
+        assert!(md_path.starts_with(std::fs::canonicalize(&proj_dir).unwrap().join("exports")));
+        let md_text = std::fs::read_to_string(&md_path).unwrap();
+        assert!(!md_text.contains("sk-super-secret-export-token-123456"), "{md_text}");
+        assert!(md_text.contains("REDACTED"), "{md_text}");
+
+        // Explicit JSON export inside workspace works too.
+        let (json_path, _) = export_chat(
+            &app,
+            &saved.id,
+            &chat.id,
+            ExportFormat::Json,
+            Some("notes/transcript.json"),
+        )
+        .unwrap();
+        let json_val: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(json_val["schema_version"], 1);
+        assert!(!json_val.to_string().contains("sk-super-secret-export-token-123456"));
+
+        // Path traversal, hidden path, and write-protected path are all rejected.
+        assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some("../escape.md")).is_err());
+        assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some(".env")).is_err());
+        assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some("locked/out.md")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1018,6 +1018,7 @@ impl ChatWindow {
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
+        self.pending_compact = None;
         self.copied_block = None;
         self.copied_code_key = None;
         self.draft_persistent_shell_override = None;
@@ -2175,7 +2176,10 @@ impl ChatWindow {
                 LocalSlashCommand::Trust { arg } => self.handle_trust_command(&arg, cx),
                 LocalSlashCommand::Mcp { arg } => self.handle_mcp_command(&arg, cx),
                 LocalSlashCommand::Import { arg } => self.handle_import_command(&arg, cx),
-                LocalSlashCommand::Compact => self.compact_current_chat(window, cx),
+                LocalSlashCommand::Compact { focus } => {
+                    self.compact_current_chat_with_focus(focus, window, cx);
+                }
+                LocalSlashCommand::Export { arg } => self.handle_export_command(&arg, cx),
                 LocalSlashCommand::Handoff { goal } => self.handoff_current_chat(&goal, window, cx),
                 LocalSlashCommand::EditMode { arg } => self.handle_edit_mode_command(&arg, cx),
                 LocalSlashCommand::Agent { arg } => self.handle_agent_command(&arg, window, cx),
@@ -3568,6 +3572,15 @@ impl ChatWindow {
     }
 
     pub(super) fn compact_current_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compact_current_chat_with_focus(None, window, cx);
+    }
+
+    pub(super) fn compact_current_chat_with_focus(
+        &mut self,
+        focus: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.engine != ChatEngine::Builtin {
             self.blocks.push(ChatBlock::StatusNote {
                 text: "Context compaction is available in the built-in Entropy harness.".into(),
@@ -3576,11 +3589,29 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        let focus = focus
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         if self.busy {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: "Wait for the current turn to finish before compacting.".into(),
-                is_error: false,
-            });
+            if let Some(sid) = self.active_session.clone() {
+                self.pending_compact = Some((sid, focus.clone()));
+                let note = match focus {
+                    Some(f) => format!(
+                        "Queued `/compact {f}` — will compact automatically once this turn finishes (press Stop to cancel)."
+                    ),
+                    None => "Queued `/compact` — will compact automatically once this turn finishes (press Stop to cancel).".into(),
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: note,
+                    is_error: false,
+                });
+                self.scroll_if_following();
+            } else {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Wait for the current turn to finish before compacting.".into(),
+                    is_error: false,
+                });
+            }
             cx.notify();
             return;
         }
@@ -3613,15 +3644,23 @@ impl ChatWindow {
             return;
         }
 
+        self.pending_compact = None;
         self.compacting = true;
         let my_chat = self.chat_gen;
         let app = self.backend.app.clone();
         let pid_task = pid.clone();
         let sid_task = sid.clone();
+        let focus_task = focus;
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = match superviser_backend::agent::compact(&app, &pid_task, &sid_task, &model_id)
-                .await
+            let res = match superviser_backend::agent::compact_with_focus(
+                &app,
+                &pid_task,
+                &sid_task,
+                &model_id,
+                focus_task.as_deref(),
+            )
+            .await
             {
                 Ok(Some(_)) => {
                     let data_dir = app.paths.data.clone();
@@ -3792,6 +3831,12 @@ impl ChatWindow {
         if let Some(flag) = self.active_send_cancel.take() {
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
+        if self.pending_compact.take().is_some() {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Cancelled queued `/compact`.".into(),
+                is_error: false,
+            });
+        }
         let pre_turn_loading = self.active_send_loading_model.take();
         self.buffered_events.clear();
         if !self.queued_followups.is_empty() {
@@ -3907,6 +3952,7 @@ impl ChatWindow {
         self.loading_chat_gen = None;
         self.loading_chat_events.clear();
         self.compacting = false;
+        self.pending_compact = None;
         self.builtin_msg_count = 0;
         self.seal_live_blocks();
         for block in &mut self.blocks {
@@ -5775,6 +5821,109 @@ impl ChatWindow {
         })
         .detach();
     }
+    pub(super) fn handle_export_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        let trimmed = arg.trim();
+        let (format, path) = if trimmed.is_empty() {
+            (superviser_backend::agent::ChatExportFormat::Markdown, None)
+        } else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(fmt) = superviser_backend::agent::ChatExportFormat::parse(first) {
+                (fmt, rest.map(str::to_string))
+            } else if trimmed.ends_with(".json") {
+                (
+                    superviser_backend::agent::ChatExportFormat::Json,
+                    Some(trimmed.to_string()),
+                )
+            } else {
+                (
+                    superviser_backend::agent::ChatExportFormat::Markdown,
+                    Some(trimmed.to_string()),
+                )
+            }
+        };
+        self.export_current_chat(format, path, cx);
+    }
+
+    pub(super) fn export_current_chat(
+        &mut self,
+        format: superviser_backend::agent::ChatExportFormat,
+        target_path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Session transcript export (`/export`) is available in the built-in Entropy harness.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        }
+        let (Some(pid), Some(sid)) = (self.selected_project.clone(), self.active_session.clone())
+        else {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "Start a chat first before exporting.".into(),
+                is_error: false,
+            });
+            cx.notify();
+            return;
+        };
+        let app = self.backend.app.clone();
+        let my_chat = self.chat_gen;
+        let project_root = app
+            .effective_chat_root(&pid, Some(&sid))
+            .or_else(|| app.project(&pid).map(|p| p.main().to_path_buf()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::agent::export_chat(
+                &app,
+                &pid,
+                &sid,
+                format,
+                target_path.as_deref(),
+            )
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.chat_gen != my_chat {
+                    return;
+                }
+                match res {
+                    Ok((dest, bytes)) => {
+                        let rel = project_root
+                            .as_ref()
+                            .and_then(|root| std::fs::canonicalize(root).ok())
+                            .and_then(|canon| dest.strip_prefix(&canon).ok().map(std::path::Path::to_path_buf))
+                            .unwrap_or_else(|| dest.clone());
+                        let display = rel.display().to_string();
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!(
+                                "Exported {} transcript to `{display}` ({bytes} bytes, secrets masked).",
+                                format.label()
+                            ),
+                            is_error: false,
+                        });
+                        this.show_toast(format!("Exported {display}"), None, cx);
+                    }
+                    Err(err) => {
+                        this.blocks.push(ChatBlock::StatusNote {
+                            text: format!("`/export` failed: {err}"),
+                            is_error: true,
+                        });
+                    }
+                }
+                this.scroll_if_following();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5798,7 +5947,8 @@ pub(super) enum LocalSlashCommand {
     Trust { arg: String },
     Mcp { arg: String },
     Import { arg: String },
-    Compact,
+    Compact { focus: Option<String> },
+    Export { arg: String },
     Handoff { goal: String },
     EditMode { arg: String },
     Agent { arg: String },
@@ -5863,7 +6013,12 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
         "import" => Some(LocalSlashCommand::Import {
             arg: rest.to_string(),
         }),
-        "compact" | "summarize" => Some(LocalSlashCommand::Compact),
+        "compact" | "summarize" => Some(LocalSlashCommand::Compact {
+            focus: (!rest.is_empty()).then(|| rest.to_string()),
+        }),
+        "export" => Some(LocalSlashCommand::Export {
+            arg: rest.to_string(),
+        }),
         "handoff" => Some(LocalSlashCommand::Handoff {
             goal: rest.to_string(),
         }),
@@ -6024,8 +6179,26 @@ mod tests {
                 arg: "claude --project --apply".into(),
             })
         );
-        assert_eq!(parse_local_slash_command("/compact"), Some(LocalSlashCommand::Compact));
-        assert_eq!(parse_local_slash_command("/summarize"), Some(LocalSlashCommand::Compact));
+        assert_eq!(
+            parse_local_slash_command("/compact"),
+            Some(LocalSlashCommand::Compact { focus: None })
+        );
+        assert_eq!(
+            parse_local_slash_command("/compact keep auth details"),
+            Some(LocalSlashCommand::Compact {
+                focus: Some("keep auth details".into()),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/summarize"),
+            Some(LocalSlashCommand::Compact { focus: None })
+        );
+        assert_eq!(
+            parse_local_slash_command("/export json notes/out.json"),
+            Some(LocalSlashCommand::Export {
+                arg: "json notes/out.json".into(),
+            })
+        );
         assert_eq!(
             parse_local_slash_command("/handoff implement step 2"),
             Some(LocalSlashCommand::Handoff {

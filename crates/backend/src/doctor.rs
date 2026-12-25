@@ -235,6 +235,7 @@ pub struct AuditInputs<'a> {
     pub global_judge_on: bool,
     pub judge_installed: bool,
     pub judge_fits: bool,
+    pub config_warnings: Vec<String>,
 }
 
 /// Pure deterministic audit engine backing [`audit_project`].
@@ -602,6 +603,23 @@ pub fn audit_project_inputs(inputs: AuditInputs<'_>) -> DoctorReport {
         });
     }
 
+    // 9. `.entropy/config.toml` & global config schema/typo warnings (Entropy v0.17.1+)
+    for warning in inputs.config_warnings {
+        let trimmed = warning.trim();
+        if !trimmed.is_empty() {
+            findings.push(AuditFinding {
+                severity: AuditSeverity::Warn,
+                category: "Config",
+                title: "Entropy config warning".into(),
+                detail: trimmed.to_string(),
+                suggestion: Some(
+                    "Check `.entropy/config.toml` or `~/.config/entropy/config.toml` for typos or invalid keys."
+                        .into(),
+                ),
+            });
+        }
+    }
+
     // Ensure `main_root` is referenced cleanly for future checks.
     let _ = inputs.main_root;
 
@@ -628,8 +646,24 @@ pub fn audit_project(
         .effective_chat_root(project_id, chat_id)
         .unwrap_or_else(|| project.main().to_path_buf());
 
+    let loaded_cfg = crate::agent::load_project_entropy_config(&main_root);
+    let mut combined_hidden = project.hidden_paths.clone();
+    for rule in &loaded_cfg.config.permissions.hidden_paths {
+        if !combined_hidden.contains(rule) {
+            combined_hidden.push(rule.clone());
+        }
+    }
+
     let mut repo_instruction_files: Vec<(String, String)> = Vec::new();
-    for rel in ["CLAUDE.md", "AGENTS.md", ".entropy/SYSTEM.md"] {
+    for rel in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".entropy/SYSTEM.md",
+        ".entropy/APPEND_SYSTEM.md",
+    ] {
+        if matching_path_rule(rel, &combined_hidden).is_some() {
+            continue;
+        }
         if let Some(text) = read_regular_text_bounded(&main_root.join(rel)) {
             repo_instruction_files.push((rel.to_string(), text));
         }
@@ -655,7 +689,11 @@ pub fn audit_project(
         (s.custom_system_prompt.clone(), s.judge)
     };
     let global_memory = memory::load_global_memory(&app.paths.data);
-    let project_memory = memory::load_memory_file(&memory::project_memory_path(&main_root));
+    let project_memory = if matching_path_rule(".entropy/MEMORY.md", &combined_hidden).is_some() {
+        None
+    } else {
+        memory::load_memory_file(&memory::project_memory_path(&main_root))
+    };
     let detected_check_cmd = crate::agent::detected_post_edit_check(&main_root);
 
     Ok(audit_project_inputs(AuditInputs {
@@ -671,6 +709,7 @@ pub fn audit_project(
         global_judge_on,
         judge_installed: app.judge_installed().is_some(),
         judge_fits: app.judge_fits(),
+        config_warnings: loaded_cfg.warnings,
     }))
 }
 
@@ -702,6 +741,9 @@ NEVER read .env or secrets/ files!
             global_judge_on: false,
             judge_installed: true,
             judge_fits: true,
+            config_warnings: vec![
+                "unknown config key `imag_auto_resize` (did you mean `image_auto_resize`?)".into(),
+            ],
         });
 
         let md = report.to_markdown();
@@ -713,6 +755,7 @@ NEVER read .env or secrets/ files!
         assert!(md.contains("Done check (Stop gate)"), "{md}");
         assert!(md.contains("duplicate memory note"), "{md}");
         assert!(md.contains("Auto (guarded)"), "{md}");
+        assert!(md.contains("imag_auto_resize"), "{md}");
     }
 
     #[test]
@@ -735,6 +778,7 @@ NEVER read .env or secrets/ files!
             global_judge_on: false,
             judge_installed: true,
             judge_fits: true,
+            config_warnings: Vec::new(),
         });
         assert_eq!(report.warn_count(), 0, "unexpected warnings:\n{}", report.to_markdown());
         let md = report.to_markdown();

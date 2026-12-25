@@ -1140,6 +1140,13 @@ impl ChatWindow {
                         self.errored_sessions.insert(chat.clone());
                     }
                     if !is_active {
+                        if self
+                            .pending_compact
+                            .as_ref()
+                            .is_some_and(|(sid, _)| sid == &chat)
+                        {
+                            self.pending_compact = None;
+                        }
                         if let Some(proj_id) = self
                             .sessions
                             .iter()
@@ -1153,7 +1160,22 @@ impl ChatWindow {
                         cx.notify();
                         return;
                     }
+                    let queued_compact = if self
+                        .pending_compact
+                        .as_ref()
+                        .is_some_and(|(sid, _)| sid == &chat)
+                    {
+                        self.pending_compact.take().map(|(_, focus)| focus)
+                    } else {
+                        None
+                    };
+                    let had_error = error.is_some();
                     self.finish_turn(error, None, window, cx);
+                    if !had_error
+                        && let Some(focus) = queued_compact
+                    {
+                        self.compact_current_chat_with_focus(focus, window, cx);
+                    }
                     cx.notify();
                 }
             }

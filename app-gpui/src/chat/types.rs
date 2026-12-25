@@ -871,6 +871,7 @@ pub(super) enum SlashMenuItem {
     Mcp,
     Import,
     Compact,
+    Export,
     Handoff,
     EditMode,
     Agent,

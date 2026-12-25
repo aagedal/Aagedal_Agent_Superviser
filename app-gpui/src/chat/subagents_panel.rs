@@ -339,6 +339,29 @@ impl ChatWindow {
         cx.notify();
     }
 
+    pub(super) fn cancel_all_subagents(&mut self, cx: &mut Context<Self>) {
+        let (Some(pid), Some(parent_session)) =
+            (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        let app = self.backend.app.clone();
+        let cancelled = app
+            .subagents
+            .cancel_all_scoped(&pid, &parent_session, &app.bus);
+        if cancelled > 0 {
+            self.show_toast(
+                format!(
+                    "Stopped {cancelled} running sub-agent{}.",
+                    if cancelled == 1 { "" } else { "s" }
+                ),
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     pub(super) fn format_tokens_short(tokens: u64) -> String {
         format!("{} tok", format_tokens(tokens))
     }
@@ -388,6 +411,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let running = self.subagents.iter().filter(|s| s.state.is_active()).count();
+        let cancellable_running = self
+            .subagents
+            .iter()
+            .filter(|s| s.state.is_active() && s.cancellable)
+            .count();
         let total = self.subagents.len();
         let cumulative_tokens: u64 = self
             .subagents
@@ -422,6 +450,18 @@ impl ChatWindow {
                     .text_color(p.muted)
                     .child(heading),
             )
+            .when(cancellable_running >= 2, |bar| {
+                bar.child(
+                    Button::new("subagent-stop-all")
+                        .xsmall()
+                        .ghost()
+                        .label("Stop all")
+                        .tooltip("Stop all running sub-agents in this chat")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_all_subagents(cx);
+                        })),
+                )
+            })
             .children(self.subagents.iter().enumerate().map(|(i, rec)| {
                 let (glyph, color) = Self::subagent_status_visual(rec.state, p);
                 let elapsed = Self::subagent_elapsed(rec);
