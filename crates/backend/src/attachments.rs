@@ -228,6 +228,33 @@ impl ImageAttachment {
     }
 }
 
+/// Applies [`ImageAttachment::maybe_resize`] across a slice of attachments, returning the
+/// processed attachments ready to send to local or ACP vision models.
+pub fn resize_images(
+    images: &[ImageAttachment],
+    max_dimension: Option<u32>,
+) -> anyhow::Result<Vec<ImageAttachment>> {
+    if images.is_empty() || max_dimension.is_none() {
+        return Ok(images.to_vec());
+    }
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let (processed, resized_from) = img.maybe_resize(max_dimension)?;
+        if let Some((orig_w, orig_h)) = resized_from {
+            tracing::debug!(
+                "auto-resized attached image `{}` from {}x{} (max_dim={:?}, {} bytes)",
+                processed.name,
+                orig_w,
+                orig_h,
+                max_dimension,
+                processed.size_bytes
+            );
+        }
+        out.push(processed);
+    }
+    Ok(out)
+}
+
 /// Canonicalizes supported image MIME types (`image/jpg` -> `image/jpeg`, etc.).
 pub fn normalize_mime(mime: &str) -> Option<&'static str> {
     match mime.trim().to_ascii_lowercase().as_str() {

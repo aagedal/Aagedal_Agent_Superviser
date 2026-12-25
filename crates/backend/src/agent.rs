@@ -2155,22 +2155,7 @@ pub fn send_with_options(
         let max_dim = load_project_entropy_config(&img_root)
             .config
             .effective_image_max_dimension();
-        let mut out = Vec::with_capacity(images.len());
-        for img in images {
-            let (processed, resized_from) = img.maybe_resize(max_dim)?;
-            if let Some((orig_w, orig_h)) = resized_from {
-                tracing::debug!(
-                    "auto-resized attached image `{}` from {}x{} (max_dim={:?}, {} bytes)",
-                    processed.name,
-                    orig_w,
-                    orig_h,
-                    max_dim,
-                    processed.size_bytes
-                );
-            }
-            out.push(processed);
-        }
-        out
+        crate::attachments::resize_images(images, max_dim)?
     };
     let include_paths = app.settings.lock().unwrap().include_image_paths;
     let path_note = crate::attachments::format_image_paths_note_with_policy(
