@@ -44,11 +44,13 @@ impl ChatWindow {
             self.workspace_files_project = None;
             self.workspace_files_root = None;
             self.workspace_files_loaded = false;
+            self.project_apps.clear();
             return;
         };
         let Some(main_root) = self.project_root() else {
             return;
         };
+        self.refresh_project_apps(cx);
         if self.workspace_files_project.as_deref() != Some(pid.as_str())
             || self.workspace_files_root.as_deref() != Some(main_root.as_path())
         {

@@ -542,6 +542,7 @@ fn main() {
                         | AppEvent::Subagent(_)
                         | AppEvent::PrWatch(_)
                         | AppEvent::Docs
+                        | AppEvent::ProjectApp(_)
                         | AppEvent::Thread(_)
                         | AppEvent::Automations => false,
                     };

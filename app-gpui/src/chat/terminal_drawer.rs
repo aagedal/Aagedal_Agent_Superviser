@@ -115,9 +115,10 @@ pub(super) fn find_default_preview_index(
             } else {
                 return None;
             };
-            if hidden_paths
-                .iter()
-                .any(|rule| superviser_core::project::path_matches_rule(rel, rule))
+            if rel.starts_with(".superviser/apps/")
+                || hidden_paths
+                    .iter()
+                    .any(|rule| superviser_core::project::path_matches_rule(rel, rule))
             {
                 return None;
             }
@@ -136,6 +137,10 @@ pub(super) enum PreviewTarget {
         rel_path: String,
         root: PathBuf,
         hidden_paths: Vec<String>,
+        write_protected_paths: Vec<String>,
+        app_slug: Option<String>,
+        app_title: Option<String>,
+        project_id: Option<String>,
     },
     Markdown {
         rel_path: String,
@@ -149,16 +154,27 @@ impl PreviewTarget {
         matches!(self, Self::Html { .. } | Self::Url(_))
     }
 
+    pub(super) fn is_app(&self) -> bool {
+        matches!(self, Self::Html { app_slug: Some(_), .. })
+    }
+
     pub(super) fn web_source(&self) -> Option<html_preview::WebPreviewSource> {
         match self {
             Self::Html {
                 rel_path,
                 root,
                 hidden_paths,
+                write_protected_paths,
+                app_slug,
+                project_id,
+                ..
             } => Some(html_preview::WebPreviewSource::LocalFile {
                 rel_path: rel_path.clone(),
                 root: root.clone(),
                 hidden_paths: hidden_paths.clone(),
+                write_protected_paths: write_protected_paths.clone(),
+                app_slug: app_slug.clone(),
+                project_id: project_id.clone(),
             }),
             Self::Url(url) => Some(html_preview::WebPreviewSource::LocalUrl(url.clone())),
             Self::Markdown { .. } => None,
@@ -167,6 +183,10 @@ impl PreviewTarget {
 
     pub(super) fn label(&self) -> &str {
         match self {
+            Self::Html {
+                app_title: Some(title),
+                ..
+            } => title,
             Self::Html { rel_path, .. } | Self::Markdown { rel_path, .. } => rel_path,
             Self::Url(url) => url,
         }
@@ -734,6 +754,130 @@ impl ChatWindow {
         self.run_in_terminal_tab(None, Some("Setup".into()), cmd, cx);
     }
 
+    /// Discovers sandboxed workspace apps in `<project_root>/.superviser/apps/` off the UI thread.
+    pub(super) fn refresh_project_apps(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            self.project_apps.clear();
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            self.project_apps.clear();
+            return;
+        };
+        self.project_apps_gen = self.project_apps_gen.wrapping_add(1);
+        let gen_id = self.project_apps_gen;
+        let hidden = proj.hidden_paths.clone();
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let apps = superviser_backend::list_project_apps(&root, &hidden);
+            let _ = tx.send(apps);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(apps) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.project_apps_gen != gen_id {
+                    return;
+                }
+                this.project_apps = apps;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens a sandboxed Project App (`.superviser/apps/<slug>/`) live in the Preview tab.
+    pub(super) fn open_project_app(&mut self, slug: String, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        self.select_right_dock_tab(file_viewer::RightDockTab::Preview, cx);
+        if let Some(existing) = self.project_apps.iter().find(|a| a.slug == slug).cloned() {
+            self.open_preview_file(existing.rel_entry_path, cx);
+            return;
+        }
+        let hidden = proj.hidden_paths.clone();
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::get_project_app(&root, &hidden, &slug)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(app) => {
+                    this.open_preview_file(app.rel_entry_path, cx);
+                }
+                Err(err) => {
+                    this.preview_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Deletes a sandboxed Project App from `.superviser/apps/<slug>/` and refreshes the list.
+    pub(super) fn delete_project_app_ui(&mut self, slug: String, cx: &mut Context<Self>) {
+        let Some(proj) = self.active_project() else {
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let pid = proj.id.clone();
+        let hidden = proj.hidden_paths.clone();
+        let protected = proj.write_protected_paths.clone();
+        let bus = self.backend.app.bus.clone();
+        let slug_bg = slug.clone();
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::delete_project_app(&root, &hidden, &protected, &slug_bg)
+                .map_err(|e| format!("{e:#}"));
+            if res.is_ok() {
+                bus.emit(AppEvent::ProjectApp(
+                    superviser_backend::ProjectAppEvent::Changed { project_id: pid },
+                ));
+            }
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    if matches!(
+                        &this.preview_target,
+                        Some(PreviewTarget::Html { app_slug: Some(active), .. }) if *active == slug
+                    ) {
+                        this.clear_preview_state(true);
+                    }
+                    this.refresh_project_apps(cx);
+                    this.show_toast(format!("Removed workspace app `{slug}`."), None, cx);
+                }
+                Err(err) => {
+                    this.show_toast(format!("Could not remove app: {err}"), None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Pre-fills the chat composer with a starter prompt to vibe-code a new interactive workspace app.
+    pub(super) fn prompt_create_project_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |state, cx| {
+            state.set_value(
+                "Create an interactive workspace app for this project: ",
+                window,
+                cx,
+            );
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Automatically opens the workspace's default `index.html` / `index.htm` when entering the
     /// Preview tab with no active target (unless the user explicitly clicked Back to the list).
     pub(super) fn maybe_auto_open_index_preview(&mut self, cx: &mut Context<Self>) {
@@ -830,9 +974,13 @@ impl ChatWindow {
         // for all assets) while reading the source so the Preview | Source toggle is instant.
         let pid = proj.id.clone();
         let hidden_paths = proj.hidden_paths.clone();
+        let write_protected_paths = proj.write_protected_paths.clone();
+        let app_slug = superviser_backend::extract_app_slug_from_rel_path(&rel_path);
         let sid = self.active_session.clone();
         let app = self.backend.app.clone();
         let rel_bg = rel_path.clone();
+        let hidden_bg = hidden_paths.clone();
+        let slug_bg = app_slug.clone();
         let (tx, rx) = oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
             let resolved = html_preview::resolve_local_html_preview_path(&root, &rel_bg)
@@ -840,6 +988,11 @@ impl ChatWindow {
                 .map_err(|e| format!("{e}"));
             let res = match resolved {
                 Ok(canonical_root) => {
+                    let app_title = slug_bg.as_deref().and_then(|slug| {
+                        superviser_backend::get_project_app(&canonical_root, &hidden_bg, slug)
+                            .ok()
+                            .map(|a| a.name)
+                    });
                     let src_text = files::read_project_file_for_chat(
                         &app,
                         &pid,
@@ -848,12 +1001,13 @@ impl ChatWindow {
                     )
                     .ok()
                     .map(|r| r.content);
-                    Ok((canonical_root, src_text))
+                    Ok((canonical_root, app_title, src_text))
                 }
                 Err(err) => Err(err),
             };
             let _ = tx.send(res);
         });
+        let pid_target = proj.id.clone();
         cx.spawn(async move |this, cx| {
             let Ok(res) = rx.await else { return };
             let _ = this.update(cx, |this, cx| {
@@ -862,11 +1016,15 @@ impl ChatWindow {
                 }
                 this.preview_loading = false;
                 match res {
-                    Ok((canonical_root, src_text)) => {
+                    Ok((canonical_root, app_title, src_text)) => {
                         this.preview_target = Some(PreviewTarget::Html {
                             rel_path,
                             root: canonical_root,
                             hidden_paths,
+                            write_protected_paths,
+                            app_slug,
+                            app_title,
+                            project_id: Some(pid_target),
                         });
                         this.preview_source_text = src_text;
                     }
@@ -1647,6 +1805,7 @@ impl ChatWindow {
         if let Some(target) = self.preview_target.clone() {
             let show_source = self.preview_show_source;
             let label = target.label().to_string();
+            let is_app = target.is_app();
             let web_source = target.web_source();
             let local_rel_for_files = match &target {
                 PreviewTarget::Html { rel_path, .. }
@@ -1692,11 +1851,25 @@ impl ChatWindow {
                                             cx.notify();
                                         })),
                                 )
+                                .when(is_app, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(crate::design::radius::XS)
+                                            .bg(p.accent.opacity(0.16))
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(p.accent)
+                                            .child("App"),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family(mono_font)
+                                        .when(!is_app, |d| d.font_family(mono_font))
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.text)
@@ -1900,6 +2073,7 @@ impl ChatWindow {
                             } else {
                                 let host = self.html_preview_host.clone();
                                 let tokio_handle = self.backend.tokio.handle().clone();
+                                let bus = self.backend.app.bus.clone();
                                 let webview_data_dir =
                                     Some(self.backend.app.paths.data.join("webview"));
                                 div()
@@ -1919,6 +2093,7 @@ impl ChatWindow {
                                                     bounds,
                                                     &source,
                                                     tokio_handle.clone(),
+                                                    bus.clone(),
                                                     webview_data_dir.clone(),
                                                 );
                                             },
@@ -2028,6 +2203,9 @@ impl ChatWindow {
             .workspace_files
             .iter()
             .filter(|f| {
+                if f.starts_with(".superviser/apps/") {
+                    return false;
+                }
                 let low = f.to_ascii_lowercase();
                 low.ends_with(".html")
                     || low.ends_with(".htm")
@@ -2036,6 +2214,7 @@ impl ChatWindow {
             })
             .take(40)
             .collect();
+        let project_apps = self.project_apps.clone();
 
         v_flex()
             .size_full()
@@ -2218,6 +2397,145 @@ impl ChatWindow {
                                         )),
                                 )
                             })
+                            // Sandboxed interactive Workspace Apps (`.superviser/apps/<slug>/`)
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.muted)
+                                                    .child("WORKSPACE APPS"),
+                                            )
+                                            .child(
+                                                Button::new("preview-new-app-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Plus)
+                                                    .label("New app")
+                                                    .tooltip("Ask the agent to build a sandboxed interactive tool for this project")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.prompt_create_project_app(window, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .when(project_apps.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .px_2p5()
+                                                .py_2()
+                                                .rounded(crate::design::radius::SM)
+                                                .bg(p.surface_subtle)
+                                                .border_1()
+                                                .border_color(p.line.opacity(0.55))
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child("Ask the agent to build an interactive checklist, tracker, board, or mini-app. Apps run sandboxed here with shared JSON state."),
+                                        )
+                                    })
+                                    .children(project_apps.into_iter().enumerate().map(
+                                        |(ai, app)| {
+                                            let open_slug = app.slug.clone();
+                                            let del_slug = app.slug.clone();
+                                            h_flex()
+                                                .id(("preview-ws-app", ai))
+                                                .w_full()
+                                                .px_2()
+                                                .py_1p5()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .justify_between()
+                                                .rounded(crate::design::radius::SM)
+                                                .bg(p.surface_subtle)
+                                                .border_1()
+                                                .border_color(p.line.opacity(0.65))
+                                                .hover(move |d| d.bg(p.hover))
+                                                .child(
+                                                    h_flex()
+                                                        .id(("preview-ws-app-open", ai))
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_project_app(
+                                                                    open_slug.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Icon::new(IconName::LayoutDashboard)
+                                                                .size(px(13.0))
+                                                                .text_color(p.accent),
+                                                        )
+                                                        .child(
+                                                            v_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .gap(px(1.0))
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                .text_color(p.text)
+                                                                                .truncate()
+                                                                                .child(app.name.clone()),
+                                                                        )
+                                                                        .when(app.has_state, |row| {
+                                                                            row.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .px_1()
+                                                                                    .rounded(crate::design::radius::XS)
+                                                                                    .bg(p.good.opacity(0.14))
+                                                                                    .text_size(px(9.0))
+                                                                                    .text_color(p.good)
+                                                                                    .child("State"),
+                                                                            )
+                                                                        }),
+                                                                )
+                                                                .when(!app.description.is_empty(), |col| {
+                                                                    col.child(
+                                                                        div()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(p.muted)
+                                                                            .truncate()
+                                                                            .child(app.description.clone()),
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    Button::new(("preview-ws-app-del", ai))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Trash)
+                                                        .tooltip("Delete workspace app")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.delete_project_app_ui(
+                                                                    del_slug.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    )),
+                            )
                             // Workspace HTML / SVG / Markdown files — click to render LIVE in Preview
                             .child(
                                 v_flex()

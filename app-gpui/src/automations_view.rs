@@ -1542,6 +1542,7 @@ impl AutomationsView {
                 AutomationStatus::Idle => (p.muted, "Paused"),
                 AutomationStatus::Running => (p.accent, "Launching…"),
                 AutomationStatus::Paused => (p.muted, "Paused"),
+                AutomationStatus::Interrupted => (p.warn, "Interrupted"),
                 AutomationStatus::Error => (p.bad, "Error"),
             }
         };
@@ -1670,12 +1671,23 @@ impl AutomationsView {
                             .items_center()
                             .child({
                                 let is_launching = self.launching_ids.contains(&rec.id);
+                                let is_interrupted = rec.status == AutomationStatus::Interrupted;
                                 Button::new("auto-detail-run-now")
                                     .primary()
                                     .small()
                                     .disabled(is_launching)
-                                    .icon(IconName::Play)
-                                    .label(if is_launching { "Launching…" } else { "Run now" })
+                                    .icon(if is_interrupted {
+                                        IconName::RefreshCw
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .label(if is_launching {
+                                        "Launching…"
+                                    } else if is_interrupted {
+                                        "Resume run"
+                                    } else {
+                                        "Run now"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.trigger_run_now(id_run.clone(), cx);
                                     }))
@@ -1929,6 +1941,8 @@ impl AutomationsView {
                                         };
                                         let dot = if run.skipped {
                                             p.muted
+                                        } else if run.interrupted {
+                                            p.warn
                                         } else if run.ok {
                                             p.good
                                         } else {
@@ -2006,6 +2020,20 @@ impl AutomationsView {
                                                                                 .text_size(px(10.0))
                                                                                 .text_color(p.muted)
                                                                                 .child("Skipped · 0 tokens"),
+                                                                        )
+                                                                    })
+                                                                    .when(run.interrupted, |row| {
+                                                                        row.child(
+                                                                            div()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded(
+                                                                                    crate::design::radius::XS,
+                                                                                )
+                                                                                .bg(p.warn.opacity(0.16))
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(p.warn)
+                                                                                .child("Interrupted"),
                                                                         )
                                                                     }),
                                                             )
@@ -2421,6 +2449,7 @@ impl Render for AutomationsView {
                                         } else {
                                             match rec.status {
                                                 AutomationStatus::Running => p.accent,
+                                                AutomationStatus::Interrupted => p.warn,
                                                 AutomationStatus::Error => p.bad,
                                                 AutomationStatus::Idle if rec.enabled => p.good,
                                                 _ => p.muted.opacity(0.55),
@@ -2428,6 +2457,8 @@ impl Render for AutomationsView {
                                         };
                                         let right_meta = if is_live_busy {
                                             "Running".to_string()
+                                        } else if rec.status == AutomationStatus::Interrupted {
+                                            "Interrupted".to_string()
                                         } else if rec.status == AutomationStatus::Error {
                                             "Error".to_string()
                                         } else if !rec.enabled {
@@ -2550,6 +2581,10 @@ impl Render for AutomationsView {
                                                                     == AutomationStatus::Error
                                                                 {
                                                                     p.bad
+                                                                } else if rec.status
+                                                                    == AutomationStatus::Interrupted
+                                                                {
+                                                                    p.warn
                                                                 } else {
                                                                     p.muted
                                                                 },

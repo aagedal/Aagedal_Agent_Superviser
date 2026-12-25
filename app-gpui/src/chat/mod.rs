@@ -283,6 +283,7 @@ pub struct ChatWindow {
     project_config_gen: u64,
     custom_agents: Vec<CustomAgent>,
     active_goal: Option<String>,
+    goal_interrupted_recovery: bool,
     prompt_context_breakdown: Option<PromptContextBreakdown>,
     prompt_breakdown_gen: u64,
     web_search_overrides: HashMap<String, bool>,
@@ -514,6 +515,8 @@ pub struct ChatWindow {
     preview_show_source: bool,
     preview_source_text: Option<String>,
     preview_error: Option<String>,
+    project_apps: Vec<superviser_backend::ProjectApp>,
+    project_apps_gen: u64,
     html_preview_host: std::rc::Rc<std::cell::RefCell<html_preview::NativeHtmlPreview>>,
     // Off-thread project scripts cache (avoids disk I/O during render())
     cached_discovered_scripts: HashMap<PathBuf, Vec<superviser_core::project::ProjectScript>>,
@@ -1197,7 +1200,8 @@ impl ChatWindow {
                 | superviser_backend::events::EventMask::CHAT
                 | superviser_backend::events::EventMask::SUBAGENT
                 | superviser_backend::events::EventMask::PR_WATCH
-                | superviser_backend::events::EventMask::THREAD,
+                | superviser_backend::events::EventMask::THREAD
+                | superviser_backend::events::EventMask::PROJECT_APPS,
         );
         cx.spawn_in(window, async move |this, cx| {
             const MAX_DRAIN_BATCH: usize = 256;
@@ -1495,6 +1499,7 @@ impl ChatWindow {
             project_config_gen: 0,
             custom_agents: Vec::new(),
             active_goal: None,
+            goal_interrupted_recovery: false,
             prompt_context_breakdown: None,
             prompt_breakdown_gen: 0,
             web_search_overrides: HashMap::new(),
@@ -1706,6 +1711,8 @@ impl ChatWindow {
             preview_show_source: false,
             preview_source_text: None,
             preview_error: None,
+            project_apps: Vec::new(),
+            project_apps_gen: 0,
             html_preview_host: std::rc::Rc::new(std::cell::RefCell::new(
                 html_preview::NativeHtmlPreview::default(),
             )),
@@ -4647,14 +4654,33 @@ impl ChatWindow {
                             ),
                     )
                     .child(
-                        Button::new("clear-active-goal")
-                            .ghost()
-                            .xsmall()
-                            .disabled(busy_goal)
-                            .label("Clear")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.clear_active_goal(cx);
-                            })),
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1p5()
+                            .items_center()
+                            .when(self.goal_interrupted_recovery, |row| {
+                                row.child(
+                                    Button::new("resume-interrupted-goal")
+                                        .primary()
+                                        .xsmall()
+                                        .disabled(busy_goal)
+                                        .icon(IconName::RefreshCw)
+                                        .label("Resume goal")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.resume_interrupted_goal(window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("clear-active-goal")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(busy_goal)
+                                    .label("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.clear_active_goal(cx);
+                                    })),
+                            ),
                     ),
             );
         }
