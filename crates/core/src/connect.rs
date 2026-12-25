@@ -163,6 +163,17 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
     }))
     .unwrap_or_default();
 
+    let pi_roam_json = serde_json::to_string_pretty(&json!({
+        "name": "Agent Superviser (local, guarded)",
+        "api": "openai-completions",
+        "baseUrl": base_url,
+        "apiKey": params.api_key,
+        "model": model,
+        "contextWindow": ctx,
+        "maxTokens": max_out
+    }))
+    .unwrap_or_default();
+
     let opencode_json = serde_json::to_string_pretty(&json!({
         "$schema": "https://opencode.ai/config.json",
         "provider": {
@@ -232,6 +243,17 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
                 "Auto set up writes ~/.pi/agent/models.json and sets the default model in ~/.pi/agent/settings.json (backing up existing files first). Or save manually, then run `pi` and pick `{model}` via /model.{scope_note}"
             ),
             auto_setup: Some(AutoSetupHarness::Pi),
+        },
+        HarnessGuide {
+            id: "pi-roam",
+            name: "Pi Roam",
+            subtitle: "Route Pi Roam's custom OpenAI-compatible provider through the local guard",
+            file_path: "Pi Roam → Place Settings → Model Provider",
+            snippet: pi_roam_json,
+            notes: format!(
+                "Add a custom OpenAI-compatible provider in Pi Roam (or reuse `~/.pi/agent/models.json` via Pi Auto set up above) with Base URL `{base_url}` and model `{model}`. Every tool call passes through Agent Superviser's guard & scanner, adding a safety layer even though Pi Roam alpha has no host sandbox yet.{scope_note}"
+            ),
+            auto_setup: None,
         },
         HarnessGuide {
             id: "opencode",
@@ -1036,18 +1058,21 @@ mod tests {
             project_name: None,
         });
         let ids: Vec<&str> = list.iter().map(|g| g.id).collect();
-        assert_eq!(ids, ["pi", "opencode", "codex", "claude-code", "openai"]);
+        assert_eq!(ids, ["pi", "pi-roam", "opencode", "codex", "claude-code", "openai"]);
         assert_eq!(list[0].auto_setup, Some(AutoSetupHarness::Pi));
-        assert_eq!(list[1].auto_setup, Some(AutoSetupHarness::OpenCode));
-        assert_eq!(list[2].auto_setup, Some(AutoSetupHarness::Codex));
-        assert_eq!(list[3].auto_setup, Some(AutoSetupHarness::ClaudeCode));
-        assert_eq!(list[4].auto_setup, None);
+        assert_eq!(list[1].auto_setup, None);
+        assert_eq!(list[2].auto_setup, Some(AutoSetupHarness::OpenCode));
+        assert_eq!(list[3].auto_setup, Some(AutoSetupHarness::Codex));
+        assert_eq!(list[4].auto_setup, Some(AutoSetupHarness::ClaudeCode));
+        assert_eq!(list[5].auto_setup, None);
         assert!(list[0].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/v1\""));
         assert!(list[0].snippet.contains("\"qwen3-27b\""));
-        assert!(list[1].snippet.contains("\"superviser/qwen3-27b\""));
-        assert!(list[2].snippet.contains("base_url = \"http://127.0.0.1:8787/v1\""));
-        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787'"));
-        assert!(list[4].snippet.contains("OPENAI_BASE_URL='http://127.0.0.1:8787/v1'"));
+        assert!(list[1].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/v1\""));
+        assert!(list[1].snippet.contains("\"model\": \"qwen3-27b\""));
+        assert!(list[2].snippet.contains("\"superviser/qwen3-27b\""));
+        assert!(list[3].snippet.contains("base_url = \"http://127.0.0.1:8787/v1\""));
+        assert!(list[4].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787'"));
+        assert!(list[5].snippet.contains("OPENAI_BASE_URL='http://127.0.0.1:8787/v1'"));
     }
 
     #[test]
@@ -1061,7 +1086,8 @@ mod tests {
             project_name: Some("my-site"),
         });
         assert!(list[0].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/projects/ab12/v1\""));
-        assert!(list[3].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787/projects/ab12'"));
+        assert!(list[1].snippet.contains("\"baseUrl\": \"http://127.0.0.1:8787/projects/ab12/v1\""));
+        assert!(list[4].snippet.contains("ANTHROPIC_BASE_URL='http://127.0.0.1:8787/projects/ab12'"));
         assert!(list.iter().all(|g| g.notes.contains("my-site")));
     }
 
