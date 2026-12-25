@@ -722,11 +722,12 @@ impl ChatWindow {
         let session_cached_tokens = bd.session_cached_tokens;
         let session_turns = bd.session_turns;
         let estimated = bd.estimated;
-        let can_compact = self.engine == ChatEngine::Builtin
+        let can_export = self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
-            && selected_is_running
-            && !self.busy
             && !self.blocks.is_empty();
+        let can_compact = can_export && selected_is_running;
+        let can_handoff = can_compact && !self.busy;
+        let busy_now = self.busy;
         let compacting = self.compacting;
         let has_turns = self
             .blocks
@@ -1326,19 +1327,22 @@ impl ChatWindow {
                             ))
                             .into_any_element()
                     })
-                    .when(can_compact, |col| {
+                    .when(can_export, |col| {
                         let view_c = view_for_compact.clone();
                         let view_h = view_for_compact.clone();
                         let view_d = view_for_compact.clone();
+                        let view_e = view_for_compact.clone();
                         let pop_c = pop_state.clone();
                         let pop_h = pop_state.clone();
                         let pop_d = pop_state.clone();
+                        let pop_e = pop_state.clone();
                         col.child(
                             h_flex()
                                 .justify_between()
                                 .items_center()
                                 .gap_2()
                                 .pt_1()
+                                .flex_wrap()
                                 .child(
                                     div()
                                         .text_xs()
@@ -1348,6 +1352,7 @@ impl ChatWindow {
                                 .child(
                                     h_flex()
                                         .gap_1()
+                                        .flex_wrap()
                                         .child(
                                             Button::new("ctx-pop-doctor")
                                                 .small()
@@ -1367,41 +1372,73 @@ impl ChatWindow {
                                                 }),
                                         )
                                         .child(
-                                            Button::new("ctx-pop-handoff")
+                                            Button::new("ctx-pop-export")
                                                 .small()
                                                 .ghost()
-                                                .disabled(compacting)
-                                                .label("Handoff…")
-                                                .tooltip("Distill into a clean linked child thread (/handoff)")
+                                                .label("Export")
+                                                .tooltip("Export secret-masked Markdown transcript into exports/ (use /export json for JSON)")
                                                 .on_click(move |_, window, cx| {
-                                                    if let Some(pop) = pop_h.upgrade() {
+                                                    if let Some(pop) = pop_e.upgrade() {
                                                         pop.update(cx, |s, cx| s.dismiss(window, cx));
                                                     }
-                                                    if let Some(v) = view_h.upgrade() {
+                                                    if let Some(v) = view_e.upgrade() {
                                                         v.update(cx, |this, cx| {
                                                             this.show_context_popover = false;
-                                                            this.handoff_current_chat("", window, cx);
+                                                            this.export_current_chat(
+                                                                superviser_backend::agent::ChatExportFormat::Markdown,
+                                                                None,
+                                                                cx,
+                                                            );
                                                         });
                                                     }
                                                 }),
                                         )
-                                        .child(
-                                            Button::new("ctx-pop-compact")
-                                                .small()
-                                                .disabled(compacting)
-                                                .label(if compacting { "Compacting…" } else { "Compact" })
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(pop) = pop_c.upgrade() {
-                                                        pop.update(cx, |s, cx| s.dismiss(window, cx));
-                                                    }
-                                                    if let Some(v) = view_c.upgrade() {
-                                                        v.update(cx, |this, cx| {
-                                                            this.show_context_popover = false;
-                                                            this.compact_current_chat(window, cx);
-                                                        });
-                                                    }
-                                                }),
-                                        ),
+                                        .when(can_handoff, |row| {
+                                            row.child(
+                                                Button::new("ctx-pop-handoff")
+                                                    .small()
+                                                    .ghost()
+                                                    .disabled(compacting)
+                                                    .label("Handoff…")
+                                                    .tooltip("Distill into a clean linked child thread (/handoff)")
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_h.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = view_h.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.show_context_popover = false;
+                                                                this.handoff_current_chat("", window, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                        })
+                                        .when(can_compact, |row| {
+                                            row.child(
+                                                Button::new("ctx-pop-compact")
+                                                    .small()
+                                                    .disabled(compacting)
+                                                    .label(if compacting {
+                                                        "Compacting…"
+                                                    } else if busy_now {
+                                                        "Queue compact"
+                                                    } else {
+                                                        "Compact"
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        if let Some(pop) = pop_c.upgrade() {
+                                                            pop.update(cx, |s, cx| s.dismiss(window, cx));
+                                                        }
+                                                        if let Some(v) = view_c.upgrade() {
+                                                            v.update(cx, |this, cx| {
+                                                                this.show_context_popover = false;
+                                                                this.compact_current_chat(window, cx);
+                                                            });
+                                                        }
+                                                    }),
+                                            )
+                                        }),
                                 ),
                         )
                     })
