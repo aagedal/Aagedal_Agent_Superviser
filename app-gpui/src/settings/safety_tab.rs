@@ -19,6 +19,7 @@ impl SettingsWindow {
             judge_on,
             judge_fail_closed,
             include_image_paths,
+            image_resize_policy,
             pr_sys_notif,
             pr_notif_unfocused,
             pr_notif_other_thread,
@@ -28,6 +29,7 @@ impl SettingsWindow {
                 s.judge,
                 s.judge_fail_closed,
                 s.include_image_paths,
+                s.image_resize_policy,
                 s.pr_system_notifications,
                 s.pr_notify_when_unfocused,
                 s.pr_notify_in_other_thread,
@@ -353,7 +355,67 @@ impl SettingsWindow {
                         )
                         .child(div().text_xs().text_color(p.muted).child(
                             "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
-                        )),
+                        ))
+                        .child(
+                            v_flex()
+                                .pt_2()
+                                .gap_1p5()
+                                .border_t_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .child("Oversized image resizing"),
+                                        )
+                                        .child(h_flex().gap_1().children(
+                                            superviser_backend::ImageResizePolicy::ALL
+                                                .iter()
+                                                .enumerate()
+                                                .map(|(idx, &policy)| {
+                                                    let active = image_resize_policy == policy;
+                                                    let btn = Button::new((
+                                                        "img-resize-policy",
+                                                        idx,
+                                                    ))
+                                                    .xsmall()
+                                                    .label(policy.label())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Err(e) = this
+                                                                .backend
+                                                                .app
+                                                                .set_image_resize_policy(policy)
+                                                            {
+                                                                this.set_notice(
+                                                                    format!("{e:#}"),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ));
+                                                    if active {
+                                                        btn.primary()
+                                                    } else {
+                                                        btn.ghost()
+                                                    }
+                                                },
+                                            ),
+                                        )),
+                                )
+                                .child(div().text_xs().text_color(p.muted).child(
+                                    "Automatically downscales large screenshots (applying EXIF orientation) before sending to local and ACP vision models. Smaller images pass through untouched; Auto (2048px) also honors `.entropy/config.toml`.",
+                                )),
+                        ),
                 )
                 .child(
                     v_flex()

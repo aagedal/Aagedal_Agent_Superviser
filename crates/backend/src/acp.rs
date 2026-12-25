@@ -2849,16 +2849,17 @@ impl Engine {
                 let effective_images = if images.is_empty() {
                     Vec::new()
                 } else {
-                    let img_root = engine.app.as_ref().and_then(Weak::upgrade).and_then(|app| {
-                        app.effective_chat_root(&engine.project, Some(&session))
-                            .or_else(|| app.project(&engine.project).map(|p| p.main().to_path_buf()))
-                    });
-                    let max_dim = img_root
-                        .as_deref()
-                        .map(|root| {
-                            crate::agent::load_project_entropy_config(root)
-                                .config
-                                .effective_image_max_dimension()
+                    let max_dim = engine
+                        .app
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .map(|app| {
+                            let img_root = app
+                                .effective_chat_root(&engine.project, Some(&session))
+                                .or_else(|| {
+                                    app.project(&engine.project).map(|p| p.main().to_path_buf())
+                                });
+                            app.effective_image_max_dimension(img_root.as_deref())
                         })
                         .unwrap_or(Some(entropy::DEFAULT_IMAGE_MAX_DIMENSION));
                     let images_for_resize = images;

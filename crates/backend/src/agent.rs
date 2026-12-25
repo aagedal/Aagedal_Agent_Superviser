@@ -2152,9 +2152,7 @@ pub fn send_with_options(
         let img_root = app
             .effective_chat_root(&project.id, chat)
             .unwrap_or_else(|| project.main().to_path_buf());
-        let max_dim = load_project_entropy_config(&img_root)
-            .config
-            .effective_image_max_dimension();
+        let max_dim = app.effective_image_max_dimension(Some(&img_root));
         crate::attachments::resize_images(images, max_dim)?
     };
     let include_paths = app.settings.lock().unwrap().include_image_paths;
@@ -3665,7 +3663,7 @@ async fn run_project_turn(
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode)
-        .with_image_max_dimension(entropy_cfg.effective_image_max_dimension())
+        .with_image_max_dimension(app.image_resize_policy().resolve(&entropy_cfg))
         .with_read_tracker(read_tracker)
         .with_background_processes(session.background_processes())
         .with_idle_background_timeout(entropy_cfg.effective_idle_background_timeout())

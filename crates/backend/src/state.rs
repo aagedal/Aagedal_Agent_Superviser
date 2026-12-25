@@ -268,6 +268,41 @@ impl AppMode {
 
 /// Which model (if any) Server Mode should automatically load when Agent Superviser launches
 /// (for example after a Mac restart or login).
+/// Policy for automatically downscaling oversized images before sending them to vision models.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageResizePolicy {
+    /// Downscale images exceeding `2048px` (or `.entropy/config.toml` `image_max_dimension` /
+    /// `image_auto_resize` when configured).
+    #[default]
+    Auto,
+    /// Downscale images exceeding `1024px` to save vision tokens on smaller local contexts.
+    Compact1024,
+    /// Disable automatic resizing and send full-resolution original images.
+    Original,
+}
+
+impl ImageResizePolicy {
+    pub const ALL: &'static [Self] = &[Self::Compact1024, Self::Auto, Self::Original];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact1024 => "Compact (1024px)",
+            Self::Auto => "Auto (2048px)",
+            Self::Original => "Original (off)",
+        }
+    }
+
+    /// Resolves the effective max dimension against a loaded `EntropyConfig`.
+    pub fn resolve(self, cfg: &entropy::EntropyConfig) -> Option<u32> {
+        match self {
+            Self::Auto => cfg.effective_image_max_dimension(),
+            Self::Compact1024 => Some(1_024),
+            Self::Original => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "policy", rename_all = "snake_case")]
 pub enum StartupModelPolicy {
@@ -442,6 +477,10 @@ pub struct Settings {
     /// metadata or run local image tools on them inside the sandbox.
     #[serde(default = "default_true")]
     pub include_image_paths: bool,
+    /// Policy for automatically downscaling oversized images (with EXIF orientation preserved)
+    /// before sending them to local or ACP vision models.
+    #[serde(default)]
+    pub image_resize_policy: ImageResizePolicy,
     /// Remembered reasoning level per installed model id.
     #[serde(default)]
     pub model_reasoning: HashMap<String, ReasoningLevel>,
@@ -548,6 +587,7 @@ impl Default for Settings {
             launch_at_login: false,
             server_startup_model: StartupModelPolicy::OnDemand,
             include_image_paths: true,
+            image_resize_policy: ImageResizePolicy::Auto,
             model_reasoning: HashMap::new(),
             model_run_configs: HashMap::new(),
             default_editor: None,
@@ -6946,6 +6986,34 @@ impl App {
         self.save_settings()
     }
 
+    /// Current policy for automatically resizing oversized image attachments.
+    pub fn image_resize_policy(&self) -> ImageResizePolicy {
+        self.settings.lock().unwrap().image_resize_policy
+    }
+
+    /// Sets and persists the automatic oversized image resizing policy.
+    pub fn set_image_resize_policy(&self, policy: ImageResizePolicy) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().image_resize_policy = policy;
+        self.save_settings()
+    }
+
+    /// Computes the effective maximum long-edge pixel dimension for automatic image resizing
+    /// given the app's [`ImageResizePolicy`] and optional project `.entropy/config.toml`.
+    pub fn effective_image_max_dimension(&self, project_root: Option<&std::path::Path>) -> Option<u32> {
+        let policy = self.image_resize_policy();
+        match policy {
+            ImageResizePolicy::Auto => project_root
+                .map(|root| {
+                    crate::agent::load_project_entropy_config(root)
+                        .config
+                        .effective_image_max_dimension()
+                })
+                .unwrap_or(Some(entropy::DEFAULT_IMAGE_MAX_DIMENSION)),
+            ImageResizePolicy::Compact1024 => Some(1_024),
+            ImageResizePolicy::Original => None,
+        }
+    }
+
     /// Preferred code editor app name (`None` = auto-pick first installed editor).
     pub fn default_editor(&self) -> Option<String> {
         self.settings.lock().unwrap().default_editor.clone()
@@ -9309,6 +9377,41 @@ mod tests {
             .set_model_run_config("demo/model", ModelRunConfig::default())
             .unwrap();
         assert!(reloaded.model_run_config("demo/model").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_resize_policy_persists_and_resolves_with_entropy_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-img-resize-policy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj_dir = dir.join("repo");
+        std::fs::create_dir_all(proj_dir.join(".entropy")).unwrap();
+        std::fs::write(
+            proj_dir.join(".entropy/config.toml"),
+            "image_max_dimension = 1536\n",
+        )
+        .unwrap();
+
+        let app = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(app.image_resize_policy(), ImageResizePolicy::Auto);
+        assert_eq!(app.effective_image_max_dimension(None), Some(2_048));
+        assert_eq!(app.effective_image_max_dimension(Some(&proj_dir)), Some(1_536));
+
+        app.set_image_resize_policy(ImageResizePolicy::Compact1024).unwrap();
+        let reloaded = App::new_with_paths(Paths::at(&dir), false).unwrap();
+        assert_eq!(reloaded.image_resize_policy(), ImageResizePolicy::Compact1024);
+        assert_eq!(reloaded.effective_image_max_dimension(Some(&proj_dir)), Some(1_024));
+
+        reloaded.set_image_resize_policy(ImageResizePolicy::Original).unwrap();
+        assert_eq!(reloaded.effective_image_max_dimension(Some(&proj_dir)), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
