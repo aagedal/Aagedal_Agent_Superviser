@@ -39,6 +39,8 @@ pub(super) enum PaletteAction {
     UndoCheckpoint,
     RedoCheckpoint,
     CompactContext,
+    ExportTranscriptMarkdown,
+    ExportTranscriptJson,
     HandoffThread,
     FreshReview,
     RunDoctor,
@@ -521,16 +523,40 @@ impl ChatWindow {
                     828,
                 );
             }
-            if self.active_session.is_some() && !self.busy && !self.blocks.is_empty() {
+            if self.active_session.is_some() && !self.blocks.is_empty() {
                 push_action(
-                    "Compact conversation context",
-                    Some("Summarize older turns to free context window"),
+                    if self.busy {
+                        "Queue context compaction"
+                    } else {
+                        "Compact conversation context"
+                    },
+                    Some("Summarize older turns to free context window (/compact [focus])"),
                     None,
                     IconName::Minimize2,
-                    "compact context tokens",
+                    "compact context tokens summarize",
                     PaletteAction::CompactContext,
                     825,
                 );
+                push_action(
+                    "Export transcript as Markdown",
+                    Some("Save secret-masked Markdown transcript into exports/ (/export md)"),
+                    None,
+                    IconName::Download,
+                    "export markdown md transcript save",
+                    PaletteAction::ExportTranscriptMarkdown,
+                    823,
+                );
+                push_action(
+                    "Export transcript as JSON",
+                    Some("Save secret-masked JSON transcript into exports/ (/export json)"),
+                    None,
+                    IconName::Download,
+                    "export json transcript save",
+                    PaletteAction::ExportTranscriptJson,
+                    823,
+                );
+            }
+            if self.active_session.is_some() && !self.busy && !self.blocks.is_empty() {
                 push_action(
                     "Handoff to clean linked thread",
                     Some("Distill a crisp brief into a fresh child thread (/handoff)"),
@@ -1014,6 +1040,14 @@ impl ChatWindow {
             }
             PaletteAction::CompactContext => {
                 self.compact_current_chat(window, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ExportTranscriptMarkdown => {
+                self.export_current_chat(superviser_backend::agent::ChatExportFormat::Markdown, None, cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ExportTranscriptJson => {
+                self.export_current_chat(superviser_backend::agent::ChatExportFormat::Json, None, cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::HandoffThread => {

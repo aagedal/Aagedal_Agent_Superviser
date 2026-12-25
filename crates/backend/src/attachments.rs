@@ -189,6 +189,70 @@ impl ImageAttachment {
         }
         Ok(())
     }
+
+    /// Optionally downscales oversized PNG/JPEG/WebP/GIF attachments (applying EXIF orientation
+    /// before resizing) using Entropy's `maybe_resize_image_bytes`. Images already within
+    /// `max_dimension` (and 10 MiB) or unsupported for resizing (BMP/TIFF) are returned untouched
+    /// with zero re-encoding loss, preserving `name` and `source_path`.
+    pub fn maybe_resize(
+        &self,
+        max_dimension: Option<u32>,
+    ) -> anyhow::Result<(Self, Option<(u32, u32)>)> {
+        let Some(max_dim) = max_dimension else {
+            return Ok((self.clone(), None));
+        };
+        if !matches!(
+            self.mime_type.as_str(),
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+        ) {
+            return Ok((self.clone(), None));
+        }
+        let raw = self.decode_bytes()?;
+        let processed = entropy::maybe_resize_image_bytes(&self.name, &raw, Some(max_dim))?;
+        if processed.resized_from.is_none()
+            && processed.mime == self.mime_type
+            && processed.bytes.len() == raw.len()
+        {
+            return Ok((self.clone(), None));
+        }
+        Ok((
+            Self {
+                name: self.name.clone(),
+                mime_type: processed.mime.to_string(),
+                data_base64: BASE64.encode(&processed.bytes),
+                size_bytes: processed.bytes.len(),
+                source_path: self.source_path.clone(),
+            },
+            processed.resized_from,
+        ))
+    }
+}
+
+/// Applies [`ImageAttachment::maybe_resize`] across a slice of attachments, returning the
+/// processed attachments ready to send to local or ACP vision models.
+pub fn resize_images(
+    images: &[ImageAttachment],
+    max_dimension: Option<u32>,
+) -> anyhow::Result<Vec<ImageAttachment>> {
+    if images.is_empty() || max_dimension.is_none() {
+        return Ok(images.to_vec());
+    }
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let (processed, resized_from) = img.maybe_resize(max_dimension)?;
+        if let Some((orig_w, orig_h)) = resized_from {
+            tracing::debug!(
+                "auto-resized attached image `{}` from {}x{} (max_dim={:?}, {} bytes)",
+                processed.name,
+                orig_w,
+                orig_h,
+                max_dimension,
+                processed.size_bytes
+            );
+        }
+        out.push(processed);
+    }
+    Ok(out)
 }
 
 /// Canonicalizes supported image MIME types (`image/jpg` -> `image/jpeg`, etc.).
@@ -1050,5 +1114,102 @@ mod tests {
         assert!(rel.ends_with(".png"), "unexpected rel: {rel}");
         assert!(dest.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn maybe_resize_preserves_small_images_and_downscales_oversized_png() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + u32::from(b)) % 65_521;
+                s2 = (s2 + s1) % 65_521;
+            }
+            (s2 << 16) | s1
+        }
+        fn make_chunk(kind: &[u8; 4], payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        fn make_solid_rgb_png(w: u32, h: u32) -> Vec<u8> {
+            let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+            make_chunk(b"IHDR", &ihdr, &mut out);
+
+            let row_len = 1 + (w as usize) * 3;
+            let mut raw = Vec::with_capacity(row_len * (h as usize));
+            for _ in 0..h {
+                raw.push(0); // filter type None
+                raw.resize(raw.len() + (w as usize) * 3, 128);
+            }
+            // Uncompressed zlib stream (stored blocks <= 65535 bytes).
+            let mut zlib = vec![0x78, 0x01];
+            let mut offset = 0;
+            while offset < raw.len() {
+                let len = (raw.len() - offset).min(65_535);
+                let is_last = offset + len >= raw.len();
+                zlib.push(u8::from(is_last));
+                let len16 = len as u16;
+                zlib.extend_from_slice(&len16.to_le_bytes());
+                zlib.extend_from_slice(&(!len16).to_le_bytes());
+                zlib.extend_from_slice(&raw[offset..offset + len]);
+                offset += len;
+            }
+            zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+            make_chunk(b"IDAT", &zlib, &mut out);
+            make_chunk(b"IEND", &[], &mut out);
+            out
+        }
+        fn read_png_dims(bytes: &[u8]) -> (u32, u32) {
+            assert!(bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n");
+            let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+            (w, h)
+        }
+
+        // Small PNG passes through byte-for-byte untouched.
+        let small = ImageAttachment::from_bytes("small.png".into(), "image/png", TINY_PNG).unwrap();
+        let (unchanged, from) = small.maybe_resize(Some(2048)).unwrap();
+        assert_eq!(unchanged, small);
+        assert_eq!(from, None);
+
+        // Oversized 600x300 PNG downscales to 256x128 when capped at 256px.
+        let big_png = make_solid_rgb_png(600, 300);
+        let mut big = ImageAttachment::from_bytes("retina.png".into(), "image/png", &big_png).unwrap();
+        big.source_path = Some("/tmp/retina.png".into());
+
+        // Disabled resize (`None`) leaves it untouched.
+        let (disabled, from_none) = big.maybe_resize(None).unwrap();
+        assert_eq!(disabled, big);
+        assert_eq!(from_none, None);
+
+        // Downscaling to 256px shrinks dimensions while preserving name & source_path.
+        let (resized, resized_from) = big.maybe_resize(Some(256)).unwrap();
+        assert_eq!(resized_from, Some((600, 300)));
+        assert_eq!(resized.name, "retina.png");
+        assert_eq!(resized.source_path.as_deref(), Some("/tmp/retina.png"));
+        assert!(resized.validate().is_ok());
+        let decoded = resized.decode_bytes().unwrap();
+        assert_eq!(read_png_dims(&decoded), (256, 128));
     }
 }

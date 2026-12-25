@@ -2234,11 +2234,11 @@ impl ChatWindow {
                 .iter()
                 .any(|m| m.id == mid && matches!(m.state, LoadState::Running { .. }))
         });
-        let show_compact = self.engine == ChatEngine::Builtin
+        let show_export = self.engine == ChatEngine::Builtin
             && self.active_session.is_some()
-            && selected_is_running
-            && !self.busy
-            && bd.used > 0;
+            && !self.blocks.is_empty();
+        let show_compact = show_export && selected_is_running && bd.used > 0;
+        let busy_now = self.busy;
         let compacting = self.compacting;
         let ent = cx.entity().clone();
 
@@ -2259,7 +2259,9 @@ impl ChatWindow {
                 })
                 .content(move |_, _, cx| {
                     let pop_state = cx.entity().downgrade();
+                    let pop_state_e = pop_state.clone();
                     let ent_c = ent.clone();
+                    let ent_e = ent.clone();
                     let kv_hit = if bd_snap.prompt_tokens > 0 && bd_snap.cached_tokens > 0 {
                         Some(
                             ((bd_snap.cached_tokens as f64 / bd_snap.prompt_tokens as f64) * 100.0)
@@ -2316,31 +2318,57 @@ impl ChatWindow {
                         .when_some(kv_hit, |col, hit| {
                             col.child(row("Prompt cache hit", format!("{hit}%")))
                         })
-                        .when(show_compact, |col| {
+                        .when(show_export || show_compact, |col| {
                             col.child(
                                 h_flex()
                                     .pt_1p5()
+                                    .gap_1()
                                     .border_t_1()
                                     .border_color(p.line.opacity(0.7))
                                     .justify_end()
-                                    .child(
-                                        Button::new("info-ctx-compact-btn")
-                                            .xsmall()
-                                            .disabled(compacting)
-                                            .label(if compacting {
-                                                "Compacting…"
-                                            } else {
-                                                "Compact chat"
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(ps) = pop_state.upgrade() {
-                                                    ps.update(cx, |s, cx| s.dismiss(window, cx));
-                                                }
-                                                ent_c.update(cx, |this, cx| {
-                                                    this.compact_current_chat(window, cx);
-                                                });
-                                            }),
-                                    ),
+                                    .when(show_export, |row| {
+                                        row.child(
+                                            Button::new("info-ctx-export-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Export")
+                                                .tooltip("Export secret-masked Markdown transcript into exports/ (/export)")
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(ps) = pop_state_e.upgrade() {
+                                                        ps.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                    ent_e.update(cx, |this, cx| {
+                                                        this.export_current_chat(
+                                                            superviser_backend::agent::ChatExportFormat::Markdown,
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    })
+                                    .when(show_compact, |row| {
+                                        row.child(
+                                            Button::new("info-ctx-compact-btn")
+                                                .xsmall()
+                                                .disabled(compacting)
+                                                .label(if compacting {
+                                                    "Compacting…"
+                                                } else if busy_now {
+                                                    "Queue compact"
+                                                } else {
+                                                    "Compact chat"
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(ps) = pop_state.upgrade() {
+                                                        ps.update(cx, |s, cx| s.dismiss(window, cx));
+                                                    }
+                                                    ent_c.update(cx, |this, cx| {
+                                                        this.compact_current_chat(window, cx);
+                                                    });
+                                                }),
+                                        )
+                                    }),
                             )
                         })
                 }),

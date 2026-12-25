@@ -633,6 +633,14 @@ impl ChatWindow {
                     items.push(SlashMenuItem::Compact);
                 }
                 if q.is_empty()
+                    || "export".contains(&q)
+                    || "markdown".contains(&q)
+                    || "json".contains(&q)
+                    || "transcript".contains(&q)
+                {
+                    items.push(SlashMenuItem::Export);
+                }
+                if q.is_empty()
                     || "handoff".contains(&q)
                     || "clean".contains(&q)
                     || "continue".contains(&q)
@@ -794,6 +802,10 @@ impl ChatWindow {
             }
             SlashMenuItem::Compact => {
                 self.compact_current_chat(window, cx);
+            }
+            SlashMenuItem::Export => {
+                self.handle_export_command("", cx);
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::Handoff => {
                 self.composer

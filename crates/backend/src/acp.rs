@@ -2846,7 +2846,33 @@ impl Engine {
                 if !engine.is_session_turn_current(&session, turn_gen) {
                     return Ok(json!({ "stopReason": "cancelled" }));
                 }
-                let mut prompt_blocks: Vec<Value> = images
+                let effective_images = if images.is_empty() {
+                    Vec::new()
+                } else {
+                    let max_dim = engine
+                        .app
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .map(|app| {
+                            let img_root = app
+                                .effective_chat_root(&engine.project, Some(&session))
+                                .or_else(|| {
+                                    app.project(&engine.project).map(|p| p.main().to_path_buf())
+                                });
+                            app.effective_image_max_dimension(img_root.as_deref())
+                        })
+                        .unwrap_or(Some(entropy::DEFAULT_IMAGE_MAX_DIMENSION));
+                    let images_for_resize = images;
+                    tokio::task::spawn_blocking(move || {
+                        crate::attachments::resize_images(&images_for_resize, max_dim)
+                    })
+                    .await
+                    .context("ACP image resize task failed")??
+                };
+                if !engine.is_session_turn_current(&session, turn_gen) {
+                    return Ok(json!({ "stopReason": "cancelled" }));
+                }
+                let mut prompt_blocks: Vec<Value> = effective_images
                     .iter()
                     .map(|img| {
                         json!({

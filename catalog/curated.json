@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-19",
+  "generated": "2026-12-25",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -118,6 +118,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "Q4_K_M",
         "files": [
@@ -196,7 +197,7 @@
     },
     {
       "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
-      "revision": "29b3d2c34632b7d5f2df1a915c00cba1657d00b2",
+      "revision": "3fd47b689ebdc2e160b537717cae869a85e1811a",
       "name": "Muse Glimmer 1.5 30B",
       "description": "Meta's 30B dense multimodal coding & agentic model (1M context, near-lossless INT4 QAT) with vision and DFlash-2 drafter support.",
       "format": "gguf",
@@ -228,7 +229,7 @@
     },
     {
       "repo": "unsloth/Inkling-2-Mini-GGUF",
-      "revision": "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
       "name": "Inkling 2 Mini",
       "description": "Thinking Machines' looped mixture-of-experts model. Close to Qwen3.8 27B, and faster.",
       "format": "gguf",
@@ -247,6 +248,7 @@
         "repeat_penalty": 1.0
       },
       "reasoning_budget": 16384,
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
@@ -279,6 +281,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "Q4_K_M",
         "files": [
@@ -311,6 +314,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.05
       },
+      "is_moe": true,
       "quant": {
         "label": "Q4_K_M",
         "files": [
@@ -343,6 +347,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
@@ -357,7 +362,7 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "name": "Qwen4 35B-A3B",
       "description": "Flagship 3B-active mixture-of-experts model with Engram memory and embedded MTP for coding agents.",
       "format": "gguf",
@@ -376,13 +381,14 @@
         "repeat_penalty": 1.0
       },
       "lazy_bytes": 11520258240,
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
             "size": 23664328800,
-            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
           },
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
@@ -413,6 +419,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "Q4_K_M",
         "files": [
@@ -445,6 +452,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "Q4_K_M",
         "files": [
@@ -812,7 +820,7 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-MLX-4bit",
-      "revision": "a24adf00bacd9ff46c46471bc98c6985fca48b9d",
+      "revision": "ee9d210744422f9c29214c69ad16ac2f13e0b115",
       "name": "Qwen4 35B-A3B",
       "description": "Flagship 3B-active MoE in Unsloth dynamic 4-bit Apple Silicon MLX format (for 48 GB+ Macs).",
       "format": "mlx",
@@ -840,7 +848,7 @@
           },
           {
             "path": "config.json",
-            "size": 151076,
+            "size": 227325,
             "sha256": null
           },
           {
@@ -850,38 +858,43 @@
           },
           {
             "path": "model-00001-of-00007.safetensors",
-            "size": 5202985224,
-            "sha256": "cf6c22b52d72d2b0bc0b4841c8867782299fd7df58e68abbdb56b69f2fa35a69"
+            "size": 5203052688,
+            "sha256": "8855ff174c05e539ea4d46455c784b15f8d620c57ae8e97fd9a96190253040af"
           },
           {
             "path": "model-00002-of-00007.safetensors",
-            "size": 5040107392,
-            "sha256": "6f415bf1e63261e20f05988b28b4987b254a87c51b8b74e4dd933ca40016102e"
+            "size": 5040139568,
+            "sha256": "b5c8749c5f040039329a6242f659866e2debd4b2d6497adc0b645fc14d649b58"
           },
           {
             "path": "model-00003-of-00007.safetensors",
-            "size": 5237153920,
-            "sha256": "7c230f7f7d6ccf08db21c0f3af8481b59307333f69ab6cc1b5fa91e89624e30c"
+            "size": 5237155960,
+            "sha256": "a56a066544ef583205378ed96eefad407101594ca7927fb0cd58f66d1b34949b"
           },
           {
             "path": "model-00004-of-00007.safetensors",
-            "size": 5341626096,
-            "sha256": "3d07ed3b1ac04607bc652b00ffa6b9c900924a797243c2fb380e8cf1b234844d"
+            "size": 5341643312,
+            "sha256": "f6c8da5e8b1ac734173ebd262d4ff23a20c51b1ec290b9607bdba354c91f69f2"
           },
           {
             "path": "model-00005-of-00007.safetensors",
-            "size": 5347121992,
-            "sha256": "acd833808939f8f36e2709e22807bc6056565ec9cbe4c3d76b7c7b5f088c7891"
+            "size": 5347139144,
+            "sha256": "8c10ff8463e4ed3ad95e0d030ccd0cc69b01c7db49f51df2fedc6dae45e076c0"
           },
           {
             "path": "model-00006-of-00007.safetensors",
-            "size": 5341626312,
-            "sha256": "0792755278ef786b2852e7164da3a17cbd6a2719e2a3508c26613fc694e25131"
+            "size": 5341643464,
+            "sha256": "6a2cc6497c2def949367977d1ff4bca389a9cc353b0df86ecbac1074d8f4eaa2"
           },
           {
             "path": "model-00007-of-00007.safetensors",
-            "size": 2494664984,
-            "sha256": "955c9751fe8c9f7d29748515edfa304864f273a2a88c4b8e9c09721bd8f93c53"
+            "size": 2494671640,
+            "sha256": "ccd40d87c749ffd08e1bcd067ee777b616a5188c3674bf067ac1a5a3f5485497"
+          },
+          {
+            "path": "model-mtp.safetensors",
+            "size": 543724000,
+            "sha256": "d345d7c107c58143733ea72ba3c93f1ae569db1e47f62ca991551f8cb75fe08c"
           },
           {
             "path": "model-vision.safetensors",
@@ -890,7 +903,7 @@
           },
           {
             "path": "model.safetensors.index.json",
-            "size": 246662,
+            "size": 347994,
             "sha256": null
           },
           {
@@ -919,7 +932,7 @@
             "sha256": null
           }
         ],
-        "size": 34918867843
+        "size": 35462929280
       }
     },
     {
@@ -1026,7 +1039,7 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "name": "Qwen4 35B-A3B",
       "description": "Splash-accelerated Qwen4 35B-A3B with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
       "format": "splash",
@@ -1062,13 +1075,14 @@
         ],
         "size": 790328400
       },
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
             "size": 23664328800,
-            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
           },
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
@@ -1165,6 +1179,7 @@
         ],
         "size": 1052514747
       },
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
@@ -1179,7 +1194,7 @@
     },
     {
       "repo": "unsloth/Inkling-2-Mini-GGUF",
-      "revision": "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+      "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
       "name": "Inkling 2 Mini",
       "description": "Splash-accelerated Inkling 2 Mini with DFlash 2 speculative decoding and custom Metal kernels (M3+ / macOS 26.4+).",
       "format": "splash",
@@ -1215,6 +1230,7 @@
         ],
         "size": 989976927
       },
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
@@ -1229,7 +1245,7 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
       "name": "Qwen4 35B-A3B",
       "description": "SSD-streamed 4-bit Qwen4 35B-A3B via MoEShift (~5.5 GB RAM, ~56 GB SSD) — brings Qwen4 to 16 GB+ Apple Silicon Macs.",
       "format": "moeshift",
@@ -1250,13 +1266,14 @@
       "lazy_bytes": 11520258240,
       "moeshift_resident_bytes": 4600000000,
       "moeshift_experts_bytes": 20149427200,
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_M",
         "files": [
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
             "size": 23664328800,
-            "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
           },
           {
             "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
@@ -1269,7 +1286,7 @@
     },
     {
       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
+      "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
       "name": "NemoChonk Nano 95B-A7B",
       "description": "Mistral 5 Nano 95B mixture-of-experts model (7B active, 1M context) in Unsloth Dynamic 4-bit for 64 GB+ machines.",
       "format": "gguf",
@@ -1287,6 +1304,7 @@
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
       },
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_XL",
         "files": [
@@ -1306,7 +1324,7 @@
     },
     {
       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-      "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290",
+      "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
       "name": "NemoChonk Nano 95B-A7B",
       "description": "SSD-streamed 4-bit NemoChonk Nano 95B-A7B via MoEShift (~8.5 GB RAM, ~100 GB SSD; read-only streaming after one-time extract) — brings 95B MoE to 16 GB+ Apple Silicon Macs.",
       "format": "moeshift",
@@ -1326,6 +1344,7 @@
       },
       "moeshift_resident_bytes": 8281000000,
       "moeshift_experts_bytes": 46500000000,
+      "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_XL",
         "files": [
@@ -1367,6 +1386,7 @@
       "basalt_vram_core_bytes": 3775093286,
       "basalt_experts_bytes": 18119557120,
       "basalt_has_vision": true,
+      "is_moe": true,
       "quant": {
         "label": "NVFP4",
         "files": [
@@ -1436,6 +1456,7 @@
       "basalt_vram_core_bytes": 3569946782,
       "basalt_experts_bytes": 18120867840,
       "basalt_has_vision": true,
+      "is_moe": true,
       "quant": {
         "label": "NVFP4",
         "files": [
@@ -1472,6 +1493,7 @@
       "basalt_vram_core_bytes": 3257070592,
       "basalt_experts_bytes": 15670484992,
       "basalt_has_vision": true,
+      "is_moe": true,
       "quant": {
         "label": "NVFP4-MX8",
         "files": [
@@ -1486,7 +1508,7 @@
     },
     {
       "repo": "jesdga/Mistral-5-Nano-Basalt",
-      "revision": "dfade8767dcf25d6c7114fe32c19e442d7b7beac",
+      "revision": "3a5683425369909fd2b9cb48fb8793567c6e156b",
       "name": "NemoChonk Nano 95B-A7B",
       "description": "Basalt MXFP4 pack of Mistral 5 Nano 95B-A7B for NVIDIA Blackwell GPUs (sm_120/sm_121) — runs on 16 GB+ Blackwell GPUs with 64 GB+ RAM via hybrid expert offloading.",
       "format": "basalt",
@@ -1506,6 +1528,7 @@
       },
       "basalt_vram_core_bytes": 9554886656,
       "basalt_experts_bytes": 49627004928,
+      "is_moe": true,
       "quant": {
         "label": "MXFP4",
         "files": [
@@ -1541,6 +1564,7 @@
       "basalt_vram_core_bytes": 4345290756,
       "basalt_experts_bytes": 12846428160,
       "basalt_has_vision": true,
+      "is_moe": true,
       "quant": {
         "label": "NVFP4-F8",
         "files": [

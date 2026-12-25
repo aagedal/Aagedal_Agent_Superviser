@@ -72,7 +72,8 @@ pub use speech::{
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
     CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
-    InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState, LoadedModel,
+    ImageResizePolicy, InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState,
+    LoadedModel,
     ModelPerfStats, ModelRunConfig, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room,
     ServerStatus, Settings,
     StalePinWarning, StartupModelPolicy, WorktreeMode, group_cloud_models,

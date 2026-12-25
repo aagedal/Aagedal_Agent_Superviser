@@ -190,6 +190,8 @@ pub struct ChatWindow {
     blocks: Vec<ChatBlock>,
     builtin_msg_count: usize,
     compacting: bool,
+    /// Queued `/compact [focus]` scheduled while a turn is busy (`(session_id, focus)`).
+    pending_compact: Option<(String, Option<String>)>,
     copied_block: Option<usize>,
     copied_code_key: Option<u64>,
     usage: Option<UsageTelemetry>,
@@ -1397,6 +1399,7 @@ impl ChatWindow {
             blocks: Vec::new(),
             builtin_msg_count: 0,
             compacting: false,
+            pending_compact: None,
             copied_block: None,
             copied_code_key: None,
             usage: None,
