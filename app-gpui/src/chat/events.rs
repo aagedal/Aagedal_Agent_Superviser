@@ -1241,6 +1241,7 @@ impl ChatWindow {
         self.project_file_cache.borrow_mut().clear();
         self.image_rel_cache.borrow_mut().clear();
         self.visual_parts_cache.borrow_mut().clear();
+        self.markdown_state_cache.borrow_mut().clear();
         *self.turn_folds_cache.borrow_mut() = None;
         *self.turn_edit_summaries_cache.borrow_mut() = None;
         *self.context_breakdown_cache.borrow_mut() = None;
@@ -1454,14 +1455,13 @@ impl ChatWindow {
             self.refresh_desk_files(cx);
         }
         self.scroll_if_following();
-        if self.auto_scroll {
+        if self.is_following_tail() {
             let ent = cx.entity().downgrade();
             window.defer(cx, move |_, cx| {
                 if let Some(v) = ent.upgrade() {
                     v.update(cx, |this, _| {
-                        if this.auto_scroll {
-                            this.scroll_handle.scroll_to_bottom();
-                            this.last_offset_y = this.scroll_handle.offset().y;
+                        if this.is_following_tail() {
+                            this.transcript_list_state.scroll_to_end();
                         }
                     });
                 }

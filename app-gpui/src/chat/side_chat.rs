@@ -8,6 +8,8 @@ pub(super) struct AssistantQuote {
     pub(super) source_block_idx: usize,
     pub(super) source_project_id: Option<String>,
     pub(super) source_session_id: Option<String>,
+    /// When set, this quote originates from a workspace file selection `(rel_path, start_line, end_line)`.
+    pub(super) source_file: Option<(String, usize, usize)>,
     pub(super) label: String,
     pub(super) excerpt: String,
 }
@@ -27,6 +29,7 @@ impl AssistantQuote {
             source_block_idx,
             source_project_id,
             source_session_id,
+            source_file: None,
             label: if label.is_empty() {
                 "Quoted reply".into()
             } else {
@@ -35,9 +38,34 @@ impl AssistantQuote {
             excerpt: clean,
         }
     }
+
+    pub(super) fn from_file_selection(
+        id: usize,
+        rel_path: &str,
+        start_line: usize,
+        end_line: usize,
+        snippet: &str,
+    ) -> Self {
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        let label = if start_line == end_line {
+            format!("{file_name}:{start_line}")
+        } else {
+            format!("{file_name}:{start_line}-{end_line}")
+        };
+        let excerpt: String = snippet.chars().take(1_600).collect();
+        Self {
+            id,
+            source_block_idx: usize::MAX,
+            source_project_id: None,
+            source_session_id: None,
+            source_file: Some((rel_path.to_string(), start_line, end_line)),
+            label,
+            excerpt,
+        }
+    }
 }
 
-/// Prepends quoted assistant passages cleanly to both display and wire prompt text.
+/// Prepends quoted assistant passages and file selections cleanly to both display and wire prompt text.
 pub(super) fn prepend_assistant_quotes(
     base_display: &str,
     base_prompt: &str,
@@ -48,7 +76,24 @@ pub(super) fn prepend_assistant_quotes(
     }
     let mut quote_lines = Vec::with_capacity(quotes.len());
     for q in quotes {
-        quote_lines.push(format!("> {}", q.excerpt));
+        if let Some((path, start, end)) = q.source_file.as_ref() {
+            let ext = path
+                .rsplit('.')
+                .next()
+                .filter(|e| e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+                .unwrap_or("");
+            let range_lbl = if start == end {
+                format!("{path}:{start}")
+            } else {
+                format!("{path}:{start}-{end}")
+            };
+            quote_lines.push(format!(
+                "From `{range_lbl}`:\n```{ext}\n{}\n```",
+                q.excerpt.trim_end_matches('\n')
+            ));
+        } else {
+            quote_lines.push(format!("> {}", q.excerpt));
+        }
     }
     let prefix = quote_lines.join("\n\n");
     let display = if base_display.trim().is_empty() {
@@ -431,10 +476,9 @@ impl ChatWindow {
         self.prompt_context_breakdown = None;
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
-        self.minimap_hover_idx = None;
-        self.minimap_rail_hovered = false;
+        self.timeline_minimap_view
+            .update(cx, |m, cx| m.reset_hover(cx));
         self.side_chat_focus = None;
-        self.block_content_tops.borrow_mut().clear();
         self.show_toast(
             "Started a fresh context — earlier messages stay visible above the divider.".into(),
             None,
@@ -764,5 +808,25 @@ mod tests {
         assert!(ctx.contains("Focused snippet"));
         assert!(ctx.contains("Fresh question"));
         assert!(!ctx.contains("Old question before clear"));
+    }
+
+    #[test]
+    fn file_selection_quote_formats_fenced_code_with_line_range() {
+        let q = AssistantQuote::from_file_selection(
+            2,
+            "src/chat/mod.rs",
+            12,
+            14,
+            "let x = 1;\nlet y = 2;\nlet z = 3;",
+        );
+        assert_eq!(q.label, "mod.rs:12-14");
+        assert_eq!(
+            q.source_file,
+            Some(("src/chat/mod.rs".to_string(), 12, 14))
+        );
+        let (disp, prompt) = prepend_assistant_quotes("Explain this", "Explain this", &[q]);
+        assert!(disp.contains("From `src/chat/mod.rs:12-14`:"));
+        assert!(disp.contains("```rs\nlet x = 1;\nlet y = 2;\nlet z = 3;\n```"));
+        assert!(prompt.ends_with("Explain this"));
     }
 }

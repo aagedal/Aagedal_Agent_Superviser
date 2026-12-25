@@ -3307,39 +3307,24 @@ impl ChatWindow {
         self.next_block_id
     }
 
-    /// Detects user scroll-up vs returning to the bottom without being fooled by content growth.
-    ///
-    /// In GPUI, `offset.y` is `0` at the top and `-max_offset.y` at the bottom. Content
-    /// growing at the bottom never increases `offset.y`; only the user scrolling up does.
-    /// Checking upward movement first ensures even a gentle trackpad scroll-up during rapid
-    /// token streaming releases auto-scroll immediately without tug-of-war.
-    pub(super) fn sync_scroll_state(&mut self) {
-        let cur_y = self.scroll_handle.offset().y;
-        let max_y = self.scroll_handle.max_offset().y;
-        let dist_from_bottom = max_y + cur_y;
-        if max_y <= px(0.0) {
-            self.auto_scroll = true;
-        } else if cur_y > self.last_offset_y + px(1.0) && dist_from_bottom > px(2.0) {
-            self.auto_scroll = false;
-        } else if dist_from_bottom <= px(16.0) && cur_y <= self.last_offset_y {
-            self.auto_scroll = true;
-        }
-        self.last_offset_y = cur_y;
+    /// Returns `true` when the virtualized transcript is actively following the live tail.
+    pub(super) fn is_following_tail(&self) -> bool {
+        self.transcript_list_state.is_following_tail()
     }
 
     /// Scrolls to the bottom only if the user hasn't scrolled up to read earlier messages.
     pub(super) fn scroll_if_following(&mut self) {
-        self.sync_scroll_state();
-        if self.auto_scroll {
-            self.scroll_handle.scroll_to_bottom();
+        if self.transcript_list_state.is_following_tail() {
+            self.transcript_list_state.scroll_to_end();
         }
     }
 
     /// Explicitly re-engages bottom-following (e.g. opening a chat, sending, or clicking Jump).
     pub(super) fn jump_to_bottom(&mut self) {
-        self.auto_scroll = true;
-        self.scroll_handle.scroll_to_bottom();
-        self.last_offset_y = self.scroll_handle.offset().y;
+        self.transcript_list_state
+            .set_follow_mode(gpui_kit::FollowMode::Tail);
+        self.transcript_list_state.scroll_to_end();
+        self.transcript_snapshot.borrow_mut().is_following_tail = true;
     }
 
 }

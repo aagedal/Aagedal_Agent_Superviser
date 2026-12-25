@@ -20,6 +20,82 @@ use super::*;
 
 const THREAD_GROUPS_FILENAME: &str = "thread-groups.json";
 const MAX_THREAD_GROUPS: usize = 32;
+const COMPOSER_DRAFTS_FILENAME: &str = "composer-drafts.json";
+const MAX_PERSISTED_DRAFTS: usize = 64;
+
+/// A crash-safe persisted unsent composer draft keyed by `(project_id, session_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PersistedComposerDraft {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+pub(super) fn load_composer_drafts(
+    data_dir: &Path,
+) -> HashMap<(Option<String>, Option<String>), String> {
+    let path = data_dir.join(COMPOSER_DRAFTS_FILENAME);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return HashMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return HashMap::new();
+    }
+    let items: Vec<PersistedComposerDraft> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    items
+        .into_iter()
+        .filter(|d| !d.text.trim().is_empty())
+        .take(MAX_PERSISTED_DRAFTS)
+        .map(|d| ((d.project_id, d.session_id), d.text))
+        .collect()
+}
+
+pub(super) fn save_composer_drafts(
+    data_dir: &Path,
+    drafts: &HashMap<(Option<String>, Option<String>), String>,
+) {
+    let path = data_dir.join(COMPOSER_DRAFTS_FILENAME);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut items: Vec<PersistedComposerDraft> = drafts
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|((pid, sid), text)| PersistedComposerDraft {
+            project_id: pid.clone(),
+            session_id: sid.clone(),
+            text: text.clone(),
+            updated_at: now,
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a.project_id
+            .cmp(&b.project_id)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    items.truncate(MAX_PERSISTED_DRAFTS);
+    if let Ok(json) = serde_json::to_string_pretty(&items) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+            return;
+        }
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
 
 /// A user-created cross-project folder grouping related threads in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +207,47 @@ impl Drop for ChatWindow {
 }
 
 impl ChatWindow {
+    // --- Crash-safe persistent composer drafts ---
+
+    pub(super) fn schedule_draft_persist(&mut self, cx: &mut Context<Self>) {
+        self.draft_persist_gen = self.draft_persist_gen.wrapping_add(1);
+        let mine = self.draft_persist_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.draft_persist_gen == mine {
+                    this.flush_composer_drafts_to_disk(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn flush_composer_drafts_to_disk(&self, cx: &App) {
+        let mut drafts: HashMap<(Option<String>, Option<String>), String> = self
+            .thread_ui_states
+            .iter()
+            .filter(|(_, st)| !st.draft_text.trim().is_empty())
+            .map(|(k, st)| (k.clone(), st.draft_text.clone()))
+            .collect();
+        let cur_key = (self.selected_project.clone(), self.active_session.clone());
+        let cur_text = self.composer.read(cx).value().to_string();
+        if cur_text.trim().is_empty() {
+            drafts.remove(&cur_key);
+        } else {
+            drafts.insert(cur_key, cur_text);
+        }
+        let data_dir = self.backend.app.paths.data.clone();
+        self.backend.tokio.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                save_composer_drafts(&data_dir, &drafts);
+            })
+            .await;
+        });
+    }
+
     // --- Pop-out thread window ---
 
     /// Configures this `ChatWindow` instance as a dedicated pop-out window for a single thread
@@ -1043,6 +1160,40 @@ mod tests {
         save_thread_groups(&dir, &groups);
         let loaded = load_thread_groups(&dir);
         assert_eq!(loaded, groups);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composer_drafts_roundtrip_and_prune_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-composer-drafts-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut drafts = HashMap::new();
+        drafts.insert(
+            (Some("proj-1".into()), Some("chat-1".into())),
+            "Refactor the scroll engine".into(),
+        );
+        drafts.insert(
+            (Some("proj-1".into()), None),
+            "New thread draft prompt".into(),
+        );
+        drafts.insert(
+            (Some("proj-2".into()), Some("chat-2".into())),
+            "   \n  ".into(),
+        );
+        save_composer_drafts(&dir, &drafts);
+        let loaded = load_composer_drafts(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(
+            loaded.get(&(Some("proj-1".into()), Some("chat-1".into()))),
+            Some(&"Refactor the scroll engine".to_string())
+        );
+        assert_eq!(
+            loaded.get(&(Some("proj-1".into()), None)),
+            Some(&"New thread draft prompt".to_string())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

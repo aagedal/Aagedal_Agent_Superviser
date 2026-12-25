@@ -846,6 +846,8 @@ impl ChatWindow {
         // follow-up queue, scroll position) before switching away so nothing leaks or gets wiped.
         let prev_key = (self.selected_project.clone(), self.active_session.clone());
         let prev_draft = self.composer.read(cx).value().to_string();
+        let scrolled_up = !self.is_following_tail()
+            && self.transcript_list_state.max_offset_for_scrollbar().y > px(0.0);
         let has_prev_state = !prev_draft.is_empty()
             || !self.pending_images.is_empty()
             || !self.pending_referenced_threads.is_empty()
@@ -853,7 +855,7 @@ impl ChatWindow {
             || !self.pending_quotes.is_empty()
             || self.active_skill.is_some()
             || !self.queued_followups.is_empty()
-            || !self.auto_scroll;
+            || scrolled_up;
         if has_prev_state {
             self.thread_ui_states.insert(
                 prev_key,
@@ -866,12 +868,14 @@ impl ChatWindow {
                     active_skill: self.active_skill.take(),
                     queued_followups: std::mem::take(&mut self.queued_followups),
                     queue_paused: self.queue_paused,
-                    scroll_offset_y: (!self.auto_scroll).then(|| self.scroll_handle.offset().y),
+                    scroll_offset: scrolled_up
+                        .then(|| self.transcript_list_state.logical_scroll_top()),
                 },
             );
         } else {
             self.thread_ui_states.remove(&prev_key);
         }
+        self.flush_composer_drafts_to_disk(cx);
     }
 
     pub(super) fn show_chat(&mut self, session_id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -954,13 +958,7 @@ impl ChatWindow {
         self.active_skill = restored.active_skill;
         self.queued_followups = restored.queued_followups;
         self.queue_paused = restored.queue_paused;
-        self.pending_restore_scroll_y = restored.scroll_offset_y;
-        if let Some(saved_y) = restored.scroll_offset_y {
-            self.auto_scroll = false;
-            self.last_offset_y = saved_y;
-        } else {
-            self.auto_scroll = true;
-        }
+        self.pending_restore_scroll_offset = restored.scroll_offset;
         self.empty_chat_entered_at = Instant::now();
         self.empty_hint_phase = 0;
         self.draft_open = false;
@@ -984,6 +982,7 @@ impl ChatWindow {
                 self.file_viewer_loading = None;
                 self.file_viewer_error = None;
                 self.file_viewer_untruncated = false;
+                self.file_viewer_selection = None;
                 self.clear_preview_state(false);
                 self.diff_confirm_discard = None;
                 self.diff_untruncated_files.clear();
@@ -1008,13 +1007,10 @@ impl ChatWindow {
             }
         }
         self.blocks.clear();
-        self.block_content_tops.borrow_mut().clear();
-        self.minimap_hover_idx = None;
-        self.minimap_rail_hovered = false;
-        self.minimap_rail_bounds.set(None);
+        self.timeline_minimap_view
+            .update(cx, |m, cx| m.reset_hover(cx));
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
-        self.visible_turn_window = Some(turn_folding::DEFAULT_VISIBLE_TURNS);
         self.clear_file_caches();
         self.builtin_msg_count = 0;
         self.compacting = false;
@@ -1160,27 +1156,20 @@ impl ChatWindow {
             self.can_redo = snap.can_redo;
             self.citations_by_msg = snap.citations_by_msg;
             self.reapply_pending_approvals(&sid);
-            let restore_y = self.pending_restore_scroll_y.take();
-            let should_jump = restore_y.is_none() && self.auto_scroll;
-            if should_jump {
-                self.jump_to_bottom();
-            } else if let Some(saved_y) = restore_y {
-                self.auto_scroll = false;
-                self.last_offset_y = saved_y;
-            }
+            let restore_offset = self.pending_restore_scroll_offset.take();
             let ent_scroll = cx.entity().downgrade();
-            window.defer(cx, move |_, cx| {
+            window.on_next_frame(move |_, cx| {
                 if let Some(v) = ent_scroll.upgrade() {
-                    v.update(cx, |this, _| {
+                    v.update(cx, |this, cx| {
                         if this.chat_gen != mine {
                             return;
                         }
-                        if should_jump {
-                            this.jump_to_bottom();
-                        } else if let Some(saved_y) = restore_y {
-                            let cur = this.scroll_handle.offset();
-                            this.scroll_handle.set_offset(point(cur.x, saved_y));
-                            this.last_offset_y = this.scroll_handle.offset().y;
+                        if let Some(saved_offset) = restore_offset {
+                            this.transcript_list_view
+                                .update(cx, |tv, cx| tv.scroll_to_offset(saved_offset, cx));
+                        } else {
+                            this.transcript_list_view
+                                .update(cx, |tv, cx| tv.jump_to_bottom(cx));
                         }
                     });
                 }
@@ -1518,27 +1507,21 @@ impl ChatWindow {
                             this.handle_app_event(ev, window, cx);
                         }
                         this.reapply_pending_approvals(&sid_for_ui);
-                        let restore_y = this.pending_restore_scroll_y.take();
-                        let should_jump = restore_y.is_none() && this.auto_scroll;
-                        if should_jump {
-                            this.jump_to_bottom();
-                        } else if let Some(saved_y) = restore_y {
-                            this.auto_scroll = false;
-                            this.last_offset_y = saved_y;
-                        }
+                        let restore_offset = this.pending_restore_scroll_offset.take();
                         let ent_scroll = cx.entity().downgrade();
-                        window.defer(cx, move |_, cx| {
+                        window.on_next_frame(move |_, cx| {
                             if let Some(v) = ent_scroll.upgrade() {
-                                v.update(cx, |this, _| {
+                                v.update(cx, |this, cx| {
                                     if this.chat_gen != mine {
                                         return;
                                     }
-                                    if should_jump {
-                                        this.jump_to_bottom();
-                                    } else if let Some(saved_y) = restore_y {
-                                        let cur = this.scroll_handle.offset();
-                                        this.scroll_handle.set_offset(point(cur.x, saved_y));
-                                        this.last_offset_y = this.scroll_handle.offset().y;
+                                    if let Some(saved_offset) = restore_offset {
+                                        this.transcript_list_view.update(cx, |tv, cx| {
+                                            tv.scroll_to_offset(saved_offset, cx)
+                                        });
+                                    } else {
+                                        this.transcript_list_view
+                                            .update(cx, |tv, cx| tv.jump_to_bottom(cx));
                                     }
                                 });
                             }
@@ -1564,13 +1547,8 @@ impl ChatWindow {
 
     pub(super) fn replay_builtin_chat(&mut self, chat: &Chat) {
         self.blocks.clear();
-        self.block_content_tops.borrow_mut().clear();
-        self.minimap_hover_idx = None;
-        self.minimap_rail_hovered = false;
-        self.minimap_rail_bounds.set(None);
         self.expanded_turn_folds.clear();
         self.expanded_user_prompts.clear();
-        self.visible_turn_window = Some(turn_folding::DEFAULT_VISIBLE_TURNS);
         self.clear_file_caches();
         self.expanded_work_groups.clear();
         self.expanded_cli_groups.clear();
