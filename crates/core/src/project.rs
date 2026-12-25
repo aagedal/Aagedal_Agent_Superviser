@@ -34,7 +34,7 @@ pub struct ToolGroup {
 
 pub const TOOL_GROUPS: &[ToolGroup] = &[
     ToolGroup { key: "commands", label: "Run commands in a shell", permissions: &["bash"], names: &["bash", "shell"] },
-    ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit"] },
+    ToolGroup { key: "edits", label: "Change files", permissions: &["edit"], names: &["edit", "write", "patch", "apply_patch", "multiedit", "project_app_create", "project_app_state_write"] },
     ToolGroup { key: "web", label: "Fetch web pages, search, RSS news, and weather", permissions: &["webfetch", "websearch"], names: &["webfetch", "websearch", "web_fetch", "web_search", "news_headlines", "get_weather"] },
     ToolGroup { key: "knowledge", label: "Search offline knowledge libraries", permissions: &[], names: &["knowledge_search", "knowledge_read"] },
     ToolGroup { key: "audio", label: "Transcribe audio files and read meeting transcripts", permissions: &[], names: &["transcribe_audio", "read_meeting_transcript"] },

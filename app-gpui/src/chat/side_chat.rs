@@ -421,6 +421,7 @@ impl ChatWindow {
         self.expanded_patch_preview.clear();
         self.confirm_discard_subagent_patch = None;
         self.active_goal = None;
+        self.goal_interrupted_recovery = false;
         self.pending_send = None;
         self.queued_followups.clear();
         self.queue_paused = false;

@@ -1025,6 +1025,7 @@ impl ChatWindow {
         self.draft_minimal_context_override = None;
         self.draft_edit_mode_override = None;
         self.active_goal = None;
+        self.goal_interrupted_recovery = false;
         self.prompt_context_breakdown = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
@@ -1148,6 +1149,7 @@ impl ChatWindow {
             self.builtin_msg_count = snap.builtin_msg_count;
             self.active_parent_id = snap.active_parent_id;
             self.active_goal = snap.active_goal;
+            self.goal_interrupted_recovery = false;
             self.tasks = snap.tasks;
             self.tasks_expanded = snap.tasks_expanded;
             self.usage = snap.usage;
@@ -1468,6 +1470,9 @@ impl ChatWindow {
                                     if reconcile.orphaned_subagents == 1 { "" } else { "s" }
                                 ));
                             }
+                            if this.active_goal.is_some() {
+                                this.goal_interrupted_recovery = true;
+                            }
                             this.blocks.push(ChatBlock::StatusNote {
                                 text: format!(
                                     "Recovered interrupted session ({} reconciled for safe resume).",
@@ -1475,6 +1480,8 @@ impl ChatWindow {
                                 ),
                                 is_error: false,
                             });
+                        } else {
+                            this.goal_interrupted_recovery = false;
                         }
                         // Find the index of the `skip_messages`-th `ChatEvent::Message` so we also
                         // skip earlier `Delta` / `ToolOutput` chunks belonging to already-persisted
@@ -3992,6 +3999,7 @@ impl ChatWindow {
         }
         self.usage = None;
         self.active_goal = None;
+        self.goal_interrupted_recovery = false;
         self.prompt_context_breakdown = None;
         self.tasks.clear();
         self.tasks_expanded = false;
@@ -5187,6 +5195,7 @@ impl ChatWindow {
                     match res {
                         Ok(Ok(_)) => {
                             this.active_goal = None;
+                            this.goal_interrupted_recovery = false;
                             this.blocks.push(ChatBlock::StatusNote {
                                 text: "Cleared active goal (returned to normal mode).".into(),
                                 is_error: false,
@@ -5307,6 +5316,7 @@ impl ChatWindow {
         };
         let objective = trimmed.to_string();
         self.active_goal = Some(objective.clone());
+        self.goal_interrupted_recovery = false;
         self.blocks.push(ChatBlock::StatusNote {
             text: format!(
                 "Goal mode active (up to {GOAL_MAX_STEPS} steps; verifies completion before stopping): {objective}"
@@ -5325,6 +5335,45 @@ impl ChatWindow {
             referenced_threads,
             pasted_texts,
             quotes,
+            None,
+            model_id,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn resume_interrupted_goal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.creating_session || self.sending_pre_turn {
+            return;
+        }
+        let Some(goal) = self.active_goal.clone() else {
+            self.goal_interrupted_recovery = false;
+            return;
+        };
+        let Some(model_id) = self.selected_model.clone() else {
+            self.show_model_popover = true;
+            self.show_toast("Select or load a local model first.".into(), None, cx);
+            cx.notify();
+            return;
+        };
+        self.goal_interrupted_recovery = false;
+        let prompt = format!(
+            "The previous turn was interrupted before completing the active goal ({goal}). \
+             Inspect the current workspace state and resume from where you left off."
+        );
+        self.send_or_prompt_room(
+            prompt.clone(),
+            prompt.clone(),
+            prompt,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
             None,
             model_id,
             true,

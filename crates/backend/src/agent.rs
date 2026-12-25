@@ -891,6 +891,18 @@ pub fn estimate_prompt_context_breakdown(
         system_prompt.push_str(&automation_provider.prompt_guidance());
         extra_tools.push(automation_provider as Arc<dyn ToolProvider>);
 
+        let mut app_project = project.clone();
+        if !app_project.folders.is_empty() {
+            app_project.folders[0].path = main.clone();
+        }
+        let project_app_provider = Arc::new(crate::project_apps::ProjectAppToolProvider::new(
+            app_project,
+            app.bus.clone(),
+            !edits,
+        ));
+        system_prompt.push_str(&project_app_provider.prompt_guidance());
+        extra_tools.push(project_app_provider as Arc<dyn ToolProvider>);
+
         let ask_user_provider = Arc::new(AskUserToolProvider {
             chat_id: chat_id.unwrap_or_default().to_string(),
             bus: app.bus.clone(),
@@ -3956,6 +3968,22 @@ async fn run_project_turn(
         provider
     });
 
+    // Sandboxed interactive workspace apps (`.superviser/apps/<slug>/`) with shared JSON state
+    // (read-only in Plan mode or when project `edits` are disabled).
+    let project_app_provider = (!minimal_context).then(|| {
+        let mut app_project = project.clone();
+        if !app_project.folders.is_empty() {
+            app_project.folders[0].path = main.clone();
+        }
+        let provider = Arc::new(crate::project_apps::ProjectAppToolProvider::new(
+            app_project,
+            app.bus.clone(),
+            !edits,
+        ));
+        extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
+        provider
+    });
+
     // Interactive structured clarification questions (`ask_user`) rendered as a tactile card above
     // the composer so the user can answer multi-choice decisions without typing prose.
     if !minimal_context {
@@ -3996,6 +4024,9 @@ async fn run_project_turn(
     }
     if let Some(ap) = &automation_provider {
         system_prompt.push_str(&ap.prompt_guidance());
+    }
+    if let Some(pap) = &project_app_provider {
+        system_prompt.push_str(&pap.prompt_guidance());
     }
     let global_custom_prompt = app.custom_system_prompt();
     append_custom_system_prompts(

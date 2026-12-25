@@ -132,6 +132,38 @@ impl ChatWindow {
                 }
                 cx.notify();
             }
+            AppEvent::ProjectApp(ev) => {
+                let matches_project = self.selected_project.as_deref()
+                    == Some(match &ev {
+                        superviser_backend::ProjectAppEvent::Created { project_id, .. }
+                        | superviser_backend::ProjectAppEvent::Changed { project_id }
+                        | superviser_backend::ProjectAppEvent::StateUpdated { project_id, .. } => {
+                            project_id.as_str()
+                        }
+                    });
+                if matches_project {
+                    self.refresh_project_apps(cx);
+                    match ev {
+                        superviser_backend::ProjectAppEvent::Created { slug, open, .. } => {
+                            if open {
+                                self.open_project_app(slug, cx);
+                            }
+                        }
+                        superviser_backend::ProjectAppEvent::StateUpdated {
+                            slug,
+                            source: superviser_backend::ProjectAppStateSource::Agent,
+                            ..
+                        } => {
+                            if let Ok(host) = self.html_preview_host.try_borrow() {
+                                host.notify_app_state_changed(&slug);
+                            }
+                        }
+                        superviser_backend::ProjectAppEvent::Changed { .. }
+                        | superviser_backend::ProjectAppEvent::StateUpdated { .. } => {}
+                    }
+                    cx.notify();
+                }
+            }
             AppEvent::Projects => {
                 self.cached_discovered_scripts.clear();
                 self.rebuild_project_select(window, cx);
@@ -1079,6 +1111,9 @@ impl ChatWindow {
                     && self.active_session.as_deref() == Some(chat.as_str())
                 {
                     self.active_goal = goal;
+                    if self.active_goal.is_none() {
+                        self.goal_interrupted_recovery = false;
+                    }
                     if self.show_context_popover {
                         self.refresh_prompt_context_breakdown(cx);
                     }

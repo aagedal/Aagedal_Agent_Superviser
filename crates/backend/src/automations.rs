@@ -618,6 +618,7 @@ pub enum AutomationStatus {
     Idle,
     Running,
     Paused,
+    Interrupted,
     Error,
 }
 
@@ -627,9 +628,22 @@ impl AutomationStatus {
             Self::Idle => "Scheduled",
             Self::Running => "Launching…",
             Self::Paused => "Paused",
+            Self::Interrupted => "Interrupted",
             Self::Error => "Error",
         }
     }
+}
+
+/// Durable checkpoint persisted right before an automation dispatches so a crash or app restart
+/// detects the interrupted run and surfaces one-click resumption (inspired by Pi Durable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightAutomationRun {
+    pub run_id: String,
+    pub started_at: u64,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 /// Who created an automation.
@@ -664,6 +678,9 @@ pub struct AutomationRunRecord {
     /// exited non-zero.
     #[serde(default)]
     pub skipped: bool,
+    /// True when the app closed or crashed mid-run before the automation finished dispatching.
+    #[serde(default)]
+    pub interrupted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -713,6 +730,10 @@ pub struct AutomationRecord {
     pub last_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_harness: Option<String>,
+    /// Durable checkpoint for a currently dispatching run; cleared upon completion or recovered
+    /// into [`AutomationStatus::Interrupted`] if the app restarts mid-run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_run: Option<InFlightAutomationRun>,
     #[serde(default)]
     pub history: Vec<AutomationRunRecord>,
 }
@@ -766,13 +787,37 @@ impl AutomationManager {
         let now = now_unix_secs();
         let mut repaired = false;
         for rec in &mut records {
-            // Clear stale transient `Running` status from a previous app session.
-            if rec.status == AutomationStatus::Running {
-                rec.status = if rec.enabled {
-                    AutomationStatus::Idle
-                } else {
-                    AutomationStatus::Paused
-                };
+            // Recover any run left in-flight from a prior crash/restart into an explicit
+            // `Interrupted` state with an audit history entry so the user can resume it in 1 click.
+            if rec.status == AutomationStatus::Running || rec.in_flight_run.is_some() {
+                let in_flight = rec.in_flight_run.take();
+                let started_at = in_flight
+                    .as_ref()
+                    .map(|f| f.started_at)
+                    .or(rec.last_run_at)
+                    .unwrap_or(now);
+                let manual = in_flight.as_ref().is_some_and(|f| f.manual);
+                let thread_id = in_flight
+                    .and_then(|f| f.thread_id)
+                    .or_else(|| rec.last_thread_id.clone());
+                let msg = "Interrupted when Agent Superviser closed before this run completed — click Resume run to retry.".to_string();
+                rec.status = AutomationStatus::Interrupted;
+                rec.last_error = Some(msg.clone());
+                rec.history.insert(
+                    0,
+                    AutomationRunRecord {
+                        started_at,
+                        finished_at: Some(now),
+                        thread_id,
+                        harness: "interrupted".to_string(),
+                        manual,
+                        ok: false,
+                        skipped: false,
+                        interrupted: true,
+                        error: Some(msg),
+                    },
+                );
+                rec.history.truncate(MAX_HISTORY_PER_AUTOMATION);
                 repaired = true;
             }
             if rec.enabled {
@@ -906,6 +951,7 @@ impl AutomationManager {
             last_error: None,
             last_thread_id: None,
             last_harness: None,
+            in_flight_run: None,
             history: Vec::new(),
         };
 
@@ -1100,6 +1146,12 @@ impl AutomationManager {
                     rec.status = AutomationStatus::Running;
                     rec.last_run_at = Some(now);
                     rec.last_error = None;
+                    rec.in_flight_run = Some(InFlightAutomationRun {
+                        run_id: generate_run_id(),
+                        started_at: now,
+                        manual: false,
+                        thread_id: rec.reuse_session_id.clone(),
+                    });
                     match rec.schedule {
                         AutomationSchedule::Once { .. } => {
                             rec.enabled = false;
@@ -1193,6 +1245,12 @@ impl AutomationManager {
             rec.status = AutomationStatus::Running;
             rec.last_run_at = Some(now);
             rec.last_error = None;
+            rec.in_flight_run = Some(InFlightAutomationRun {
+                run_id: generate_run_id(),
+                started_at: now,
+                manual: true,
+                thread_id: rec.reuse_session_id.clone(),
+            });
             rec.updated_at = now;
             let snapshot = rec.clone();
             app.automations.persist_locked(&guard);
@@ -1411,7 +1469,13 @@ fn generate_automation_id() -> String {
     format!("auto-{suffix}")
 }
 
-/// Resets `AutomationStatus::Running` if `execute_automation_run` is cancelled/dropped mid-flight.
+fn generate_run_id() -> String {
+    let raw = secrets::generate_key("");
+    let suffix: String = raw.chars().take(12).collect();
+    format!("run-{suffix}")
+}
+
+/// Marks an automation `Interrupted` if `execute_automation_run` is cancelled/dropped mid-flight.
 struct RunStatusGuard {
     app: Arc<App>,
     id: String,
@@ -1423,13 +1487,37 @@ impl Drop for RunStatusGuard {
         if !self.armed {
             return;
         }
+        let now = now_unix_secs();
         self.app.automations.mutate(&self.id, |r| {
             if r.status == AutomationStatus::Running {
-                r.status = if r.enabled {
-                    AutomationStatus::Idle
-                } else {
-                    AutomationStatus::Paused
-                };
+                let in_flight = r.in_flight_run.take();
+                let started_at = in_flight
+                    .as_ref()
+                    .map(|f| f.started_at)
+                    .or(r.last_run_at)
+                    .unwrap_or(now);
+                let manual = in_flight.as_ref().is_some_and(|f| f.manual);
+                let thread_id = in_flight
+                    .and_then(|f| f.thread_id)
+                    .or_else(|| r.last_thread_id.clone());
+                let msg = "Run was interrupted before completing — click Resume run to retry.".to_string();
+                r.status = AutomationStatus::Interrupted;
+                r.last_error = Some(msg.clone());
+                r.history.insert(
+                    0,
+                    AutomationRunRecord {
+                        started_at,
+                        finished_at: Some(now),
+                        thread_id,
+                        harness: "interrupted".to_string(),
+                        manual,
+                        ok: false,
+                        skipped: false,
+                        interrupted: true,
+                        error: Some(msg),
+                    },
+                );
+                r.history.truncate(MAX_HISTORY_PER_AUTOMATION);
             }
         });
     }
@@ -1464,9 +1552,11 @@ async fn execute_automation_run(
                     manual: false,
                     ok: true,
                     skipped: true,
+                    interrupted: false,
                     error: None,
                 };
                 app.automations.mutate(&rec.id, |r| {
+                    r.in_flight_run = None;
                     r.last_error = None;
                     r.status = if r.enabled {
                         AutomationStatus::Idle
@@ -1500,9 +1590,11 @@ async fn execute_automation_run(
                     manual: false,
                     ok: false,
                     skipped: false,
+                    interrupted: false,
                     error: Some(msg.clone()),
                 };
                 app.automations.mutate(&rec.id, |r| {
+                    r.in_flight_run = None;
                     r.last_error = Some(msg.clone());
                     r.status = AutomationStatus::Error;
                     r.history.insert(0, run.clone());
@@ -1527,9 +1619,11 @@ async fn execute_automation_run(
                 manual,
                 ok: true,
                 skipped: false,
+                interrupted: false,
                 error: None,
             };
             app.automations.mutate(&rec.id, |r| {
+                r.in_flight_run = None;
                 r.run_count = r.run_count.saturating_add(1);
                 // Only write back thread linkage if project & engine weren't edited mid-flight.
                 if r.project_id == rec.project_id && r.engine == rec.engine {
@@ -1573,9 +1667,11 @@ async fn execute_automation_run(
                 manual,
                 ok: false,
                 skipped: false,
+                interrupted: false,
                 error: Some(msg.clone()),
             };
             app.automations.mutate(&rec.id, |r| {
+                r.in_flight_run = None;
                 r.last_error = Some(msg.clone());
                 r.status = AutomationStatus::Error;
                 r.history.insert(0, run.clone());
@@ -3002,6 +3098,16 @@ mod tests {
         let after = reloaded.get(&created.id).unwrap();
         assert_eq!(after.status, AutomationStatus::Running);
         assert!(after.next_run_at.unwrap() > due_at);
+
+        // Reload from disk while still marked Running (simulating a crash/restart mid-run)
+        // and verify durable recovery transitions it to `Interrupted` with an audit entry.
+        let crashed_reload = AutomationManager::new(&dir, EventBus::new());
+        let recovered = crashed_reload.get(&created.id).unwrap();
+        assert_eq!(recovered.status, AutomationStatus::Interrupted);
+        assert!(recovered.in_flight_run.is_none());
+        assert_eq!(recovered.history.len(), 1);
+        assert!(recovered.history[0].interrupted);
+        assert!(!recovered.history[0].ok);
 
         // Update and delete.
         let updated = reloaded

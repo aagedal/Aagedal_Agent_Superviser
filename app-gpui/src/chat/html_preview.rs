@@ -22,6 +22,37 @@ use gpui_kit::{Bounds, Pixels, Window};
 /// Custom protocol scheme registered with `wry` to serve local workspace preview files safely.
 pub(super) const PREVIEW_SCHEME: &str = "aspreview";
 
+/// Virtual route inside `aspreview` serving scoped shared `state.json` for validated Project Apps.
+pub(super) const APP_STATE_ROUTE: &str = "/__superviser_app_state__";
+
+/// Initialization script injected into the embedded Preview WebView.
+/// Exposes `window.superviserApp` ONLY when viewing a validated `.superviser/apps/<slug>/` app
+/// over the `aspreview` origin (never on localhost dev servers or ordinary HTML files).
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const APP_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
+  if (window.superviserApp) return;
+  const isPreview = location.protocol === 'aspreview:' || location.hostname === 'aspreview.localhost';
+  if (!isPreview) return;
+  const match = location.pathname.match(/^\/\.superviser\/apps\/([a-z0-9][a-z0-9_-]*)\//);
+  if (!match) return;
+  const slug = match[1];
+  window.superviserApp = Object.freeze({
+    slug,
+    async getState() {
+      const res = await fetch('/__superviser_app_state__', { cache: 'no-store' });
+      if (!res.ok) throw new Error('Failed to load workspace app state (' + res.status + ')');
+      return res.json();
+    },
+    async setState(state) {
+      if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
+        throw new Error('Workspace app state bridge is unavailable.');
+      }
+      window.ipc.postMessage(JSON.stringify({ type: 'set_state', slug, state }));
+      return state;
+    }
+  });
+})();"#;
+
 /// Target currently loaded inside the embedded WebView.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WebPreviewSource {
@@ -29,6 +60,11 @@ pub(super) enum WebPreviewSource {
         rel_path: String,
         root: PathBuf,
         hidden_paths: Vec<String>,
+        write_protected_paths: Vec<String>,
+        /// Populated ONLY when previewing a validated `.superviser/apps/<slug>/` workspace app.
+        app_slug: Option<String>,
+        /// Owning project ID used to emit `ProjectAppEvent::StateUpdated` on WebView writes.
+        project_id: Option<String>,
     },
     LocalUrl(String),
 }
@@ -302,6 +338,59 @@ pub(super) fn read_preview_asset(
     Ok((bytes, mime_type_for_path(&canonical_file)))
 }
 
+/// Pure scoped state-read handler for `GET /__superviser_app_state__`.
+/// Rejects non-app previews with `403 Forbidden`.
+pub(super) fn read_scoped_app_state_bytes(
+    root: &Path,
+    hidden_paths: &[String],
+    app_slug: Option<&str>,
+) -> Result<Vec<u8>, u16> {
+    let Some(slug) = app_slug else {
+        return Err(403);
+    };
+    let val = superviser_backend::read_project_app_state(root, hidden_paths, slug)
+        .map_err(|_| 403u16)?;
+    serde_json::to_vec(&val).map_err(|_| 500u16)
+}
+
+/// Pure scoped state-write handler for `window.ipc.postMessage({ type: 'set_state', slug, state })`.
+/// Rejects non-app previews, mismatched slugs, invalid JSON, or write-protected/symlinked paths.
+pub(super) fn handle_scoped_app_state_ipc(
+    root: &Path,
+    hidden_paths: &[String],
+    write_protected_paths: &[String],
+    active_slug: Option<&str>,
+    raw_body: &str,
+) -> anyhow::Result<String> {
+    let Some(expected_slug) = active_slug else {
+        anyhow::bail!("App state writes are disabled for non-app previews.");
+    };
+    let payload: serde_json::Value =
+        serde_json::from_str(raw_body).map_err(|e| anyhow::anyhow!("Invalid IPC JSON: {e}"))?;
+    let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if kind != "set_state" {
+        anyhow::bail!("Unsupported IPC message type: {kind}");
+    }
+    let msg_slug = payload
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Missing app slug in IPC message."))?;
+    if msg_slug != expected_slug {
+        anyhow::bail!("IPC app slug `{msg_slug}` does not match active app `{expected_slug}`.");
+    }
+    let state = payload
+        .get("state")
+        .ok_or_else(|| anyhow::anyhow!("Missing `state` field in IPC message."))?;
+    superviser_backend::write_project_app_state(
+        root,
+        hidden_paths,
+        write_protected_paths,
+        expected_slug,
+        state,
+    )?;
+    Ok(expected_slug.to_string())
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod wry_host {
     use super::*;
@@ -325,6 +414,9 @@ mod wry_host {
     struct ProtocolScope {
         root: Option<PathBuf>,
         hidden_paths: Vec<String>,
+        write_protected_paths: Vec<String>,
+        app_slug: Option<String>,
+        project_id: Option<String>,
     }
 
     pub(in super::super) struct NativeHtmlPreview {
@@ -365,6 +457,7 @@ mod wry_host {
             window: &Window,
             scope: Arc<RwLock<ProtocolScope>>,
             tokio_handle: tokio::runtime::Handle,
+            bus: superviser_backend::EventBus,
             data_dir: Option<PathBuf>,
         ) -> wry::Result<(WebView, WebContext)> {
             if let Some(ref dir) = data_dir {
@@ -372,10 +465,13 @@ mod wry_host {
             }
             let mut web_context = WebContext::new(data_dir);
             let nav_scope = Arc::clone(&scope);
+            let ipc_scope = Arc::clone(&scope);
+            let ipc_handle = tokio_handle.clone();
             let builder = WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_visible(false)
                 .with_incognito(true)
                 .with_devtools(true)
+                .with_initialization_script(APP_BRIDGE_INIT_SCRIPT)
                 .with_bounds(Rect {
                     position: LogicalPosition::new(0.0, 0.0).into(),
                     size: LogicalSize::new(100.0, 100.0).into(),
@@ -387,21 +483,69 @@ mod wry_host {
                     }
                     // Disarm the custom-protocol workspace scope whenever navigating away from
                     // the custom protocol so localhost pages navigated via JS cannot fetch
-                    // local workspace files through `aspreview`.
+                    // local workspace files or app state through `aspreview`.
                     if !is_custom_protocol_url(&url) {
                         let mut guard = nav_scope.write().unwrap_or_else(|e| e.into_inner());
                         guard.root = None;
                         guard.hidden_paths.clear();
+                        guard.write_protected_paths.clear();
+                        guard.app_slug = None;
+                        guard.project_id = None;
                     }
                     true
+                })
+                .with_ipc_handler(move |request| {
+                    let body = request.body().clone();
+                    let (root, hidden, protected, app_slug, project_id) = {
+                        let guard = ipc_scope.read().unwrap_or_else(|e| e.into_inner());
+                        (
+                            guard.root.clone(),
+                            guard.hidden_paths.clone(),
+                            guard.write_protected_paths.clone(),
+                            guard.app_slug.clone(),
+                            guard.project_id.clone(),
+                        )
+                    };
+                    let Some(root) = root else {
+                        return;
+                    };
+                    let bus_bg = bus.clone();
+                    ipc_handle.spawn_blocking(move || {
+                        match handle_scoped_app_state_ipc(
+                            &root,
+                            &hidden,
+                            &protected,
+                            app_slug.as_deref(),
+                            &body,
+                        ) {
+                            Ok(slug) => {
+                                if let Some(project_id) = project_id {
+                                    bus_bg.emit(superviser_backend::AppEvent::ProjectApp(
+                                        superviser_backend::ProjectAppEvent::StateUpdated {
+                                            project_id,
+                                            slug,
+                                            source: superviser_backend::ProjectAppStateSource::WebView,
+                                        },
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("workspace app state IPC rejected: {e:#}");
+                            }
+                        }
+                    });
                 })
                 .with_asynchronous_custom_protocol(
                     PREVIEW_SCHEME.to_string(),
                     move |_id, request, responder| {
                         let uri_path = request.uri().path().to_string();
-                        let (root, hidden) = {
+                        let (root, hidden, app_slug) = {
                             let guard = scope.read().unwrap_or_else(|e| e.into_inner());
-                            (guard.root.clone(), guard.hidden_paths.clone())
+                            (
+                                guard.root.clone(),
+                                guard.hidden_paths.clone(),
+                                guard.app_slug.clone(),
+                            )
                         };
                         let Some(root) = root else {
                             let resp = Response::builder()
@@ -413,21 +557,43 @@ mod wry_host {
                             return;
                         };
                         tokio_handle.spawn_blocking(move || {
-                            let resp = match read_preview_asset(&root, &hidden, &uri_path) {
-                                Ok((bytes, mime)) => Response::builder()
-                                    .status(200)
-                                    .header(header::CONTENT_TYPE, mime)
-                                    .header(header::CACHE_CONTROL, "no-store")
-                                    .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
-                                    .body(Cow::Owned(bytes))
-                                    .unwrap(),
-                                Err(status) => Response::builder()
-                                    .status(status)
-                                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                                    .body(Cow::Owned(
-                                        format!("Preview error ({status})").into_bytes(),
-                                    ))
-                                    .unwrap(),
+                            let resp = if uri_path == APP_STATE_ROUTE {
+                                match read_scoped_app_state_bytes(&root, &hidden, app_slug.as_deref()) {
+                                    Ok(bytes) => Response::builder()
+                                        .status(200)
+                                        .header(
+                                            header::CONTENT_TYPE,
+                                            "application/json; charset=utf-8",
+                                        )
+                                        .header(header::CACHE_CONTROL, "no-store")
+                                        .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+                                        .body(Cow::Owned(bytes))
+                                        .unwrap(),
+                                    Err(status) => Response::builder()
+                                        .status(status)
+                                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                        .body(Cow::Owned(
+                                            format!("App state error ({status})").into_bytes(),
+                                        ))
+                                        .unwrap(),
+                                }
+                            } else {
+                                match read_preview_asset(&root, &hidden, &uri_path) {
+                                    Ok((bytes, mime)) => Response::builder()
+                                        .status(200)
+                                        .header(header::CONTENT_TYPE, mime)
+                                        .header(header::CACHE_CONTROL, "no-store")
+                                        .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+                                        .body(Cow::Owned(bytes))
+                                        .unwrap(),
+                                    Err(status) => Response::builder()
+                                        .status(status)
+                                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                        .body(Cow::Owned(
+                                            format!("Preview error ({status})").into_bytes(),
+                                        ))
+                                        .unwrap(),
+                                }
                             };
                             responder.respond(resp);
                         });
@@ -443,10 +609,16 @@ mod wry_host {
                     rel_path,
                     root,
                     hidden_paths,
+                    write_protected_paths,
+                    app_slug,
+                    project_id,
                 } => {
                     let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
                     guard.root = Some(root.clone());
                     guard.hidden_paths = hidden_paths.clone();
+                    guard.write_protected_paths = write_protected_paths.clone();
+                    guard.app_slug = app_slug.clone();
+                    guard.project_id = project_id.clone();
                     custom_protocol_url(rel_path)
                 }
                 WebPreviewSource::LocalUrl(url) => {
@@ -454,10 +626,13 @@ mod wry_host {
                         return false;
                     }
                     // Disarm the custom protocol whenever switching away from local files so
-                    // a localhost page cannot read files from the previously previewed project.
+                    // a localhost page cannot read files or app state from the previously previewed project.
                     let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
                     guard.root = None;
                     guard.hidden_paths.clear();
+                    guard.write_protected_paths.clear();
+                    guard.app_slug = None;
+                    guard.project_id = None;
                     url.clone()
                 }
             };
@@ -516,6 +691,23 @@ mod wry_host {
             }
         }
 
+        /// Pushes a live `superviser-app-state` DOM event into the active WebView when the
+        /// currently loaded Project App matches `slug` (so agent state writes update the UI live).
+        pub(in super::super) fn notify_app_state_changed(&self, slug: &str) {
+            let matches_loaded = matches!(
+                &self.loaded,
+                Some(WebPreviewSource::LocalFile {
+                    app_slug: Some(active),
+                    ..
+                }) if active == slug
+            );
+            if matches_loaded && let Some(wv) = self.webview.as_ref() {
+                let _ = wv.evaluate_script(
+                    "window.dispatchEvent(new CustomEvent('superviser-app-state'));",
+                );
+            }
+        }
+
         /// Synchronizes bounds and source for an existing WebView, or defers one-time WebView
         /// creation outside GPUI's `paint` callback so Windows WebView2's message pump cannot
         /// re-enter `RefCell::borrow_mut()` or GPUI painting.
@@ -526,6 +718,7 @@ mod wry_host {
             bounds: Bounds<Pixels>,
             source: &WebPreviewSource,
             tokio_handle: tokio::runtime::Handle,
+            bus: superviser_backend::EventBus,
             data_dir: Option<PathBuf>,
         ) {
             let Ok(mut guard) = host.try_borrow_mut() else {
@@ -557,7 +750,7 @@ mod wry_host {
             window.defer(cx, move |window, _cx| {
                 // Build outside any `RefCell` borrow so synchronous Win32 message pumping in
                 // WebView2 cannot panic on re-entrant `render()` / `paint()`.
-                let built = Self::build_webview(window, scope, tokio_handle, data_dir);
+                let built = Self::build_webview(window, scope, tokio_handle, bus, data_dir);
                 if let Ok(mut guard) = host_deferred.try_borrow_mut() {
                     guard.initializing = false;
                     match built {
@@ -597,6 +790,9 @@ mod wry_host {
                 let mut guard = self.scope.write().unwrap_or_else(|e| e.into_inner());
                 guard.root = None;
                 guard.hidden_paths.clear();
+                guard.write_protected_paths.clear();
+                guard.app_slug = None;
+                guard.project_id = None;
             }
             if let Some(wv) = self.webview.as_ref() {
                 let _ = wv.load_url("about:blank");
@@ -621,6 +817,8 @@ mod fallback {
 
         pub(in super::super) fn reload(&mut self) {}
 
+        pub(in super::super) fn notify_app_state_changed(&self, _slug: &str) {}
+
         pub(in super::super) fn sync_or_defer(
             _host: &Rc<RefCell<Self>>,
             _window: &mut Window,
@@ -628,6 +826,7 @@ mod fallback {
             _bounds: Bounds<Pixels>,
             _source: &WebPreviewSource,
             _tokio_handle: tokio::runtime::Handle,
+            _bus: superviser_backend::EventBus,
             _data_dir: Option<PathBuf>,
         ) {
         }
@@ -728,6 +927,78 @@ mod tests {
         assert!(resolved.starts_with(&root));
         assert!(resolve_local_html_preview_path(&dir, "main.rs").is_err());
         assert!(resolve_local_html_preview_path(&dir, "../etc/passwd").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_app_state_bridge_enforces_slug_and_blocks_non_app_previews() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-html-preview-app-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        superviser_backend::create_project_app(
+            &dir,
+            &[],
+            &[],
+            superviser_backend::CreateProjectAppRequest {
+                slug: "checklist".into(),
+                name: "Checklist".into(),
+                description: String::new(),
+                entry: None,
+                html: "<h1>Checklist</h1>".into(),
+                initial_state: Some(serde_json::json!({"done": false})),
+                overwrite_state: false,
+            },
+        )
+        .unwrap();
+
+        // Ordinary non-app HTML previews cannot read or write state.
+        assert_eq!(read_scoped_app_state_bytes(&dir, &[], None), Err(403));
+        assert!(
+            handle_scoped_app_state_ipc(
+                &dir,
+                &[],
+                &[],
+                None,
+                r#"{"type":"set_state","slug":"checklist","state":{"done":true}}"#,
+            )
+            .is_err()
+        );
+
+        // Mismatched slug is rejected.
+        assert!(
+            handle_scoped_app_state_ipc(
+                &dir,
+                &[],
+                &[],
+                Some("checklist"),
+                r#"{"type":"set_state","slug":"other","state":{"done":true}}"#,
+            )
+            .is_err()
+        );
+
+        // Matching slug reads and writes cleanly.
+        let initial = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        let initial_val: serde_json::Value = serde_json::from_slice(&initial).unwrap();
+        assert_eq!(initial_val["done"], serde_json::json!(false));
+
+        let saved_slug = handle_scoped_app_state_ipc(
+            &dir,
+            &[],
+            &[],
+            Some("checklist"),
+            r#"{"type":"set_state","slug":"checklist","state":{"done":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(saved_slug, "checklist");
+
+        let updated = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        let updated_val: serde_json::Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated_val["done"], serde_json::json!(true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

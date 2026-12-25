@@ -20,6 +20,7 @@ pub mod mcp_rpc;
 pub mod memory;
 pub mod notify;
 pub mod pr_watch;
+pub mod project_apps;
 pub mod skills;
 pub mod speech;
 pub mod state;
@@ -36,7 +37,8 @@ pub use attachments::ImageAttachment;
 pub use automations::{
     AutomationCreator, AutomationEngine, AutomationManager, AutomationRecord, AutomationRunRecord,
     AutomationSchedule, AutomationStatus, AutomationThreadMode, AutomationToolContext,
-    AutomationToolProvider, CreateAutomationRequest, UpdateAutomationRequest,
+    AutomationToolProvider, CreateAutomationRequest, InFlightAutomationRun,
+    UpdateAutomationRequest,
 };
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use docs::{
@@ -59,6 +61,13 @@ pub use knowledge::{
 pub use pr_watch::{
     PrFailureAction, PrFixTarget, PrSuccessAction, PrToolContext, PrWatchEvent, PrWatchHarness,
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
+};
+pub use project_apps::{
+    APPS_REL_DIR, CreateProjectAppRequest, ProjectApp, ProjectAppEvent, ProjectAppManifest,
+    ProjectAppStateSource, ProjectAppToolProvider, TOOL_PROJECT_APP_CREATE, TOOL_PROJECT_APP_LIST,
+    TOOL_PROJECT_APP_STATE_READ, TOOL_PROJECT_APP_STATE_WRITE, create_project_app,
+    delete_project_app, extract_app_slug_from_rel_path, get_project_app, list_project_apps,
+    read_project_app_state, slugify_app_name, validate_app_slug, write_project_app_state,
 };
 pub use speech::{
     ActiveMeetingSnapshot, DictationDraftOutcome, MeetingDetail, MeetingFileSummary,
