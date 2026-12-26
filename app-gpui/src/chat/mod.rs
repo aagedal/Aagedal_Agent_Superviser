@@ -7894,7 +7894,7 @@ impl Render for ChatWindow {
                         .gap_0p5()
                         .child(
                             self.render_session_row(
-                                20_000 + i,
+                                40_000 + i,
                                 s,
                                 *depth,
                                 false,
@@ -7963,10 +7963,10 @@ impl Render for ChatWindow {
             {
                 let mut snap = self.sidebar_list_snapshot.borrow_mut();
                 snap.active_sessions = active_sessions;
-                snap.active_subagents = (*active_subagents).clone();
-                snap.active_pr_watches = (*active_pr_watches).clone();
+                snap.active_subagents = std::rc::Rc::clone(&active_subagents);
+                snap.active_pr_watches = std::rc::Rc::clone(&active_pr_watches);
                 snap.chat_titles = std::sync::Arc::clone(&chat_titles);
-                snap.theme_cfg = (*sidebar_theme_cfg).clone();
+                snap.theme_cfg = std::rc::Rc::clone(&sidebar_theme_cfg);
                 snap.any_subscription_session = any_subscription_session;
                 snap.palette = Some(p);
                 snap.is_dark = is_dark;
@@ -8077,10 +8077,24 @@ impl Render for ChatWindow {
                     .into_any_element(),
             );
         }
+        let last_assistant_idx: Option<usize> = self.blocks.iter().rposition(|b| {
+            matches!(b, ChatBlock::Assistant { text, .. } if !text.trim().is_empty())
+        });
+        let subagent_by_id: HashMap<&str, &SubagentRecord> = self
+            .subagents
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        let selected_proj_ref = proj.as_ref();
         let mut bi = render_start_idx;
+        let mut fold_cursor = 0usize;
         let mut expanded_fold_end: usize = 0;
         while bi < self.blocks.len() {
-            if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
+            while fold_cursor < turn_folds.len() && turn_folds[fold_cursor].start < bi {
+                fold_cursor += 1;
+            }
+            if let Some(fold) = turn_folds.get(fold_cursor).filter(|f| f.start == bi) {
+                fold_cursor += 1;
                 let has_find_hit = active_find_matches
                     .iter()
                     .any(|&m| m >= fold.start && m < fold.end);
@@ -8113,13 +8127,16 @@ impl Render for ChatWindow {
                     || inside_expanded_fold
                 {
                     let indices: Vec<usize> = (start..bi).collect();
+                    let block_refs: Vec<&ChatBlock> = slice.iter().collect();
                     rendered_blocks.push(
                         self.render_work_group(
                             group_id,
                             &indices,
-                            slice,
+                            &block_refs,
                             is_live,
                             loaded_explain_ref,
+                            selected_proj_ref,
+                            &subagent_by_id,
                             window,
                             cx,
                         )
@@ -8127,11 +8144,11 @@ impl Render for ChatWindow {
                     );
                 } else {
                     let mut filtered_indices = Vec::new();
-                    let mut filtered_blocks = Vec::new();
+                    let mut filtered_blocks: Vec<&ChatBlock> = Vec::new();
                     for (offset, b) in slice.iter().enumerate() {
                         if turn_folding::work_block_visible(b, self.tool_visibility) {
                             filtered_indices.push(start + offset);
-                            filtered_blocks.push(b.clone());
+                            filtered_blocks.push(b);
                         }
                     }
                     if !filtered_blocks.is_empty() {
@@ -8142,6 +8159,8 @@ impl Render for ChatWindow {
                                 &filtered_blocks,
                                 is_live,
                                 loaded_explain_ref,
+                                selected_proj_ref,
+                                &subagent_by_id,
                                 window,
                                 cx,
                             )
@@ -8163,9 +8182,12 @@ impl Render for ChatWindow {
                         self.render_block(
                             bi,
                             &self.blocks[bi],
+                            last_assistant_idx,
                             &active_find_matches,
                             &turn_edit_summaries,
                             loaded_explain_ref,
+                            selected_proj_ref,
+                            &subagent_by_id,
                             window,
                             cx,
                         )
@@ -11859,9 +11881,6 @@ impl Render for ChatWindow {
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, window, cx))
-            })
-            .when_some(self.active_presentation.as_ref(), |root, pres| {
-                root.child(self.render_presentation_overlay(pres, window, cx))
             })
     }
 }

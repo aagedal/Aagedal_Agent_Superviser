@@ -638,60 +638,56 @@ pub(super) fn builtin_pending_approval(
 /// underneath their parent chat (when the parent is present in the same list), returning
 /// `(session, depth)` pairs with depth capped at 2.
 pub(super) fn order_sessions_tree(sessions: Vec<SessionMeta>) -> Vec<(SessionMeta, usize)> {
-    let ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
-    let mut children_by_parent: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut roots: Vec<usize> = Vec::new();
+    let n = sessions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+    for (idx, s) in sessions.iter().enumerate() {
+        id_to_idx.entry(s.id.as_str()).or_insert(idx);
+    }
+
+    let mut children_by_parent: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots: Vec<usize> = Vec::with_capacity(n);
 
     for (idx, s) in sessions.iter().enumerate() {
-        if let Some(parent_id) = s.parent_id.as_ref()
-            && parent_id != &s.id
-            && ids.contains(parent_id)
+        if let Some(parent_id) = s.parent_id.as_deref()
+            && parent_id != s.id.as_str()
+            && let Some(&parent_idx) = id_to_idx.get(parent_id)
         {
-            children_by_parent
-                .entry(parent_id.clone())
-                .or_default()
-                .push(idx);
+            children_by_parent[parent_idx].push(idx);
         } else {
             roots.push(idx);
         }
     }
+    drop(id_to_idx);
 
     fn visit(
         idx: usize,
         depth: usize,
-        sessions: &[SessionMeta],
-        children_by_parent: &HashMap<String, Vec<usize>>,
-        visited: &mut HashSet<usize>,
+        slots: &mut [Option<SessionMeta>],
+        children_by_parent: &[Vec<usize>],
         out: &mut Vec<(SessionMeta, usize)>,
     ) {
-        if !visited.insert(idx) {
+        let Some(item) = slots[idx].take() else {
             return;
-        }
-        let item = sessions[idx].clone();
-        let id = item.id.clone();
+        };
         out.push((item, depth.min(2)));
-        if let Some(children) = children_by_parent.get(&id) {
-            for &child_idx in children {
-                visit(
-                    child_idx,
-                    depth + 1,
-                    sessions,
-                    children_by_parent,
-                    visited,
-                    out,
-                );
-            }
+        for &child_idx in &children_by_parent[idx] {
+            visit(child_idx, depth + 1, slots, children_by_parent, out);
         }
     }
 
-    let mut visited = HashSet::new();
-    let mut out = Vec::with_capacity(sessions.len());
+    let mut slots: Vec<Option<SessionMeta>> = sessions.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(n);
     for root in roots {
-        visit(root, 0, &sessions, &children_by_parent, &mut visited, &mut out);
+        visit(root, 0, &mut slots, &children_by_parent, &mut out);
     }
     // Defensive fallback in case of unexpected parent cycles.
-    for idx in 0..sessions.len() {
-        visit(idx, 0, &sessions, &children_by_parent, &mut visited, &mut out);
+    for idx in 0..n {
+        if slots[idx].is_some() {
+            visit(idx, 0, &mut slots, &children_by_parent, &mut out);
+        }
     }
     out
 }
@@ -1144,13 +1140,13 @@ pub(super) fn extract_command_cli(command: &str) -> Option<String> {
 
 /// Returns `Some(cli)` when `blocks` contains 2+ items and every item is an `execute` tool call
 /// running the same leading CLI binary.
-pub(super) fn all_same_cli(blocks: &[ChatBlock]) -> Option<String> {
+pub(super) fn all_same_cli<B: std::borrow::Borrow<ChatBlock>>(blocks: &[B]) -> Option<String> {
     if blocks.len() < 2 {
         return None;
     }
     let mut common: Option<String> = None;
     for block in blocks {
-        let ChatBlock::ToolCall(tc) = block else {
+        let ChatBlock::ToolCall(tc) = block.borrow() else {
             return None;
         };
         if tc.kind != "execute" {
@@ -1168,11 +1164,13 @@ pub(super) fn all_same_cli(blocks: &[ChatBlock]) -> Option<String> {
 
 /// Finds maximal contiguous runs of 2+ `execute` commands sharing the same leading CLI binary.
 /// Each entry is `(first_block_id, start_idx, end_idx)` relative to `blocks`.
-pub(super) fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, usize)> {
+pub(super) fn cli_sub_group_ranges<B: std::borrow::Borrow<ChatBlock>>(
+    blocks: &[B],
+) -> Vec<(usize, usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i < blocks.len() {
-        let cli = match &blocks[i] {
+        let cli = match blocks[i].borrow() {
             ChatBlock::ToolCall(tc) if tc.kind == "execute" => extract_command_cli(&tc.subject),
             _ => None,
         };
@@ -1181,7 +1179,7 @@ pub(super) fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, u
             i += 1;
             while i < blocks.len() {
                 let same = matches!(
-                    &blocks[i],
+                    blocks[i].borrow(),
                     ChatBlock::ToolCall(tc)
                         if tc.kind == "execute"
                             && extract_command_cli(&tc.subject).as_deref() == Some(cli.as_str())
@@ -1193,7 +1191,7 @@ pub(super) fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, u
                 }
             }
             if i - start >= 2 {
-                let first_id = work_group_id(&blocks[start]).unwrap_or(start);
+                let first_id = work_group_id(blocks[start].borrow()).unwrap_or(start);
                 ranges.push((first_id, start, i));
             }
         } else {
@@ -1203,14 +1201,17 @@ pub(super) fn cli_sub_group_ranges(blocks: &[ChatBlock]) -> Vec<(usize, usize, u
     ranges
 }
 
-pub(super) fn format_work_group_summary(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> String {
+pub(super) fn format_work_group_summary<B: std::borrow::Borrow<ChatBlock>>(
+    blocks: &[B],
+    subagents: &[SubagentRecord],
+) -> String {
     let mut thoughts = 0usize;
     let mut commands = 0usize;
     let mut subagent_calls = 0usize;
     let mut other_tools = 0usize;
 
     for block in blocks {
-        match block {
+        match block.borrow() {
             ChatBlock::Thinking { .. } => thoughts += 1,
             ChatBlock::ToolCall(tc) => {
                 if subagents.iter().any(|s| s.id == tc.call_id) {
@@ -1273,8 +1274,11 @@ pub(super) fn format_work_group_summary(blocks: &[ChatBlock], subagents: &[Subag
     }
 }
 
-pub(super) fn work_group_live_hint(blocks: &[ChatBlock], subagents: &[SubagentRecord]) -> Option<String> {
-    let last = blocks.last()?;
+pub(super) fn work_group_live_hint<B: std::borrow::Borrow<ChatBlock>>(
+    blocks: &[B],
+    subagents: &[SubagentRecord],
+) -> Option<String> {
+    let last = blocks.last()?.borrow();
     match last {
         ChatBlock::Thinking { .. } => Some("Thinking…".into()),
         ChatBlock::ToolCall(tc) => {

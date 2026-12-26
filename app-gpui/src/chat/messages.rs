@@ -521,9 +521,11 @@ impl ChatWindow {
         &self,
         group_id: usize,
         block_indices: &[usize],
-        blocks: &[ChatBlock],
+        blocks: &[&ChatBlock],
         is_live: bool,
         loaded_model_name: Option<&str>,
+        selected_proj: Option<&Project>,
+        subagent_by_id: &HashMap<&str, &SubagentRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -541,7 +543,7 @@ impl ChatWindow {
             .iter()
             .filter(|b| {
                 matches!(b, ChatBlock::ToolCall(tc)
-                    if self.subagents.iter().any(|s| s.id == tc.call_id && s.state.is_active()))
+                    if subagent_by_id.get(tc.call_id.as_str()).is_some_and(|s| s.state.is_active()))
             })
             .count();
         let group_open = self.expanded_work_groups.contains(&group_id) || has_pending_approval;
@@ -728,7 +730,15 @@ impl ChatWindow {
             if pure_cli.is_some() {
                 for (i, block) in blocks.iter().enumerate() {
                     let bidx = block_indices.get(i).copied();
-                    let el = self.render_work_item(block, loaded_model_name, p, window, cx);
+                    let el = self.render_work_item(
+                        block,
+                        loaded_model_name,
+                        selected_proj,
+                        subagent_by_id,
+                        p,
+                        window,
+                        cx,
+                    );
                     if let Some(orig_idx) = bidx {
                         items.push(
                             div()
@@ -765,6 +775,8 @@ impl ChatWindow {
                             &blocks[cstart..cend],
                             is_live && cend == blocks.len(),
                             loaded_model_name,
+                            selected_proj,
+                            subagent_by_id,
                             window,
                             cx,
                         );
@@ -781,7 +793,15 @@ impl ChatWindow {
                         idx = cend;
                     } else {
                         let bidx = block_indices.get(idx).copied();
-                        let el = self.render_work_item(&blocks[idx], loaded_model_name, p, window, cx);
+                        let el = self.render_work_item(
+                            blocks[idx],
+                            loaded_model_name,
+                            selected_proj,
+                            subagent_by_id,
+                            p,
+                            window,
+                            cx,
+                        );
                         if let Some(orig_idx) = bidx {
                             items.push(
                                 div()
@@ -830,9 +850,11 @@ impl ChatWindow {
         &self,
         cli_group_id: usize,
         cli: &str,
-        blocks: &[ChatBlock],
+        blocks: &[&ChatBlock],
         is_live: bool,
         loaded_model_name: Option<&str>,
+        selected_proj: Option<&Project>,
+        subagent_by_id: &HashMap<&str, &SubagentRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -970,18 +992,30 @@ impl ChatWindow {
                         .border_l_1()
                         .border_color(p.line.opacity(0.55))
                         .children(
-                            blocks
-                                .iter()
-                                .map(|b| self.render_work_item(b, loaded_model_name, p, window, cx).into_any_element()),
+                            blocks.iter().map(|b| {
+                                self.render_work_item(
+                                    b,
+                                    loaded_model_name,
+                                    selected_proj,
+                                    subagent_by_id,
+                                    p,
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element()
+                            }),
                         ),
                 )
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_work_item(
         &self,
         block: &ChatBlock,
         loaded_model_name: Option<&str>,
+        selected_proj: Option<&Project>,
+        subagent_by_id: &HashMap<&str, &SubagentRecord>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -990,7 +1024,15 @@ impl ChatWindow {
             ChatBlock::Thinking { id, text, open, .. } => {
                 self.render_work_thinking(*id, text, *open, p, window, cx)
             }
-            ChatBlock::ToolCall(tc) => self.render_work_tool_call(tc, loaded_model_name, p, window, cx),
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(
+                tc,
+                loaded_model_name,
+                selected_proj,
+                subagent_by_id,
+                p,
+                window,
+                cx,
+            ),
             _ => div(),
         }
     }
@@ -1269,16 +1311,19 @@ impl ChatWindow {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_work_tool_call(
         &self,
         tc: &ToolCallBlock,
         loaded_model_name: Option<&str>,
+        selected_proj: Option<&Project>,
+        subagent_by_id: &HashMap<&str, &SubagentRecord>,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        if let Some(sub) = self.subagents.iter().find(|s| s.id == tc.call_id).cloned() {
-            return self.render_work_subagent_row(tc.id, &sub, p, cx);
+        if let Some(&sub) = subagent_by_id.get(tc.call_id.as_str()) {
+            return self.render_work_subagent_row(tc.id, sub, p, cx);
         }
         let ToolCallBlock {
             id,
@@ -1308,14 +1353,9 @@ impl ChatWindow {
             _ => p.muted,
         };
 
-        let selected_proj = self
-            .selected_project
-            .as_deref()
-            .and_then(|pid| self.backend.app.project(pid));
         let project_name = selected_proj
-            .as_ref()
-            .map(|pr| pr.name.clone())
-            .unwrap_or_else(|| "the project".into());
+            .map(|pr| pr.name.as_str())
+            .unwrap_or("the project");
         let tool_guide = crate::learn::resolve_tool_guide(
             kind,
             tc.raw["name"].as_str(),
@@ -1341,7 +1381,7 @@ impl ChatWindow {
                     )
                 }
             } else if tool_guide.id == crate::learn::TOOL_EXECUTE_GUIDE.id {
-                selected_proj.as_ref().map(|pr| {
+                selected_proj.map(|pr| {
                     let iso = match pr.isolation {
                         Isolation::MacosSandbox => "macOS Seatbelt sandbox",
                         Isolation::LinuxVm => "Linux VM container",
@@ -1766,20 +1806,7 @@ impl ChatWindow {
                                                                 out_for_clip.clone(),
                                                             ),
                                                         );
-                                                        this.copied_block = Some(out_copy_id);
-                                                        cx.notify();
-                                                        cx.spawn(async move |this, cx| {
-                                                            cx.background_executor()
-                                                                .timer(Duration::from_secs(2))
-                                                                .await;
-                                                            let _ = this.update(cx, |this, cx| {
-                                                                if this.copied_block == Some(out_copy_id) {
-                                                                    this.copied_block = None;
-                                                                    cx.notify();
-                                                                }
-                                                            });
-                                                        })
-                                                        .detach();
+                                                        this.mark_block_copied(out_copy_id, cx);
                                                     })),
                                             ),
                                     )
@@ -1952,14 +1979,24 @@ impl ChatWindow {
         out
     }
 
+    fn assistant_block_text(&self, block_id: usize) -> Option<String> {
+        self.blocks.iter().find_map(|b| match b {
+            ChatBlock::Assistant { id, text, .. } if *id == block_id => Some(text.clone()),
+            _ => None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
         &self,
         block_idx: usize,
         block: &ChatBlock,
+        last_assistant_idx: Option<usize>,
         active_find_matches: &[usize],
         turn_edit_summaries: &HashMap<usize, (usize, usize, usize, bool)>,
         loaded_model_name: Option<&str>,
+        selected_proj: Option<&Project>,
+        subagent_by_id: &HashMap<&str, &SubagentRecord>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2203,20 +2240,7 @@ impl ChatWindow {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     copy_text.clone(),
                                                 ));
-                                                this.copied_block = Some(user_copy_id);
-                                                cx.notify();
-                                                cx.spawn(async move |this, cx| {
-                                                    cx.background_executor()
-                                                        .timer(Duration::from_secs(2))
-                                                        .await;
-                                                    let _ = this.update(cx, |this, cx| {
-                                                        if this.copied_block == Some(user_copy_id) {
-                                                            this.copied_block = None;
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                })
-                                                .detach();
+                                                this.mark_block_copied(user_copy_id, cx);
                                             })),
                                     )
                                 })
@@ -2306,7 +2330,6 @@ impl ChatWindow {
                 let is_live = key == "live-text" || key == "current" || is_trailing_streaming;
                 let show_actions = has_text && !is_live;
                 let copied = self.copied_block == Some(block_id);
-                let copy_text = text.clone();
                 let fork_keep = (self.engine == ChatEngine::Builtin
                     && self.active_session.is_some()
                     && !self.busy
@@ -2642,10 +2665,6 @@ impl ChatWindow {
                         } else {
                             "Copy reply markdown".into()
                         };
-                        let docx_text = copy_text.clone();
-                        let quote_src_text = copy_text.clone();
-                        let side_src_text = copy_text.clone();
-                        let save_meeting_text = copy_text.clone();
                         let has_project = self.selected_project.is_some();
                         let can_save_meeting = self.desk_selected_meeting.is_some()
                             || (self.chat_mode.is_desk() && !self.desk_meetings.is_empty());
@@ -2656,9 +2675,7 @@ impl ChatWindow {
                             .unwrap_or_else(|| {
                                 "Save reply into latest meeting's ## Summary section".into()
                             });
-                        let is_latest_assistant = !self.blocks[block_idx + 1..].iter().any(|b| {
-                            matches!(b, ChatBlock::Assistant { text, .. } if !text.trim().is_empty())
-                        });
+                        let is_latest_assistant = last_assistant_idx == Some(block_idx);
                         let can_regenerate = is_latest_assistant && !self.busy && !self.compacting;
                         col.child(
                             h_flex()
@@ -2718,10 +2735,12 @@ impl ChatWindow {
                                             Tooltip::new(copy_tip.clone()).build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_text.clone(),
-                                            ));
-                                            this.mark_block_copied(block_id, cx);
+                                            if let Some(reply) = this.assistant_block_text(block_id) {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    reply,
+                                                ));
+                                                this.mark_block_copied(block_id, cx);
+                                            }
                                         }))
                                         .child(
                                             Icon::new(if copied {
@@ -2733,7 +2752,6 @@ impl ChatWindow {
                                         ),
                                 )
                                 .child({
-                                    let quote_text = quote_src_text.clone();
                                     div()
                                         .id(("quote-msg", block_id))
                                         .size(px(24.0))
@@ -2750,17 +2768,18 @@ impl ChatWindow {
                                                 .build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.quote_assistant_block(
-                                                block_idx,
-                                                &quote_text,
-                                                window,
-                                                cx,
-                                            );
+                                            if let Some(reply) = this.assistant_block_text(block_id) {
+                                                this.quote_assistant_block(
+                                                    block_idx,
+                                                    &reply,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }))
                                         .child(Icon::new(IconName::MessageSquare).size(px(13.0)))
                                 })
                                 .child({
-                                    let side_text = side_src_text.clone();
                                     div()
                                         .id(("side-chat-msg", block_id))
                                         .size(px(24.0))
@@ -2777,17 +2796,18 @@ impl ChatWindow {
                                                 .build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_side_chat(
-                                                Some(side_text.clone()),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
+                                            if let Some(reply) = this.assistant_block_text(block_id) {
+                                                this.open_side_chat(
+                                                    Some(reply),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }))
                                         .child(Icon::new(IconName::MessagesSquare).size(px(13.0)))
                                 })
                                 .child({
-                                    let speak_text = side_src_text.clone();
                                     let speaking = self
                                         .tts_child
                                         .as_ref()
@@ -2816,7 +2836,9 @@ impl ChatWindow {
                                             .build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_read_aloud(block_id, &speak_text, cx);
+                                            if let Some(reply) = this.assistant_block_text(block_id) {
+                                                this.toggle_read_aloud(block_id, &reply, cx);
+                                            }
                                         }))
                                         .child(
                                             Icon::new(if speaking {
@@ -2845,10 +2867,11 @@ impl ChatWindow {
                                                     .build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.export_markdown_reply_to_docx(
-                                                    docx_text.clone(),
-                                                    cx,
-                                                );
+                                                if let Some(reply) =
+                                                    this.assistant_block_text(block_id)
+                                                {
+                                                    this.export_markdown_reply_to_docx(reply, cx);
+                                                }
                                             }))
                                             .child(Icon::new(IconName::FileText).size(px(13.0))),
                                     )
@@ -2870,11 +2893,13 @@ impl ChatWindow {
                                                 Tooltip::new(meeting_tip.clone()).build(window, cx)
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.save_text_as_desk_meeting_summary(
-                                                    save_meeting_text.clone(),
-                                                    window,
-                                                    cx,
-                                                );
+                                                if let Some(reply) =
+                                                    this.assistant_block_text(block_id)
+                                                {
+                                                    this.save_text_as_desk_meeting_summary(
+                                                        reply, window, cx,
+                                                    );
+                                                }
                                             }))
                                             .child(Icon::new(IconName::Sparkles).size(px(13.0))),
                                     )
@@ -3014,9 +3039,15 @@ impl ChatWindow {
                         )
                     })
             }
-            ChatBlock::ToolCall(tc) => {
-                self.render_work_tool_call(tc, loaded_model_name, p, window, cx)
-            }
+            ChatBlock::ToolCall(tc) => self.render_work_tool_call(
+                tc,
+                loaded_model_name,
+                selected_proj,
+                subagent_by_id,
+                p,
+                window,
+                cx,
+            ),
             ChatBlock::Compaction {
                 id,
                 before_index,
@@ -3184,20 +3215,7 @@ impl ChatWindow {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
-                                            this.copied_block = Some(status_copy_id);
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_secs(2))
-                                                    .await;
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if this.copied_block == Some(status_copy_id) {
-                                                        this.copied_block = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
+                                            this.mark_block_copied(status_copy_id, cx);
                                         })),
                                 )
                             })

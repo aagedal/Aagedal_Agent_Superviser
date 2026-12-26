@@ -38,6 +38,9 @@ impl RightDockTab {
 pub(super) struct ViewedFile {
     pub(super) path: String,
     pub(super) lines: Vec<String>,
+    /// Pre-tokenized syntax spans matching `lines`, computed once on load/save so render frames
+    /// never re-lex the file on every paint.
+    pub(super) highlighted_lines: Vec<Vec<(SharedString, SyntaxKind)>>,
     pub(super) truncated: bool,
     pub(super) is_binary: bool,
     pub(super) byte_len: u64,
@@ -46,7 +49,55 @@ pub(super) struct ViewedFile {
     pub(super) selection: Option<(usize, usize)>,
 }
 
+fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<Vec<(SharedString, SyntaxKind)>> {
+    if is_binary {
+        return Vec::new();
+    }
+    let lang = detect_syntax_lang(path);
+    lines
+        .iter()
+        .map(|line| {
+            if line.is_empty() {
+                Vec::new()
+            } else {
+                highlight_code_line(line, lang)
+                    .into_iter()
+                    .map(|(text, kind)| (SharedString::from(text), kind))
+                    .collect()
+            }
+        })
+        .collect()
+}
+
 impl ViewedFile {
+    pub(super) fn from_preview(
+        path: String,
+        lines: Vec<String>,
+        truncated: bool,
+        is_binary: bool,
+        byte_len: u64,
+        highlight_line: Option<usize>,
+    ) -> Self {
+        let highlighted_lines = pretokenize_lines(&path, &lines, is_binary);
+        Self {
+            path,
+            lines,
+            highlighted_lines,
+            truncated,
+            is_binary,
+            byte_len,
+            highlight_line,
+            selection: highlight_line.map(|l| (l, l)),
+        }
+    }
+
+    pub(super) fn update_lines(&mut self, lines: Vec<String>, byte_len: u64, truncated: bool) {
+        self.highlighted_lines = pretokenize_lines(&self.path, &lines, self.is_binary);
+        self.lines = lines;
+        self.byte_len = byte_len;
+        self.truncated = truncated;
+    }
+
     pub(super) fn select_line(&mut self, line: usize, extend: bool) {
         if extend
             && let Some((anchor, _)) = self.selection
@@ -386,18 +437,16 @@ pub(super) fn syntax_color(kind: SyntaxKind, p: crate::theme::Palette, is_dark: 
     }
 }
 
-/// Renders a single syntax-highlighted code line as an inline flex row of spans.
-pub(super) fn render_syntax_line(
-    line: &str,
-    lang: SyntaxLang,
+/// Renders pre-tokenized syntax spans for a code line without re-lexing per frame.
+pub(super) fn render_syntax_tokens(
+    tokens: &[(SharedString, SyntaxKind)],
     p: crate::theme::Palette,
     is_dark: bool,
 ) -> Div {
-    let tokens = highlight_code_line(line, lang);
     let mut row = h_flex().min_w_0().items_baseline().flex_wrap();
     for (text, kind) in tokens {
-        let color = syntax_color(kind, p, is_dark);
-        row = row.child(div().text_color(color).child(text));
+        let color = syntax_color(*kind, p, is_dark);
+        row = row.child(div().text_color(color).child(text.clone()));
     }
     row
 }
@@ -562,15 +611,14 @@ impl ChatWindow {
                 match res {
                     Ok(preview) => {
                         let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
-                        this.viewed_file = Some(ViewedFile {
-                            path: preview.path,
+                        this.viewed_file = Some(ViewedFile::from_preview(
+                            preview.path,
                             lines,
-                            truncated: preview.truncated,
-                            is_binary: preview.is_binary,
-                            byte_len: preview.byte_len,
-                            highlight_line: target_line,
-                            selection: target_line.map(|l| (l, l)),
-                        });
+                            preview.truncated,
+                            preview.is_binary,
+                            preview.byte_len,
+                            target_line,
+                        ));
                         this.file_viewer_error = None;
                     }
                     Err(err) => {
@@ -646,15 +694,14 @@ impl ChatWindow {
                         let can_edit = start_editing && !preview.is_binary && !preview.truncated;
                         let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
                         this.file_modal = Some(FileModalState {
-                            file: ViewedFile {
-                                path: preview.path,
+                            file: ViewedFile::from_preview(
+                                preview.path,
                                 lines,
-                                truncated: preview.truncated,
-                                is_binary: preview.is_binary,
-                                byte_len: preview.byte_len,
-                                highlight_line: target_line,
-                                selection: target_line.map(|l| (l, l)),
-                            },
+                                preview.truncated,
+                                preview.is_binary,
+                                preview.byte_len,
+                                target_line,
+                            ),
                             editing: can_edit,
                             saving: false,
                             error: None,
@@ -755,17 +802,15 @@ impl ChatWindow {
                     Ok(preview) => {
                         let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
                         let saved_path = preview.path.clone();
-                        modal.file.lines = lines.clone();
-                        modal.file.byte_len = preview.byte_len;
-                        modal.file.truncated = preview.truncated;
+                        modal
+                            .file
+                            .update_lines(lines.clone(), preview.byte_len, preview.truncated);
                         modal.editing = false;
                         modal.error = None;
                         if let Some(viewed) = this.viewed_file.as_mut()
                             && viewed.path == saved_path
                         {
-                            viewed.lines = lines;
-                            viewed.byte_len = preview.byte_len;
-                            viewed.truncated = preview.truncated;
+                            viewed.update_lines(lines, preview.byte_len, preview.truncated);
                         }
                         this.refresh_git(false, cx);
                         this.refresh_diff_drawer(cx);
@@ -901,7 +946,6 @@ impl ChatWindow {
                     })
                     .when_some(self.file_modal.as_ref(), |card, modal| {
                         let viewed = &modal.file;
-                        let lang = detect_syntax_lang(&viewed.path);
                         let line_count = viewed.lines.len();
                         let sel_range = viewed.selected_range();
                         let path_copy = viewed.path.clone();
@@ -1272,10 +1316,14 @@ impl ChatWindow {
                                                                     .line_height(px(17.0))
                                                                     .child(if line.is_empty() {
                                                                         div().child(" ")
-                                                                    } else {
-                                                                        render_syntax_line(
-                                                                            line, lang, p, is_dark,
+                                                                    } else if let Some(tokens) =
+                                                                        viewed.highlighted_lines.get(idx)
+                                                                    {
+                                                                        render_syntax_tokens(
+                                                                            tokens, p, is_dark,
                                                                         )
+                                                                    } else {
+                                                                        div().child(line.clone())
                                                                     }),
                                                             )
                                                     }),
@@ -1596,7 +1644,6 @@ impl ChatWindow {
             .unwrap_or_default();
 
         if let Some(ref viewed) = self.viewed_file {
-            let lang = detect_syntax_lang(&viewed.path);
             let path_copy = viewed.path.clone();
             let path_file_copy = viewed.path.clone();
             let path_edit_modal = viewed.path.clone();
@@ -1919,8 +1966,12 @@ impl ChatWindow {
                                                     .line_height(px(17.0))
                                                     .child(if line.is_empty() {
                                                         div().child(" ")
+                                                    } else if let Some(tokens) =
+                                                        viewed.highlighted_lines.get(idx)
+                                                    {
+                                                        render_syntax_tokens(tokens, p, is_dark)
                                                     } else {
-                                                        render_syntax_line(line, lang, p, is_dark)
+                                                        div().child(line.clone())
                                                     }),
                                             )
                                     },
@@ -2157,20 +2208,19 @@ mod tests {
 
     #[test]
     fn line_range_selection_and_quote_chip_work_in_both_directions() {
-        let mut vf = ViewedFile {
-            path: "src/lib.rs".into(),
-            lines: vec![
+        let mut vf = ViewedFile::from_preview(
+            "src/lib.rs".into(),
+            vec![
                 "line 1".into(),
                 "line 2".into(),
                 "line 3".into(),
                 "line 4".into(),
             ],
-            truncated: false,
-            is_binary: false,
-            byte_len: 28,
-            highlight_line: None,
-            selection: None,
-        };
+            false,
+            false,
+            28,
+            None,
+        );
         vf.select_line(3, false);
         assert_eq!(vf.selected_range(), Some((3, 3)));
         vf.select_line(1, true);
