@@ -4529,8 +4529,13 @@ impl ChatWindow {
         };
         let can_create = superviser_core::project::sanitize_project_folder_name(&typed).is_ok();
         let is_dark = cx.theme().mode == ThemeMode::Dark;
-        let warning_state = self.pending_core_folder_warning.clone();
-        let error_msg = self.new_project_error.clone();
+        let (warning_state, error_msg) = match self.active_modal.as_ref() {
+            Some(ActiveModal::NewProject {
+                error,
+                pending_core_folder_warning,
+            }) => (pending_core_folder_warning.clone(), error.clone()),
+            _ => (None, None),
+        };
 
         div()
             .id("new-project-backdrop")
@@ -4977,7 +4982,7 @@ impl ChatWindow {
         crate::ui::modal_backdrop("shortcuts-help-backdrop", is_dark, move |window, cx| {
             if let Some(view) = view_close.upgrade() {
                 view.update(cx, |this, cx| {
-                    this.show_shortcuts_help = false;
+                    this.active_modal = None;
                     this.focus_composer(window, cx);
                     cx.notify();
                 });
@@ -5031,7 +5036,7 @@ impl ChatWindow {
                                 .xsmall()
                                 .label("Close (Esc)")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_shortcuts_help = false;
+                                    this.active_modal = None;
                                     this.focus_composer(window, cx);
                                     cx.notify();
                                 })),
@@ -5120,7 +5125,7 @@ impl ChatWindow {
         crate::ui::modal_backdrop("image-lightbox-backdrop", is_dark, move |window, cx| {
             if let Some(view) = view_close_img.upgrade() {
                 view.update(cx, |this, cx| {
-                    this.inspected_image = None;
+                    this.active_modal = None;
                     this.focus_composer(window, cx);
                     cx.notify();
                 });
@@ -5223,7 +5228,7 @@ impl ChatWindow {
                                                     window,
                                                     cx,
                                                 );
-                                                this.inspected_image = None;
+                                                this.active_modal = None;
                                                 this.focus_composer(window, cx);
                                                 cx.notify();
                                             })),
@@ -5235,7 +5240,7 @@ impl ChatWindow {
                                         .xsmall()
                                         .label("Close (Esc)")
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.inspected_image = None;
+                                            this.active_modal = None;
                                             this.focus_composer(window, cx);
                                             cx.notify();
                                         })),

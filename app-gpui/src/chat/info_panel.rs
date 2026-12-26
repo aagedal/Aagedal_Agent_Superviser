@@ -561,9 +561,8 @@ impl ChatWindow {
         let root_tip = format!("Open {} in Finder", active_root.display());
         let active_wt = self.active_chat_worktree();
 
-        let installed_editors = files::editors();
-        let configured_editor = self.backend.app.default_editor();
-        let resolved_editor = files::resolve_default_editor(configured_editor.as_deref());
+        let installed_editors = self.cached_installed_editors();
+        let resolved_editor = self.cached_resolved_default_editor();
         let editor_row_label = match resolved_editor {
             Some(ed) => format!("Open in {}", files::short_editor_label(ed)),
             None => "Open in Finder".to_string(),

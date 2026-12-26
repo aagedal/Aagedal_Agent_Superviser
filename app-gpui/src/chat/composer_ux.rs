@@ -476,7 +476,9 @@ impl ChatWindow {
     ) {
         if self.stash_current_composer_if_non_empty(cx) {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
-            self.show_stash_drawer = false;
+            if matches!(self.active_modal, Some(ActiveModal::StashDrawer)) {
+                self.active_modal = None;
+            }
             self.show_toast(
                 format!(
                     "Stashed prompt ({} saved — press ⌘S in an empty composer to restore).",
@@ -496,7 +498,11 @@ impl ChatWindow {
         if self.prompt_stash.len() == 1 {
             self.restore_stashed_prompt(0, window, cx);
         } else {
-            self.show_stash_drawer = !self.show_stash_drawer;
+            if matches!(self.active_modal, Some(ActiveModal::StashDrawer)) {
+                self.active_modal = None;
+            } else {
+                self.active_modal = Some(ActiveModal::StashDrawer);
+            }
             self.stash_selected = 0;
             cx.notify();
         }
@@ -523,7 +529,9 @@ impl ChatWindow {
         self.pending_pasted_texts = entry.pasted_texts;
         self.pending_quotes = entry.quotes;
         self.pending_secrets = entry.secrets;
-        self.show_stash_drawer = false;
+        if matches!(self.active_modal, Some(ActiveModal::StashDrawer)) {
+            self.active_modal = None;
+        }
         self.stash_selected = 0;
         cx.notify();
     }
@@ -534,7 +542,9 @@ impl ChatWindow {
         }
         self.prompt_stash.remove(idx);
         if self.prompt_stash.is_empty() {
-            self.show_stash_drawer = false;
+            if matches!(self.active_modal, Some(ActiveModal::StashDrawer)) {
+                self.active_modal = None;
+            }
         } else if self.stash_selected >= self.prompt_stash.len() {
             self.stash_selected = self.prompt_stash.len() - 1;
         }
@@ -647,14 +657,15 @@ impl ChatWindow {
     ) {
         let candidates = self.recent_switcher_candidates(cx);
         if candidates.len() < 2 {
-            self.show_recent_switcher = false;
+            if matches!(self.active_modal, Some(ActiveModal::RecentSwitcher)) {
+                self.active_modal = None;
+            }
             self.switch_mru_chat(reverse, window, cx);
             cx.notify();
             return;
         }
-        if !self.show_recent_switcher {
-            self.close_all_modals();
-            self.show_recent_switcher = true;
+        if !matches!(self.active_modal, Some(ActiveModal::RecentSwitcher)) {
+            self.active_modal = Some(ActiveModal::RecentSwitcher);
             let first_is_current = candidates.first().is_some_and(|c| {
                 self.selected_project.as_deref() == Some(c.project_id.as_str())
                     && self.active_session.as_deref() == Some(c.id.as_str())
@@ -683,7 +694,9 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let candidates = self.recent_switcher_candidates(cx);
-        self.show_recent_switcher = false;
+        if matches!(self.active_modal, Some(ActiveModal::RecentSwitcher)) {
+            self.active_modal = None;
+        }
         if let Some(target) = candidates
             .get(self.recent_switcher_selected)
             .or_else(|| candidates.first())
@@ -742,7 +755,9 @@ impl ChatWindow {
                             .xsmall()
                             .icon(IconName::Close)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_stash_drawer = false;
+                                if matches!(this.active_modal, Some(ActiveModal::StashDrawer)) {
+                                    this.active_modal = None;
+                                }
                                 cx.notify();
                             })),
                     ),
@@ -832,7 +847,7 @@ impl ChatWindow {
             .justify_center()
             .pt(px(88.0))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.show_recent_switcher = false;
+                this.active_modal = None;
                 this.focus_composer(window, cx);
                 cx.notify();
             }))
@@ -910,7 +925,7 @@ impl ChatWindow {
                                     .when(is_sel, |d| d.bg(p.selected))
                                     .hover(move |d| d.bg(p.hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.show_recent_switcher = false;
+                                        this.active_modal = None;
                                         this.mark_sidebar_user_action();
                                         this.open_session(
                                             pid.clone(),

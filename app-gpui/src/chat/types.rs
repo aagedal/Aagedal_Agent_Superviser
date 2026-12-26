@@ -3,7 +3,7 @@
 use super::*;
 
 /// Sidebar quick-filter mode for focusing on active or attention-needing threads.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(super) enum SidebarFilter {
     #[default]
     All,
@@ -87,12 +87,57 @@ impl ChatEngine {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum DiffScope {
+    #[default]
     WorkingTree,
     ThisChat,
     /// Checkpoint delta produced by a single turn (anchored at its user `msg_index`).
     Turn(usize),
+}
+
+/// Payload for the quick-view & inline-edit file modal dialog.
+#[derive(Clone, Debug)]
+pub(super) enum FileModalTarget {
+    Loading(String),
+    Loaded(Box<super::file_viewer::FileModalState>),
+}
+
+/// Unified single source of truth for mutually exclusive top-level modal overlays in `ChatWindow`.
+/// Enforces mutual exclusion by construction and drives `has_blocking_modal()`,
+/// `any_modal_over_preview`, `close_all_modals()`, focus trapping, and `Esc` dismissal.
+#[derive(Clone)]
+pub(super) enum ActiveModal {
+    CommandPalette,
+    ShortcutsHelp,
+    ProjectsPopout,
+    NewChat,
+    NewProject {
+        error: Option<String>,
+        pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
+    },
+    RecentSwitcher,
+    StashDrawer,
+    SnoozePicker {
+        project_id: String,
+        session_id: String,
+        title: String,
+    },
+    FileViewer(FileModalTarget),
+    ImageInspector(Box<AttachedImage>),
+}
+
+impl ActiveModal {
+    /// Returns `true` when this modal traps `ChatWindow`-level keyboard actions & shortcuts.
+    pub(super) fn is_blocking(&self) -> bool {
+        !matches!(self, Self::StashDrawer)
+    }
+
+    /// Returns `true` when this modal renders over the main canvas and must hide the native
+    /// WKWebView preview surface.
+    pub(super) fn covers_preview(&self) -> bool {
+        !matches!(self, Self::StashDrawer)
+    }
 }
 
 /// Top-level chat workflow mode in the built-in harness:

@@ -113,27 +113,35 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.mark_sidebar_user_action();
+        self.bump_sidebar_partition_gen();
         let key = (project_id.clone(), session_id.clone());
         let next = !self.pinned.contains(&key);
+        let mut clear_archived = false;
+        let mut clear_snoozed = false;
         if next {
             self.pinned.insert(key.clone());
             // Pinning an archived or snoozed thread restores it automatically.
-            if self.archived.remove(&key) {
-                let _ = self.backend.app.set_chat_archived(&project_id, &session_id, false);
-            }
-            if self.snoozed.remove(&key).is_some() {
-                let _ = self.backend.app.set_chat_snoozed(&project_id, &session_id, None);
-            }
+            clear_archived = self.archived.remove(&key);
+            clear_snoozed = self.snoozed.remove(&key).is_some();
         } else {
             self.pinned.remove(&key);
         }
-        if let Err(e) = self
-            .backend
-            .app
-            .set_chat_pinned(&project_id, &session_id, next)
-        {
-            tracing::warn!("saving pinned chat state: {e:#}");
-        }
+        let pid_bg = project_id;
+        let sid_bg = session_id;
+        self.persist_chat_meta_async(
+            "pinned state",
+            move |app| {
+                if clear_archived {
+                    app.set_chat_archived(&pid_bg, &sid_bg, false)?;
+                }
+                if clear_snoozed {
+                    app.set_chat_snoozed(&pid_bg, &sid_bg, None)?;
+                }
+                app.set_chat_pinned(&pid_bg, &sid_bg, next)?;
+                Ok(())
+            },
+            cx,
+        );
         self.show_toast(
             if next {
                 "Pinned thread to top of sidebar.".into()
@@ -256,6 +264,7 @@ impl ChatWindow {
                     return;
                 }
                 this.mark_sidebar_user_action();
+                this.bump_sidebar_partition_gen();
                 this.sidebar_search_hits = hits
                     .into_iter()
                     .map(|(pid, hit)| ((pid, hit.chat_id.clone()), hit))
@@ -327,28 +336,138 @@ impl ChatWindow {
     }
 
     pub(super) fn display_session_title(&self, s: &SessionMeta) -> String {
+        if let Some((_, opt)) = self
+            .optimistic_chat_titles
+            .get(&(s.project_id.clone(), s.id.clone()))
+        {
+            return opt.clone().unwrap_or_else(|| s.title.clone());
+        }
         self.backend
             .app
             .chat_title(&s.project_id, &s.id)
             .unwrap_or_else(|| s.title.clone())
     }
 
-    /// Partitions filtered sessions into `(pinned, active, working, snoozed, archived, group_by_project, search_empty)`
+    pub(super) fn chat_titles_snapshot_with_optimistic(
+        &self,
+    ) -> Arc<HashMap<String, String>> {
+        let base = self.backend.app.chat_titles_snapshot();
+        if self.optimistic_chat_titles.is_empty() {
+            return base;
+        }
+        let mut merged = (*base).clone();
+        for ((pid, sid), (_, opt)) in &self.optimistic_chat_titles {
+            let k = format!("{pid}/{sid}");
+            match opt {
+                Some(t) => {
+                    merged.insert(k, t.clone());
+                }
+                None => {
+                    merged.remove(&k);
+                }
+            }
+        }
+        Arc::new(merged)
+    }
+
+    /// Bumps the sidebar partition mutation counter so the memoized partition recomputes on next read.
+    pub(super) fn bump_sidebar_partition_gen(&mut self) {
+        self.sidebar_partition_gen = self.sidebar_partition_gen.wrapping_add(1);
+    }
+
+    fn sidebar_partition_fingerprint(&self, query: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.sidebar_partition_gen.hash(&mut h);
+        self.list_gen.hash(&mut h);
+        self.sidebar_search_gen.hash(&mut h);
+        self.optimistic_title_seq.hash(&mut h);
+        query.hash(&mut h);
+        self.filter_project.hash(&mut h);
+        self.sidebar_filter.hash(&mut h);
+        self.sidebar_group_by_project.hash(&mut h);
+        self.active_session.hash(&mut h);
+        self.selected_project.hash(&mut h);
+        self.sessions.len().hash(&mut h);
+        self.archived.len().hash(&mut h);
+        self.snoozed.len().hash(&mut h);
+        self.pinned.len().hash(&mut h);
+        self.sidebar_search_hits.len().hash(&mut h);
+        self.working_since_by_session.len().hash(&mut h);
+        self.errored_sessions.len().hash(&mut h);
+        self.done_sessions.len().hash(&mut h);
+        self.pending_user_questions_by_session.len().hash(&mut h);
+
+        // Include order-independent XOR hashes for small dynamic state sets so even same-count
+        // swaps (e.g. session A finishes while session B starts) invalidate the cache immediately.
+        let xor_set = |iter: &mut dyn Iterator<Item = &String>| -> u64 {
+            let mut acc = 0u64;
+            for item in iter {
+                let mut ih = std::collections::hash_map::DefaultHasher::new();
+                item.hash(&mut ih);
+                acc ^= ih.finish();
+            }
+            acc
+        };
+        let mut w_it = self.working_since_by_session.keys();
+        xor_set(&mut w_it).hash(&mut h);
+        let mut e_it = self.errored_sessions.iter();
+        xor_set(&mut e_it).hash(&mut h);
+        let mut d_it = self.done_sessions.iter();
+        xor_set(&mut d_it).hash(&mut h);
+        let mut q_it = self.pending_user_questions_by_session.keys();
+        xor_set(&mut q_it).hash(&mut h);
+        let mut appr_xor = 0u64;
+        let mut appr_count = 0usize;
+        for (sid, list) in &self.pending_approvals_by_session {
+            if !list.is_empty() {
+                appr_count += 1;
+                let mut ih = std::collections::hash_map::DefaultHasher::new();
+                sid.hash(&mut ih);
+                appr_xor ^= ih.finish();
+            }
+        }
+        appr_count.hash(&mut h);
+        appr_xor.hash(&mut h);
+
+        let mut pair_xor = 0u64;
+        for (p, s) in &self.archived {
+            let mut ih = std::collections::hash_map::DefaultHasher::new();
+            (0u8, p, s).hash(&mut ih);
+            pair_xor ^= ih.finish();
+        }
+        for (p, s) in &self.pinned {
+            let mut ih = std::collections::hash_map::DefaultHasher::new();
+            (1u8, p, s).hash(&mut ih);
+            pair_xor ^= ih.finish();
+        }
+        for ((p, s), ts) in &self.snoozed {
+            let mut ih = std::collections::hash_map::DefaultHasher::new();
+            (2u8, p, s, ts).hash(&mut ih);
+            pair_xor ^= ih.finish();
+        }
+        pair_xor.hash(&mut h);
+
+        h.finish()
+    }
+
+    /// Memoized partition of filtered sessions into `(pinned, active, working, snoozed, archived,
+    /// group_by_project, search_empty)` behind a mutation generation counter + state fingerprint,
     /// using the exact same rules for both sidebar rendering and keyboard navigation (`⌘1`–`⌘9`).
     pub(super) fn partition_sidebar_sessions(
         &self,
         cx: &App,
-    ) -> (
-        SessionTree,
-        SessionTree,
-        SessionTree,
-        SessionTree,
-        SessionTree,
-        bool,
-        bool,
-    ) {
+    ) -> Arc<PartitionedSidebarSessions> {
+        let query = self.sidebar_search.read(cx).value().trim().to_string();
+        let fp = self.sidebar_partition_fingerprint(&query);
+        if let Some((cached_fp, hit)) = self.sidebar_partition_cache.borrow().as_ref()
+            && *cached_fp == fp
+        {
+            return Arc::clone(hit);
+        }
+
         let (all_active_sessions, archived_sessions) = self.filtered_sessions(cx);
-        let search_empty = self.sidebar_search.read(cx).value().trim().is_empty();
+        let search_empty = query.is_empty();
         let group_by_project = self.sidebar_group_by_project
             && search_empty
             && self.filter_project.is_none()
@@ -388,30 +507,38 @@ impl ChatWindow {
             self.snooze_wake_at(&s.project_id, &s.id)
                 .unwrap_or(u64::MAX)
         });
-        (
-            pinned_sessions,
-            active_sessions,
-            working_sessions,
-            snoozed_sessions,
-            archived_sessions,
+        let built = Arc::new(PartitionedSidebarSessions {
+            pinned: pinned_sessions,
+            active: active_sessions,
+            working: working_sessions,
+            snoozed: snoozed_sessions,
+            archived: archived_sessions,
             group_by_project,
             search_empty,
-        )
+        });
+        *self.sidebar_partition_cache.borrow_mut() = Some((fp, Arc::clone(&built)));
+        built
     }
 
     pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
-        let (pinned, active, working, snoozed, archived, group_by_project, search_empty) =
-            self.partition_sidebar_sessions(cx);
+        let part = self.partition_sidebar_sessions(cx);
+        let pinned = &part.pinned;
+        let active = &part.active;
+        let working = &part.working;
+        let snoozed = &part.snoozed;
+        let archived = &part.archived;
+        let group_by_project = part.group_by_project;
+        let search_empty = part.search_empty;
         let mut out: Vec<SessionMeta> = Vec::with_capacity(
             pinned.len() + active.len() + working.len() + snoozed.len() + archived.len(),
         );
         // 1. Pinned threads always appear at the top.
-        out.extend(pinned.into_iter().map(|(s, _)| s));
+        out.extend(pinned.iter().map(|(s, _)| s.clone()));
 
         // 2. Active threads in exact rendered order (grouped by project or flat).
         if group_by_project {
             let mut project_order: Vec<String> = Vec::new();
-            for (s, _) in &active {
+            for (s, _) in active {
                 if !project_order.iter().any(|pid| pid == &s.project_id) {
                     project_order.push(s.project_id.clone());
                 }
@@ -423,14 +550,14 @@ impl ChatWindow {
                 if self.collapsed_projects.contains(&pid) && !has_draft_here {
                     continue;
                 }
-                for (s, _) in &active {
+                for (s, _) in active {
                     if s.project_id == pid {
                         out.push(s.clone());
                     }
                 }
             }
         } else {
-            out.extend(active.into_iter().map(|(s, _)| s));
+            out.extend(active.iter().map(|(s, _)| s.clone()));
         }
 
         // 3. Working shelf (when expanded).
@@ -439,7 +566,7 @@ impl ChatWindow {
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         if working_expanded {
-            out.extend(working.into_iter().map(|(s, _)| s));
+            out.extend(working.iter().map(|(s, _)| s.clone()));
         }
 
         // 4. Snoozed shelf (when expanded or searching).
@@ -449,7 +576,7 @@ impl ChatWindow {
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         if snoozed_expanded {
-            out.extend(snoozed.into_iter().map(|(s, _)| s));
+            out.extend(snoozed.iter().map(|(s, _)| s.clone()));
         }
 
         // 5. Archived shelf (when expanded or searching).
@@ -459,7 +586,7 @@ impl ChatWindow {
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         if archived_expanded {
-            out.extend(archived.into_iter().map(|(s, _)| s));
+            out.extend(archived.iter().map(|(s, _)| s.clone()));
         }
         out
     }
@@ -1306,9 +1433,43 @@ impl ChatWindow {
         };
         let next = self.rename_session_input.read(cx).value().trim().to_string();
         let title_opt = (!next.is_empty()).then_some(next);
-        if let Err(e) = self.backend.app.set_chat_title(&pid, &sid, title_opt) {
-            tracing::warn!("failed to save custom chat title: {e:#}");
-        }
+        self.optimistic_title_seq = self.optimistic_title_seq.wrapping_add(1);
+        self.bump_sidebar_partition_gen();
+        let seq = self.optimistic_title_seq;
+        let key = (pid.clone(), sid.clone());
+        self.optimistic_chat_titles
+            .insert(key.clone(), (seq, title_opt.clone()));
+        let app = self.backend.app.clone();
+        let pid_bg = pid;
+        let sid_bg = sid;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                app.set_chat_title(&pid_bg, &sid_bg, title_opt)
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .optimistic_chat_titles
+                    .get(&key)
+                    .is_some_and(|(s, _)| *s == seq)
+                {
+                    this.optimistic_chat_titles.remove(&key);
+                }
+                if let Err(err) = res {
+                    tracing::warn!("failed to save custom chat title: {err}");
+                    this.show_toast(format!("Failed to save chat title: {err}"), None, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -1404,16 +1565,21 @@ impl ChatWindow {
 
         // Snooze preset picker modal (`Esc` closes, `1`–`5` picks a preset immediately; trap all
         // other keystrokes so shortcuts/composer behind the backdrop cannot fire).
-        if let Some((pid, sid, _)) = self.snooze_picker_target.clone() {
+        if let Some(ActiveModal::SnoozePicker {
+            project_id: pid,
+            session_id: sid,
+            ..
+        }) = self.active_modal.clone()
+        {
             if !mods.platform && !mods.control && !mods.alt {
                 if key == "escape" {
-                    self.snooze_picker_target = None;
+                    self.active_modal = None;
                     cx.notify();
                     return true;
                 }
                 if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
                     let wake_at = preset.wake_at_from(now_unix_secs());
-                    self.snooze_picker_target = None;
+                    self.active_modal = None;
                     self.snooze_chat(pid, sid, Some(wake_at), window, cx);
                     return true;
                 }
@@ -1593,9 +1759,9 @@ impl ChatWindow {
         }
 
         // -3. Fullscreen image lightbox traps all keystrokes while open.
-        if self.inspected_image.is_some() {
+        if matches!(self.active_modal, Some(ActiveModal::ImageInspector(_))) {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                self.inspected_image = None;
+                self.active_modal = None;
                 self.focus_composer(window, cx);
                 cx.notify();
                 return true;
@@ -1605,7 +1771,7 @@ impl ChatWindow {
         }
 
         // -2.85. Visual Recent Thread Switcher (`Ctrl+Tab`) keyboard navigation.
-        if self.show_recent_switcher {
+        if matches!(self.active_modal, Some(ActiveModal::RecentSwitcher)) {
             let candidates = self.recent_switcher_candidates(cx);
             let total = candidates.len();
             if mods.control && !mods.platform && !mods.alt && key == "tab" {
@@ -1635,7 +1801,7 @@ impl ChatWindow {
                         return true;
                     }
                     "escape" => {
-                        self.show_recent_switcher = false;
+                        self.active_modal = None;
                         self.focus_composer(window, cx);
                         cx.notify();
                         return true;
@@ -1647,7 +1813,7 @@ impl ChatWindow {
         }
 
         // -2.8. Command Palette (`⌘K`) navigation and key trapping.
-        if self.show_command_palette {
+        if matches!(self.active_modal, Some(ActiveModal::CommandPalette)) {
             let entries = self.command_palette_entries(cx);
             let total = entries.len();
             if (mods.platform || mods.control) && !mods.shift && !mods.alt && key == "k" {
@@ -1722,10 +1888,10 @@ impl ChatWindow {
         }
 
         // -2.75. File link quick-view / inline-edit modal handles Esc and ⌘S cleanly.
-        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
-            let is_editing = self.file_modal.as_ref().is_some_and(|m| m.editing);
+        if matches!(self.active_modal, Some(ActiveModal::FileViewer(_))) {
+            let is_editing = self.file_modal_state().is_some_and(|m| m.editing);
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                if let Some(modal) = self.file_modal.as_mut()
+                if let Some(modal) = self.file_modal_state_mut()
                     && modal.editing
                 {
                     modal.editing = false;
@@ -1733,8 +1899,7 @@ impl ChatWindow {
                     cx.notify();
                     return true;
                 }
-                self.file_modal = None;
-                self.file_modal_loading = None;
+                self.active_modal = None;
                 self.focus_composer(window, cx);
                 cx.notify();
                 return true;
@@ -1752,15 +1917,15 @@ impl ChatWindow {
         }
 
         // -2.7. Shortcuts help modal traps non-dismiss keys.
-        if self.show_shortcuts_help {
+        if matches!(self.active_modal, Some(ActiveModal::ShortcutsHelp)) {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
-                self.show_shortcuts_help = false;
+                self.active_modal = None;
                 self.focus_composer(window, cx);
                 cx.notify();
                 return true;
             }
             if (mods.platform || mods.control) && key == "/" {
-                self.show_shortcuts_help = false;
+                self.active_modal = None;
                 self.focus_composer(window, cx);
                 cx.notify();
                 return true;
@@ -1780,12 +1945,25 @@ impl ChatWindow {
         }
 
         // -2.5. New Project modal keyboard-only controls & global shortcut trapping.
-        if self.show_new_project_modal {
-            if let Some((folder, _)) = self.pending_core_folder_warning.clone() {
+        if matches!(self.active_modal, Some(ActiveModal::NewProject { .. })) {
+            let pending_warning_folder = match self.active_modal.as_ref() {
+                Some(ActiveModal::NewProject {
+                    pending_core_folder_warning: Some((folder, _)),
+                    ..
+                }) => Some(folder.clone()),
+                _ => None,
+            };
+            if let Some(folder) = pending_warning_folder {
                 if !mods.platform && !mods.control && !mods.alt {
                     match key {
                         "escape" => {
-                            self.pending_core_folder_warning = None;
+                            if let Some(ActiveModal::NewProject {
+                                pending_core_folder_warning,
+                                ..
+                            }) = self.active_modal.as_mut()
+                            {
+                                *pending_core_folder_warning = None;
+                            }
                             cx.notify();
                             return true;
                         }
@@ -1866,7 +2044,7 @@ impl ChatWindow {
         }
 
         // -2. New Chat project-picker modal navigation.
-        if self.show_new_chat_modal {
+        if matches!(self.active_modal, Some(ActiveModal::NewChat)) {
             let query = self.new_chat_search.read(cx).value().to_string();
             let projects = self.ordered_projects(&query);
             let total = projects.len() + 1; // +1 for "+ Add new project…"
@@ -1968,7 +2146,7 @@ impl ChatWindow {
         }
 
         // -1. Projects filter popout navigation.
-        if self.show_projects_popout {
+        if matches!(self.active_modal, Some(ActiveModal::ProjectsPopout)) {
             let query = self.projects_popout_search.read(cx).value().to_string();
             let projects = self.ordered_projects(&query);
             let total = projects.len() + 2; // 0: + Add project, 1: All projects, 2..: projects
@@ -2154,7 +2332,8 @@ impl ChatWindow {
         // navigate and restore stashed prompts even on non-empty threads).
         let allow_stash_nav =
             composer_focused || !self.is_any_text_input_focused(window, cx);
-        if self.show_stash_drawer
+        let stash_open = matches!(self.active_modal, Some(ActiveModal::StashDrawer));
+        if stash_open
             && allow_stash_nav
             && !self.prompt_stash.is_empty()
             && !mods.platform
@@ -2185,7 +2364,7 @@ impl ChatWindow {
                     return true;
                 }
                 "escape" => {
-                    self.show_stash_drawer = false;
+                    self.active_modal = None;
                     cx.notify();
                     return true;
                 }
@@ -2195,7 +2374,7 @@ impl ChatWindow {
 
         // 1b-bis. Prompt history cycling (↑ / ↓) in an empty composer (or while already browsing history).
         if composer_focused
-            && !self.show_stash_drawer
+            && !stash_open
             && !mods.platform
             && !mods.control
             && !mods.alt
@@ -2305,7 +2484,7 @@ impl ChatWindow {
             && !mods.alt
             && !mods.shift
             && key == "s"
-            && self.file_modal.as_ref().is_some_and(|m| m.editing)
+            && self.file_modal_state().is_some_and(|m| m.editing)
         {
             self.save_file_modal(window, cx);
             return true;
@@ -2534,69 +2713,37 @@ impl ChatWindow {
     }
 
     pub(super) fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 1. Top-level modals in strict front-to-back z-order.
+        // 1. Top-level modals (unified `active_modal` single source of truth).
         if self.active_presentation.is_some() {
             self.close_presentation(window, cx);
             return;
         }
-        if self.inspected_image.is_some() {
-            self.inspected_image = None;
-            self.focus_composer(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.show_recent_switcher {
-            self.show_recent_switcher = false;
-            self.focus_composer(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.snooze_picker_target.is_some() {
-            self.snooze_picker_target = None;
-            self.focus_composer(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.show_command_palette {
-            self.close_command_palette(window, cx);
-            return;
-        }
-        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
-            if let Some(modal) = self.file_modal.as_mut()
-                && modal.editing
-            {
-                modal.editing = false;
-                modal.error = None;
-                cx.notify();
-                return;
+        if let Some(modal) = self.active_modal.as_mut() {
+            match modal {
+                ActiveModal::FileViewer(FileModalTarget::Loaded(fm)) if fm.editing => {
+                    fm.editing = false;
+                    fm.error = None;
+                    cx.notify();
+                    return;
+                }
+                ActiveModal::NewProject {
+                    pending_core_folder_warning,
+                    ..
+                } if pending_core_folder_warning.is_some() => {
+                    *pending_core_folder_warning = None;
+                    cx.notify();
+                    return;
+                }
+                ActiveModal::StashDrawer => {
+                    // Handled after composer autocomplete menus so Esc closes slash/@-file first.
+                }
+                _ => {
+                    self.active_modal = None;
+                    self.focus_composer(window, cx);
+                    cx.notify();
+                    return;
+                }
             }
-            self.file_modal = None;
-            self.file_modal_loading = None;
-            self.focus_composer(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.show_shortcuts_help {
-            self.show_shortcuts_help = false;
-            self.focus_composer(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.show_new_project_modal {
-            if self.pending_core_folder_warning.take().is_some() {
-                cx.notify();
-            } else {
-                self.close_new_project_modal(window, cx);
-            }
-            return;
-        }
-        if self.show_new_chat_modal {
-            self.close_new_chat_modal(window, cx);
-            return;
-        }
-        if self.show_projects_popout {
-            self.close_projects_popout(window, cx);
-            return;
         }
         if self.renaming_session.is_some() {
             self.cancel_rename_session(window, cx);
@@ -2633,8 +2780,8 @@ impl ChatWindow {
             }
         }
         // 2b. Prompt Stash drawer.
-        if self.show_stash_drawer {
-            self.show_stash_drawer = false;
+        if matches!(self.active_modal, Some(ActiveModal::StashDrawer)) {
+            self.active_modal = None;
             self.focus_composer(window, cx);
             cx.notify();
             return;
@@ -2895,21 +3042,30 @@ impl ChatWindow {
             .collect()
     }
 
-    /// Closes every top-level modal overlay so mutually exclusive modals can never stack.
+    /// Closes the active top-level modal overlay so mutually exclusive modals can never stack.
     pub(super) fn close_all_modals(&mut self) {
-        self.show_command_palette = false;
-        self.show_recent_switcher = false;
-        self.show_stash_drawer = false;
-        self.show_new_chat_modal = false;
-        self.show_new_project_modal = false;
-        self.show_projects_popout = false;
-        self.show_shortcuts_help = false;
-        self.snooze_picker_target = None;
-        self.file_modal = None;
-        self.file_modal_loading = None;
-        self.inspected_image = None;
-        self.new_project_error = None;
-        self.pending_core_folder_warning = None;
+        self.active_modal = None;
+    }
+
+    pub(super) fn file_modal_state(&self) -> Option<&file_viewer::FileModalState> {
+        match self.active_modal.as_ref() {
+            Some(ActiveModal::FileViewer(FileModalTarget::Loaded(m))) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(super) fn file_modal_state_mut(&mut self) -> Option<&mut file_viewer::FileModalState> {
+        match self.active_modal.as_mut() {
+            Some(ActiveModal::FileViewer(FileModalTarget::Loaded(m))) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub(super) fn file_modal_loading_path(&self) -> Option<&str> {
+        match self.active_modal.as_ref() {
+            Some(ActiveModal::FileViewer(FileModalTarget::Loading(p))) => Some(p.as_str()),
+            _ => None,
+        }
     }
 
     /// Resets every inline popover explainer flag so dismissing a popover never leaves stale state.
@@ -2934,23 +3090,16 @@ impl ChatWindow {
     /// Returns `true` when any full-window modal overlay is open and should trap `ChatWindow` actions.
     pub(super) fn has_blocking_modal(&self) -> bool {
         self.active_presentation.is_some()
-            || self.inspected_image.is_some()
-            || self.file_modal.is_some()
-            || self.file_modal_loading.is_some()
-            || self.snooze_picker_target.is_some()
-            || self.show_command_palette
-            || self.show_recent_switcher
-            || self.show_new_project_modal
-            || self.show_new_chat_modal
-            || self.show_projects_popout
-            || self.show_shortcuts_help
+            || self
+                .active_modal
+                .as_ref()
+                .is_some_and(ActiveModal::is_blocking)
     }
 
     pub(super) fn open_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_all_modals();
         self.close_all_header_popovers();
         self.sidebar_collapsed = false;
-        self.show_projects_popout = true;
+        self.active_modal = Some(ActiveModal::ProjectsPopout);
         self.projects_popout_selected = 1; // highlight "All projects" by default
         self.projects_popout_scroll.scroll_to_item(0);
         self.projects_popout_search.update(cx, |s, cx| {
@@ -2961,7 +3110,9 @@ impl ChatWindow {
     }
 
     pub(super) fn close_projects_popout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_projects_popout = false;
+        if matches!(self.active_modal, Some(ActiveModal::ProjectsPopout)) {
+            self.active_modal = None;
+        }
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -2972,7 +3123,6 @@ impl ChatWindow {
         let max_idx = projects.len() + 1;
         let idx = self.projects_popout_selected.min(max_idx);
         if idx == 0 {
-            self.show_projects_popout = false;
             self.open_new_project_modal(window, cx);
         } else if idx == 1 {
             self.filter_project = None;
@@ -2991,9 +3141,8 @@ impl ChatWindow {
             self.open_new_project_modal(window, cx);
             return;
         }
-        self.close_all_modals();
         self.close_all_header_popovers();
-        self.show_new_chat_modal = true;
+        self.active_modal = Some(ActiveModal::NewChat);
         self.new_chat_selected = 0;
         self.new_chat_modal_scroll.scroll_to_item(0);
         self.new_chat_search.update(cx, |s, cx| {
@@ -3004,7 +3153,9 @@ impl ChatWindow {
     }
 
     pub(super) fn close_new_chat_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_new_chat_modal = false;
+        if matches!(self.active_modal, Some(ActiveModal::NewChat)) {
+            self.active_modal = None;
+        }
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -3016,7 +3167,6 @@ impl ChatWindow {
             self.start_new_chat_in_project(proj.id.clone(), window, cx);
         } else {
             let initial_name = query.trim().to_string();
-            self.show_new_chat_modal = false;
             self.open_new_project_modal_with_initial_name(&initial_name, window, cx);
         }
     }
@@ -3056,9 +3206,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.new_project_kind = kind;
-        self.close_all_modals();
         self.close_all_header_popovers();
-        self.show_new_project_modal = true;
+        self.active_modal = Some(ActiveModal::NewProject {
+            error: None,
+            pending_core_folder_warning: None,
+        });
         let prefill = initial_name.to_string();
         self.new_project_name_input.update(cx, |s, cx| {
             s.set_value(prefill, window, cx);
@@ -3068,9 +3220,9 @@ impl ChatWindow {
     }
 
     pub(super) fn close_new_project_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_new_project_modal = false;
-        self.new_project_error = None;
-        self.pending_core_folder_warning = None;
+        if matches!(self.active_modal, Some(ActiveModal::NewProject { .. })) {
+            self.active_modal = None;
+        }
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -3082,7 +3234,9 @@ impl ChatWindow {
     ) {
         let name = self.new_project_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.new_project_error = Some("Enter a project name first.".to_string());
+            if let Some(ActiveModal::NewProject { error, .. }) = self.active_modal.as_mut() {
+                *error = Some("Enter a project name first.".to_string());
+            }
             cx.notify();
             return;
         }
@@ -3090,13 +3244,13 @@ impl ChatWindow {
         match app.create_project_for_kind(self.new_project_kind, &name) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
-                self.show_new_project_modal = false;
-                self.new_project_error = None;
-                self.pending_core_folder_warning = None;
+                self.active_modal = None;
                 self.start_new_chat_in_project(project.id, window, cx);
             }
             Err(e) => {
-                self.new_project_error = Some(format!("{e:#}"));
+                if let Some(ActiveModal::NewProject { error, .. }) = self.active_modal.as_mut() {
+                    *error = Some(format!("{e:#}"));
+                }
                 cx.notify();
             }
         }
@@ -3114,8 +3268,10 @@ impl ChatWindow {
             move |folder, cx| {
                 if let Some(warning) = superviser_core::project::core_folder_warning(&folder) {
                     let _ = entity.update(cx, |this, cx| {
-                        this.pending_core_folder_warning = Some((folder, warning));
-                        this.new_project_error = None;
+                        this.active_modal = Some(ActiveModal::NewProject {
+                            error: None,
+                            pending_core_folder_warning: Some((folder, warning)),
+                        });
                         cx.notify();
                     });
                     return;
@@ -3140,13 +3296,13 @@ impl ChatWindow {
         match app.project_for_folder_with_kind(&folder, self.new_project_kind) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
-                self.show_new_project_modal = false;
-                self.new_project_error = None;
-                self.pending_core_folder_warning = None;
+                self.active_modal = None;
                 self.start_new_chat_in_project(project.id, window, cx);
             }
             Err(e) => {
-                self.new_project_error = Some(format!("Couldn't add folder: {e:#}"));
+                if let Some(ActiveModal::NewProject { error, .. }) = self.active_modal.as_mut() {
+                    *error = Some(format!("Couldn't add folder: {e:#}"));
+                }
                 cx.notify();
             }
         }
@@ -3158,7 +3314,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_new_chat_modal = false;
+        if matches!(self.active_modal, Some(ActiveModal::NewChat)) {
+            self.active_modal = None;
+        }
         if self.selected_project.as_deref() != Some(project_id.as_str()) {
             self.select_project(project_id, window, cx);
         } else {
