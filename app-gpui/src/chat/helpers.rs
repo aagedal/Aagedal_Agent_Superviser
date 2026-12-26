@@ -77,8 +77,14 @@ pub(super) fn format_guard_note(line: &str) -> String {
 }
 
 pub(super) fn tool_verb(kind: &str, raw: &Value) -> String {
-    if raw["name"].as_str() == Some("lsp") {
-        return "LSP".to_string();
+    match raw["name"].as_str() {
+        Some("lsp") => return "LSP".to_string(),
+        Some("apply_patch") => return "Patch".to_string(),
+        Some("git_read") => return "Git".to_string(),
+        Some("memory") => return "Memory".to_string(),
+        Some("board") => return "Board".to_string(),
+        Some("subagent") => return "Subagent".to_string(),
+        _ => {}
     }
     match kind {
         "read" => "Read",
@@ -114,6 +120,88 @@ pub(super) fn tool_subject(kind: &str, raw: &Value, main: Option<&str>) -> Strin
         }
         path.to_string()
     };
+    if raw["name"].as_str() == Some("apply_patch") {
+        let patch_text = input["patch"]
+            .as_str()
+            .or_else(|| input["input"].as_str())
+            .unwrap_or("");
+        let files = extract_apply_patch_paths(patch_text);
+        let dry_run = input["dry_run"].as_bool().unwrap_or(false);
+        let suffix = if dry_run { " (dry-run)" } else { "" };
+        return if files.is_empty() {
+            format!("patch{suffix}")
+        } else if files.len() <= 2 {
+            format!("{}{suffix}", files.join(", "))
+        } else {
+            format!("{}, {} +{}{suffix}", files[0], files[1], files.len() - 2)
+        };
+    }
+    if raw["name"].as_str() == Some("git_read") {
+        let op = input["op"]
+            .as_str()
+            .or_else(|| input["action"].as_str())
+            .unwrap_or("status");
+        let target = input["path"]
+            .as_str()
+            .or_else(|| input["rev"].as_str())
+            .or_else(|| input["target"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match target {
+            Some(t) => format!("{op} {}", relative(t)),
+            None => op.to_string(),
+        };
+    }
+    if raw["name"].as_str() == Some("memory") {
+        let action = input["action"]
+            .as_str()
+            .or_else(|| input["op"].as_str())
+            .unwrap_or("read");
+        return action.to_string();
+    }
+    if raw["name"].as_str() == Some("board") {
+        let action = input["action"]
+            .as_str()
+            .or_else(|| input["op"].as_str())
+            .unwrap_or("read");
+        let key = input["key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match key {
+            Some(k) => format!("{action} {k}"),
+            None => action.to_string(),
+        };
+    }
+    if raw["name"].as_str() == Some("subagent") {
+        if let Some(action) = input["action"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let id = input["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            return match id {
+                Some(id) => format!("{action} {id}"),
+                None => action.to_string(),
+            };
+        }
+        if let Some(patch) = input["apply_patch"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let dry = if input["dry_run"].as_bool().unwrap_or(false) {
+                " (dry-run)"
+            } else {
+                ""
+            };
+            return format!("apply_patch {}{dry}", relative(patch));
+        }
+        let role = input["role"].as_str().unwrap_or("worker");
+        let desc = input["description"].as_str().unwrap_or("");
+        let bg = if input["background"].as_bool().unwrap_or(false) {
+            " [bg]"
+        } else {
+            ""
+        };
+        return if desc.is_empty() {
+            format!("{role}{bg}")
+        } else {
+            format!("{role}: {desc}{bg}")
+        };
+    }
     if raw["name"].as_str() == Some("lsp") {
         let op = input["op"]
             .as_str()
@@ -396,6 +484,89 @@ pub(super) fn compute_tool_diff_preview(
     compute_tool_diff_preview_with_rules(workspace_root, tool_name, raw_input, allow_disk_read, None)
 }
 
+/// Extracts workspace-relative target file paths referenced inside an `apply_patch` payload
+/// (both Codex `*** Update/Add/Delete/Move File:` headers and standard unified `---`/`+++` diffs).
+pub(super) fn extract_apply_patch_paths(patch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let cleaned = raw
+            .split('\t')
+            .next()
+            .unwrap_or(raw)
+            .trim()
+            .trim_matches('"');
+        let cleaned = cleaned
+            .strip_prefix("a/")
+            .or_else(|| cleaned.strip_prefix("b/"))
+            .unwrap_or(cleaned);
+        if cleaned.is_empty() || cleaned == "/dev/null" {
+            return;
+        }
+        if !out.iter().any(|p| p == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    };
+    for line in patch.lines() {
+        for prefix in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                push_unique(rest);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            push_unique(rest);
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            push_unique(rest);
+        }
+    }
+    out
+}
+
+/// Converts a raw `apply_patch` payload (`*** Begin Patch` or unified diff) into displayable
+/// [`DiffLine`]s for pre-approval diff previews.
+fn parse_apply_patch_preview_lines(patch: &str) -> Vec<DiffLine> {
+    let mut out = Vec::new();
+    for line in patch.lines() {
+        if matches!(line, "*** Begin Patch" | "*** End Patch" | "*** End of File") {
+            continue;
+        }
+        if line.starts_with("*** Update File: ")
+            || line.starts_with("*** Add File: ")
+            || line.starts_with("*** Delete File: ")
+            || line.starts_with("*** Move to: ")
+            || line.starts_with("@@")
+            || line.starts_with("diff --git ")
+            || line.starts_with("+++ ")
+            || line.starts_with("--- ")
+        {
+            out.push(DiffLine {
+                kind: DiffKind::Hunk,
+                text: line.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix('+') {
+            out.push(DiffLine {
+                kind: DiffKind::Add,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix('-') {
+            out.push(DiffLine {
+                kind: DiffKind::Del,
+                text: rest.to_string(),
+            });
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            out.push(DiffLine {
+                kind: DiffKind::Same,
+                text: rest.to_string(),
+            });
+        }
+    }
+    out
+}
+
 /// Like [`compute_tool_diff_preview`], enforcing optional workspace [`entropy::PathBoundaryRules`]
 /// so pre-approval previews fail closed on hidden paths and never leak secret file contents.
 pub(super) fn compute_tool_diff_preview_with_rules(
@@ -406,6 +577,36 @@ pub(super) fn compute_tool_diff_preview_with_rules(
     path_rules: Option<&entropy::PathBoundaryRules>,
 ) -> Vec<DiffLine> {
     const MAX_PREVIEW_BYTES: u64 = 512 * 1024;
+    if tool_name == "apply_patch" {
+        let Some(patch) = raw_input["patch"]
+            .as_str()
+            .or_else(|| raw_input["input"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Vec::new();
+        };
+        if let (Some(root), Some(rules)) = (workspace_root, path_rules)
+            && !rules.is_empty()
+        {
+            let roots = [root.to_path_buf()];
+            for touched in extract_apply_patch_paths(patch) {
+                let candidate = if std::path::Path::new(&touched).is_absolute() {
+                    std::path::PathBuf::from(&touched)
+                } else {
+                    root.join(&touched)
+                };
+                if rules.is_hidden(&candidate, &roots)
+                    || candidate
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|canon| rules.is_hidden(&canon, &roots))
+                {
+                    return Vec::new();
+                }
+            }
+        }
+        return parse_apply_patch_preview_lines(patch);
+    }
     let rel_path_raw = raw_input["path"]
         .as_str()
         .or_else(|| raw_input["filePath"].as_str())
@@ -1820,5 +2021,67 @@ mod work_group_tests {
         let (clean, notes) = split_guard_notes("ok\n[guard] blocked call to bash\ndone");
         assert_eq!(clean, "ok\ndone");
         assert_eq!(notes, vec!["[guard] blocked call to bash"]);
+    }
+
+    #[test]
+    fn apply_patch_preview_renders_diff_and_blocks_hidden_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-apply-patch-preview-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules = entropy::PathBoundaryRules::new(vec![".env".into()], Vec::new());
+
+        let visible_patch = serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: src/lib.rs\n@@ fn hi()\n-let a = 1;\n+let a = 2;\n*** End Patch"
+        });
+        let lines = compute_tool_diff_preview_with_rules(
+            Some(&dir),
+            "apply_patch",
+            &visible_patch,
+            true,
+            Some(&rules),
+        );
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Del && l.text == "let a = 1;"));
+        assert!(lines.iter().any(|l| l.kind == DiffKind::Add && l.text == "let a = 2;"));
+
+        let hidden_patch = serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: .env\n@@\n-SECRET=old\n+SECRET=new\n*** End Patch"
+        });
+        assert!(
+            compute_tool_diff_preview_with_rules(
+                Some(&dir),
+                "apply_patch",
+                &hidden_patch,
+                true,
+                Some(&rules)
+            )
+            .is_empty(),
+            "apply_patch preview touching hidden_paths must fail closed"
+        );
+
+        let raw = serde_json::json!({
+            "name": "apply_patch",
+            "rawInput": visible_patch,
+        });
+        assert_eq!(tool_verb("edit", &raw), "Patch");
+        assert_eq!(tool_subject("edit", &raw, None), "src/lib.rs");
+
+        let git_raw = serde_json::json!({
+            "name": "git_read",
+            "rawInput": { "op": "diff", "path": "src/main.rs" }
+        });
+        assert_eq!(tool_verb("read", &git_raw), "Git");
+        assert_eq!(tool_subject("read", &git_raw, None), "diff src/main.rs");
+
+        let swarm_raw = serde_json::json!({
+            "name": "subagent",
+            "rawInput": { "action": "wait", "id": "bg-1" }
+        });
+        assert_eq!(tool_verb("other", &swarm_raw), "Subagent");
+        assert_eq!(tool_subject("other", &swarm_raw, None), "wait bg-1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

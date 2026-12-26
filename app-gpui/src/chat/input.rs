@@ -605,6 +605,20 @@ impl ChatWindow {
             }
             if self.selected_project.is_some()
                 && (q.is_empty()
+                    || "tools".contains(&q)
+                    || "toolset".contains(&q)
+                    || "preset".contains(&q)
+                    || "lean".contains(&q)
+                    || "apply_patch".contains(&q)
+                    || "git_read".contains(&q)
+                    || "swarm".contains(&q)
+                    || "board".contains(&q)
+                    || "chat-only".contains(&q))
+            {
+                items.push(SlashMenuItem::Tools);
+            }
+            if self.selected_project.is_some()
+                && (q.is_empty()
                     || "minimal".contains(&q)
                     || "bash-only".contains(&q)
                     || "lean".contains(&q))
@@ -786,6 +800,10 @@ impl ChatWindow {
                     self.composer
                         .update(cx, |state, cx| state.set_value("/goal ", window, cx));
                 }
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Tools => {
+                self.handle_tools_command("status", cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Minimal => {

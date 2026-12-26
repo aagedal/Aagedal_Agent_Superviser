@@ -63,6 +63,7 @@ impl ChatWindow {
         self.post_edit_check_override = None;
         self.draft_persistent_shell_override = None;
         self.draft_minimal_context_override = None;
+        self.draft_toolset_override = None;
         self.draft_edit_mode_override = None;
         self.draft_web_search_override = None;
         self.draft_web_search_provider_override = None;
@@ -1137,6 +1138,7 @@ impl ChatWindow {
         self.copied_code_key = None;
         self.draft_persistent_shell_override = None;
         self.draft_minimal_context_override = None;
+        self.draft_toolset_override = None;
         self.draft_edit_mode_override = None;
         self.active_goal = None;
         self.goal_interrupted_recovery = false;
@@ -2010,6 +2012,7 @@ impl ChatWindow {
         let chat_id_for_cleanup = chat_id.clone();
         self.persistent_shell_overrides.remove(&chat_id_for_cleanup);
         self.minimal_context_overrides.remove(&chat_id_for_cleanup);
+        self.toolset_overrides.remove(&chat_id_for_cleanup);
         self.edit_mode_overrides.remove(&chat_id_for_cleanup);
         self.web_search_overrides.remove(&chat_id_for_cleanup);
         self.web_search_provider_overrides.remove(&chat_id_for_cleanup);
@@ -2432,6 +2435,7 @@ impl ChatWindow {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Desk => self.toggle_desk_mode(cx),
                 LocalSlashCommand::Goal { arg } => self.handle_goal_command(&arg, window, cx),
+                LocalSlashCommand::Tools { arg } => self.handle_tools_command(&arg, cx),
                 LocalSlashCommand::Minimal { arg } => self.handle_minimal_command(&arg, cx),
                 LocalSlashCommand::Context => self.handle_context_command(cx),
                 LocalSlashCommand::Check(mode) => self.handle_check_command(mode, cx),
@@ -2577,7 +2581,7 @@ impl ChatWindow {
             let Some(skill) = matched else {
                 self.blocks.push(ChatBlock::StatusNote {
                     text: format!(
-                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/goal`, `/minimal`, `/edit-mode`, `/handoff`, `/agent`, `/context`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
+                        "Unknown command `/{cmd_raw}`. Try `/plan`, `/desk`, `/goal`, `/tools`, `/minimal`, `/edit-mode`, `/handoff`, `/agent`, `/context`, `/check`, `/shell`, `/web-search`, `/tasks`, `/watch-pr`, `/memory`, `/learn`, `/undo`, `/redo`, `/trust`, `/mcp`, `/import`, `/compact`, `/fork`, `/skills`, or `/new-skill`."
                     ),
                     is_error: false,
                 });
@@ -3011,6 +3015,10 @@ impl ChatWindow {
         let draft_minimal_ov = start_session
             .is_none()
             .then(|| self.draft_minimal_context_override.take())
+            .flatten();
+        let draft_toolset_ov = start_session
+            .is_none()
+            .then(|| self.draft_toolset_override.take())
             .flatten();
         let draft_edit_mode_ov = start_session
             .is_none()
@@ -3505,6 +3513,10 @@ impl ChatWindow {
                                     this.minimal_context_overrides
                                         .insert(target_session.clone(), ov);
                                 }
+                                if let Some(ov) = draft_toolset_ov {
+                                    this.toolset_overrides
+                                        .insert(target_session.clone(), ov);
+                                }
                                 if let Some(ov) = draft_edit_mode_ov {
                                     this.edit_mode_overrides
                                         .insert(target_session.clone(), ov);
@@ -3592,6 +3604,10 @@ impl ChatWindow {
                             this.minimal_context_overrides
                                 .insert(target_session.clone(), ov);
                         }
+                        if let Some(ov) = draft_toolset_ov.or_else(|| this.draft_toolset_override.take()) {
+                            this.toolset_overrides
+                                .insert(target_session.clone(), ov);
+                        }
                         if let Some(ov) = draft_edit_mode_ov.or_else(|| this.draft_edit_mode_override.take()) {
                             this.edit_mode_overrides
                                 .insert(target_session.clone(), ov);
@@ -3676,6 +3692,9 @@ impl ChatWindow {
                                     if this.draft_minimal_context_override.is_none() {
                                         this.draft_minimal_context_override = draft_minimal_ov;
                                     }
+                                    if this.draft_toolset_override.is_none() {
+                                        this.draft_toolset_override = draft_toolset_ov;
+                                    }
                                     if this.draft_edit_mode_override.is_none() {
                                         this.draft_edit_mode_override = draft_edit_mode_ov;
                                     }
@@ -3758,6 +3777,9 @@ impl ChatWindow {
                             }
                             if this.draft_minimal_context_override.is_none() {
                                 this.draft_minimal_context_override = draft_minimal_ov;
+                            }
+                            if this.draft_toolset_override.is_none() {
+                                this.draft_toolset_override = draft_toolset_ov;
                             }
                             if this.draft_edit_mode_override.is_none() {
                                 this.draft_edit_mode_override = draft_edit_mode_ov;
@@ -4641,6 +4663,7 @@ impl ChatWindow {
             self.cached_post_edit_is_lsp = false;
             self.cached_persistent_shell_configured = false;
             self.cached_minimal_context_configured = false;
+            self.cached_toolset_configured = ToolSet::default();
             self.cached_edit_mode_configured = EditMode::Replace;
             self.custom_agents.clear();
             self.cached_web_search_cfg = WebSearchConfig::default();
@@ -4654,6 +4677,7 @@ impl ChatWindow {
             post_edit_is_lsp: bool,
             persistent_shell: bool,
             minimal_context: bool,
+            toolset: ToolSet,
             edit_mode: EditMode,
             custom_agents: Vec<CustomAgent>,
             web_search_cfg: WebSearchConfig,
@@ -4678,8 +4702,8 @@ impl ChatWindow {
                     superviser_backend::agent::configured_post_edit_check_is_lsp(&root);
                 let persistent_shell =
                     superviser_backend::agent::configured_persistent_shell(&root);
-                let minimal_context =
-                    superviser_backend::agent::configured_minimal_context(&root);
+                let toolset = superviser_backend::agent::configured_toolset(&root, None);
+                let minimal_context = toolset.is_bash_only();
                 let edit_mode = superviser_backend::agent::configured_edit_mode(&root);
                 let custom_agents = superviser_backend::agent::discover_project_agents(&root);
                 let web_search_cfg = superviser_backend::agent::configured_web_search(&root);
@@ -4691,6 +4715,7 @@ impl ChatWindow {
                     post_edit_is_lsp,
                     persistent_shell,
                     minimal_context,
+                    toolset,
                     edit_mode,
                     custom_agents,
                     web_search_cfg,
@@ -4705,6 +4730,7 @@ impl ChatWindow {
                     post_edit_is_lsp: false,
                     persistent_shell: false,
                     minimal_context: false,
+                    toolset: ToolSet::default(),
                     edit_mode: EditMode::Replace,
                     custom_agents: Vec::new(),
                     web_search_cfg: WebSearchConfig::default(),
@@ -4735,6 +4761,7 @@ impl ChatWindow {
                 this.cached_post_edit_is_lsp = snap.post_edit_is_lsp;
                 this.cached_persistent_shell_configured = snap.persistent_shell;
                 this.cached_minimal_context_configured = snap.minimal_context;
+                this.cached_toolset_configured = snap.toolset;
                 this.cached_edit_mode_configured = snap.edit_mode;
                 this.custom_agents = snap.custom_agents;
                 this.cached_web_search_cfg = snap.web_search_cfg;
@@ -4829,14 +4856,66 @@ impl ChatWindow {
         self.project_config_gen = self.project_config_gen.wrapping_add(1);
         let Some(pid) = self.selected_project.as_deref() else {
             self.cached_minimal_context_configured = false;
+            self.cached_toolset_configured = ToolSet::default();
             return;
         };
         let Some(proj) = self.backend.app.project(pid) else {
             self.cached_minimal_context_configured = false;
+            self.cached_toolset_configured = ToolSet::default();
             return;
         };
-        self.cached_minimal_context_configured =
-            superviser_backend::agent::configured_minimal_context(proj.main());
+        let ts = superviser_backend::agent::configured_toolset(proj.main(), None);
+        self.cached_toolset_configured = ts;
+        self.cached_minimal_context_configured = ts.is_bash_only();
+    }
+
+    pub(super) fn current_toolset_override(&self) -> Option<ToolSet> {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.toolset_overrides.get(sid).copied()
+        } else {
+            self.draft_toolset_override
+        }
+    }
+
+    pub(super) fn set_current_toolset_override(&mut self, ts: ToolSet) {
+        if let Some(sid) = self.active_session.clone() {
+            self.toolset_overrides.insert(sid.clone(), ts);
+            self.minimal_context_overrides.remove(&sid);
+        } else {
+            self.draft_toolset_override = Some(ts);
+            self.draft_minimal_context_override = None;
+        }
+    }
+
+    pub(super) fn clear_current_toolset_override(&mut self) {
+        if let Some(sid) = self.active_session.as_deref() {
+            self.toolset_overrides.remove(sid);
+            self.minimal_context_overrides.remove(sid);
+        } else {
+            self.draft_toolset_override = None;
+            self.draft_minimal_context_override = None;
+        }
+    }
+
+    pub(super) fn effective_toolset(&self) -> ToolSet {
+        if let Some(ts) = self.current_toolset_override() {
+            return ts;
+        }
+        if let Some(min_ov) = self.current_minimal_context_override() {
+            return if min_ov {
+                ToolSet::from_preset(ToolPreset::Minimal)
+            } else if self.cached_toolset_configured.is_bash_only() {
+                ToolSet::default()
+            } else {
+                self.cached_toolset_configured
+            };
+        }
+        self.cached_toolset_configured
+    }
+
+    pub(super) fn non_default_active_toolset(&self) -> Option<ToolSet> {
+        let ts = self.effective_toolset();
+        (ts != ToolSet::default() && !ts.is_bash_only()).then_some(ts)
     }
 
     pub(super) fn current_minimal_context_override(&self) -> Option<bool> {
@@ -4849,15 +4928,16 @@ impl ChatWindow {
 
     pub(super) fn set_current_minimal_context_override(&mut self, value: bool) {
         if let Some(sid) = self.active_session.clone() {
+            self.toolset_overrides.remove(&sid);
             self.minimal_context_overrides.insert(sid, value);
         } else {
+            self.draft_toolset_override = None;
             self.draft_minimal_context_override = Some(value);
         }
     }
 
     pub(super) fn minimal_context_enabled(&self) -> bool {
-        self.current_minimal_context_override()
-            .unwrap_or(self.cached_minimal_context_configured)
+        self.effective_toolset().is_bash_only()
     }
 
     pub(super) fn current_edit_mode_override(&self) -> Option<EditMode> {
@@ -5526,6 +5606,7 @@ impl ChatWindow {
             web_search: self.current_web_search_override(),
             web_search_provider: self.current_web_search_provider_override(),
             minimal_context: self.current_minimal_context_override(),
+            toolset: self.current_toolset_override(),
             edit_mode: self.current_edit_mode_override(),
             goal: self.active_goal.clone(),
             worktree: None,
@@ -5766,6 +5847,114 @@ impl ChatWindow {
         });
         if self.show_context_popover {
             self.refresh_prompt_context_breakdown(cx);
+        }
+        self.scroll_if_following();
+        cx.notify();
+    }
+
+    pub(super) fn handle_tools_command(&mut self, arg: &str, cx: &mut Context<Self>) {
+        if self.engine != ChatEngine::Builtin {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: "`/tools` is available in built-in Entropy chats.".into(),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let trimmed = arg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "" | "status" | "list") {
+            let ts = self.effective_toolset();
+            let edit_mode = self.effective_edit_mode();
+            let est_tokens = ts.estimated_schema_tokens(edit_mode, false);
+            let enabled: Vec<&str> = ts.enabled_ids().into_iter().map(ToolId::as_str).collect();
+            let disabled: Vec<&str> = ToolId::ALL
+                .into_iter()
+                .filter(|id| !ts.is_enabled(*id))
+                .map(ToolId::as_str)
+                .collect();
+            let source = if self.current_toolset_override().is_some()
+                || self.current_minimal_context_override().is_some()
+            {
+                "chat override"
+            } else if self.cached_toolset_configured != ToolSet::default() {
+                "Entropy config"
+            } else {
+                "default"
+            };
+            let enabled_str = if enabled.is_empty() {
+                "(none)".to_string()
+            } else {
+                enabled.join(", ")
+            };
+            let disabled_str = if disabled.is_empty() {
+                "(none)".to_string()
+            } else {
+                disabled.join(", ")
+            };
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!(
+                    "Toolset: **{}** ({source}, {} tools, ~{est_tokens} schema tok)\n• Enabled: `{enabled_str}`\n• Disabled: `{disabled_str}`\n• Presets: `/tools default | lean | minimal | read-only | chat-only | all`\n• Toggles: `/tools +apply_patch,+git_read,+memory,+board,+swarm` or `/tools -tasks,-ask_user` or `/tools reset`",
+                    ts.preset_label(),
+                    ts.enabled_count(),
+                ),
+                is_error: false,
+            });
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        if matches!(lower.as_str(), "reset" | "clear") {
+            self.clear_current_toolset_override();
+            let ts = self.effective_toolset();
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!(
+                    "Cleared per-chat toolset override (now **{}**, {} tools).",
+                    ts.preset_label(),
+                    ts.enabled_count()
+                ),
+                is_error: false,
+            });
+            if self.show_context_popover {
+                self.refresh_prompt_context_breakdown(cx);
+            }
+            self.scroll_if_following();
+            cx.notify();
+            return;
+        }
+        let base = self.effective_toolset();
+        match ToolSet::parse_cli_spec(trimmed, base) {
+            Ok(next) => {
+                self.set_current_toolset_override(next);
+                let est_tokens = next.estimated_schema_tokens(self.effective_edit_mode(), false);
+                let enabled: Vec<&str> =
+                    next.enabled_ids().into_iter().map(ToolId::as_str).collect();
+                let list_str = if enabled.is_empty() {
+                    "none (pure chat)".to_string()
+                } else {
+                    enabled.join(", ")
+                };
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Toolset set to **{}** ({} tools, ~{est_tokens} schema tok): `{list_str}`. Project sandbox, guard, and approvals stay active.",
+                        next.preset_label(),
+                        next.enabled_count(),
+                    ),
+                    is_error: false,
+                });
+                if self.show_context_popover {
+                    self.refresh_prompt_context_breakdown(cx);
+                }
+            }
+            Err(err) => {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!(
+                        "Invalid `/tools` specification: {err}. Try `/tools default`, `/tools lean`, `/tools read-only`, `/tools chat-only`, `/tools all`, `/tools +apply_patch,+git_read`, or `/tools reset`."
+                    ),
+                    is_error: true,
+                });
+            }
         }
         self.scroll_if_following();
         cx.notify();
@@ -6351,6 +6540,7 @@ pub(super) enum LocalSlashCommand {
     Plan,
     Desk,
     Goal { arg: String },
+    Tools { arg: String },
     Minimal { arg: String },
     Context,
     Check(Option<String>),
@@ -6391,6 +6581,9 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
         "plan" | "readonly" => Some(LocalSlashCommand::Plan),
         "desk" | "office" => Some(LocalSlashCommand::Desk),
         "goal" => Some(LocalSlashCommand::Goal {
+            arg: rest.to_string(),
+        }),
+        "tools" | "toolset" | "tool-preset" => Some(LocalSlashCommand::Tools {
             arg: rest.to_string(),
         }),
         "minimal" | "bash-only" | "bashonly" => Some(LocalSlashCommand::Minimal {
@@ -6657,6 +6850,20 @@ mod tests {
         assert_eq!(
             parse_local_slash_command("/"),
             Some(LocalSlashCommand::Skills { open_always: false })
+        );
+        assert_eq!(
+            parse_local_slash_command("/tools lean"),
+            Some(LocalSlashCommand::Tools { arg: "lean".into() })
+        );
+        assert_eq!(
+            parse_local_slash_command("/toolset +apply_patch,-tasks"),
+            Some(LocalSlashCommand::Tools {
+                arg: "+apply_patch,-tasks".into(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/tools"),
+            Some(LocalSlashCommand::Tools { arg: String::new() })
         );
         assert_eq!(parse_local_slash_command("/my-custom-skill arg"), None);
         assert_eq!(parse_local_slash_command("hello world"), None);
