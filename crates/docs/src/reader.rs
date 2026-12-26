@@ -172,7 +172,7 @@ pub fn search_document(
         if match_count == 0 {
             continue;
         }
-        let snippet = extract_snippet(&combined, &needle, 220);
+        let snippet = extract_snippet(&combined, &lower, &needle, 220);
         hits.push(DocumentSearchHit {
             index: unit.index,
             label: unit.label.clone(),
@@ -937,11 +937,7 @@ fn resolve_pdf_colorspace(
 
 fn extract_docx_pages(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "DOCX")?;
-    validate_zip_archive_limits(path, "DOCX")?;
-    let file =
-        File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("reading DOCX zip archive {}", path.display()))?;
+    let mut archive = open_validated_zip_archive(path, "DOCX")?;
 
     let doc_xml = read_zip_entry_string(&mut archive, "word/document.xml")?
         .ok_or_else(|| anyhow::anyhow!("DOCX archive is missing word/document.xml"))?;
@@ -1007,11 +1003,7 @@ fn extract_docx_image(
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
     check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "DOCX")?;
-    validate_zip_archive_limits(path, "DOCX")?;
-    let file =
-        File::open(path).with_context(|| format!("opening DOCX file {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("reading DOCX zip archive {}", path.display()))?;
+    let mut archive = open_validated_zip_archive(path, "DOCX")?;
 
     let doc_xml = read_zip_entry_string(&mut archive, "word/document.xml")?
         .ok_or_else(|| anyhow::anyhow!("DOCX archive is missing word/document.xml"))?;
@@ -1392,11 +1384,7 @@ fn extract_docx_footnotes(xml: &str) -> anyhow::Result<Vec<String>> {
 
 fn extract_pptx_slides(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
     check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "PPTX")?;
-    validate_zip_archive_limits(path, "PPTX")?;
-    let file =
-        File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
+    let mut archive = open_validated_zip_archive(path, "PPTX")?;
 
     let mut total_bytes = 0usize;
     let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
@@ -1465,11 +1453,7 @@ fn extract_pptx_image(
     image_index: usize,
 ) -> anyhow::Result<ExtractedDocumentImage> {
     check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "PPTX")?;
-    validate_zip_archive_limits(path, "PPTX")?;
-    let file =
-        File::open(path).with_context(|| format!("opening PPTX file {}", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("reading PPTX zip archive {}", path.display()))?;
+    let mut archive = open_validated_zip_archive(path, "PPTX")?;
 
     let mut total_bytes = 0usize;
     let slide_plan = resolve_pptx_slide_plan(&mut archive, &mut total_bytes)?;
@@ -1797,7 +1781,7 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                 || e.eq_ignore_ascii_case("xlsb")
         });
     if is_zip_spreadsheet {
-        validate_zip_archive_limits(path, "Spreadsheet")?;
+        let _ = open_validated_zip_archive(path, "Spreadsheet")?;
     }
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("opening spreadsheet {}", path.display()))?;
@@ -2349,7 +2333,7 @@ fn check_file_size_limit(path: &Path, max_bytes: u64, label: &str) -> anyhow::Re
     Ok(())
 }
 
-fn validate_zip_archive_limits(path: &Path, label: &str) -> anyhow::Result<()> {
+fn open_validated_zip_archive(path: &Path, label: &str) -> anyhow::Result<zip::ZipArchive<File>> {
     let file = File::open(path)
         .with_context(|| format!("opening {label} archive {}", path.display()))?;
     let archive = zip::ZipArchive::new(file)
@@ -2373,7 +2357,7 @@ fn validate_zip_archive_limits(path: &Path, label: &str) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(archive)
 }
 
 fn read_zip_entry_string_budgeted(
@@ -2769,22 +2753,24 @@ fn parse_page_selector(spec: &str, max_index: usize) -> PageSelector {
     }
 }
 
-fn extract_snippet(text: &str, lower_needle: &str, max_chars: usize) -> String {
-    let lower = text.to_lowercase();
+fn extract_snippet(text: &str, lower: &str, lower_needle: &str, max_chars: usize) -> String {
     let Some(byte_pos) = lower.find(lower_needle) else {
         return truncate_str_chars(text, max_chars);
     };
-    let chars: Vec<char> = text.chars().collect();
-    let char_pos = lower[..byte_pos].chars().count().min(chars.len());
     let half = max_chars / 2;
+    let char_pos = lower[..byte_pos].chars().count();
     let start = char_pos.saturating_sub(half);
-    let end = (start + max_chars).min(chars.len());
-    let mut snippet: String = chars[start..end].iter().collect();
-    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut iter = text.chars().skip(start);
+    let raw: String = iter.by_ref().take(max_chars).collect();
+    if raw.is_empty() && !text.is_empty() {
+        return truncate_str_chars(text, max_chars);
+    }
+    let has_more = iter.next().is_some();
+    let mut snippet = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if start > 0 {
         snippet = format!("…{snippet}");
     }
-    if end < chars.len() {
+    if has_more {
         snippet.push('…');
     }
     snippet

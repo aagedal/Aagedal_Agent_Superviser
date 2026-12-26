@@ -8,8 +8,23 @@
 //! Runs completely offline with zero external model downloads (~5–30 ms for a 1-hour meeting).
 
 use std::f32::consts::PI;
+use std::sync::LazyLock;
 
 use crate::engine::{SpeakerChannel, TranscriptSegment};
+
+static MEL_FILTERBANK: LazyLock<Vec<Vec<(usize, f32)>>> = LazyLock::new(build_mel_filterbank);
+static HANN_WINDOW: LazyLock<[f32; FRAME_LEN]> = LazyLock::new(build_hann_window);
+static DCT_MATRIX: LazyLock<[[f32; NUM_MEL_FILTERS]; NUM_MFCC]> = LazyLock::new(|| {
+    let mut dct = [[0.0f32; NUM_MEL_FILTERS]; NUM_MFCC];
+    let scale = (2.0 / NUM_MEL_FILTERS as f32).sqrt();
+    for (c, row) in dct.iter_mut().enumerate() {
+        let k = (c + 1) as f32;
+        for (m, val) in row.iter_mut().enumerate() {
+            *val = scale * (PI * k * (m as f32 + 0.5) / NUM_MEL_FILTERS as f32).cos();
+        }
+    }
+    dct
+});
 
 const SAMPLE_RATE: f32 = 16_000.0;
 const FRAME_LEN: usize = 400; // 25 ms at 16 kHz
@@ -75,8 +90,8 @@ pub fn diarize_segments(
         };
     }
 
-    let mel_fb = build_mel_filterbank();
-    let hann = build_hann_window();
+    let mel_fb = &*MEL_FILTERBANK;
+    let hann = &*HANN_WINDOW;
 
     // Extract raw acoustic embeddings for every eligible segment.
     let mut raw_embeddings: Vec<Option<[f32; EMBED_DIM]>> = Vec::with_capacity(indices.len());
@@ -97,7 +112,7 @@ pub fn diarize_segments(
             continue;
         }
         let slice = &samples_16k[start..end];
-        let (emb, active_frames) = extract_segment_embedding(slice, &hann, &mel_fb);
+        let (emb, active_frames) = extract_segment_embedding(slice, hann, mel_fb);
         raw_embeddings.push(emb);
         active_frames_counts.push(active_frames);
     }
@@ -367,19 +382,11 @@ fn extract_segment_embedding(
     }
 
     let mut sorted_rms = frame_rms.clone();
-    sorted_rms.sort_by(f32::total_cmp);
-    let p85 = sorted_rms[((sorted_rms.len() - 1) * 85) / 100];
+    let p85_idx = ((sorted_rms.len() - 1) * 85) / 100;
+    let (_, &mut p85, _) = sorted_rms.select_nth_unstable_by(p85_idx, f32::total_cmp);
     let energy_floor = (p85 * 0.18).max(0.004);
 
-    // Precompute DCT-II matrix for c1..=c13.
-    let mut dct = [[0.0f32; NUM_MEL_FILTERS]; NUM_MFCC];
-    let scale = (2.0 / NUM_MEL_FILTERS as f32).sqrt();
-    for (c, row) in dct.iter_mut().enumerate() {
-        let k = (c + 1) as f32;
-        for (m, val) in row.iter_mut().enumerate() {
-            *val = scale * (PI * k * (m as f32 + 0.5) / NUM_MEL_FILTERS as f32).cos();
-        }
-    }
+    let dct = &*DCT_MATRIX;
 
     let mut mfcc_sum = [0.0f64; NUM_MFCC];
     let mut mfcc_sq_sum = [0.0f64; NUM_MFCC];
@@ -505,13 +512,18 @@ fn estimate_frame_pitch_hz(frame: &[f32]) -> Option<f32> {
     // Lag 42 (~381 Hz) to Lag 213 (~75 Hz).
     const MIN_LAG: usize = 42;
     const MAX_LAG: usize = 213;
-    if frame.len() <= MAX_LAG {
+    let n = frame.len();
+    if n <= MAX_LAG {
         return None;
     }
+
+    let mut all_finite = true;
     let mut energy = 0.0f32;
     for &s in frame {
         if s.is_finite() {
             energy += s * s;
+        } else {
+            all_finite = false;
         }
     }
     if energy <= 1e-6 {
@@ -520,27 +532,67 @@ fn estimate_frame_pitch_hz(frame: &[f32]) -> Option<f32> {
 
     let mut best_lag = 0usize;
     let mut best_corr = 0.0f32;
-    for lag in MIN_LAG..=MAX_LAG {
-        let mut num = 0.0f32;
-        let mut e1 = 0.0f32;
-        let mut e2 = 0.0f32;
-        let len = frame.len() - lag;
-        for i in 0..len {
-            let a = frame[i];
-            let b = frame[i + lag];
-            if !a.is_finite() || !b.is_finite() {
-                continue;
-            }
-            num += a * b;
-            e1 += a * a;
-            e2 += b * b;
+
+    if all_finite {
+        // Precompute prefix sums of squared samples so `e1` and `e2` are O(1) per lag and
+        // the inner dot-product loop is branchless and SIMD-friendly.
+        let mut prefix_sq = [0.0f32; FRAME_LEN + 1];
+        let use_stack = n <= FRAME_LEN;
+        let mut heap_prefix;
+        let prefix: &mut [f32] = if use_stack {
+            &mut prefix_sq[..=n]
+        } else {
+            heap_prefix = vec![0.0f32; n + 1];
+            &mut heap_prefix
+        };
+        let mut acc = 0.0f32;
+        for (i, &s) in frame.iter().enumerate() {
+            acc += s * s;
+            prefix[i + 1] = acc;
         }
-        let denom = (e1 * e2).sqrt();
-        if denom > 1e-8 {
-            let norm = num / denom;
-            if norm > best_corr {
-                best_corr = norm;
-                best_lag = lag;
+        let total_sq = prefix[n];
+        for lag in MIN_LAG..=MAX_LAG {
+            let len = n - lag;
+            let a = &frame[..len];
+            let b = &frame[lag..lag + len];
+            let mut num = 0.0f32;
+            for i in 0..len {
+                num += a[i] * b[i];
+            }
+            let e1 = prefix[len];
+            let e2 = (total_sq - prefix[lag]).max(0.0);
+            let denom = (e1 * e2).sqrt();
+            if denom > 1e-8 {
+                let norm = num / denom;
+                if norm > best_corr {
+                    best_corr = norm;
+                    best_lag = lag;
+                }
+            }
+        }
+    } else {
+        for lag in MIN_LAG..=MAX_LAG {
+            let mut num = 0.0f32;
+            let mut e1 = 0.0f32;
+            let mut e2 = 0.0f32;
+            let len = n - lag;
+            for i in 0..len {
+                let a = frame[i];
+                let b = frame[i + lag];
+                if !a.is_finite() || !b.is_finite() {
+                    continue;
+                }
+                num += a * b;
+                e1 += a * a;
+                e2 += b * b;
+            }
+            let denom = (e1 * e2).sqrt();
+            if denom > 1e-8 {
+                let norm = num / denom;
+                if norm > best_corr {
+                    best_corr = norm;
+                    best_lag = lag;
+                }
             }
         }
     }
