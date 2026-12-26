@@ -1158,22 +1158,8 @@ pub fn remove_companion_file(paths: &Paths, model: &InstalledModel, target: &Pat
 }
 
 async fn verify_sha256(path: &Path, expected: &str, cancel: &Arc<AtomicBool>) -> anyhow::Result<bool> {
-    use sha2::{Digest, Sha256};
-    use tokio::io::AsyncReadExt;
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            anyhow::bail!("download cancelled");
-        }
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected))
+    let actual = crate::managed::sha256_file_cancellable(path, cancel).await?;
+    Ok(actual.eq_ignore_ascii_case(expected))
 }
 
 /// Room a download must leave, so it never fills the disk to the last byte.

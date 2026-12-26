@@ -687,12 +687,7 @@ fn binary_filename() -> &'static str {
     }
 }
 
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::managed::{self, StagingDirGuard, is_safe_asset_name, read_version_file};
 
 fn is_safe_basalt_tag(tag: &str) -> bool {
     if tag != tag.trim() {
@@ -707,14 +702,6 @@ fn is_safe_basalt_tag(tag: &str) -> bool {
         && trimmed
             .split('.')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
 }
 
 pub fn parse_basalt_version(raw: &str) -> Option<(u64, u64, u64)> {
@@ -981,38 +968,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
 }
 
 fn prune_old_basalt_versions(managed_root: &Path, keep_tag: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_root) else {
-        return;
-    };
-    let mut others = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if name_str == "current" || name_str == keep_tag || name_str.starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            others.push((parse_basalt_version(name_str), name_str.to_string(), path));
-        }
-    }
     // Keep one previous version alongside the active version so an in-flight Basalt server
     // using dynamic vision or `.venv` imports isn't broken by a background auto-update.
-    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, _, path) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_dir_all(&path);
-    }
-}
-
-struct StagingDirGuard(Option<PathBuf>);
-impl Drop for StagingDirGuard {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
+    managed::prune_old_version_dirs(managed_root, keep_tag, 1, |a, b| {
+        parse_basalt_version(b)
+            .cmp(&parse_basalt_version(a))
+            .then_with(|| b.cmp(a))
+    });
 }
 
 async fn download_and_activate_basalt(
@@ -1063,7 +1025,7 @@ async fn download_and_activate_basalt(
 
     let tmp_root = paths.cache.join(format!("basalt-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
-    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
+    let _tmp_guard = StagingDirGuard::new(tmp_root.clone());
 
     let install_result: anyhow::Result<Option<BasaltRuntimeInfo>> = async {
         on_progress(0.05, &format!("Downloading Basalt {}…", latest.tag));
@@ -1323,7 +1285,7 @@ async fn download_and_activate_basalt(
             }
             std::fs::create_dir_all(&managed_root_for_swap)?;
             let staging_dir = managed_root_for_swap.join(format!(".staging-{nonce_hex}"));
-            let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+            let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
             copy_dir_recursive(&verify_dir_for_swap, &staging_dir)?;
 
             let dest_dir = crate::updates::swap_versioned_dir_and_activate(
@@ -1333,7 +1295,7 @@ async fn download_and_activate_basalt(
                 &nonce_hex,
                 "activating Basalt release",
             )?;
-            staging_guard.0 = None;
+            staging_guard.disarm();
             prune_old_basalt_versions(&managed_root_for_swap, &tag_for_swap);
             Ok(Some(dest_dir.join("bin").join(binary_filename())))
         })

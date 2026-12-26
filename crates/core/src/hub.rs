@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::basalt::{self, BASALT_HEADER_BYTES, BasaltFileInfo, BasaltHeader};
 use crate::catalog::ModelFormat;
@@ -682,20 +681,7 @@ impl Hub {
             bail!("{} ended after {on_disk} of {} bytes", file.path, file.size);
         }
         if let Some(expected) = &file.sha256 {
-            let mut verify = tokio::fs::File::open(&part).await?;
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    bail!("download cancelled");
-                }
-                let n = verify.read(&mut buf).await?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            let actual = hex::encode(hasher.finalize());
+            let actual = crate::managed::sha256_file_cancellable(&part, cancel).await?;
             if !actual.eq_ignore_ascii_case(expected) {
                 tokio::fs::remove_file(&part).await.ok();
                 bail!("{} failed its checksum (got {actual}, expected {expected})", file.path);
@@ -903,9 +889,7 @@ fn validate_download_response(
     bail!("unexpected HTTP status {status} while resuming download");
 }
 
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
+use crate::managed::shell_quote;
 
 /// Resolved interactive command for signing into the Hugging Face CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1029,6 +1013,7 @@ pub fn launch_hf_cli_login(paths: &crate::paths::Paths) -> anyhow::Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn entry(path: &str, size: u64) -> TreeEntry {
         TreeEntry { kind: "file".into(), path: path.into(), size: 100, lfs: Some(Lfs { oid: format!("sha-{path}"), size }) }

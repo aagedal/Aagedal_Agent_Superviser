@@ -79,12 +79,7 @@ pub enum MoeshiftRuntimeStatus {
     },
 }
 
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::managed::{self, StagingDirGuard, is_safe_asset_name, read_version_file};
 
 /// Parses a MoEShift tag/version such as `"v0.1.0-alpha.11"`, `"0.1.0-alpha.11"`, `"v0.2.0"`, or
 /// `"MoEShift 0.1.0-alpha.11"` into `(major, minor, patch, pre_rank, pre_num)` for ordering.
@@ -319,14 +314,6 @@ fn parse_asset_sha256(digest: Option<&str>) -> Option<String> {
         .and_then(parse_sha256_hex)
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
-
 /// Returns the pinned `(tag, url, sha256)` entry for Apple Silicon MoEShift from `sidecars.json`.
 fn pinned_moeshift_source() -> Option<(String, String, String)> {
     let json: serde_json::Value = serde_json::from_str(SIDECARS_JSON).ok()?;
@@ -411,36 +398,16 @@ fn select_latest_moeshift_release(releases: &[GitHubRelease]) -> Option<Moeshift
 }
 
 fn prune_old_moeshift_versions(managed_root: &Path, active_tag: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_root) else {
-        return;
-    };
-    let mut others: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == active_tag || name.starts_with('.') {
-            continue;
-        }
-        others.push((name.to_string(), path));
-    }
-    others.sort_by(|a, b| {
-        let av = parse_moeshift_version(&a.0);
-        let bv = parse_moeshift_version(&b.0);
+    managed::prune_old_version_dirs(managed_root, active_tag, 1, |a, b| {
+        let av = parse_moeshift_version(a);
+        let bv = parse_moeshift_version(b);
         match (av, bv) {
             (Some(x), Some(y)) => y.cmp(&x),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => b.0.cmp(&a.0),
+            (None, None) => b.cmp(a),
         }
     });
-    for (_, old_dir) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_dir_all(old_dir);
-    }
 }
 
 fn find_extracted_source_root(root: &Path) -> Option<PathBuf> {
@@ -524,18 +491,9 @@ async fn download_and_build_moeshift(
     let _ = getrandom::fill(&mut nonce);
     let nonce_hex = hex::encode(nonce);
 
-    struct StagingDirGuard(Option<PathBuf>);
-    impl Drop for StagingDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
     let tmp_root = paths.cache.join(format!("moeshift-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
-    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
+    let _tmp_guard = StagingDirGuard::new(tmp_root.clone());
 
     let archive_path = tmp_root.join(format!("moeshift-{}.tar.gz", latest.tag));
     let resp = client
@@ -701,7 +659,7 @@ async fn download_and_build_moeshift(
         }
         std::fs::create_dir_all(&managed_root_for_swap)?;
         let staging_dir = managed_root_for_swap.join(format!(".staging-{nonce_hex}"));
-        let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+        let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
         std::fs::create_dir_all(&staging_dir)?;
         let staged_bin = staging_dir.join("moeshift");
         std::fs::copy(&built_bin, &staged_bin)?;
@@ -722,7 +680,7 @@ async fn download_and_build_moeshift(
             &nonce_hex,
             "activating MoEShift release",
         )?;
-        staging_guard.0 = None;
+        staging_guard.disarm();
         prune_old_moeshift_versions(&managed_root_for_swap, &tag_for_swap);
         Ok(Some(dest_dir.join("moeshift")))
     })

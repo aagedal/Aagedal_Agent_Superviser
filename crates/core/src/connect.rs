@@ -452,9 +452,7 @@ pub fn apply_pi_settings(original: &str, default_model: &str) -> anyhow::Result<
     Ok(root.to_string())
 }
 
-fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
+use crate::managed::shell_quote;
 
 pub(crate) fn toml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

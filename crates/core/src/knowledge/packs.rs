@@ -58,27 +58,7 @@ fn pack_install_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
-struct StagingCleanup {
-    dir: Option<PathBuf>,
-}
-
-impl StagingCleanup {
-    fn new(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
-    }
-
-    fn disarm(&mut self) {
-        self.dir = None;
-    }
-}
-
-impl Drop for StagingCleanup {
-    fn drop(&mut self) {
-        if let Some(dir) = self.dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
+use crate::managed::StagingDirGuard as StagingCleanup;
 
 /// Formats the `book` identifier used for a guide pack in `knowledge_search` / `knowledge_read`.
 pub fn pack_book_id(key: &str) -> String {
@@ -219,16 +199,21 @@ pub enum PackUpdateStatus {
     },
 }
 
-/// Builds a GitHub-friendly reqwest client for resolving/downloading guide packs.
+/// Returns a shared GitHub-friendly reqwest client for resolving/downloading guide packs.
 pub fn github_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .dns_resolver(std::sync::Arc::new(super::opds::SsrfSafeDnsResolver::new(false)))
-        .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
-        .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("GitHub HTTP client")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(120))
+                .dns_resolver(std::sync::Arc::new(super::opds::SsrfSafeDnsResolver::new(false)))
+                .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
+                .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("GitHub HTTP client")
+        })
+        .clone()
 }
 
 fn is_valid_github_segment(seg: &str) -> bool {

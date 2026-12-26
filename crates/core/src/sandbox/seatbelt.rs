@@ -1080,7 +1080,7 @@ impl Backend for Seatbelt {
                 let mut config = request.opencode.clone();
                 if let Some(model) = &request.model {
                     let setup = crate::opencode::Setup {
-                        base_url: base_url.clone(),
+                        base_url,
                         api_key_file: key_path.clone(),
                         models: vec![crate::opencode::SetupModel {
                             alias: model.alias.clone(),

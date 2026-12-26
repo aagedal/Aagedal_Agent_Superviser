@@ -339,15 +339,7 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
+use crate::managed::is_safe_asset_name;
 
 pub(crate) fn is_trusted_url(raw: &str, prefix: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(raw) else {

@@ -795,7 +795,7 @@ pub fn parse_antigravity_usage_json(val: &Value, now_unix: i64) -> Option<Provid
 
         let lower = label.to_ascii_lowercase();
         let win = UsageWindow {
-            label: label.clone(),
+            label,
             remaining_pct: remaining_pct.clamp(0.0, 100.0),
             resets_at_unix,
             resets_in_secs,
@@ -1744,9 +1744,7 @@ pub fn probe_cli_models(provider: SubscriptionProvider) -> Vec<DiscoveredModel> 
     }
 }
 
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
+use crate::managed::shell_quote;
 
 /// Builds the interactive Terminal `.command` script for signing in to `provider`.
 pub fn login_script(provider: SubscriptionProvider, binary: &Path) -> String {

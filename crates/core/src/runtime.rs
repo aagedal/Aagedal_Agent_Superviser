@@ -699,12 +699,7 @@ fn llama_binary_name() -> &'static str {
     if cfg!(windows) { "llama-server.exe" } else { "llama-server" }
 }
 
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::managed::read_version_file;
 
 /// Locates the bundled `llama-server` inside the `.app` bundle (or beside the executable in dev),
 /// along with its `VERSION` tag when present.

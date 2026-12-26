@@ -230,13 +230,7 @@ fn is_safe_llama_tag(tag: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
+use crate::managed::{self, StagingDirGuard, is_safe_asset_name};
 
 fn select_latest_llama_release(
     releases: &[GitHubRelease],
@@ -321,25 +315,11 @@ fn find_extracted_llama_server(root: &Path) -> Option<PathBuf> {
 /// Keeps the active managed `llama.cpp` version plus at most one previous version so a currently
 /// running `llama-server` process never loses its dylibs while older releases are cleaned up.
 fn prune_old_llama_versions(managed_root: &Path, active_tag: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_root) else { return };
-    let mut others: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name == active_tag || name.starts_with('.') {
-            continue;
-        }
-        let build = runtime::parse_llama_build(name).unwrap_or(0);
-        others.push((build, path));
-    }
-    // Sort newest first; keep 1 previous version, remove older ones.
-    others.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, old_dir) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_dir_all(old_dir);
-    }
+    managed::prune_old_version_dirs(managed_root, active_tag, 1, |a, b| {
+        let ab = runtime::parse_llama_build(a).unwrap_or(0);
+        let bb = runtime::parse_llama_build(b).unwrap_or(0);
+        bb.cmp(&ab)
+    });
 }
 
 /// Atomically replaces `managed_root/<tag>` with `staging_dir` and updates `managed_root/current`
@@ -449,18 +429,9 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
     let nonce_hex = hex::encode(nonce);
-    struct StagingDirGuard(Option<PathBuf>);
-    impl Drop for StagingDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
     let tmp_root = paths.cache.join(format!("llama-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
-    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
+    let _tmp_guard = StagingDirGuard::new(tmp_root.clone());
 
     let install_result: anyhow::Result<String> = async {
         let archive_path = tmp_root.join(&latest.name);
@@ -530,7 +501,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
 
         // Stage directly inside `managed_root` so final activation is always a same-filesystem atomic rename.
         let staging_dir = staged_root.join(format!(".staging-{nonce_hex}"));
-        let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+        let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
         let extract_dir_for_copy = extract_dir.clone();
         let staging_dir_for_copy = staging_dir.clone();
         let tag_for_copy = latest.tag.clone();
@@ -630,7 +601,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
         })
         .await
         .context("activating llama.cpp task panicked")??;
-        staging_guard.0 = None;
+        staging_guard.disarm();
 
         tracing::info!("activated auto-updated llama.cpp {}", latest.tag);
         Ok(latest.tag.clone())

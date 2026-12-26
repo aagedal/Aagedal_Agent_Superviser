@@ -129,12 +129,7 @@ pub enum SplashRuntimeStatus {
     },
 }
 
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::managed::{self, StagingDirGuard, is_safe_asset_name, read_version_file};
 
 fn read_release_json_version(dir: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(dir.join("release.json")).ok()?;
@@ -283,14 +278,6 @@ fn is_safe_splash_tag(tag: &str) -> bool {
         && trimmed.chars().any(|c| c.is_ascii_digit())
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
-
 fn select_latest_splash_release(releases: &[GitHubRelease]) -> Option<SplashReleaseAsset> {
     let mut best: Option<SplashReleaseAsset> = None;
     for r in releases {
@@ -433,44 +420,24 @@ fn install_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 fn prune_old_splash_versions(managed_root: &Path, active_tag: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_root) else {
-        return;
-    };
-    let mut others: Vec<(String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == active_tag || name.starts_with('.') {
-            continue;
-        }
-        others.push((name.to_string(), path));
-    }
-    others.sort_by(|a, b| {
-        let a_ver = mlx::parse_version_parts(&a.0).is_some();
-        let b_ver = mlx::parse_version_parts(&b.0).is_some();
+    managed::prune_old_version_dirs(managed_root, active_tag, 1, |a, b| {
+        let a_ver = mlx::parse_version_parts(a).is_some();
+        let b_ver = mlx::parse_version_parts(b).is_some();
         match (a_ver, b_ver) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
             (true, true) => {
-                if mlx::is_newer_version(&a.0, &b.0) {
+                if mlx::is_newer_version(a, b) {
                     std::cmp::Ordering::Less
-                } else if mlx::is_newer_version(&b.0, &a.0) {
+                } else if mlx::is_newer_version(b, a) {
                     std::cmp::Ordering::Greater
                 } else {
-                    b.0.cmp(&a.0)
+                    b.cmp(a)
                 }
             }
-            (false, false) => b.0.cmp(&a.0),
+            (false, false) => b.cmp(a),
         }
     });
-    for (_, old_dir) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_dir_all(old_dir);
-    }
 }
 
 /// Downloads and installs the latest verified `incoai/splash` macOS release into
@@ -533,18 +500,9 @@ async fn download_and_activate_splash(
     let mut nonce = [0u8; 6];
     let _ = getrandom::fill(&mut nonce);
     let nonce_hex = hex::encode(nonce);
-    struct StagingDirGuard(Option<PathBuf>);
-    impl Drop for StagingDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
     let tmp_root = paths.cache.join(format!("splash-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
-    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
+    let _tmp_guard = StagingDirGuard::new(tmp_root.clone());
 
     let install_result: anyhow::Result<Option<SplashRuntimeInfo>> = async {
         let archive_path = tmp_root.join(&latest.name);
@@ -726,7 +684,7 @@ async fn download_and_activate_splash(
             }
             std::fs::create_dir_all(&managed_root_for_swap)?;
             let staging_dir = managed_root_for_swap.join(format!(".staging-{nonce_hex}"));
-            let mut staging_guard = StagingDirGuard(Some(staging_dir.clone()));
+            let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
             copy_dir_recursive(&verify_dir_for_swap, &staging_dir)?;
 
             let dest_dir = crate::updates::swap_versioned_dir_and_activate(
@@ -736,7 +694,7 @@ async fn download_and_activate_splash(
                 &nonce_hex,
                 "activating Splash release",
             )?;
-            staging_guard.0 = None;
+            staging_guard.disarm();
             prune_old_splash_versions(&managed_root_for_swap, &tag_for_swap);
             Ok(Some(dest_dir.join("splash")))
         })
@@ -855,7 +813,8 @@ pub fn parse_max_context_hint(text: &str) -> Option<u64> {
             continue;
         };
         let tail = &lower[pos + marker.len()..];
-        let window = &tail[..tail.len().min(64)];
+        let window_end = tail.floor_char_boundary(tail.len().min(64));
+        let window = &tail[..window_end];
         for raw_tok in window.split(|c: char| !c.is_ascii_alphanumeric() && c != ',' && c != '_') {
             let tok = raw_tok.replace([',', '_'], "");
             if tok.is_empty() {
@@ -1533,5 +1492,15 @@ mod tests {
         assert!(!tmp.join("v1.0").exists(), "older version should be pruned");
         assert!(!tmp.join("backup").exists(), "non-version dir should be pruned");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_max_context_hint_handles_multibyte_utf8_near_window_boundary() {
+        let pad = "a".repeat(63);
+        let log = format!("fits up to {pad}—end");
+        assert_eq!(parse_max_context_hint(&log), None);
+
+        let log_with_val = format!("largest that fits: 196,608 tokens {pad}—tail");
+        assert_eq!(parse_max_context_hint(&log_with_val), Some(196_608));
     }
 }
