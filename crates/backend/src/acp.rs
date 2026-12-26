@@ -33,15 +33,49 @@ use crate::subagents::SubagentTracker;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let len = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified,
+                len,
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified, len })
+        }
+    }
+}
+
 struct CachedGlobalPermissions {
     path: Option<PathBuf>,
-    stamp: Option<(std::time::SystemTime, u64)>,
+    stamp: Option<FileStamp>,
     permissions: entropy::ApprovalRules,
 }
 
 /// Returns trusted global `~/.config/entropy/config.toml` permissions, caching the parsed config
-/// keyed by file `(mtime, len)` so per-tool-call ACP permission checks avoid re-reading and
-/// re-parsing TOML on every tool invocation.
+/// keyed by file metadata (`mtime`, `len`, and Unix `ino`/`ctime`) so per-tool-call ACP permission
+/// checks avoid re-reading and re-parsing TOML on every tool invocation.
 fn cached_global_entropy_permissions() -> entropy::ApprovalRules {
     static CACHE: std::sync::OnceLock<Mutex<Option<CachedGlobalPermissions>>> =
         std::sync::OnceLock::new();
@@ -49,7 +83,7 @@ fn cached_global_entropy_permissions() -> entropy::ApprovalRules {
     let stamp = path
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok())
-        .and_then(|m| Some((m.modified().ok()?, m.len())));
+        .and_then(|m| FileStamp::from_metadata(&m));
     let mut guard = CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()

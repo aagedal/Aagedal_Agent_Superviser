@@ -199,21 +199,20 @@ pub enum PackUpdateStatus {
     },
 }
 
-/// Returns a shared GitHub-friendly reqwest client for resolving/downloading guide packs.
+/// Builds a GitHub-friendly reqwest client for resolving/downloading guide packs.
+///
+/// Callers with a long-lived Tokio runtime (such as `KnowledgeManager`) should reuse one client
+/// per manager instance rather than storing a process-global `static`, which can retain pooled
+/// connection tasks tied to a dropped runtime across tests or runtime restarts.
 pub fn github_http_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .timeout(Duration::from_secs(120))
-                .dns_resolver(std::sync::Arc::new(super::opds::SsrfSafeDnsResolver::new(false)))
-                .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
-                .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
-                .build()
-                .expect("GitHub HTTP client")
-        })
-        .clone()
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .dns_resolver(std::sync::Arc::new(super::opds::SsrfSafeDnsResolver::new(false)))
+        .redirect(super::opds::ssrf_safe_redirect_policy(true, false))
+        .user_agent(concat!("AgentSuperviser/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("GitHub HTTP client")
 }
 
 fn is_valid_github_segment(seg: &str) -> bool {

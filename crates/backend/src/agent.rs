@@ -4529,12 +4529,7 @@ async fn run_project_turn(
 
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
     if !minimal_context {
-        system_prompt.push_str(
-            "\n\n## Visuals\n\
-             When comparing metrics, benchmarks, or trends, you may emit a JSON visual block inside a ```` ```chart ```` or ```` ```dashboard ```` code fence (never ```` ```json ````) so it renders natively in chat. \
-             Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
-             `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
-        );
+        system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
     }
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());

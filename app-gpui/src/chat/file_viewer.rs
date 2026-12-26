@@ -54,6 +54,9 @@ fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<Vec<(
         return Vec::new();
     }
     let lang = detect_syntax_lang(path);
+    if lang == SyntaxLang::Plain {
+        return Vec::new();
+    }
     lines
         .iter()
         .map(|line| {
@@ -91,9 +94,15 @@ impl ViewedFile {
         }
     }
 
-    pub(super) fn update_lines(&mut self, lines: Vec<String>, byte_len: u64, truncated: bool) {
-        self.highlighted_lines = pretokenize_lines(&self.path, &lines, self.is_binary);
+    pub(super) fn apply_pretokenized(
+        &mut self,
+        lines: Vec<String>,
+        highlighted_lines: Vec<Vec<(SharedString, SyntaxKind)>>,
+        byte_len: u64,
+        truncated: bool,
+    ) {
         self.lines = lines;
+        self.highlighted_lines = highlighted_lines;
         self.byte_len = byte_len;
         self.truncated = truncated;
     }
@@ -589,8 +598,18 @@ impl ChatWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                files::read_project_file_for_chat(&app, &pid, sid.as_deref(), &path_bg)
-                    .map_err(|e| format!("{e:#}"))
+                let preview =
+                    files::read_project_file_for_chat(&app, &pid, sid.as_deref(), &path_bg)
+                        .map_err(|e| format!("{e:#}"))?;
+                let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                Ok(ViewedFile::from_preview(
+                    preview.path,
+                    lines,
+                    preview.truncated,
+                    preview.is_binary,
+                    preview.byte_len,
+                    target_line,
+                ))
             })
             .await
             .map_err(|e| format!("{e}"))
@@ -609,16 +628,8 @@ impl ChatWindow {
                 }
                 this.file_viewer_loading = None;
                 match res {
-                    Ok(preview) => {
-                        let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
-                        this.viewed_file = Some(ViewedFile::from_preview(
-                            preview.path,
-                            lines,
-                            preview.truncated,
-                            preview.is_binary,
-                            preview.byte_len,
-                            target_line,
-                        ));
+                    Ok(viewed) => {
+                        this.viewed_file = Some(viewed);
                         this.file_viewer_error = None;
                     }
                     Err(err) => {
@@ -669,8 +680,21 @@ impl ChatWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                files::read_project_file_for_chat(&app, &pid, sid.as_deref(), &path_bg)
-                    .map_err(|e| format!("{e:#}"))
+                let preview =
+                    files::read_project_file_for_chat(&app, &pid, sid.as_deref(), &path_bg)
+                        .map_err(|e| format!("{e:#}"))?;
+                let can_edit = start_editing && !preview.is_binary && !preview.truncated;
+                let edit_content = can_edit.then(|| preview.content.clone());
+                let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                let viewed = ViewedFile::from_preview(
+                    preview.path,
+                    lines,
+                    preview.truncated,
+                    preview.is_binary,
+                    preview.byte_len,
+                    target_line,
+                );
+                Ok((viewed, edit_content))
             })
             .await
             .map_err(|e| format!("{e}"))
@@ -689,24 +713,15 @@ impl ChatWindow {
                 }
                 this.file_modal_loading = None;
                 match res {
-                    Ok(preview) => {
-                        let content = preview.content.clone();
-                        let can_edit = start_editing && !preview.is_binary && !preview.truncated;
-                        let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                    Ok((viewed, edit_content)) => {
+                        let can_edit = edit_content.is_some();
                         this.file_modal = Some(FileModalState {
-                            file: ViewedFile::from_preview(
-                                preview.path,
-                                lines,
-                                preview.truncated,
-                                preview.is_binary,
-                                preview.byte_len,
-                                target_line,
-                            ),
+                            file: viewed,
                             editing: can_edit,
                             saving: false,
                             error: None,
                         });
-                        if can_edit {
+                        if let Some(content) = edit_content {
                             this.file_modal_editor.update(cx, |ed, cx| {
                                 ed.set_value(content, window, cx);
                                 ed.focus(window, cx);
@@ -773,14 +788,23 @@ impl ChatWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                files::save_project_file_for_chat(
+                let preview = files::save_project_file_for_chat(
                     &app,
                     &pid,
                     sid.as_deref(),
                     &path_bg,
                     &new_content,
                 )
-                .map_err(|e| format!("{e:#}"))
+                .map_err(|e| format!("{e:#}"))?;
+                let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                let highlighted = pretokenize_lines(&preview.path, &lines, preview.is_binary);
+                Ok((
+                    preview.path,
+                    lines,
+                    highlighted,
+                    preview.byte_len,
+                    preview.truncated,
+                ))
             })
             .await
             .map_err(|e| format!("{e}"))
@@ -799,18 +823,26 @@ impl ChatWindow {
                 };
                 modal.saving = false;
                 match res {
-                    Ok(preview) => {
-                        let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
-                        let saved_path = preview.path.clone();
+                    Ok((saved_path, lines, highlighted, byte_len, truncated)) => {
+                        let sync_dock = this
+                            .viewed_file
+                            .as_ref()
+                            .is_some_and(|v| v.path == saved_path);
+                        let dock_payload = sync_dock.then(|| (lines.clone(), highlighted.clone()));
                         modal
                             .file
-                            .update_lines(lines.clone(), preview.byte_len, preview.truncated);
+                            .apply_pretokenized(lines, highlighted, byte_len, truncated);
                         modal.editing = false;
                         modal.error = None;
-                        if let Some(viewed) = this.viewed_file.as_mut()
-                            && viewed.path == saved_path
+                        if let Some((dock_lines, dock_highlighted)) = dock_payload
+                            && let Some(viewed) = this.viewed_file.as_mut()
                         {
-                            viewed.update_lines(lines, preview.byte_len, preview.truncated);
+                            viewed.apply_pretokenized(
+                                dock_lines,
+                                dock_highlighted,
+                                byte_len,
+                                truncated,
+                            );
                         }
                         this.refresh_git(false, cx);
                         this.refresh_diff_drawer(cx);
@@ -1323,7 +1355,7 @@ impl ChatWindow {
                                                                             tokens, p, is_dark,
                                                                         )
                                                                     } else {
-                                                                        div().child(line.clone())
+                                                                        div().text_color(p.text).child(line.clone())
                                                                     }),
                                                             )
                                                     }),
@@ -1971,7 +2003,7 @@ impl ChatWindow {
                                                     {
                                                         render_syntax_tokens(tokens, p, is_dark)
                                                     } else {
-                                                        div().child(line.clone())
+                                                        div().text_color(p.text).child(line.clone())
                                                     }),
                                             )
                                     },

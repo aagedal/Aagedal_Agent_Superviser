@@ -144,9 +144,99 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Composite `(project, session)` key supporting zero-allocation `O(1)` lookups via `(&str, &str)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionKey(String, String);
+
+impl std::hash::Hash for SessionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.0.as_str(), self.1.as_str()).hash(state);
+    }
+}
+
+trait SessionKeyRef {
+    fn as_tuple(&self) -> (&str, &str);
+}
+
+impl SessionKeyRef for SessionKey {
+    fn as_tuple(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl SessionKeyRef for (&str, &str) {
+    fn as_tuple(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn SessionKeyRef + 'a> for SessionKey {
+    fn borrow(&self) -> &(dyn SessionKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn SessionKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_tuple() == other.as_tuple()
+    }
+}
+
+impl Eq for dyn SessionKeyRef + '_ {}
+
+impl std::hash::Hash for dyn SessionKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_tuple().hash(state);
+    }
+}
+
 /// Composite registry key `(project, parent_session, id)` so models that emit sequential
 /// deterministic `toolCallId`s (e.g. `"call_0"`) across different chats/projects never collide.
-type SubagentKey = (String, String, String);
+/// Supports zero-allocation `O(1)` lookups via `(&str, &str, &str)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubagentKey(String, String, String);
+
+impl std::hash::Hash for SubagentKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.0.as_str(), self.1.as_str(), self.2.as_str()).hash(state);
+    }
+}
+
+trait SubagentKeyRef {
+    fn as_tuple(&self) -> (&str, &str, &str);
+}
+
+impl SubagentKeyRef for SubagentKey {
+    fn as_tuple(&self) -> (&str, &str, &str) {
+        (&self.0, &self.1, &self.2)
+    }
+}
+
+impl SubagentKeyRef for (&str, &str, &str) {
+    fn as_tuple(&self) -> (&str, &str, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn SubagentKeyRef + 'a> for SubagentKey {
+    fn borrow(&self) -> &(dyn SubagentKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn SubagentKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_tuple() == other.as_tuple()
+    }
+}
+
+impl Eq for dyn SubagentKeyRef + '_ {}
+
+impl std::hash::Hash for dyn SubagentKeyRef + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_tuple().hash(state);
+    }
+}
 
 /// Single-lock state for `SubagentTracker` so `order`, `records`, and `hydrated` can never
 /// suffer AB/BA lock-order deadlocks or observe half-hydrated sessions.
@@ -155,17 +245,17 @@ struct TrackerState {
     order: Vec<SubagentKey>,
     records: HashMap<SubagentKey, SubagentRecord>,
     /// Secondary O(1) index mapping `(project, child_session)` -> `SubagentKey`.
-    child_sessions: HashMap<(String, String), SubagentKey>,
+    child_sessions: HashMap<SessionKey, SubagentKey>,
     /// Per-subagent last transient `live_text` emit time so streaming deltas coalesce to ~30 Hz.
     last_transient_emit: HashMap<SubagentKey, std::time::Instant>,
-    hydrated: HashSet<(String, String)>,
+    hydrated: HashSet<SessionKey>,
 }
 
 impl TrackerState {
     fn index_child_session(&mut self, key: &SubagentKey, child_session: Option<&str>) {
         if let Some(child) = child_session.filter(|s| !s.is_empty()) {
             self.child_sessions
-                .insert((key.0.clone(), child.to_string()), key.clone());
+                .insert(SessionKey(key.0.clone(), child.to_string()), key.clone());
         }
     }
 }
@@ -217,15 +307,27 @@ impl SubagentTracker {
     }
 
     fn hydrate_session(&self, project: &str, parent_session: &str) {
-        let key = (project.to_string(), parent_session.to_string());
-        if self.state.lock().unwrap().hydrated.contains(&key) {
+        let lookup = (project, parent_session);
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .hydrated
+            .contains(&lookup as &dyn SessionKeyRef)
+        {
             return;
         }
         // Hold `persist_lock` across disk read + state insertion (matching the `persist_lock -> state`
         // lock order of `delete_session`/`delete_project`) so a concurrent deletion cannot be
         // resurrected by an in-flight read.
         let _io_guard = self.persist_lock.lock().unwrap();
-        if self.state.lock().unwrap().hydrated.contains(&key) {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .hydrated
+            .contains(&lookup as &dyn SessionKeyRef)
+        {
             return;
         }
         let saved: Vec<SubagentRecord> = self
@@ -234,11 +336,12 @@ impl SubagentTracker {
             .and_then(|raw| serde_json::from_str::<Vec<SubagentRecord>>(&raw).ok())
             .unwrap_or_default();
         let mut st = self.state.lock().unwrap();
+        let key = SessionKey(project.to_string(), parent_session.to_string());
         if !st.hydrated.insert(key) {
             return;
         }
         for mut rec in saved {
-            let rec_key = (
+            let rec_key = SubagentKey(
                 rec.project.clone(),
                 rec.parent_session.clone(),
                 rec.id.clone(),
@@ -290,7 +393,8 @@ impl SubagentTracker {
         let mut removed_keys = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
-            st.hydrated.remove(&(project.to_string(), parent_session.to_string()));
+            let session_lookup = (project, parent_session);
+            st.hydrated.remove(&session_lookup as &dyn SessionKeyRef);
             st.records.retain(|key, r| {
                 let keep = !(r.project == project && r.parent_session == parent_session);
                 if !keep {
@@ -324,7 +428,7 @@ impl SubagentTracker {
         let mut removed_keys = Vec::new();
         {
             let mut st = self.state.lock().unwrap();
-            st.hydrated.retain(|(p, _)| p != project);
+            st.hydrated.retain(|k| k.0 != project);
             st.records.retain(|key, r| {
                 let keep = r.project != project;
                 if !keep {
@@ -356,7 +460,7 @@ impl SubagentTracker {
         self.hydrate_session(&record.project, &record.parent_session);
         let project = record.project.clone();
         let parent_session = record.parent_session.clone();
-        let key = (project.clone(), parent_session.clone(), record.id.clone());
+        let key = SubagentKey(project.clone(), parent_session.clone(), record.id.clone());
         {
             let mut st = self.state.lock().unwrap();
             if !st.records.contains_key(&key) {
@@ -378,7 +482,7 @@ impl SubagentTracker {
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
         self.hydrate_session(project, parent_session);
-        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        let key = SubagentKey(project.to_string(), parent_session.to_string(), id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
             let rec = st.records.get_mut(&key)?;
@@ -403,12 +507,12 @@ impl SubagentTracker {
         bus: &EventBus,
     ) -> anyhow::Result<(SubagentRecord, Option<String>)> {
         self.hydrate_session(project_id, parent_session);
-        let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
+        let key = (project_id, parent_session, id);
         let (updated, prev_status) = {
             let mut st = self.state.lock().unwrap();
             let rec = st
                 .records
-                .get_mut(&key)
+                .get_mut(&key as &dyn SubagentKeyRef)
                 .ok_or_else(|| anyhow::anyhow!("that sub-agent is no longer available"))?;
             anyhow::ensure!(
                 rec.project == project_id,
@@ -450,12 +554,12 @@ impl SubagentTracker {
         bus: &EventBus,
     ) -> anyhow::Result<Option<String>> {
         self.hydrate_session(project_id, parent_session);
-        let key = (project_id.to_string(), parent_session.to_string(), id.to_string());
+        let key = (project_id, parent_session, id);
         let (updated, patch_path) = {
             let mut st = self.state.lock().unwrap();
             let rec = st
                 .records
-                .get_mut(&key)
+                .get_mut(&key as &dyn SubagentKeyRef)
                 .ok_or_else(|| anyhow::anyhow!("that sub-agent is no longer available"))?;
             anyhow::ensure!(
                 rec.mode.as_deref() == Some("worktree"),
@@ -493,7 +597,7 @@ impl SubagentTracker {
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
     ) -> Option<SubagentRecord> {
-        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        let key = SubagentKey(project.to_string(), parent_session.to_string(), id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
             let rec = st.records.get_mut(&key)?;
@@ -517,11 +621,11 @@ impl SubagentTracker {
         mutate: impl FnOnce(&mut SubagentRecord),
     ) {
         const TRANSIENT_COALESCE: std::time::Duration = std::time::Duration::from_millis(33);
-        let key = (project.to_string(), parent_session.to_string(), id.to_string());
+        let lookup = (project, parent_session, id);
         let updated = {
             let mut st = self.state.lock().unwrap();
             {
-                let Some(rec) = st.records.get_mut(&key) else {
+                let Some(rec) = st.records.get_mut(&lookup as &dyn SubagentKeyRef) else {
                     return;
                 };
                 mutate(rec);
@@ -529,11 +633,18 @@ impl SubagentTracker {
             let now = std::time::Instant::now();
             let emit = st
                 .last_transient_emit
-                .get(&key)
+                .get(&lookup as &dyn SubagentKeyRef)
                 .is_none_or(|prev| now.duration_since(*prev) >= TRANSIENT_COALESCE);
             if emit {
-                let rec = st.records.get(&key).cloned();
-                st.last_transient_emit.insert(key, now);
+                let rec = st.records.get(&lookup as &dyn SubagentKeyRef).cloned();
+                if let Some(slot) = st.last_transient_emit.get_mut(&lookup as &dyn SubagentKeyRef) {
+                    *slot = now;
+                } else {
+                    st.last_transient_emit.insert(
+                        SubagentKey(project.to_string(), parent_session.to_string(), id.to_string()),
+                        now,
+                    );
+                }
                 rec
             } else {
                 None
@@ -568,14 +679,15 @@ impl SubagentTracker {
         self.cancels
             .lock()
             .unwrap()
-            .insert((project.to_string(), parent_session.to_string(), id.to_string()), tx);
+            .insert(SubagentKey(project.to_string(), parent_session.to_string(), id.to_string()), tx);
     }
 
     pub fn unregister_cancel(&self, project: &str, parent_session: &str, id: &str) {
+        let lookup = (project, parent_session, id);
         self.cancels
             .lock()
             .unwrap()
-            .remove(&(project.to_string(), parent_session.to_string(), id.to_string()));
+            .remove(&lookup as &dyn SubagentKeyRef);
     }
 
     /// Cancels an app-managed sub-agent if it has a registered stop channel.
@@ -586,8 +698,12 @@ impl SubagentTracker {
         id: &str,
         bus: &EventBus,
     ) -> bool {
-        let key = (project.to_string(), parent_session.to_string(), id.to_string());
-        let tx = self.cancels.lock().unwrap().remove(&key);
+        let lookup = (project, parent_session, id);
+        let tx = self
+            .cancels
+            .lock()
+            .unwrap()
+            .remove(&lookup as &dyn SubagentKeyRef);
         let Some(tx) = tx else {
             return false;
         };
@@ -613,7 +729,7 @@ impl SubagentTracker {
             .filter(|(_, r)| r.parent_session == parent_session && r.state == SubagentState::Running)
             .map(|(k, _)| k.clone())
             .collect();
-        for (project, session, id) in keys {
+        for SubagentKey(project, session, id) in keys {
             self.cancel_scoped(&project, &session, &id, bus);
         }
     }
@@ -632,13 +748,13 @@ impl SubagentTracker {
             .unwrap()
             .records
             .iter()
-            .filter(|((p, s, _), r)| {
+            .filter(|(SubagentKey(p, s, _), r)| {
                 p == project && s == parent_session && r.state == SubagentState::Running
             })
             .map(|(k, _)| k.clone())
             .collect();
         let mut cancelled = 0usize;
-        for (p, s, id) in keys {
+        for SubagentKey(p, s, id) in keys {
             if self.cancel_scoped(&p, &s, &id, bus) {
                 cancelled += 1;
             }
@@ -660,8 +776,13 @@ impl SubagentTracker {
 
     pub fn get_scoped(&self, project: &str, parent_session: &str, id: &str) -> Option<SubagentRecord> {
         self.hydrate_session(project, parent_session);
-        let key = (project.to_string(), parent_session.to_string(), id.to_string());
-        self.state.lock().unwrap().records.get(&key).cloned()
+        let lookup = (project, parent_session, id);
+        self.state
+            .lock()
+            .unwrap()
+            .records
+            .get(&lookup as &dyn SubagentKeyRef)
+            .cloned()
     }
 
     /// Finds a tracked sub-agent whose `child_session` matches `session` in O(1).
@@ -670,15 +791,16 @@ impl SubagentTracker {
         if st.child_sessions.is_empty() {
             return None;
         }
+        let lookup = (project, child_session);
         st.child_sessions
-            .get(&(project.to_string(), child_session.to_string()))
+            .get(&lookup as &dyn SessionKeyRef)
             .cloned()
     }
 
     /// Returns the parent session id that spawned `child_session`, if tracked.
     pub fn parent_session_for_child(&self, project: &str, child_session: &str) -> Option<String> {
         self.find_key_by_child_session(project, child_session)
-            .map(|(_, parent_session, _)| parent_session)
+            .map(|SubagentKey(_, parent_session, _)| parent_session)
     }
 
     /// Inspects an OpenCode ACP `session/update` payload and updates tracked sub-agents when:
@@ -709,27 +831,20 @@ impl SubagentTracker {
 
         let maybe_subagent = looks_like_subagent_call(update);
         if !maybe_subagent {
-            // Fast path for normal tool calls (Read/Edit/Bash): if this session is already
-            // hydrated and has no tracked record matching `call_id`, return without taking
-            // `persist_lock` or allocating owned key strings.
+            // Fast path for normal tool calls (Read/Edit/Bash): O(1) borrowed lookups under a
+            // single state lock without taking `persist_lock` or allocating owned key strings.
             let st = self.state.lock().unwrap();
-            let already_hydrated = st
-                .hydrated
-                .iter()
-                .any(|(p, s)| p == project && s == session);
-            if already_hydrated {
-                let has_record = st
-                    .records
-                    .keys()
-                    .any(|(p, s, id)| p == project && s == session && id == call_id);
-                if !has_record {
+            let session_lookup = (project, session);
+            if st.hydrated.contains(&session_lookup as &dyn SessionKeyRef) {
+                let record_lookup = (project, session, call_id);
+                if !st.records.contains_key(&record_lookup as &dyn SubagentKeyRef) {
                     return;
                 }
             }
         }
 
         self.hydrate_session(project, session);
-        let key = (project.to_string(), session.to_string(), call_id.to_string());
+        let key = SubagentKey(project.to_string(), session.to_string(), call_id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
             let already_tracked = st.records.contains_key(&key);

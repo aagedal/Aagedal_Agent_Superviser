@@ -4250,7 +4250,7 @@ impl App {
             pack.title,
             approx_bytes,
             move |app, cancel, mut on_progress| async move {
-                let http = superviser_core::knowledge::github_http_client();
+                let http = app.knowledge.github_http_client();
                 let remote = superviser_core::knowledge::resolve_github_pack(
                     &http,
                     pack.key,

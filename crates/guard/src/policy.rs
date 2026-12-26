@@ -1668,11 +1668,7 @@ fn extract_context_text(request: &Value) -> String {
                     out.push_str(s);
                     out[start..].make_ascii_lowercase();
                 } else {
-                    for ch in s.chars() {
-                        for lc in ch.to_lowercase() {
-                            out.push(lc);
-                        }
-                    }
+                    out.push_str(&s.to_lowercase());
                 }
             }
             Value::Array(items) => {

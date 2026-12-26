@@ -1963,7 +1963,7 @@ impl SseRewriter {
         let mut out = Vec::new();
         let mut buf = std::mem::take(&mut self.buffer);
         let mut offset = 0usize;
-        let mut scan_from = self.scan_from;
+        let mut scan_from = std::mem::replace(&mut self.scan_from, 0);
         while let Some((start, end)) = find_sse_boundary_from(&buf[offset..], scan_from) {
             if end > self.max_buffer_bytes {
                 tracing::warn!("guard: dropping oversized SSE frame ({end} bytes)");
