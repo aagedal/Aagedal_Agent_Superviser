@@ -791,11 +791,17 @@ pub fn estimate_prompt_context_breakdown(
                 extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
         }
-        if !options.plan_mode
-            && !effective_mcp_servers(&project, &entropy_cfg).is_empty()
-            && let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main)
-        {
-            extra_tools.push(mgr as Arc<dyn ToolProvider>);
+        if !options.plan_mode {
+            let mcp_servers = effective_mcp_servers(&project, &entropy_cfg);
+            if !mcp_servers.is_empty() {
+                if let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main) {
+                    extra_tools.push(mgr as Arc<dyn ToolProvider>);
+                } else if let Some(defs) =
+                    app.chats.cached_mcp_schema_defs(&main, &mcp_servers)
+                {
+                    extra_tools.push(Arc::new(StaticDefsToolProvider { defs }));
+                }
+            }
         }
         let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
         if project.allows("knowledge") && app.knowledge.has_active_libraries() {
@@ -1335,15 +1341,42 @@ type WorkspaceKey = (String, PathBuf);
 type LspManagerMap = HashMap<WorkspaceKey, (String, Arc<LspManager>)>;
 type McpConnectLockMap = HashMap<WorkspaceKey, Arc<tokio::sync::Mutex<()>>>;
 
+/// Default idle timeout before warm MCP child processes are reaped to free RAM for local models.
+pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+const MAX_CACHED_MCP_SCHEMAS: usize = 64;
+
+struct WarmMcpEntry {
+    fingerprint: String,
+    manager: Arc<McpManager>,
+    last_used: Instant,
+}
+
 #[derive(Default)]
 struct McpManagersState {
-    managers: HashMap<WorkspaceKey, (String, Arc<McpManager>)>,
+    managers: HashMap<WorkspaceKey, WarmMcpEntry>,
+    /// Cached tool definitions keyed by config fingerprint so subsequent turns after idle reap or
+    /// app restart advertise MCP tools without spawning child processes until a tool is invoked.
+    schema_cache: HashMap<String, Vec<Value>>,
+    schema_cache_path: Option<PathBuf>,
     project_gen: HashMap<String, u64>,
     root_gen: HashMap<WorkspaceKey, u64>,
     global_gen: u64,
 }
 
 impl McpManagersState {
+    fn with_schema_cache(path: PathBuf) -> Self {
+        let schema_cache = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, Vec<Value>>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            schema_cache,
+            schema_cache_path: Some(path),
+            ..Self::default()
+        }
+    }
+
     fn generation(&self, project_id: &str, root: &Path) -> (u64, u64, u64) {
         (
             self.global_gen,
@@ -1371,6 +1404,204 @@ impl McpManagersState {
     fn bump_all(&mut self) {
         self.global_gen = self.global_gen.wrapping_add(1);
         self.managers.clear();
+    }
+
+    fn record_schemas(&mut self, fingerprint: String, defs: Vec<Value>) -> Option<(PathBuf, String)> {
+        if defs.is_empty() {
+            return None;
+        }
+        if self.schema_cache.get(&fingerprint) == Some(&defs) {
+            return None;
+        }
+        if self.schema_cache.len() >= MAX_CACHED_MCP_SCHEMAS
+            && !self.schema_cache.contains_key(&fingerprint)
+            && let Some(evict) = self.schema_cache.keys().next().cloned()
+        {
+            self.schema_cache.remove(&evict);
+        }
+        self.schema_cache.insert(fingerprint, defs);
+        let path = self.schema_cache_path.clone()?;
+        let payload = serde_json::to_string_pretty(&self.schema_cache).ok()?;
+        Some((path, payload))
+    }
+
+    fn touch(&mut self, key: &WorkspaceKey, now: Instant) {
+        if let Some(entry) = self.managers.get_mut(key) {
+            entry.last_used = now;
+        }
+    }
+
+    fn reap_idle(
+        &mut self,
+        busy_projects: &HashSet<String>,
+        now: Instant,
+        idle_timeout: Duration,
+    ) -> usize {
+        let before = self.managers.len();
+        self.managers.retain(|(pid, _), entry| {
+            busy_projects.contains(pid)
+                || now.saturating_duration_since(entry.last_used) < idle_timeout
+        });
+        before.saturating_sub(self.managers.len())
+    }
+}
+
+fn mcp_config_fingerprint(root: &Path, servers: &BTreeMap<String, McpServerConfig>) -> String {
+    let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
+    format!("{}|{}", root.display(), config_sha256_hex(&raw_sig))
+}
+
+/// Read-only `ToolProvider` exposing cached tool definitions for `/context` token accounting
+/// without spawning any MCP subprocesses.
+struct StaticDefsToolProvider {
+    defs: Vec<Value>,
+}
+
+impl ToolProvider for StaticDefsToolProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.defs.clone()
+    }
+
+    fn handles(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+        policy != ApprovalPolicy::Never
+    }
+
+    fn run(
+        &self,
+        _name: &str,
+        _args: &str,
+        _cancelled: watch::Receiver<bool>,
+        _output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        Box::pin(async { "MCP tool provider is not active in context preview.".into() })
+    }
+}
+
+/// Wraps a warm [`McpManager`] so every actual tool call refreshes its idle timestamp.
+struct TouchMcpProvider {
+    app: Arc<App>,
+    key: WorkspaceKey,
+    manager: Arc<McpManager>,
+}
+
+impl ToolProvider for TouchMcpProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.manager.definitions()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        self.manager.handles(name)
+    }
+
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        self.manager.needs_approval(name, policy)
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        args: &str,
+        cancelled: watch::Receiver<bool>,
+        output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        self.app.chats.touch_mcp_workspace(&self.key);
+        let mgr = Arc::clone(&self.manager);
+        let name = name.to_string();
+        let args = args.to_string();
+        Box::pin(async move { mgr.run(&name, &args, cancelled, output).await })
+    }
+}
+
+/// On-demand [`ToolProvider`] that advertises cached MCP tool schemas with zero child processes
+/// spawned, connecting the underlying [`McpManager`] only when the model actually invokes a tool.
+struct LazyMcpProvider {
+    app: Arc<App>,
+    project_id: String,
+    root: PathBuf,
+    servers: BTreeMap<String, McpServerConfig>,
+    cached_defs: Vec<Value>,
+    tool_names: HashSet<String>,
+    server_prefixes: Vec<String>,
+}
+
+impl LazyMcpProvider {
+    fn new(
+        app: Arc<App>,
+        project_id: String,
+        root: PathBuf,
+        servers: BTreeMap<String, McpServerConfig>,
+        cached_defs: Vec<Value>,
+    ) -> Self {
+        let tool_names: HashSet<String> = cached_defs
+            .iter()
+            .filter_map(|def| def.pointer("/function/name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let server_prefixes: Vec<String> = servers
+            .keys()
+            .map(|name| format!("mcp__{name}__"))
+            .collect();
+        Self {
+            app,
+            project_id,
+            root,
+            servers,
+            cached_defs,
+            tool_names,
+            server_prefixes,
+        }
+    }
+}
+
+impl ToolProvider for LazyMcpProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.cached_defs.clone()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        self.tool_names.contains(name)
+            || self
+                .server_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }
+
+    fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+        policy != ApprovalPolicy::Never
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        args: &str,
+        cancelled: watch::Receiver<bool>,
+        output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        let app = Arc::clone(&self.app);
+        let project_id = self.project_id.clone();
+        let root = self.root.clone();
+        let servers = self.servers.clone();
+        let name = name.to_string();
+        let args = args.to_string();
+        Box::pin(async move {
+            if *cancelled.borrow() {
+                return "Cancelled.".into();
+            }
+            let Some(mgr) = app
+                .chats
+                .mcp_manager_for(&project_id, &root, &servers, false)
+                .await
+            else {
+                return format!("MCP server unavailable for tool `{name}`.");
+            };
+            app.chats
+                .touch_mcp_workspace(&(project_id, root));
+            mgr.run(&name, &args, cancelled, output).await
+        })
     }
 }
 
@@ -1427,8 +1658,10 @@ impl Chats {
     pub(crate) fn with_approval_hooks(
         mcp_caps: Arc<crate::state::McpCapabilities>,
         automations: Arc<crate::automations::AutomationManager>,
+        mcp_schema_cache_path: PathBuf,
     ) -> Self {
         Self {
+            mcp_managers: Mutex::new(McpManagersState::with_schema_cache(mcp_schema_cache_path)),
             mcp_caps: Some(mcp_caps),
             automations: Some(automations),
             ..Self::default()
@@ -1772,14 +2005,14 @@ impl Chats {
                 .bump_root(project_id, root);
             return None;
         }
-        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
-        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        let fingerprint = mcp_config_fingerprint(root, servers);
         if !force_reconnect {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone());
+                existing.last_used = Instant::now();
+                return Some(existing.manager.clone());
             }
         }
         // Serialize connection per (project, root) so concurrent turns coalesce onto one warm `McpManager`.
@@ -1792,21 +2025,36 @@ impl Chats {
         };
         let _connect_guard = connect_lock.lock().await;
         let start_gen = {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
             if !force_reconnect
-                && let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+                && let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone());
+                existing.last_used = Instant::now();
+                return Some(existing.manager.clone());
             }
             state.generation(project_id, root)
         };
         let mgr = Arc::new(McpManager::connect_all(servers, root).await);
-        let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation(project_id, root) != start_gen {
-            return None;
+        let discovered_defs = mgr.definitions();
+        let to_persist = {
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation(project_id, root) != start_gen {
+                return None;
+            }
+            state.managers.insert(
+                key,
+                WarmMcpEntry {
+                    fingerprint: fingerprint.clone(),
+                    manager: mgr.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+            state.record_schemas(fingerprint, discovered_defs)
+        };
+        if let Some((path, payload)) = to_persist {
+            let _ = superviser_core::paths::write_private(&path, payload.as_bytes());
         }
-        state.managers.insert(key, (fingerprint, mgr.clone()));
         Some(mgr)
     }
 
@@ -1822,14 +2070,63 @@ impl Chats {
             .unwrap_or_else(|e| e.into_inner())
             .managers
             .get(&key)
-            .map(|(_, mgr)| mgr.clone())
+            .map(|entry| entry.manager.clone())
+    }
+
+    /// Returns cached MCP tool definitions for `(root, servers)` without spawning servers.
+    pub(crate) fn cached_mcp_schema_defs(
+        &self,
+        root: &Path,
+        servers: &BTreeMap<String, McpServerConfig>,
+    ) -> Option<Vec<Value>> {
+        if servers.is_empty() {
+            return None;
+        }
+        let fingerprint = mcp_config_fingerprint(root, servers);
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .schema_cache
+            .get(&fingerprint)
+            .cloned()
+    }
+
+    pub(crate) fn touch_mcp_workspace(&self, key: &WorkspaceKey) {
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(key, Instant::now());
+    }
+
+    /// Drops warm MCP managers that have been idle for at least `idle_timeout` and belong to
+    /// projects with no active built-in turns, freeing child-process RAM for local models.
+    pub fn reap_idle_mcp_managers(&self, idle_timeout: Duration) -> usize {
+        let busy_projects: HashSet<String> = {
+            let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let chat_projects = self.chat_projects.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .keys()
+                .filter_map(|chat_id| chat_projects.get(chat_id).cloned())
+                .collect()
+        };
+        let reaped = self
+            .mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reap_idle(&busy_projects, Instant::now(), idle_timeout);
+        if reaped > 0 {
+            tracing::info!("reaped {reaped} idle MCP workspace(s) to free memory");
+        }
+        reaped
     }
 
     /// Returns a [`ToolProvider`] for configured MCP servers without blocking turn startup:
     /// - Reuses a warm cached [`McpManager`] immediately when its config fingerprint matches.
-    /// - Otherwise returns a [`PendingMcpProvider`] immediately and connects in the background so
-    ///   the first LLM request starts with zero startup latency while any early MCP tool call waits
-    ///   cleanly until servers connect.
+    /// - When tool schemas are already cached for this config fingerprint (e.g. after an idle reap
+    ///   or app restart), returns a [`LazyMcpProvider`] that starts MCP child processes strictly on
+    ///   first tool use (zero idle RAM).
+    /// - Otherwise returns a [`PendingMcpProvider`] immediately and discovers tools in the
+    ///   background so the first LLM request starts with zero startup latency.
     pub(crate) fn mcp_provider_or_pending(
         &self,
         app: &Arc<App>,
@@ -1845,14 +2142,29 @@ impl Chats {
                 .bump_root(project_id, root);
             return None;
         }
-        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
-        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        let fingerprint = mcp_config_fingerprint(root, servers);
         {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone() as Arc<dyn ToolProvider>);
+                existing.last_used = Instant::now();
+                return Some(Arc::new(TouchMcpProvider {
+                    app: Arc::clone(app),
+                    key,
+                    manager: existing.manager.clone(),
+                }) as Arc<dyn ToolProvider>);
+            }
+            if let Some(cached_defs) = state.schema_cache.get(&fingerprint).cloned()
+                && !cached_defs.is_empty()
+            {
+                return Some(Arc::new(LazyMcpProvider::new(
+                    Arc::clone(app),
+                    project_id.to_string(),
+                    root.to_path_buf(),
+                    servers.clone(),
+                    cached_defs,
+                )) as Arc<dyn ToolProvider>);
             }
         }
         let server_names: Vec<String> = servers.keys().cloned().collect();
@@ -7573,5 +7885,107 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
         assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some("locked/out.md")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_mcp_schema_cache_persists_and_advertises_tools_without_spawning() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-lazy-mcp-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("mcp-tool-schemas.json");
+
+        let defs = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__demo__ping",
+                "description": "Ping demo MCP server",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        })];
+
+        let mut servers = BTreeMap::new();
+        let demo_cfg: McpServerConfig =
+            serde_json::from_value(json!({ "command": "false" })).unwrap();
+        servers.insert("demo".to_string(), demo_cfg);
+        let fp = mcp_config_fingerprint(&dir, &servers);
+
+        {
+            let mut state = McpManagersState::with_schema_cache(cache_path.clone());
+            let (path, payload) = state.record_schemas(fp.clone(), defs.clone()).unwrap();
+            superviser_core::paths::write_private(&path, payload.as_bytes()).unwrap();
+        }
+
+        // Reloading cache restores the schema without connecting any MCP server.
+        let reloaded = McpManagersState::with_schema_cache(cache_path);
+        assert_eq!(reloaded.schema_cache.get(&fp), Some(&defs));
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+                .unwrap(),
+        );
+        let lazy = LazyMcpProvider::new(
+            app,
+            "proj-1".into(),
+            dir.clone(),
+            servers,
+            defs.clone(),
+        );
+        assert_eq!(lazy.definitions(), defs);
+        assert!(lazy.handles("mcp__demo__ping"));
+        assert!(lazy.handles("mcp__demo__other"));
+        assert!(!lazy.handles("mcp__other__ping"));
+        assert!(lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Commands));
+        assert!(lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Everything));
+        assert!(!lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Never));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lazy_mcp_reap_idle_skips_busy_projects_and_drops_stale_entries() {
+        let mut state = McpManagersState::default();
+        let now = Instant::now();
+        let stale = now.checked_sub(Duration::from_secs(700)).unwrap_or(now);
+        let fresh = now;
+
+        // `McpManager::connect_all` with an empty server map returns immediately with zero children.
+        let mgr_stale = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+        let mgr_busy = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+        let mgr_fresh = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+
+        state.managers.insert(
+            ("idle-proj".into(), PathBuf::from("/tmp/a")),
+            WarmMcpEntry {
+                fingerprint: "fp-a".into(),
+                manager: mgr_stale,
+                last_used: stale,
+            },
+        );
+        state.managers.insert(
+            ("busy-proj".into(), PathBuf::from("/tmp/b")),
+            WarmMcpEntry {
+                fingerprint: "fp-b".into(),
+                manager: mgr_busy,
+                last_used: stale,
+            },
+        );
+        state.managers.insert(
+            ("fresh-proj".into(), PathBuf::from("/tmp/c")),
+            WarmMcpEntry {
+                fingerprint: "fp-c".into(),
+                manager: mgr_fresh,
+                last_used: fresh,
+            },
+        );
+
+        let busy: HashSet<String> = ["busy-proj".to_string()].into_iter().collect();
+        let reaped = state.reap_idle(&busy, now, DEFAULT_MCP_IDLE_TIMEOUT);
+        assert_eq!(reaped, 1);
+        assert!(!state.managers.contains_key(&("idle-proj".into(), PathBuf::from("/tmp/a"))));
+        assert!(state.managers.contains_key(&("busy-proj".into(), PathBuf::from("/tmp/b"))));
+        assert!(state.managers.contains_key(&("fresh-proj".into(), PathBuf::from("/tmp/c"))));
     }
 }

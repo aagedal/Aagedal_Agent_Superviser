@@ -1642,7 +1642,11 @@ impl App {
             .build()
             .context("building internal localhost HTTP client")?;
         let mcp_caps = Arc::new(McpCapabilities::new());
-        let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
+        let chats = crate::agent::Chats::with_approval_hooks(
+            mcp_caps.clone(),
+            automations.clone(),
+            paths.mcp_schema_cache(),
+        );
         let initial_thermal_mode = settings.thermal_mode;
         let initial_app_update_state = AppUpdateState::load(&paths);
         let archived_chats_initial = {
@@ -4921,6 +4925,11 @@ impl App {
             };
             self.bus.emit(AppEvent::Judge);
         }
+
+        // 2b. Reap idle warm MCP child processes whose projects have no active turn so RAM stays
+        // available for local model weights and KV caches.
+        self.chats
+            .reap_idle_mcp_managers(crate::agent::DEFAULT_MCP_IDLE_TIMEOUT);
 
         // 3. Idle auto-unload (only when no active guard call or chat turn is running).
         let Some(mins) = self.idle_unload_minutes().filter(|&m| m > 0) else {

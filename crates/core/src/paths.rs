@@ -160,6 +160,11 @@ impl Paths {
         self.cache.join("conversations")
     }
 
+    /// Cached MCP tool schemas keyed by config fingerprint so turns start on-demand with zero idle RAM.
+    pub fn mcp_schema_cache(&self) -> PathBuf {
+        self.cache.join("mcp-tool-schemas.json")
+    }
+
     /// Persisted sub-agent timelines and transcripts, by project and parent chat.
     pub fn subagents_dir(&self) -> PathBuf {
         self.data.join("subagents")
