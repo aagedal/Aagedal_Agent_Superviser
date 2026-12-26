@@ -880,6 +880,100 @@ impl ChatWindow {
         self.show_chat_after_save(session_id, true, window, cx);
     }
 
+    /// Relocates the currently open built-in Entropy thread to `target_project_id`, preserving
+    /// its history, composer draft, pinned/archived status, and sidebar group membership.
+    pub(super) fn move_active_thread_to_project(
+        &mut self,
+        target_project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.show_toast(
+                "Only built-in Entropy threads can be relocated between projects.".into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        let (Some(from_pid), Some(sid)) =
+            (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        if from_pid == target_project_id {
+            return;
+        }
+        let target_name = self
+            .backend
+            .app
+            .project(&target_project_id)
+            .map(|p| p.name)
+            .unwrap_or_else(|| target_project_id.clone());
+
+        self.save_current_thread_ui_state(cx);
+        let app = self.backend.app.clone();
+        let from_bg = from_pid.clone();
+        let to_bg = target_project_id.clone();
+        let sid_bg = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::move_chat_to_project(&app, &from_bg, &sid_bg, &to_bg)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(()) => {
+                    // Migrate UI-side state: draft, pinned/archived, and sidebar thread groups.
+                    if let Some(ui) = this
+                        .thread_ui_states
+                        .remove(&(Some(from_pid.clone()), Some(sid.clone())))
+                    {
+                        this.thread_ui_states
+                            .insert((Some(target_project_id.clone()), Some(sid.clone())), ui);
+                    }
+                    if this.pinned.remove(&(from_pid.clone(), sid.clone())) {
+                        this.pinned
+                            .insert((target_project_id.clone(), sid.clone()));
+                    }
+                    if this.archived.remove(&(from_pid.clone(), sid.clone())) {
+                        this.archived
+                            .insert((target_project_id.clone(), sid.clone()));
+                    }
+                    let mut groups_changed = false;
+                    for g in &mut this.thread_groups {
+                        for entry in &mut g.threads {
+                            if entry.0 == from_pid && entry.1 == sid {
+                                entry.0 = target_project_id.clone();
+                                groups_changed = true;
+                            }
+                        }
+                    }
+                    if groups_changed {
+                        this.persist_thread_groups();
+                    }
+                    this.invalidate_session_snapshot(&sid);
+                    this.selected_project = Some(target_project_id.clone());
+                    this.refresh_sessions(cx);
+                    this.show_chat_after_save(Some(sid), false, window, cx);
+                    this.show_toast(format!("Moved thread to `{target_name}`."), None, cx);
+                }
+                Err(err) => {
+                    this.show_toast(err, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn show_chat_after_save(
         &mut self,
         session_id: Option<String>,

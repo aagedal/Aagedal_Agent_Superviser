@@ -71,6 +71,7 @@ pub(super) enum PaletteAction {
         session_id: String,
         engine: ChatEngine,
     },
+    MoveThreadToProject(String),
     FilterProject(String),
     SelectModel(String),
 }
@@ -673,6 +674,27 @@ impl ChatWindow {
             PaletteAction::NewThreadGroup,
             815,
         );
+        if self.engine == ChatEngine::Builtin
+            && self.active_session.is_some()
+            && !self.busy
+            && self.active_chat_worktree().is_none()
+            && let Some(cur_pid) = self.selected_project.as_deref()
+        {
+            for proj in self.ordered_projects("") {
+                if proj.id == cur_pid {
+                    continue;
+                }
+                push_action(
+                    &format!("Move thread to {}", proj.name),
+                    Some("Relocate this built-in thread and its history to another project"),
+                    None,
+                    IconName::FolderOpen,
+                    &format!("move relocate transfer thread project {}", proj.name),
+                    PaletteAction::MoveThreadToProject(proj.id.clone()),
+                    814,
+                );
+            }
+        }
         let next_preset = crate::theme::current_theme_config().preset.next();
         push_action(
             &format!("Accent theme → {}", next_preset.label()),
@@ -1180,6 +1202,9 @@ impl ChatWindow {
                 engine,
             } => {
                 self.open_session(project_id, session_id, engine, window, cx);
+            }
+            PaletteAction::MoveThreadToProject(target_pid) => {
+                self.move_active_thread_to_project(target_pid, window, cx);
             }
             PaletteAction::FilterProject(pid) => {
                 self.filter_project = Some(pid);

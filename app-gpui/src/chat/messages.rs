@@ -2240,6 +2240,7 @@ impl ChatWindow {
                         )
                     })
                     .when_some(cp_idx.filter(|_| rewind_open), |col, idx| {
+                        let rewind_prompt = text.to_string();
                         col.child(
                             h_flex()
                                 .px_2()
@@ -2255,8 +2256,13 @@ impl ChatWindow {
                                         .primary()
                                         .xsmall()
                                         .label("Restore code & chat")
+                                        .tooltip("Restore workspace files & chat to before this turn and load the prompt back into the composer")
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.rewind_to_checkpoint(idx, true, true, window, cx);
+                                            let draft = (!rewind_prompt.trim().is_empty())
+                                                .then(|| rewind_prompt.clone());
+                                            this.rewind_to_checkpoint_with_draft(
+                                                idx, true, true, draft, window, cx,
+                                            );
                                         })),
                                 )
                                 .child(

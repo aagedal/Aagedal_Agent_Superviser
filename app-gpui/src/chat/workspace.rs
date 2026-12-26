@@ -875,6 +875,7 @@ impl ChatWindow {
                                         is_error: false,
                                     });
                                     if let Some(draft) = initial_draft {
+                                        this.stash_current_composer_if_non_empty(cx);
                                         this.prompt_history_idx = None;
                                         this.prompt_history_draft = None;
                                         this.composer.update(cx, |s, cx| {
@@ -882,7 +883,7 @@ impl ChatWindow {
                                             s.focus(window, cx);
                                         });
                                         this.show_toast(
-                                            "Branched from here & loaded prompt into composer.".into(),
+                                            "Rewound & loaded prompt into composer.".into(),
                                             None,
                                             cx,
                                         );
@@ -926,6 +927,7 @@ impl ChatWindow {
                     is_error: false,
                 });
                 if let Some(draft) = initial_draft {
+                    self.stash_current_composer_if_non_empty(cx);
                     self.prompt_history_idx = None;
                     self.prompt_history_draft = None;
                     self.composer.update(cx, |s, cx| {

@@ -359,6 +359,10 @@ pub struct Project {
     /// agent turn may finish (e.g. `cargo test` or `npm test`).
     #[serde(default)]
     pub done_check_command: String,
+    /// Optional GitHub CLI (`gh`) username override for this project (resolved via
+    /// `gh auth token --user <account>` when opening, viewing, or merging PRs).
+    #[serde(default)]
+    pub gh_account: String,
     /// Allow writing to common package-manager caches and non-secret tool config directories
     /// (`~/.npm`, `~/.cargo`, `~/.cache`, `~/.config`, etc.) inside the macOS sandbox.
     #[serde(default = "default_true")]
@@ -464,6 +468,7 @@ impl Project {
             hidden_paths: Vec::new(),
             write_protected_paths: Vec::new(),
             done_check_command: String::new(),
+            gh_account: String::new(),
             allow_common_dirs: defaults.allow_common_dirs,
             judge: defaults.judge,
             mcp_off: Vec::new(),
@@ -528,6 +533,7 @@ impl Project {
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+        self.gh_account = self.gh_account.trim().trim_start_matches('@').to_string();
         self.tools_off.retain(|k| TOOL_GROUPS.iter().any(|g| g.key == k));
         self.mcp_off = tidy(self.mcp_off.iter().cloned());
         self.custom_system_prompt = self.custom_system_prompt.trim().to_string();

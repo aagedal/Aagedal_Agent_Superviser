@@ -440,7 +440,7 @@ impl StashedPrompt {
 }
 
 impl ChatWindow {
-    fn stash_current_composer_if_non_empty(&mut self, cx: &App) -> bool {
+    pub(super) fn stash_current_composer_if_non_empty(&mut self, cx: &App) -> bool {
         let cur_text = self.composer.read(cx).value().to_string();
         let has_draft = !cur_text.trim().is_empty()
             || !self.pending_images.is_empty()

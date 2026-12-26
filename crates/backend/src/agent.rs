@@ -728,6 +728,62 @@ pub fn set_chat_goal(
     Ok(normalized)
 }
 
+/// Relocates an idle built-in Entropy chat thread (without a linked Git worktree) from
+/// `from_project_id` to `to_project_id`, migrating its session file and per-chat metadata
+/// (model selection, custom title, pinned/archived flags).
+pub fn move_chat_to_project(
+    app: &App,
+    from_project_id: &str,
+    chat_id: &str,
+    to_project_id: &str,
+) -> anyhow::Result<()> {
+    if from_project_id == to_project_id {
+        anyhow::bail!("Thread is already in that project.");
+    }
+    if app.project(from_project_id).is_none() {
+        anyhow::bail!("Source project no longer exists.");
+    }
+    if app.project(to_project_id).is_none() {
+        anyhow::bail!("Target project no longer exists.");
+    }
+    if app.chats.busy(chat_id) {
+        anyhow::bail!("Wait for the active turn to finish before moving this thread.");
+    }
+    if app.chat_worktree(from_project_id, chat_id).is_some() {
+        anyhow::bail!(
+            "Cannot move a thread with a linked Git worktree because the worktree belongs to its source repository."
+        );
+    }
+
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let mut chat = store.load(from_project_id, chat_id)?;
+    chat.project = to_project_id.to_string();
+    store.save(&mut chat)?;
+    Chat::delete_in(&app.paths.data, from_project_id, chat_id)?;
+
+    // Drop any idle cached SessionManager so the next turn opens cleanly under the new project root.
+    app.chats.stop_and_delete(chat_id);
+
+    // Migrate per-chat metadata (best-effort cleanup of old keys after writing new ones).
+    if let Some(model) = app.chat_model(from_project_id, chat_id) {
+        let _ = app.set_chat_model(to_project_id, chat_id, Some(model));
+        let _ = app.set_chat_model(from_project_id, chat_id, None);
+    }
+    if let Some(title) = app.chat_title(from_project_id, chat_id) {
+        let _ = app.set_chat_title(to_project_id, chat_id, Some(title));
+        let _ = app.set_chat_title(from_project_id, chat_id, None);
+    }
+    if app.archived_chats(from_project_id).iter().any(|id| id == chat_id) {
+        let _ = app.set_chat_archived(to_project_id, chat_id, true);
+        let _ = app.set_chat_archived(from_project_id, chat_id, false);
+    }
+    if app.pinned_chats(from_project_id).iter().any(|id| id == chat_id) {
+        let _ = app.set_chat_pinned(to_project_id, chat_id, true);
+        let _ = app.set_chat_pinned(from_project_id, chat_id, false);
+    }
+    Ok(())
+}
+
 /// Estimates component-level prompt and tool-schema token overhead for the built-in Entropy
 /// harness using `entropy::prompt::build_breakdown` without spawning any sandbox or MCP subprocesses.
 pub fn estimate_prompt_context_breakdown(
@@ -8178,5 +8234,56 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
         assert!(!state.managers.contains_key(&("idle-proj".into(), PathBuf::from("/tmp/a"))));
         assert!(state.managers.contains_key(&("busy-proj".into(), PathBuf::from("/tmp/b"))));
         assert!(state.managers.contains_key(&("fresh-proj".into(), PathBuf::from("/tmp/c"))));
+    }
+
+    #[test]
+    fn move_chat_to_project_migrates_session_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-move-chat-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+            .unwrap();
+        let proj_a = Project::new(proj_a_dir).normalized().unwrap();
+        let proj_b = Project::new(proj_b_dir).normalized().unwrap();
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut chat = Chat::new(&proj_a.id);
+        chat.title = "Scratch work".into();
+        chat.messages.push(json!({"role": "user", "content": "Hello"}));
+        store.save(&mut chat).unwrap();
+        let cid = chat.id.clone();
+
+        app.set_chat_model(&proj_a.id, &cid, Some("qwen4".into())).unwrap();
+        app.set_chat_title(&proj_a.id, &cid, Some("Custom title".into())).unwrap();
+        app.set_chat_pinned(&proj_a.id, &cid, true).unwrap();
+
+        // Moving to the same project is rejected.
+        assert!(move_chat_to_project(&app, &proj_a.id, &cid, &proj_a.id).is_err());
+
+        move_chat_to_project(&app, &proj_a.id, &cid, &proj_b.id).unwrap();
+
+        assert!(store.load(&proj_a.id, &cid).is_err());
+        let moved = store.load(&proj_b.id, &cid).unwrap();
+        assert_eq!(moved.project, proj_b.id);
+        assert_eq!(moved.messages.len(), 1);
+        assert_eq!(app.chat_model(&proj_b.id, &cid).as_deref(), Some("qwen4"));
+        assert!(app.chat_model(&proj_a.id, &cid).is_none());
+        assert_eq!(app.chat_title(&proj_b.id, &cid).as_deref(), Some("Custom title"));
+        assert!(app.chat_title(&proj_a.id, &cid).is_none());
+        assert!(app.pinned_chats(&proj_b.id).contains(&cid));
+        assert!(!app.pinned_chats(&proj_a.id).contains(&cid));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

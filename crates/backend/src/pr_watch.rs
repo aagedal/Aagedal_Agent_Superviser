@@ -936,8 +936,9 @@ impl PrWatcher {
             .get(watch_id)
             .context("PR watch no longer exists")?;
         let root = resolve_watch_root(app, &initial_watch)?;
+        let gh_acct = project_gh_account(app, &initial_watch.project_id);
         let pr_ref = initial_watch.pr_number.to_string();
-        let snap = git::pr_snapshot(&root, Some(&pr_ref)).await?;
+        let snap = git::pr_snapshot_with_account(&root, Some(&pr_ref), gh_acct.as_deref()).await?;
         let logs = if !snap.failing_checks().is_empty() {
             git::pr_ci_logs(&root, Some(&pr_ref), None, AUTO_FIX_LOG_CHARS)
                 .await
@@ -1046,12 +1047,14 @@ impl PrWatcher {
             .get(watch_id)
             .context("PR watch no longer exists")?;
         let root = resolve_watch_root(app, &watch)?;
+        let gh_acct = project_gh_account(app, &watch.project_id);
         let pr_ref = watch.pr_number.to_string();
-        let msg = git::merge_pr(
+        let msg = git::merge_pr_with_account(
             &root,
             Some(&pr_ref),
             watch.policy.merge_method,
             watch.policy.delete_branch_on_merge,
+            gh_acct.as_deref(),
         )
         .await?;
 
@@ -1084,6 +1087,12 @@ impl PrWatcher {
 
 fn load_watches(path: &Path) -> Vec<PrWatchRecord> {
     crate::state::load_json_or_backup(path, WATCH_STORE_FILENAME)
+}
+
+fn project_gh_account(app: &App, project_id: &str) -> Option<String> {
+    app.project(project_id)
+        .map(|p| p.gh_account.trim().to_string())
+        .filter(|a| !a.is_empty())
 }
 
 fn resolve_watch_root(app: &App, watch: &PrWatchRecord) -> anyhow::Result<PathBuf> {
@@ -1161,7 +1170,8 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
     };
 
     let pr_ref = initial_watch.pr_number.to_string();
-    let snap = match git::pr_snapshot(&root, Some(&pr_ref)).await {
+    let gh_acct = project_gh_account(app, &initial_watch.project_id);
+    let snap = match git::pr_snapshot_with_account(&root, Some(&pr_ref), gh_acct.as_deref()).await {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -1449,11 +1459,12 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                         return Ok(live_watch);
                     }
                     watch = live_watch;
-                    match git::merge_pr(
+                    match git::merge_pr_with_account(
                         &root,
                         Some(&pr_ref),
                         watch.policy.merge_method,
                         watch.policy.delete_branch_on_merge,
+                        gh_acct.as_deref(),
                     )
                     .await
                     {
@@ -2366,8 +2377,9 @@ pub async fn execute_pr_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let gh_acct = project_gh_account(app, &ctx.project_id);
     match name {
-        TOOL_PR_STATUS => match git::pr_snapshot(&ctx.root, pr_arg).await {
+        TOOL_PR_STATUS => match git::pr_snapshot_with_account(&ctx.root, pr_arg, gh_acct.as_deref()).await {
             Ok(snap) => {
                 let watch = app.pr_watcher.for_pr(&ctx.project_id, snap.number);
                 (format_pr_snapshot(&snap, watch.as_ref()), false)
@@ -2387,7 +2399,7 @@ pub async fn execute_pr_tool(
             }
         }
         TOOL_WATCH_PR => {
-            let snap = match git::pr_snapshot(&ctx.root, pr_arg).await {
+            let snap = match git::pr_snapshot_with_account(&ctx.root, pr_arg, gh_acct.as_deref()).await {
                 Ok(s) => s,
                 Err(e) => return (format!("Could not resolve PR to watch: {e:#}"), true),
             };
@@ -2691,7 +2703,7 @@ pub async fn execute_pr_tool(
             let Some(project) = app.project(&ctx.project_id) else {
                 return ("Project no longer exists.".into(), true);
             };
-            let snap = match git::pr_snapshot(&ctx.root, pr_arg).await {
+            let snap = match git::pr_snapshot_with_account(&ctx.root, pr_arg, gh_acct.as_deref()).await {
                 Ok(s) => s,
                 Err(e) => return (format!("Could not inspect PR before merge: {e:#}"), true),
             };
@@ -2741,7 +2753,15 @@ pub async fn execute_pr_tool(
                 .or_else(|| watch.as_ref().map(|w| w.policy.delete_branch_on_merge))
                 .unwrap_or(true);
             let pr_num_str = snap.number.to_string();
-            match git::merge_pr(&ctx.root, Some(&pr_num_str), method, delete_branch).await {
+            match git::merge_pr_with_account(
+                &ctx.root,
+                Some(&pr_num_str),
+                method,
+                delete_branch,
+                gh_acct.as_deref(),
+            )
+            .await
+            {
                 Ok(msg) => {
                     if let Some(w) = watch {
                         app.pr_watcher.mutate(&w.id, |rec| {

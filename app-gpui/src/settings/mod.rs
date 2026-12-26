@@ -221,6 +221,7 @@ pub(super) struct ProjectEditor {
     pub(super) write_protected_paths_input: Entity<InputState>,
     pub(super) done_check_input: Entity<InputState>,
     pub(super) worktree_setup_input: Entity<InputState>,
+    pub(super) gh_account_input: Entity<InputState>,
     pub(super) script_name_input: Entity<InputState>,
     pub(super) script_cmd_input: Entity<InputState>,
     pub(super) script_kind: superviser_core::project::ProjectScriptKind,
@@ -268,6 +269,8 @@ impl ProjectEditor {
                 != self.original.done_check_command.trim()
             || self.worktree_setup_input.read(cx).value().trim()
                 != self.original.worktree_setup_command.trim()
+            || self.gh_account_input.read(cx).value().trim()
+                != self.original.gh_account.trim()
             || self.custom_prompt_input.read(cx).value().trim()
                 != self.original.custom_system_prompt.trim()
     }
@@ -3331,6 +3334,7 @@ impl SettingsWindow {
         let protected_paths_val = project.write_protected_paths.join(", ");
         let done_check_val = project.done_check_command.clone();
         let worktree_setup_val = project.worktree_setup_command.clone();
+        let gh_account_val = project.gh_account.clone();
         let custom_prompt_val = project.custom_system_prompt.clone();
 
         let name_input = cx.new(|cx| {
@@ -3375,6 +3379,12 @@ impl SettingsWindow {
             let mut s = InputState::new(window, cx)
                 .placeholder("Optional command run when a new thread worktree starts (e.g. pnpm install)");
             s.set_value(worktree_setup_val, window, cx);
+            s
+        });
+        let gh_account_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("Default `gh` account (or username e.g. my-work-handle)");
+            s.set_value(gh_account_val, window, cx);
             s
         });
         let script_name_input = cx.new(|cx| {
@@ -3480,6 +3490,15 @@ impl SettingsWindow {
                 _ => {}
             },
         );
+        let gh_account_sub = cx.subscribe_in(
+            &gh_account_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_editing_project(window, cx),
+                _ => {}
+            },
+        );
         let script_name_sub = cx.subscribe_in(
             &script_name_input,
             window,
@@ -3572,6 +3591,7 @@ impl SettingsWindow {
             write_protected_paths_input,
             done_check_input,
             worktree_setup_input,
+            gh_account_input,
             script_name_input,
             script_cmd_input,
             script_kind: superviser_core::project::ProjectScriptKind::Custom,
@@ -3596,6 +3616,7 @@ impl SettingsWindow {
                 protected_paths_sub,
                 done_check_sub,
                 worktree_setup_sub,
+                gh_account_sub,
                 script_name_sub,
                 script_cmd_sub,
                 custom_prompt_sub,
@@ -3793,6 +3814,13 @@ impl SettingsWindow {
         project.done_check_command = editor.done_check_input.read(cx).value().trim().to_string();
         project.worktree_setup_command =
             editor.worktree_setup_input.read(cx).value().trim().to_string();
+        project.gh_account = editor
+            .gh_account_input
+            .read(cx)
+            .value()
+            .trim()
+            .trim_start_matches('@')
+            .to_string();
         project.custom_system_prompt = editor.custom_prompt_input.read(cx).value().trim().to_string();
 
         let app = self.backend.app.clone();

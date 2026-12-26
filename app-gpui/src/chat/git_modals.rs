@@ -756,11 +756,22 @@ impl ChatWindow {
         cx.notify();
         let origin_project = self.selected_project.clone();
         let origin_root = root.clone();
+        let gh_account = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
+            .map(|p| p.gh_account)
+            .filter(|a| !a.is_empty());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = git::publish_to_github(&root, &repo_name, private)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res = git::publish_to_github_with_account(
+                &root,
+                &repo_name,
+                private,
+                gh_account.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1237,11 +1248,23 @@ impl ChatWindow {
         let origin_harness = self.current_pr_watch_harness();
         let origin_model = self.current_pr_watch_model();
         let origin_worktree = self.active_chat_worktree().map(|w| w.path);
+        let gh_account = self
+            .selected_project
+            .as_deref()
+            .and_then(|pid| self.backend.app.project(pid))
+            .map(|p| p.gh_account)
+            .filter(|a| !a.is_empty());
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = git::create_pr(&root, &title, &body, draft)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let res = git::create_pr_with_account(
+                &root,
+                &title,
+                &body,
+                draft,
+                gh_account.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn_in(window, async move |this, cx| {
