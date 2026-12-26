@@ -274,6 +274,7 @@ pub struct KnowledgeManager {
     pack_updates: Mutex<Vec<PackUpdateStatus>>,
     pack_indexes: Mutex<HashMap<String, Arc<GuidePackIndex>>>,
     pack_index_gen: AtomicU64,
+    github_http: std::sync::OnceLock<reqwest::Client>,
     pub citations: Arc<CitationStore>,
 }
 
@@ -299,8 +300,15 @@ impl KnowledgeManager {
             pack_updates: Mutex::new(Vec::new()),
             pack_indexes: Mutex::new(HashMap::new()),
             pack_index_gen: AtomicU64::new(0),
+            github_http: std::sync::OnceLock::new(),
             citations,
         }
+    }
+
+    /// Returns a manager-scoped GitHub HTTP client (reusing connection pooling across requests
+    /// without binding a process-global static client to a single Tokio runtime).
+    pub fn github_http_client(&self) -> reqwest::Client {
+        self.github_http.get_or_init(github_http_client).clone()
     }
 
     /// Fast in-memory check for whether at least one enabled Kiwix ZIM or Agent Guide Pack exists.
@@ -944,7 +952,7 @@ impl KnowledgeManager {
         cancel: &Arc<AtomicBool>,
         on_progress: impl FnMut(DownloadProgress),
     ) -> anyhow::Result<InstalledGuidePack> {
-        let http = github_http_client();
+        let http = self.github_http_client();
         let installed =
             download_and_extract_pack(&http, &self.paths, remote, cancel, on_progress).await?;
         let saved = {
@@ -1014,7 +1022,7 @@ impl KnowledgeManager {
             let store = self.store.lock().unwrap();
             (store.packs().to_vec(), store.settings().clone())
         };
-        let http = github_http_client();
+        let http = self.github_http_client();
         let now = now_unix_secs();
         let mut statuses = Vec::with_capacity(packs.len());
         for pack in &packs {
