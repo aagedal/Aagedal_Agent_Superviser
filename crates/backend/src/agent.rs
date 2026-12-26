@@ -933,6 +933,7 @@ pub fn estimate_prompt_context_breakdown(
     }
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    let mut has_speech_provider = false;
     if !minimal_context {
         if !options.plan_mode
             && !entropy_cfg.tools.is_empty()
@@ -943,12 +944,7 @@ pub fn estimate_prompt_context_breakdown(
                 r,
             )));
         }
-        system_prompt.push_str(
-            "\n\n## Visuals\n\
-             When comparing metrics, benchmarks, or trends, you may emit a JSON visual block inside a ```` ```chart ```` or ```` ```dashboard ```` code fence (never ```` ```json ````) so it renders natively in chat. \
-             Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
-             `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).",
-        );
+        system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
         if project.network == Network::Internet && project.allows("web") {
             if entropy_cfg.web_fetch != Some(false) {
                 extra_tools.push(Arc::new(WebFetchProvider::default()));
@@ -1021,6 +1017,7 @@ pub fn estimate_prompt_context_breakdown(
             ));
             system_prompt.push_str(&provider.prompt_guidance());
             extra_tools.push(provider as Arc<dyn ToolProvider>);
+            has_speech_provider = true;
         }
         if !options.plan_mode
             && !options.desk_mode
@@ -1115,25 +1112,14 @@ pub fn estimate_prompt_context_breakdown(
             est_str(&block)
         })
         .unwrap_or(0);
-    if options.plan_mode {
-        system_prompt.push_str(
-            "\n\n## Plan Mode (Read-Only)\n\
-             You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
-             actionable implementation plan (exact files, symbols, steps, and edge cases). \
-             Do not attempt to edit files or run shell commands.",
-        );
-    } else if options.desk_mode {
-        system_prompt.push_str(
-            "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
-             You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
-             inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
-             jargon.",
-        );
-    } else if !minimal_context && project.is_git_repo() && main.join("meetings").is_dir() {
-        system_prompt.push_str(
-            "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
-        );
-    }
+    append_mode_system_prompt(
+        &mut system_prompt,
+        options,
+        minimal_context,
+        &project,
+        &main,
+        has_speech_provider,
+    );
     let system_prompt_tokens = entropy::context::estimate_value_tokens(&json!({
         "role": "system",
         "content": system_prompt,
@@ -4584,30 +4570,14 @@ async fn run_project_turn(
         let global_mem = crate::memory::load_global_memory(&app.paths.data);
         append_global_memory_prompt(&mut system_prompt, global_mem.as_deref());
     }
-    if options.plan_mode {
-        system_prompt.push_str(
-            "\n\n## Plan Mode (Read-Only)\n\
-             You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
-             actionable implementation plan (exact files, symbols, steps, and edge cases). \
-             Do not attempt to edit files or run shell commands.",
-        );
-    } else if options.desk_mode {
-        system_prompt.push_str(
-            "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
-             You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
-             inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
-             jargon.",
-        );
-        if speech_provider.is_some() {
-            system_prompt.push_str(
-                " Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
-            );
-        }
-    } else if !minimal_context && project.is_git_repo() && main.join("meetings").is_dir() {
-        system_prompt.push_str(
-            "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
-        );
-    }
+    append_mode_system_prompt(
+        &mut system_prompt,
+        &options,
+        minimal_context,
+        project,
+        &main,
+        speech_provider.is_some(),
+    );
 
     let sink = Arc::new(BusEventSink {
         bus: app.bus.clone(),
@@ -5824,6 +5794,47 @@ fn append_custom_system_prompts(
     if !p.is_empty() {
         system_prompt.push_str("\n\n## Project Custom Instructions\n");
         system_prompt.push_str(p);
+    }
+}
+
+const VISUALS_SYSTEM_PROMPT: &str = "\n\n## Visuals\n\
+    When comparing metrics, benchmarks, or trends, you may emit a JSON visual block inside a ```` ```chart ```` or ```` ```dashboard ```` code fence (never ```` ```json ````) so it renders natively in chat. \
+    Keys: `kpis` (`[{label,value,detail?,tone?}]`), `charts` (`[{type:\"hbar\"|\"bar\"|\"line\"|\"area\"|\"pie\"|\"donut\",title,subtitle?,note?,unit?,items:[{label,value,display?,badge?,color?}]}]`), \
+    `table` (`{title?,subtitle?,note?,columns:[...],rows:[[text|{badge,detail?,tone?}]]}`).";
+
+/// Appends the Plan mode, Desk mode, or coding-mode `meetings/` system prompt suffix shared
+/// between live turns and context-breakdown estimates so budget accounting never drifts.
+fn append_mode_system_prompt(
+    system_prompt: &mut String,
+    options: &TurnOptions,
+    minimal_context: bool,
+    project: &Project,
+    main: &Path,
+    has_speech_provider: bool,
+) {
+    if options.plan_mode {
+        system_prompt.push_str(
+            "\n\n## Plan Mode (Read-Only)\n\
+             You are in Plan mode. Inspect the codebase using read-only tools and present a clear, \
+             actionable implementation plan (exact files, symbols, steps, and edge cases). \
+             Do not attempt to edit files or run shell commands.",
+        );
+    } else if options.desk_mode {
+        system_prompt.push_str(
+            "\n\n## Desk Mode (Meetings, Notes & Documents)\n\
+             You are in Desk mode, assisting with meetings, audio transcripts, notes, research, and documents \
+             inside this workspace. Prefer clear, structured prose and Markdown documents over code-centric \
+             jargon.",
+        );
+        if has_speech_provider {
+            system_prompt.push_str(
+                " Use `read_meeting_transcript` and `transcribe_audio` when working with recordings.",
+            );
+        }
+    } else if !minimal_context && project.is_git_repo() && main.join("meetings").is_dir() {
+        system_prompt.push_str(
+            "\n\nNote: Local meeting transcripts live in `meetings/` (excluded from git); ignore them during coding tasks unless the user asks about them.",
+        );
     }
 }
 

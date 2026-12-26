@@ -33,6 +33,42 @@ use crate::subagents::SubagentTracker;
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
+struct CachedGlobalPermissions {
+    path: Option<PathBuf>,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    permissions: entropy::ApprovalRules,
+}
+
+/// Returns trusted global `~/.config/entropy/config.toml` permissions, caching the parsed config
+/// keyed by file `(mtime, len)` so per-tool-call ACP permission checks avoid re-reading and
+/// re-parsing TOML on every tool invocation.
+fn cached_global_entropy_permissions() -> entropy::ApprovalRules {
+    static CACHE: std::sync::OnceLock<Mutex<Option<CachedGlobalPermissions>>> =
+        std::sync::OnceLock::new();
+    let path = EntropyConfig::global_path();
+    let stamp = path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(cached) = guard.as_ref()
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return cached.permissions.clone();
+    }
+    let permissions = EntropyConfig::load(None).permissions;
+    *guard = Some(CachedGlobalPermissions {
+        path,
+        stamp,
+        permissions: permissions.clone(),
+    });
+    permissions
+}
+
 /// How long requests other than prompts may take (first start takes a few seconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const PROTOCOL_VERSION: u64 = 1;
@@ -2178,7 +2214,7 @@ impl Engine {
         // 2. Built-in dangerous shell denylist + project approvals & command allowlist.
         // Load only trusted global `~/.config/entropy/config.toml` — never repo-local
         // `.entropy/config.toml`, which could disable `default_deny_dangerous` or add `allow_commands`.
-        let mut approval_rules = EntropyConfig::load(None).permissions;
+        let mut approval_rules = cached_global_entropy_permissions();
         for cmd in &project.allowed_commands {
             if !approval_rules.allow_commands.contains(cmd) {
                 approval_rules.allow_commands.push(cmd.clone());

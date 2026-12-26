@@ -226,45 +226,34 @@ pub fn parse_command(input: &str) -> Vec<ExplainedToken> {
     out
 }
 
-/// Asks the currently loaded model (in a separate, tool-free request) to explain a shell command.
-pub async fn ask_model_to_explain(
-    app: &App,
-    command: &str,
-    focus_token: Option<&str>,
-    preferred_model_id: Option<&str>,
-) -> anyhow::Result<String> {
+struct LocalChatRequest<'a> {
+    preferred_model_id: Option<&'a str>,
+    missing_model_msg: &'a str,
+    messages: Vec<Value>,
+    temperature: f64,
+    max_tokens: u32,
+    timeout: std::time::Duration,
+    empty_reply_msg: &'a str,
+}
+
+async fn complete_local_chat(app: &App, req: LocalChatRequest<'_>) -> anyhow::Result<String> {
     let guard_url = app
         .guard_url()
         .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
-    let (model, _) = preferred_model_id
+    let (model, _) = req
+        .preferred_model_id
         .and_then(|id| app.loaded(id))
         .or_else(|| app.latest_model())
-        .ok_or_else(|| anyhow::anyhow!("Load a model first to ask what this command means."))?;
+        .ok_or_else(|| anyhow::anyhow!("{}", req.missing_model_msg))?;
     let api_key = secrets::local_api_key(&app.paths)?;
     let url = format!("{}/chat/completions", guard_url.trim_end_matches('/'));
 
-    let user_prompt = match focus_token {
-        Some(tok) if !tok.is_empty() && tok != command => format!(
-            "Explain `{tok}` in this shell command:\n```\n{command}\n```"
-        ),
-        _ => format!("Explain what this shell command does:\n```\n{command}\n```"),
-    };
-
     let body = json!({
         "model": model.alias,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You explain shell commands to beginners in plain, clear English. Keep it concise (2-5 short sentences or bullets): explain what the command and its main flags or pipes do, and note whether it reads files, modifies files, or uses the internet. Do not ask follow-up questions."
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ],
+        "messages": req.messages,
         "stream": false,
-        "temperature": 0.2,
-        "max_tokens": 320,
+        "temperature": req.temperature,
+        "max_tokens": req.max_tokens,
         "reasoning_effort": "none",
         "chat_template_kwargs": { "enable_thinking": false }
     });
@@ -272,7 +261,7 @@ pub async fn ask_model_to_explain(
     let response = app
         .local_http_client()
         .post(&url)
-        .timeout(std::time::Duration::from_secs(60))
+        .timeout(req.timeout)
         .bearer_auth(&api_key)
         .json(&body)
         .send()
@@ -289,9 +278,49 @@ pub async fn ask_model_to_explain(
         .trim()
         .to_string();
     if content.is_empty() {
-        anyhow::bail!("The model returned an empty explanation.");
+        anyhow::bail!("{}", req.empty_reply_msg);
     }
     Ok(content)
+}
+
+/// Asks the currently loaded model (in a separate, tool-free request) to explain a shell command.
+pub async fn ask_model_to_explain(
+    app: &App,
+    command: &str,
+    focus_token: Option<&str>,
+    preferred_model_id: Option<&str>,
+) -> anyhow::Result<String> {
+    let user_prompt = match focus_token {
+        Some(tok) if !tok.is_empty() && tok != command => format!(
+            "Explain `{tok}` in this shell command:\n```\n{command}\n```"
+        ),
+        _ => format!("Explain what this shell command does:\n```\n{command}\n```"),
+    };
+
+    let messages = vec![
+        json!({
+            "role": "system",
+            "content": "You explain shell commands to beginners in plain, clear English. Keep it concise (2-5 short sentences or bullets): explain what the command and its main flags or pipes do, and note whether it reads files, modifies files, or uses the internet. Do not ask follow-up questions."
+        }),
+        json!({
+            "role": "user",
+            "content": user_prompt
+        }),
+    ];
+
+    complete_local_chat(
+        app,
+        LocalChatRequest {
+            preferred_model_id,
+            missing_model_msg: "Load a model first to ask what this command means.",
+            messages,
+            temperature: 0.2,
+            max_tokens: 320,
+            timeout: std::time::Duration::from_secs(60),
+            empty_reply_msg: "The model returned an empty explanation.",
+        },
+    )
+    .await
 }
 
 /// Answers a quick `/btw` side-chat question in a separate, tool-free request seeded with an
@@ -303,16 +332,6 @@ pub async fn ask_side_chat(
     question: &str,
     preferred_model_id: Option<&str>,
 ) -> anyhow::Result<String> {
-    let guard_url = app
-        .guard_url()
-        .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
-    let (model, _) = preferred_model_id
-        .and_then(|id| app.loaded(id))
-        .or_else(|| app.latest_model())
-        .ok_or_else(|| anyhow::anyhow!("Load a local model first to use Side chat (/btw)."))?;
-    let api_key = secrets::local_api_key(&app.paths)?;
-    let url = format!("{}/chat/completions", guard_url.trim_end_matches('/'));
-
     let system_prompt = if thread_context.trim().is_empty() {
         "You are a concise side-chat assistant (/btw). Answer quick tangential questions clearly and briefly without modifying files or running tools.".to_string()
     } else {
@@ -327,39 +346,19 @@ pub async fn ask_side_chat(
     }
     messages.push(json!({ "role": "user", "content": question }));
 
-    let body = json!({
-        "model": model.alias,
-        "messages": messages,
-        "stream": false,
-        "temperature": 0.3,
-        "max_tokens": 1024,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
-
-    let response = app
-        .local_http_client()
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(90))
-        .bearer_auth(&api_key)
-        .json(&body)
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("Model returned {status}: {text}");
-    }
-    let payload: Value = response.json().await?;
-    let content = payload["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if content.is_empty() {
-        anyhow::bail!("The model returned an empty reply.");
-    }
-    Ok(content)
+    complete_local_chat(
+        app,
+        LocalChatRequest {
+            preferred_model_id,
+            missing_model_msg: "Load a local model first to use Side chat (/btw).",
+            messages,
+            temperature: 0.3,
+            max_tokens: 1024,
+            timeout: std::time::Duration::from_secs(90),
+            empty_reply_msg: "The model returned an empty reply.",
+        },
+    )
+    .await
 }
 
 /// Prompt enhancement mode for the inline composer enhancer.
@@ -401,11 +400,10 @@ pub fn save_custom_enhance_instruction(
     instruction: &str,
 ) -> anyhow::Result<()> {
     let trimmed = instruction.trim();
-    std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join("prompt-enhancer.txt");
-    let tmp = path.with_extension("txt.tmp");
-    std::fs::write(&tmp, trimmed)?;
-    std::fs::rename(&tmp, &path)?;
+    superviser_core::paths::write_private(
+        &data_dir.join("prompt-enhancer.txt"),
+        trimmed.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -422,15 +420,6 @@ pub async fn enhance_prompt(
     if trimmed_draft.is_empty() {
         anyhow::bail!("Type or dictate a draft prompt first.");
     }
-    let guard_url = app
-        .guard_url()
-        .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;
-    let (model, _) = preferred_model_id
-        .and_then(|id| app.loaded(id))
-        .or_else(|| app.latest_model())
-        .ok_or_else(|| anyhow::anyhow!("Load a local model first to enhance prompts."))?;
-    let api_key = secrets::local_api_key(&app.paths)?;
-    let url = format!("{}/chat/completions", guard_url.trim_end_matches('/'));
 
     let instruction = match mode {
         PromptEnhanceMode::Improve => {
@@ -454,42 +443,24 @@ pub async fn enhance_prompt(
         trimmed_draft.to_string()
     };
 
-    let body = json!({
-        "model": model.alias,
-        "messages": [
-            { "role": "system", "content": instruction },
-            { "role": "user", "content": user_content }
-        ],
-        "stream": false,
-        "temperature": 0.25,
-        "max_tokens": 1024,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let messages = vec![
+        json!({ "role": "system", "content": instruction }),
+        json!({ "role": "user", "content": user_content }),
+    ];
 
-    let response = app
-        .local_http_client()
-        .post(&url)
-        .timeout(std::time::Duration::from_secs(60))
-        .bearer_auth(&api_key)
-        .json(&body)
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("Model returned {status}: {text}");
-    }
-    let payload: Value = response.json().await?;
-    let content = payload["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    if content.is_empty() {
-        anyhow::bail!("The model returned an empty enhanced prompt.");
-    }
-    Ok(content)
+    complete_local_chat(
+        app,
+        LocalChatRequest {
+            preferred_model_id,
+            missing_model_msg: "Load a local model first to enhance prompts.",
+            messages,
+            temperature: 0.25,
+            max_tokens: 1024,
+            timeout: std::time::Duration::from_secs(60),
+            empty_reply_msg: "The model returned an empty enhanced prompt.",
+        },
+    )
+    .await
 }
 
 /// Normalizes side-chat history into strictly alternating `("user", ...)` / `("assistant", ...)`

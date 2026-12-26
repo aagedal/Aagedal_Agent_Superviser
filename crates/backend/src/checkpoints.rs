@@ -551,44 +551,24 @@ impl CheckpointStore {
             bail!("checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
         }
         validate_tree_sha(&base_tree)?;
-        const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
-        let mut child = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", tmp_index.path())
-            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree, "--"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .context("running git diff between chat checkpoint and working tree")?;
-        let stderr_pipe = child.stderr.take();
-        let stderr_handle = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut err = Vec::new();
-            if let Some(pipe) = stderr_pipe {
-                let _ = pipe.take(256 * 1024).read_to_end(&mut err);
-            }
-            err
-        });
-        let mut stdout_buf = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
-            use std::io::Read;
-            let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
-        }
-        let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
-        if truncated {
-            stdout_buf.truncate(MAX_DIFF_BYTES);
-            let _ = child.kill();
-        }
-        let status = child.wait().context("waiting for git diff")?;
-        let stderr_buf = stderr_handle.join().unwrap_or_default();
+        let mut cmd = git_cmd(project_root);
+        cmd.env("GIT_INDEX_FILE", tmp_index.path()).args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--cached",
+            &base_tree,
+            "--",
+        ]);
+        let res = run_bounded_git_diff(
+            &mut cmd,
+            "running git diff between chat checkpoint and working tree",
+            "waiting for git diff",
+            "git diff failed",
+        );
         drop(tmp_index);
-        if !truncated && !status.success() {
-            bail!("git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
-        }
-        let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
-        if truncated {
-            text.push_str("\n... (diff truncated at 8 MB)\n");
-        }
-        Ok(Some(text))
+        Ok(Some(res?))
     }
 
     /// Computes a unified diff covering ONLY the turn starting at `turn_msg_index`, excluding any
@@ -632,52 +612,24 @@ impl CheckpointStore {
             return Ok(None);
         }
         validate_tree_sha(&base_tree)?;
-        const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
         if let Some(next_tree) = next_tree {
             validate_tree_sha(&next_tree)?;
-            let mut child = git_cmd(project_root)
-                .args([
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    &base_tree,
-                    &next_tree,
-                    "--",
-                ])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .context("running git diff between turn checkpoints")?;
-            let stderr_pipe = child.stderr.take();
-            let stderr_handle = std::thread::spawn(move || {
-                use std::io::Read;
-                let mut err = Vec::new();
-                if let Some(pipe) = stderr_pipe {
-                    let _ = pipe.take(256 * 1024).read_to_end(&mut err);
-                }
-                err
-            });
-            let mut stdout_buf = Vec::new();
-            if let Some(pipe) = child.stdout.take() {
-                use std::io::Read;
-                let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
-            }
-            let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
-            if truncated {
-                stdout_buf.truncate(MAX_DIFF_BYTES);
-                let _ = child.kill();
-            }
-            let status = child.wait().context("waiting for turn git diff")?;
-            let stderr_buf = stderr_handle.join().unwrap_or_default();
-            if !truncated && !status.success() {
-                bail!("turn git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
-            }
-            let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
-            if truncated {
-                text.push_str("\n... (diff truncated at 8 MB)\n");
-            }
-            return Ok(Some(text));
+            let mut cmd = git_cmd(project_root);
+            cmd.args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                &base_tree,
+                &next_tree,
+                "--",
+            ]);
+            return Ok(Some(run_bounded_git_diff(
+                &mut cmd,
+                "running git diff between turn checkpoints",
+                "waiting for turn git diff",
+                "turn git diff failed",
+            )?));
         }
 
         // Latest turn: diff base_tree against live working tree.
@@ -691,44 +643,68 @@ impl CheckpointStore {
         if !add.status.success() {
             bail!("turn checkpoint diff add failed: {}", String::from_utf8_lossy(&add.stderr).trim());
         }
-        let mut child = git_cmd(project_root)
-            .env("GIT_INDEX_FILE", tmp_index.path())
-            .args(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached", &base_tree, "--"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .context("running git diff between turn checkpoint and working tree")?;
-        let stderr_pipe = child.stderr.take();
-        let stderr_handle = std::thread::spawn(move || {
-            use std::io::Read;
-            let mut err = Vec::new();
-            if let Some(pipe) = stderr_pipe {
-                let _ = pipe.take(256 * 1024).read_to_end(&mut err);
-            }
-            err
-        });
-        let mut stdout_buf = Vec::new();
-        if let Some(pipe) = child.stdout.take() {
-            use std::io::Read;
-            let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
-        }
-        let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
-        if truncated {
-            stdout_buf.truncate(MAX_DIFF_BYTES);
-            let _ = child.kill();
-        }
-        let status = child.wait().context("waiting for turn git diff")?;
-        let stderr_buf = stderr_handle.join().unwrap_or_default();
+        let mut cmd = git_cmd(project_root);
+        cmd.env("GIT_INDEX_FILE", tmp_index.path()).args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--cached",
+            &base_tree,
+            "--",
+        ]);
+        let res = run_bounded_git_diff(
+            &mut cmd,
+            "running git diff between turn checkpoint and working tree",
+            "waiting for turn git diff",
+            "turn git diff failed",
+        );
         drop(tmp_index);
-        if !truncated && !status.success() {
-            bail!("turn git diff failed: {}", String::from_utf8_lossy(&stderr_buf).trim());
-        }
-        let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
-        if truncated {
-            text.push_str("\n... (diff truncated at 8 MB)\n");
-        }
-        Ok(Some(text))
+        Ok(Some(res?))
     }
+}
+
+fn run_bounded_git_diff(
+    cmd: &mut std::process::Command,
+    spawn_ctx: &'static str,
+    wait_ctx: &'static str,
+    fail_prefix: &str,
+) -> anyhow::Result<String> {
+    const MAX_DIFF_BYTES: usize = 8 * 1024 * 1024;
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context(spawn_ctx)?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut err = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(256 * 1024).read_to_end(&mut err);
+        }
+        err
+    });
+    let mut stdout_buf = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        use std::io::Read;
+        let _ = pipe.take(MAX_DIFF_BYTES as u64 + 1).read_to_end(&mut stdout_buf);
+    }
+    let truncated = stdout_buf.len() > MAX_DIFF_BYTES;
+    if truncated {
+        stdout_buf.truncate(MAX_DIFF_BYTES);
+        let _ = child.kill();
+    }
+    let status = child.wait().context(wait_ctx)?;
+    let stderr_buf = stderr_handle.join().unwrap_or_default();
+    if !truncated && !status.success() {
+        bail!("{fail_prefix}: {}", String::from_utf8_lossy(&stderr_buf).trim());
+    }
+    let mut text = String::from_utf8_lossy(&stdout_buf).into_owned();
+    if truncated {
+        text.push_str("\n... (diff truncated at 8 MB)\n");
+    }
+    Ok(text)
 }
 
 fn filter_checkpoint_diff(project_root: &Path, diff: &str, hidden_paths: &[String]) -> String {
