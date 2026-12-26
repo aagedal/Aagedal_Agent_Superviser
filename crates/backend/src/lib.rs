@@ -31,7 +31,7 @@ pub mod usage_history;
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{
     ApprovalScope, FreshReviewResult, PendingUserQuestionRequest, PromptContextBreakdown,
-    TurnOptions,
+    TurnOptions, TurnSecret, validate_secret_env_name,
 };
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport};
 pub use attachments::ImageAttachment;

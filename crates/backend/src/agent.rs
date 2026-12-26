@@ -51,6 +51,127 @@ pub use entropy::{
     clear_project_memory, load_project_memory, project_memory_path,
 };
 
+/// A user-provided secret passed out-of-band into a built-in turn so the raw credential is
+/// never saved to chat history or shown to the model.
+///
+/// Resolved values are injected strictly as turn-scoped environment variables on the sandboxed
+/// command runner and registered into Entropy's `SecretMasker` so tool output and transcripts
+/// redact any accidental echo.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnSecret {
+    pub name: String,
+    /// Either a literal secret value or a 1Password reference (`op://vault/item/field`).
+    pub value: String,
+    pub is_onepassword_ref: bool,
+}
+
+impl std::fmt::Debug for TurnSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnSecret")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("is_onepassword_ref", &self.is_onepassword_ref)
+            .finish()
+    }
+}
+
+/// Validates that `name` is a safe, non-loader POSIX environment variable identifier.
+pub fn validate_secret_env_name(name: &str) -> anyhow::Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        anyhow::bail!("Secret variable name must be 1..64 ASCII identifier characters.");
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        anyhow::bail!(
+            "Secret variable name `{trimmed}` must match `[A-Za-z_][A-Za-z0-9_]*`."
+        );
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "PERL5OPT",
+        "GIT_SSH_COMMAND",
+        "GIT_EDITOR",
+        "GIT_EXEC_PATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ];
+    if FORBIDDEN_EXACT.contains(&upper.as_str())
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("SUPERVISER_")
+    {
+        anyhow::bail!(
+            "Secret variable name `{trimmed}` is reserved and cannot be overridden."
+        );
+    }
+    Ok(())
+}
+
+/// Resolves turn-scoped secrets (expanding `op://` references via the host 1Password CLI when
+/// requested) and validates every variable name before injection.
+pub fn resolve_turn_secrets(secrets: &[TurnSecret]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut resolved = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        let name = secret.name.trim().to_string();
+        validate_secret_env_name(&name)?;
+        let value = if secret.is_onepassword_ref || secret.value.trim().starts_with("op://") {
+            let reference = secret.value.trim();
+            if !reference.starts_with("op://") || reference.contains('\n') || reference.contains('\r')
+            {
+                anyhow::bail!("Invalid 1Password reference for `{name}`.");
+            }
+            let out = std::process::Command::new("op")
+                .args(["read", "--no-newline", reference])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .with_context(|| {
+                    format!(
+                        "Failed to run 1Password CLI (`op`) to resolve `{name}` ({reference}). Install `op` and sign in first."
+                    )
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr.trim();
+                anyhow::bail!(
+                    "1Password CLI failed to resolve `{name}`: {}",
+                    if detail.is_empty() { "unknown error" } else { detail }
+                );
+            }
+            String::from_utf8(out.stdout)
+                .with_context(|| format!("1Password value for `{name}` is not valid UTF-8"))?
+        } else {
+            secret.value.clone()
+        };
+        if value.is_empty() {
+            anyhow::bail!("Secret `{name}` resolved to an empty value.");
+        }
+        resolved.push((name, value));
+    }
+    Ok(resolved)
+}
+
 /// Optional per-turn harness behavior flags supplied by the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnOptions {
@@ -85,6 +206,8 @@ pub struct TurnOptions {
     pub goal: Option<String>,
     /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
     pub worktree: Option<crate::ChatWorktree>,
+    /// Out-of-band secrets attached via composer `/secret` or paste detection for this turn only.
+    pub turn_secrets: Vec<TurnSecret>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -3774,6 +3897,17 @@ async fn run_project_turn(
         }
     }
 
+    // Resolve any composer-attached secrets once up front so their values are injected only into
+    // this turn's sandboxed command environment and masked in every tool output/transcript.
+    let resolved_turn_secrets = if options.turn_secrets.is_empty() {
+        Vec::new()
+    } else {
+        let raw_secrets = options.turn_secrets.clone();
+        tokio::task::spawn_blocking(move || resolve_turn_secrets(&raw_secrets))
+            .await
+            .context("resolving turn secrets")??
+    };
+
     let IsolationRuntime {
         runner,
         stateless_runner,
@@ -3805,8 +3939,10 @@ async fn run_project_turn(
                 let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
                     profile: profile.clone(),
                     main: main.clone(),
+                    extra_env: resolved_turn_secrets.clone(),
                 });
-                if want_persistent_shell {
+                // Never persist turn-scoped secrets across later turns via `PersistentShellRunner`.
+                if want_persistent_shell && resolved_turn_secrets.is_empty() {
                     let profile_bytes = std::fs::read(&profile).unwrap_or_default();
                     let fp = format!("{}|{}", main.display(), config_sha256_hex(&profile_bytes));
                     let persistent = app.chats.persistent_shell_for(
@@ -3975,6 +4111,11 @@ async fn run_project_turn(
     register_process_stripped_env_vars(&extra_secret_vars);
     let mut extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
     extra_direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
+    for (_, secret_val) in &resolved_turn_secrets {
+        if !secret_val.is_empty() {
+            extra_direct_secrets.push(secret_val.clone());
+        }
+    }
     let edit_mode = options
         .edit_mode
         .or(entropy_cfg.edit_mode)
@@ -4679,6 +4820,17 @@ impl EventSink for BusEventSink {
 struct SeatbeltRunner {
     profile: PathBuf,
     main: PathBuf,
+    extra_env: Vec<(String, String)>,
+}
+
+impl SeatbeltRunner {
+    fn build_shell_command(&self, command: &str) -> std::process::Command {
+        let mut cmd = seatbelt::shell(&self.profile, &self.main, command);
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
 }
 
 impl CommandRunner for SeatbeltRunner {
@@ -4692,7 +4844,7 @@ impl CommandRunner for SeatbeltRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = seatbelt::shell(&self.profile, &self.main, command);
+        let cmd = self.build_shell_command(command);
         Box::pin(run_process(cmd, timeout, cancel))
     }
 
@@ -4703,12 +4855,12 @@ impl CommandRunner for SeatbeltRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = seatbelt::shell(&self.profile, &self.main, command);
+        let cmd = self.build_shell_command(command);
         Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
     }
 
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
-        Ok(seatbelt::shell(&self.profile, &self.main, command))
+        Ok(self.build_shell_command(command))
     }
 }
 
@@ -6338,7 +6490,11 @@ mod tests {
             "test",
         )
         .unwrap();
-        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner { profile, main: main.clone() });
+        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
+            profile,
+            main: main.clone(),
+            extra_env: Vec::new(),
+        });
         let ws = Workspace::new(
             &[WorkspaceFolder { path: main, writable: true }],
             Some(runner),
@@ -6429,7 +6585,11 @@ mod tests {
             "test-stream",
         )
         .unwrap();
-        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner { profile, main: main.clone() });
+        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
+            profile,
+            main: main.clone(),
+            extra_env: Vec::new(),
+        });
         let ws = Workspace::new(
             &[WorkspaceFolder { path: main, writable: true }],
             Some(runner),
@@ -7413,9 +7573,40 @@ background = false
         let runner = SeatbeltRunner {
             profile: PathBuf::from("/tmp/test-profile.sb"),
             main: PathBuf::from("/tmp"),
+            extra_env: vec![("MY_API_TOKEN".into(), "secret-val".into())],
         };
         let cmd = runner.build_command("echo hello").expect("build_command should succeed");
         assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new("MY_API_TOKEN")
+                && *v == Some(std::ffi::OsStr::new("secret-val"))
+        }));
+    }
+
+    #[test]
+    fn turn_secret_validation_redacts_debug_and_blocks_reserved_env_vars() {
+        assert!(validate_secret_env_name("OPENAI_API_KEY").is_ok());
+        assert!(validate_secret_env_name("_CUSTOM_TOKEN_2").is_ok());
+        assert!(validate_secret_env_name("").is_err());
+        assert!(validate_secret_env_name("1INVALID").is_err());
+        assert!(validate_secret_env_name("BAD-NAME").is_err());
+        assert!(validate_secret_env_name("PATH").is_err());
+        assert!(validate_secret_env_name("DYLD_INSERT_LIBRARIES").is_err());
+        assert!(validate_secret_env_name("LD_PRELOAD").is_err());
+        assert!(validate_secret_env_name("SUPERVISER_API_KEY").is_err());
+
+        let s = TurnSecret {
+            name: "MY_KEY".into(),
+            value: "super-sensitive-raw-value".into(),
+            is_onepassword_ref: false,
+        };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("super-sensitive-raw-value"));
+        assert!(dbg.contains("<redacted>"));
+
+        let resolved = resolve_turn_secrets(&[s]).unwrap();
+        assert_eq!(resolved, vec![("MY_KEY".into(), "super-sensitive-raw-value".into())]);
     }
 
     #[test]

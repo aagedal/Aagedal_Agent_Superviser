@@ -302,6 +302,11 @@ pub struct ChatWindow {
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
     pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    /// Masked turn-scoped secrets attached via `/secret` or paste-time API-key detection.
+    pending_secrets: Vec<composer_ux::ComposerSecret>,
+    /// Transient handoff slots for secrets travelling from queued follow-ups / PendingSend into `dispatch_send`.
+    queued_dispatch_secrets: Option<Vec<composer_ux::ComposerSecret>>,
+    active_dispatch_secrets: Vec<composer_ux::ComposerSecret>,
     pending_quotes: Vec<side_chat::AssistantQuote>,
     pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
     thread_groups: Vec<ux_enhancements::ThreadGroup>,
@@ -1518,6 +1523,9 @@ impl ChatWindow {
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
             pending_pasted_texts: Vec::new(),
+            pending_secrets: Vec::new(),
+            queued_dispatch_secrets: None,
+            active_dispatch_secrets: Vec::new(),
             pending_quotes: Vec::new(),
             pending_voice_drafts: Vec::new(),
             thread_groups,
@@ -4520,6 +4528,7 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
         let has_pending_approval = self
@@ -5045,6 +5054,75 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.pending_quotes.retain(|x| x.id != rm_id);
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Masked composer secret chips (turn-scoped env vars / 1Password refs; never saved in chat)
+            .when(!self.pending_secrets.is_empty(), |card| {
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.warn)
+                                .child("SECRETS"),
+                        )
+                        .children(self.pending_secrets.iter().map(|sec| {
+                            let rm_id = sec.id;
+                            let preview = sec.masked_preview();
+                            let name = sec.name.clone();
+                            let tip = format!(
+                                "{} (${name}) — injected into sandboxed commands for this turn only, masked in outputs, and never saved to chat history.",
+                                sec.kind_label
+                            );
+                            h_flex()
+                                .id(("composer-secret-chip", rm_id))
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(300.0))
+                                .rounded(px(6.0))
+                                .bg(p.warn.opacity(0.12))
+                                .border_1()
+                                .border_color(p.warn.opacity(0.45))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::ShieldCheck)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.warn),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("${name} · {preview}")),
+                                )
+                                .child(
+                                    Button::new(("composer-secret-rm", rm_id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_secrets.retain(|x| x.id != rm_id);
                                             cx.notify();
                                         })),
                                 )
@@ -7219,6 +7297,7 @@ impl Render for ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
@@ -10808,11 +10887,13 @@ impl Render for ChatWindow {
                                                 this.pending_referenced_threads.clear();
                                                 this.pending_pasted_texts.clear();
                                                 this.pending_quotes.clear();
+                                                this.pending_secrets.clear();
                                                 this.clear_voice_drafts_on_send();
                                                 this.pre_enhance_draft = None;
                                                 this.active_skill = None;
                                                 this.attach_notice = None;
                                             }
+                                            this.active_dispatch_secrets = pending.secrets;
                                             this.dispatch_send(
                                                 pending.raw_text,
                                                 pending.display_text,

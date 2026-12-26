@@ -51,6 +51,7 @@ impl ChatWindow {
                     || !st.pending_referenced_threads.is_empty()
                     || !st.pending_pasted_texts.is_empty()
                     || !st.pending_quotes.is_empty()
+                    || !st.pending_secrets.is_empty()
             })
     }
 
@@ -650,6 +651,13 @@ impl ChatWindow {
                 if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
                     items.push(SlashMenuItem::Fork);
                 }
+                if q.is_empty()
+                    || "secret".contains(&q)
+                    || "1password".contains(&q)
+                    || "token".contains(&q)
+                {
+                    items.push(SlashMenuItem::Secret);
+                }
             }
             if q.is_empty() || "btw".contains(&q) || "side".contains(&q) {
                 items.push(SlashMenuItem::SideChat);
@@ -828,6 +836,11 @@ impl ChatWindow {
             }
             SlashMenuItem::Fork => {
                 self.fork_at(usize::MAX, window, cx);
+            }
+            SlashMenuItem::Secret => {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("/secret ", window, cx));
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::SideChat => {
                 self.open_side_chat(None, None, window, cx);
@@ -2148,6 +2161,7 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         if composer_focused
             && self.busy
@@ -2338,11 +2352,13 @@ impl ChatWindow {
                     self.pending_referenced_threads.clear();
                     self.pending_pasted_texts.clear();
                     self.pending_quotes.clear();
+                    self.pending_secrets.clear();
                     self.clear_voice_drafts_on_send();
                     self.pre_enhance_draft = None;
                     self.active_skill = None;
                     self.attach_notice = None;
                 }
+                self.active_dispatch_secrets = pending.secrets;
                 self.dispatch_send(
                     pending.raw_text,
                     pending.display_text,

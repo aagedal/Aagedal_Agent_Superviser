@@ -1307,6 +1307,35 @@ impl ChatWindow {
                                 .child("Branch this chat into a new copy from here"),
                         )
                         .into_any_element(),
+                    SlashMenuItem::Secret => h_flex()
+                        .id(("slash-item", i))
+                        .cursor_pointer()
+                        .px_2()
+                        .py(px(5.0))
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if is_selected { p.accent } else { p.panel })
+                        .when(is_selected, move |d| d.bg(p.chip))
+                        .hover(move |d| d.bg(p.chip))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.activate_slash_item(SlashMenuItem::Secret, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child("/secret"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Attach masked env secret or 1Password ref (`/secret NAME=VALUE`)"),
+                        )
+                        .into_any_element(),
                     SlashMenuItem::SideChat => h_flex()
                         .id(("slash-item", i))
                         .cursor_pointer()

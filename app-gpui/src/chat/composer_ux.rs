@@ -10,6 +10,291 @@ use super::*;
 pub(super) const LARGE_PASTE_THRESHOLD_BYTES: usize = 32 * 1024;
 pub(super) const MAX_STASHED_PROMPTS: usize = 50;
 
+/// A masked secret attached in the composer (via paste-time API-key detection or `/secret`).
+/// Raw values are never serialized to chat transcripts or shown in chat history.
+#[derive(Clone)]
+pub(super) struct ComposerSecret {
+    pub(super) id: usize,
+    pub(super) name: String,
+    pub(super) value: String,
+    pub(super) kind_label: &'static str,
+    pub(super) is_onepassword_ref: bool,
+}
+
+impl std::fmt::Debug for ComposerSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComposerSecret")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("kind_label", &self.kind_label)
+            .field("is_onepassword_ref", &self.is_onepassword_ref)
+            .finish()
+    }
+}
+
+impl ComposerSecret {
+    pub(super) fn masked_preview(&self) -> String {
+        if self.is_onepassword_ref || self.value.trim().starts_with("op://") {
+            let trimmed = self.value.trim();
+            if trimmed.chars().count() <= 24 {
+                return trimmed.to_string();
+            }
+            let tail: String = trimmed
+                .chars()
+                .rev()
+                .take(16)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            return format!("op://…{tail}");
+        }
+        let chars: Vec<char> = self.value.chars().collect();
+        if chars.len() <= 6 {
+            "••••••".to_string()
+        } else {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("••••{tail}")
+        }
+    }
+
+    pub(super) fn to_turn_secret(&self) -> superviser_backend::TurnSecret {
+        superviser_backend::TurnSecret {
+            name: self.name.clone(),
+            value: self.value.clone(),
+            is_onepassword_ref: self.is_onepassword_ref,
+        }
+    }
+}
+
+/// Inspects a single-line clipboard paste and returns `(default_env_name, value, kind_label, is_op_ref)`
+/// when the text matches a well-known API key, token, or 1Password `op://` reference.
+pub(super) fn detect_pasted_secret(text: &str) -> Option<(String, String, &'static str, bool)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains('\n') || trimmed.contains('\r')
+    {
+        return None;
+    }
+
+    // Support `KEY=VALUE` or `export KEY=VALUE` single-line pastes when VALUE is a recognized secret.
+    let without_export = trimmed
+        .strip_prefix("export ")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if let Some((lhs, rhs)) = without_export.split_once('=') {
+        let name = lhs.trim();
+        let val = rhs.trim().trim_matches('"').trim_matches('\'');
+        if superviser_backend::validate_secret_env_name(name).is_ok()
+            && let Some((_, clean_val, kind, is_op)) = classify_secret_token(val)
+        {
+            return Some((name.to_string(), clean_val, kind, is_op));
+        }
+    }
+
+    classify_secret_token(trimmed)
+}
+
+fn classify_secret_token(raw: &str) -> Option<(String, String, &'static str, bool)> {
+    let token = raw.trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if let Some(rest) = token.strip_prefix("op://") {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3 {
+            let derived = sanitize_env_name(segs.last().copied().unwrap_or("OP_SECRET"));
+            return Some((derived, token.to_string(), "1Password ref", true));
+        }
+        return None;
+    }
+    let looks_token_chars = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !looks_token_chars(token) {
+        return None;
+    }
+    if token.starts_with("sk-ant-") && token.len() >= 24 {
+        return Some(("ANTHROPIC_API_KEY".into(), token.into(), "Anthropic key", false));
+    }
+    if token.starts_with("sk-or-v1-") && token.len() >= 24 {
+        return Some(("OPENROUTER_API_KEY".into(), token.into(), "OpenRouter key", false));
+    }
+    if (token.starts_with("sk-proj-") && token.len() >= 24)
+        || (token.starts_with("sk-") && token.len() >= 32)
+    {
+        return Some(("OPENAI_API_KEY".into(), token.into(), "OpenAI key", false));
+    }
+    if (token.starts_with("ghp_")
+        || token.starts_with("gho_")
+        || token.starts_with("ghu_")
+        || token.starts_with("ghs_"))
+        && token.len() >= 24
+    {
+        return Some(("GITHUB_TOKEN".into(), token.into(), "GitHub token", false));
+    }
+    if token.starts_with("github_pat_") && token.len() >= 32 {
+        return Some(("GITHUB_TOKEN".into(), token.into(), "GitHub PAT", false));
+    }
+    if token.starts_with("hf_") && token.len() >= 20 {
+        return Some(("HF_TOKEN".into(), token.into(), "Hugging Face token", false));
+    }
+    if token.starts_with("AIza") && token.len() >= 30 {
+        return Some(("GOOGLE_API_KEY".into(), token.into(), "Google API key", false));
+    }
+    if (token.starts_with("xoxb-") || token.starts_with("xoxp-")) && token.len() >= 24 {
+        return Some(("SLACK_TOKEN".into(), token.into(), "Slack token", false));
+    }
+    None
+}
+
+fn sanitize_env_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    let candidate = if trimmed.is_empty()
+        || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        format!("OP_{trimmed}")
+    } else {
+        trimmed
+    };
+    if superviser_backend::validate_secret_env_name(&candidate).is_ok() {
+        candidate
+    } else {
+        "OP_SECRET".into()
+    }
+}
+
+pub(super) enum ParsedSecretSlash {
+    Clear,
+    Attach {
+        name: String,
+        value: String,
+        kind_label: &'static str,
+        is_onepassword_ref: bool,
+    },
+}
+
+/// Parses `/secret` arguments:
+/// - `/secret clear`
+/// - `/secret NAME=VALUE`
+/// - `/secret NAME VALUE` (including `op://vault/item/field`)
+/// - `/secret <recognized-key-or-op-ref>`
+pub(super) fn parse_secret_slash_arg(arg: &str) -> Result<ParsedSecretSlash, String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Usage: `/secret NAME=VALUE`, `/secret NAME op://vault/item/field`, or `/secret clear`."
+                .into(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("clear") {
+        return Ok(ParsedSecretSlash::Clear);
+    }
+    if let Some((lhs, rhs)) = trimmed.split_once('=') {
+        let name = lhs.trim();
+        let value = rhs.trim().trim_matches('"').trim_matches('\'');
+        if value.is_empty() {
+            return Err(format!("Provide a non-empty value for `{name}`."));
+        }
+        superviser_backend::validate_secret_env_name(name).map_err(|e| e.to_string())?;
+        let is_op = value.starts_with("op://");
+        let kind_label = if is_op {
+            "1Password ref"
+        } else {
+            classify_secret_token(value)
+                .map(|(_, _, k, _)| k)
+                .unwrap_or("Secret")
+        };
+        return Ok(ParsedSecretSlash::Attach {
+            name: name.to_string(),
+            value: value.to_string(),
+            kind_label,
+            is_onepassword_ref: is_op,
+        });
+    }
+    if let Some((name, rest)) = trimmed.split_once(char::is_whitespace) {
+        let name = name.trim();
+        let value = rest.trim().trim_matches('"').trim_matches('\'');
+        if !value.is_empty() && superviser_backend::validate_secret_env_name(name).is_ok() {
+            let is_op = value.starts_with("op://");
+            let kind_label = if is_op {
+                "1Password ref"
+            } else {
+                classify_secret_token(value)
+                    .map(|(_, _, k, _)| k)
+                    .unwrap_or("Secret")
+            };
+            return Ok(ParsedSecretSlash::Attach {
+                name: name.to_string(),
+                value: value.to_string(),
+                kind_label,
+                is_onepassword_ref: is_op,
+            });
+        }
+    }
+    if let Some((name, value, kind_label, is_onepassword_ref)) = detect_pasted_secret(trimmed) {
+        return Ok(ParsedSecretSlash::Attach {
+            name,
+            value,
+            kind_label,
+            is_onepassword_ref,
+        });
+    }
+    Err("Use `/secret NAME=VALUE` (or `/secret NAME op://vault/item/field`).".into())
+}
+
+pub(super) fn unique_secret_name(base: &str, existing: &[ComposerSecret]) -> String {
+    if !existing.iter().any(|s| s.name == base) {
+        return base.to_string();
+    }
+    for n in 2..=99 {
+        let candidate = format!("{base}_{n}");
+        if !existing.iter().any(|s| s.name == candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}_{}", existing.len() + 1)
+}
+
+/// Appends safe masked secret metadata (variable names only, NEVER raw values) onto display and
+/// prompt strings so the model knows which `$VAR` names are available for sandboxed commands.
+pub(super) fn append_secret_markers(
+    base_display: &str,
+    base_prompt: &str,
+    secrets: &[ComposerSecret],
+) -> (String, String) {
+    if secrets.is_empty() {
+        return (base_display.to_string(), base_prompt.to_string());
+    }
+    let names_display: Vec<String> = secrets.iter().map(|s| format!("🔒 ${}", s.name)).collect();
+    let names_prompt: Vec<String> = secrets.iter().map(|s| format!("${}", s.name)).collect();
+
+    let display = if base_display.trim().is_empty() {
+        format!("[Attached secrets: {}]", names_display.join(", "))
+    } else {
+        format!("{base_display}\n\n[Attached secrets: {}]", names_display.join(", "))
+    };
+    let secret_note = format!(
+        "<attached_secrets>\nThe user securely attached these turn-scoped environment variables for sandboxed shell commands: {}.\nReference them as $NAME in shell commands without echoing or logging their values.\n</attached_secrets>",
+        names_prompt.join(", ")
+    );
+    let prompt = if base_prompt.trim().is_empty() {
+        secret_note
+    } else {
+        format!("{base_prompt}\n\n{secret_note}")
+    };
+    (display, prompt)
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PastedTextAttachment {
     pub(super) id: usize,
@@ -96,6 +381,7 @@ pub(super) struct StashedPrompt {
     pub(super) referenced_threads: Vec<ReferencedThread>,
     pub(super) pasted_texts: Vec<PastedTextAttachment>,
     pub(super) quotes: Vec<side_chat::AssistantQuote>,
+    pub(super) secrets: Vec<ComposerSecret>,
     pub(super) created_at: Instant,
 }
 
@@ -138,6 +424,13 @@ impl StashedPrompt {
                 if self.referenced_threads.len() == 1 { "" } else { "s" }
             ));
         }
+        if !self.secrets.is_empty() {
+            parts.push(format!(
+                "{} secret{}",
+                self.secrets.len(),
+                if self.secrets.len() == 1 { "" } else { "s" }
+            ));
+        }
         if parts.is_empty() {
             "(empty)".into()
         } else {
@@ -153,7 +446,8 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_referenced_threads.is_empty()
             || !self.pending_pasted_texts.is_empty()
-            || !self.pending_quotes.is_empty();
+            || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty();
         if !has_draft {
             return false;
         }
@@ -165,6 +459,7 @@ impl ChatWindow {
             referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
             pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
             quotes: std::mem::take(&mut self.pending_quotes),
+            secrets: std::mem::take(&mut self.pending_secrets),
             created_at: Instant::now(),
         };
         self.prompt_stash.insert(0, entry);
@@ -227,6 +522,7 @@ impl ChatWindow {
         self.pending_referenced_threads = entry.referenced_threads;
         self.pending_pasted_texts = entry.pasted_texts;
         self.pending_quotes = entry.quotes;
+        self.pending_secrets = entry.secrets;
         self.show_stash_drawer = false;
         self.stash_selected = 0;
         cx.notify();
@@ -273,6 +569,7 @@ impl ChatWindow {
         self.pending_referenced_threads = last.referenced_threads;
         self.pending_pasted_texts = last.pasted_texts;
         self.pending_quotes = last.quotes;
+        self.pending_secrets = last.secrets;
         self.active_skill = last.active_skill;
         self.show_toast("Loaded queued follow-up into composer.".into(), None, cx);
         cx.notify();
@@ -747,6 +1044,7 @@ mod tests {
             referenced_threads: Vec::new(),
             pasted_texts: Vec::new(),
             quotes: Vec::new(),
+            secrets: Vec::new(),
             created_at: Instant::now(),
         };
         assert_eq!(s.snippet(), "hello world");
@@ -758,8 +1056,82 @@ mod tests {
             referenced_threads: Vec::new(),
             pasted_texts: vec![PastedTextAttachment::from_text(1, "abc".into())],
             quotes: Vec::new(),
+            secrets: Vec::new(),
             created_at: Instant::now(),
         };
         assert_eq!(empty_with_paste.snippet(), "(1 pasted text)");
+    }
+
+    #[test]
+    fn detects_pasted_api_keys_and_onepassword_refs_without_leaking_values() {
+        let (name, val, kind, is_op) =
+            detect_pasted_secret("sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234").unwrap();
+        assert_eq!(name, "ANTHROPIC_API_KEY");
+        assert_eq!(kind, "Anthropic key");
+        assert!(!is_op);
+        assert!(val.starts_with("sk-ant-"));
+
+        let (name, _, kind, is_op) =
+            detect_pasted_secret("ghp_1234567890abcdef1234567890abcdef").unwrap();
+        assert_eq!(name, "GITHUB_TOKEN");
+        assert_eq!(kind, "GitHub token");
+        assert!(!is_op);
+
+        let (name, _, kind, is_op) =
+            detect_pasted_secret("op://Work/StripeProd/api_key").unwrap();
+        assert_eq!(name, "API_KEY");
+        assert_eq!(kind, "1Password ref");
+        assert!(is_op);
+
+        let (name, _, _, _) =
+            detect_pasted_secret("export CUSTOM_GH=ghp_1234567890abcdef1234567890abcdef").unwrap();
+        assert_eq!(name, "CUSTOM_GH");
+
+        // Regular prose or short words must never trigger secret interception.
+        assert!(detect_pasted_secret("please fix the login handler").is_none());
+        assert!(detect_pasted_secret("sk-short").is_none());
+        assert!(detect_pasted_secret("line1\nline2").is_none());
+
+        let sec = ComposerSecret {
+            id: 1,
+            name: "STRIPE_KEY".into(),
+            value: "sk_live_very_secret_9999".into(),
+            kind_label: "Secret",
+            is_onepassword_ref: false,
+        };
+        assert_eq!(sec.masked_preview(), "••••9999");
+        assert!(!format!("{sec:?}").contains("sk_live_very_secret_9999"));
+
+        let (disp, prompt) = append_secret_markers("Run deploy", "Run deploy", &[sec]);
+        assert!(disp.contains("$STRIPE_KEY"));
+        assert!(!disp.contains("sk_live_very_secret_9999"));
+        assert!(prompt.contains("$STRIPE_KEY"));
+        assert!(!prompt.contains("sk_live_very_secret_9999"));
+    }
+
+    #[test]
+    fn parses_secret_slash_commands() {
+        assert!(matches!(
+            parse_secret_slash_arg("clear"),
+            Ok(ParsedSecretSlash::Clear)
+        ));
+        match parse_secret_slash_arg("MY_TOKEN=super-secret-value-123").unwrap() {
+            ParsedSecretSlash::Attach { name, value, is_onepassword_ref, .. } => {
+                assert_eq!(name, "MY_TOKEN");
+                assert_eq!(value, "super-secret-value-123");
+                assert!(!is_onepassword_ref);
+            }
+            _ => panic!("expected Attach"),
+        }
+        match parse_secret_slash_arg("PROD_DB op://Dev/Postgres/password").unwrap() {
+            ParsedSecretSlash::Attach { name, value, is_onepassword_ref, .. } => {
+                assert_eq!(name, "PROD_DB");
+                assert_eq!(value, "op://Dev/Postgres/password");
+                assert!(is_onepassword_ref);
+            }
+            _ => panic!("expected Attach"),
+        }
+        assert!(parse_secret_slash_arg("PATH=/evil").is_err());
+        assert!(parse_secret_slash_arg("").is_err());
     }
 }
