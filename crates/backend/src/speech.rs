@@ -3825,6 +3825,13 @@ impl ToolProvider for SpeechToolProvider {
         )
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_READ_MEETING_TRANSCRIPT | TOOL_SEARCH_MEETINGS => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
         // Strictly scoped to project folders; never touches microphone/system audio or network.
         false

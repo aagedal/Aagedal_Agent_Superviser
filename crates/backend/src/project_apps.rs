@@ -1120,6 +1120,13 @@ impl ToolProvider for ProjectAppToolProvider {
             && policy == ApprovalPolicy::Everything
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_PROJECT_APP_LIST | TOOL_PROJECT_APP_STATE_READ => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn run(
         &self,
         name: &str,
