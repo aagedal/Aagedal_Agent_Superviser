@@ -512,6 +512,11 @@ pub struct ChatWindow {
     terminal_next_tab_id: usize,
     terminal_cmd_input: Entity<InputState>,
     _terminal_cmd_sub: Subscription,
+    show_terminal_search: bool,
+    terminal_search_input: Entity<InputState>,
+    _terminal_search_sub: Subscription,
+    terminal_search_idx: usize,
+    terminal_output_scroll: ScrollHandle,
     preview_url_input: Entity<InputState>,
     _preview_url_sub: Subscription,
     detected_preview_urls: Vec<String>,
@@ -1006,6 +1011,23 @@ impl ChatWindow {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_terminal_command(window, cx);
                 }
+            },
+        );
+        let terminal_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in terminal output… (Enter / Shift+Enter)")
+        });
+        let terminal_search_sub = cx.subscribe_in(
+            &terminal_search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.terminal_search_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_terminal_search(if *shift { -1 } else { 1 }, cx);
+                }
+                _ => {}
             },
         );
         let preview_url_input = cx.new(|cx| {
@@ -1721,6 +1743,11 @@ impl ChatWindow {
             terminal_next_tab_id: 0,
             terminal_cmd_input,
             _terminal_cmd_sub: terminal_cmd_sub,
+            show_terminal_search: false,
+            terminal_search_input,
+            _terminal_search_sub: terminal_search_sub,
+            terminal_search_idx: 0,
+            terminal_output_scroll: ScrollHandle::new(),
             preview_url_input,
             _preview_url_sub: preview_url_sub,
             detected_preview_urls: Vec::new(),

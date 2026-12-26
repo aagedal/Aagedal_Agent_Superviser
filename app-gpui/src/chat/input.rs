@@ -2205,9 +2205,22 @@ impl ChatWindow {
             return true;
         }
 
+        let primary_mod = mods.platform || mods.control;
+        // Terminal search (`⌘F` / `Ctrl+F` when terminal drawer is open and focused).
+        if primary_mod
+            && !mods.alt
+            && !mods.shift
+            && key == "f"
+            && self.show_terminal_drawer
+            && (self.terminal_cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                || self.terminal_search_input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.open_terminal_search(window, cx);
+            return true;
+        }
+
         // Prompt Stash (`⌘S` / `Ctrl+S` in composer), inline file modal save (`⌘S` while editing),
         // `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
-        let primary_mod = mods.platform || mods.control;
         if primary_mod
             && !mods.alt
             && !mods.shift
@@ -2629,6 +2642,8 @@ impl ChatWindow {
             cx.notify();
         } else if self.is_right_dock_visible() {
             self.close_right_dock(window, cx);
+        } else if self.show_terminal_search {
+            self.close_terminal_search(window, cx);
         } else if self.show_terminal_drawer {
             self.show_terminal_drawer = false;
             self.focus_composer(window, cx);
