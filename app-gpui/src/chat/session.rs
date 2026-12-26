@@ -80,6 +80,8 @@ impl ChatWindow {
         self.diff_scope = DiffScope::WorkingTree;
         self.show_diff_drawer = false;
         self.diff_report = None;
+        self.diff_precomputed_cache.clear();
+        self.diff_precompute_in_flight.clear();
         self.diff_loading = false;
         self.diff_error = None;
         self.diff_expanded_files.clear();
@@ -1001,8 +1003,9 @@ impl ChatWindow {
             self.save_current_thread_ui_state(cx);
         }
         self.renaming_session = None;
-        self.file_modal = None;
-        self.file_modal_loading = None;
+        if matches!(self.active_modal, Some(ActiveModal::FileViewer(_))) {
+            self.active_modal = None;
+        }
         self.file_modal_gen = self.file_modal_gen.wrapping_add(1);
 
         self.stash_busy_acp_blocks();
@@ -1120,6 +1123,8 @@ impl ChatWindow {
             } else {
                 self.diff_gen += 1;
                 self.diff_report = None;
+                self.diff_precomputed_cache.clear();
+                self.diff_precompute_in_flight.clear();
                 self.diff_loading = false;
                 self.diff_error = None;
                 self.diff_expanded_files.clear();
@@ -1161,7 +1166,9 @@ impl ChatWindow {
         self.pending_harness_switch = None;
         self.mid_thread_model_warning = None;
         self.pending_handoff = None;
-        self.inspected_image = None;
+        if matches!(self.active_modal, Some(ActiveModal::ImageInspector(_))) {
+            self.active_modal = None;
+        }
         self.attach_notice = None;
         self.confirm_delete_chat = None;
         self.file_open_error = None;
@@ -1767,6 +1774,36 @@ impl ChatWindow {
         });
     }
 
+    /// Offloads interactive chat-metadata JSON writes (archive/snooze/pin/title) to Tokio's
+    /// blocking pool and surfaces write failures via toast instead of blocking `render()` or
+    /// silently dropping errors with `let _ =`.
+    pub(super) fn persist_chat_meta_async<F>(
+        &self,
+        action_label: &'static str,
+        op: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(Arc<superviser_backend::App>) -> anyhow::Result<()> + Send + 'static,
+    {
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || op(app))
+                .await
+                .map_err(|e| format!("{e}"))
+                .and_then(|r| r.map_err(|e| format!("{e:#}")));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Err(err)) = rx.await else { return };
+            tracing::warn!("failed to save {action_label}: {err}");
+            let _ = this.update(cx, |this, cx| {
+                this.show_toast(format!("Failed to save {action_label}: {err}"), None, cx);
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn archive_chat(
         &mut self,
         project_id: String,
@@ -1776,24 +1813,15 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.mark_sidebar_user_action();
-        if let Err(e) = self
-            .backend
-            .app
-            .set_chat_archived(&project_id, &chat_id, archive)
-        {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: format!("{e:#}"),
-                is_error: true,
-            });
-            cx.notify();
-            return;
-        }
+        self.bump_sidebar_partition_gen();
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
             .entry(project_id.clone())
             .or_insert(0);
         *entry = entry.wrapping_add(1);
+        let mut clear_pinned = false;
+        let mut clear_snoozed = false;
         if archive {
             let title = self
                 .sessions
@@ -1803,16 +1831,12 @@ impl ChatWindow {
                 .unwrap_or_else(|| "chat".into());
             self.archived.insert(key.clone());
             // Archiving a pinned or snoozed thread clears those inbox states cleanly.
-            if self.pinned.remove(&key) {
-                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
-            }
-            if self.snoozed.remove(&key).is_some() {
-                let _ = self.backend.app.set_chat_snoozed(&project_id, &chat_id, None);
-            }
+            clear_pinned = self.pinned.remove(&key);
+            clear_snoozed = self.snoozed.remove(&key).is_some();
             self.done_sessions.remove(&chat_id);
             self.show_toast(
                 format!("Archived “{}”", thought_preview(&title)),
-                Some((project_id, chat_id.clone())),
+                Some((project_id.clone(), chat_id.clone())),
                 cx,
             );
             if self.active_session.as_deref() == Some(chat_id.as_str()) {
@@ -1821,6 +1845,22 @@ impl ChatWindow {
         } else {
             self.archived.remove(&key);
         }
+        let pid_bg = project_id;
+        let cid_bg = chat_id;
+        self.persist_chat_meta_async(
+            "archived state",
+            move |app| {
+                app.set_chat_archived(&pid_bg, &cid_bg, archive)?;
+                if clear_pinned {
+                    app.set_chat_pinned(&pid_bg, &cid_bg, false)?;
+                }
+                if clear_snoozed {
+                    app.set_chat_snoozed(&pid_bg, &cid_bg, None)?;
+                }
+                Ok(())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1838,7 +1878,11 @@ impl ChatWindow {
             .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "chat".into());
         self.close_all_header_popovers();
-        self.snooze_picker_target = Some((project_id, chat_id, title));
+        self.active_modal = Some(ActiveModal::SnoozePicker {
+            project_id,
+            session_id: chat_id,
+            title,
+        });
         cx.notify();
     }
 
@@ -1852,18 +1896,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.mark_sidebar_user_action();
-        if let Err(e) = self
-            .backend
-            .app
-            .set_chat_snoozed(&project_id, &chat_id, wake_at)
-        {
-            self.blocks.push(ChatBlock::StatusNote {
-                text: format!("{e:#}"),
-                is_error: true,
-            });
-            cx.notify();
-            return;
-        }
+        self.bump_sidebar_partition_gen();
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -1876,19 +1909,17 @@ impl ChatWindow {
             .find(|s| s.project_id == project_id && s.id == chat_id)
             .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "chat".into());
+        let mut clear_pinned = false;
+        let mut clear_archived = false;
         if let Some(ts) = wake_at {
             self.snoozed.insert(key.clone(), ts);
-            if self.pinned.remove(&key) {
-                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
-            }
-            if self.archived.remove(&key) {
-                let _ = self.backend.app.set_chat_archived(&project_id, &chat_id, false);
-            }
+            clear_pinned = self.pinned.remove(&key);
+            clear_archived = self.archived.remove(&key);
             self.done_sessions.remove(&chat_id);
             let until = format_snooze_until(ts, now_unix_secs());
             self.show_toast_with_undo(
                 format!("Snoozed “{}” ({until})", thought_preview(&title)),
-                Some(ToastUndo::Snooze(project_id, chat_id.clone())),
+                Some(ToastUndo::Snooze(project_id.clone(), chat_id.clone())),
                 cx,
             );
             if self.active_session.as_deref() == Some(chat_id.as_str()) {
@@ -1902,6 +1933,22 @@ impl ChatWindow {
                 cx,
             );
         }
+        let pid_bg = project_id;
+        let cid_bg = chat_id;
+        self.persist_chat_meta_async(
+            "snoozed state",
+            move |app| {
+                app.set_chat_snoozed(&pid_bg, &cid_bg, wake_at)?;
+                if clear_pinned {
+                    app.set_chat_pinned(&pid_bg, &cid_bg, false)?;
+                }
+                if clear_archived {
+                    app.set_chat_archived(&pid_bg, &cid_bg, false)?;
+                }
+                Ok(())
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -2374,7 +2421,8 @@ impl ChatWindow {
                                     updated_pending = true;
                                 }
                             }
-                            if let Some(insp) = this.inspected_image.as_mut()
+                            if let Some(ActiveModal::ImageInspector(insp)) =
+                                this.active_modal.as_mut()
                                 && insp.id == img_id
                             {
                                 Arc::make_mut(&mut insp.attachment).source_path =
@@ -2961,11 +3009,24 @@ impl ChatWindow {
         let handoff_prefix = self.pending_handoff.take();
         if let Some(ref sid) = start_session {
             // Sending a message to an archived or snoozed thread automatically restores it back to Active.
-            if self.archived.remove(&(pid.clone(), sid.clone())) {
-                let _ = self.backend.app.set_chat_archived(&pid, sid, false);
-            }
-            if self.snoozed.remove(&(pid.clone(), sid.clone())).is_some() {
-                let _ = self.backend.app.set_chat_snoozed(&pid, sid, None);
+            let unarchived = self.archived.remove(&(pid.clone(), sid.clone()));
+            let unsnoozed = self.snoozed.remove(&(pid.clone(), sid.clone())).is_some();
+            if unarchived || unsnoozed {
+                let pid_bg = pid.clone();
+                let sid_bg = sid.clone();
+                self.persist_chat_meta_async(
+                    "restored chat state",
+                    move |app| {
+                        if unarchived {
+                            app.set_chat_archived(&pid_bg, &sid_bg, false)?;
+                        }
+                        if unsnoozed {
+                            app.set_chat_snoozed(&pid_bg, &sid_bg, None)?;
+                        }
+                        Ok(())
+                    },
+                    cx,
+                );
             }
             for r in &referenced_threads {
                 self.backend.app.threads.grant_read(
@@ -3139,8 +3200,20 @@ impl ChatWindow {
 
                 // 2. Unarchive & unsnooze if sending to an archived or snoozed chat.
                 if let Some(sid) = &start_session {
-                    let _ = app.set_chat_archived(&pid_task, sid, false);
-                    let _ = app.set_chat_snoozed(&pid_task, sid, None);
+                    let app_bg = app.clone();
+                    let pid_bg = pid_task.clone();
+                    let sid_bg = sid.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        app_bg.set_chat_archived(&pid_bg, &sid_bg, false)?;
+                        app_bg.set_chat_snoozed(&pid_bg, &sid_bg, None)?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+                    .and_then(|r| r)
+                    {
+                        tracing::warn!("failed to clear archived/snoozed state on send: {e:#}");
+                    }
                 }
 
                 // 3. Dispatch to OpenCode ACP, Subscription ACP, or Built-in agent.

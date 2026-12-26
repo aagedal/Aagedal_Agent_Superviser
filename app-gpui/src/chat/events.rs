@@ -213,24 +213,29 @@ impl ChatWindow {
                 }
             }
             AppEvent::Acp(ev) => {
-                let split_hit = match &ev {
+                let (split_stream_hit, split_state_hit) = match &ev {
                     AcpEvent::Update { session, .. }
                     | AcpEvent::State { session, .. }
                     | AcpEvent::GuardBlocked { session, .. }
                     | AcpEvent::Usage { session, .. }
                     | AcpEvent::Permission { session, .. } => {
                         self.invalidate_session_snapshot(session);
-                        matches!(&ev, AcpEvent::Update { .. } | AcpEvent::State { .. })
-                            && self
-                                .split_thread_pane
-                                .as_ref()
-                                .is_some_and(|p| p.session_id == *session)
+                        let matches_split = self
+                            .split_thread_pane
+                            .as_ref()
+                            .is_some_and(|p| p.session_id == *session);
+                        (
+                            matches_split && matches!(&ev, AcpEvent::Update { .. }),
+                            matches_split && matches!(&ev, AcpEvent::State { .. }),
+                        )
                     }
-                    _ => false,
+                    _ => (false, false),
                 };
                 self.handle_acp_event(ev, window, cx);
-                if split_hit {
+                if split_state_hit {
                     self.refresh_split_thread_pane(cx);
+                } else if split_stream_hit {
+                    self.schedule_split_pane_refresh(cx);
                 }
             }
             AppEvent::Chat(ev) => {
@@ -1220,8 +1225,8 @@ impl ChatWindow {
         }
     }
 
-    /// Coalesces high-frequency streaming delta / tool-output repaints to ~30fps so token streams
-    /// don't re-render the entire window on every chunk.
+    /// Coalesces high-frequency streaming delta / tool-output / split-pane repaints to ~30fps so
+    /// token streams don't re-render the entire window on every chunk.
     pub(super) fn schedule_stream_notify(&mut self, cx: &mut Context<Self>) {
         if self.stream_notify_pending {
             return;
@@ -1233,6 +1238,10 @@ impl ChatWindow {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.stream_notify_pending = false;
+                if this.split_pane_refresh_pending {
+                    this.split_pane_refresh_pending = false;
+                    this.sync_split_pane_from_live_blocks();
+                }
                 cx.notify();
             });
         })
@@ -1240,9 +1249,19 @@ impl ChatWindow {
     }
 
     pub(super) fn clear_file_caches(&self) {
+        self.fs_probe_gen.set(self.fs_probe_gen.get().wrapping_add(1));
         self.mentioned_files_cache.borrow_mut().clear();
         self.project_file_cache.borrow_mut().clear();
         self.image_rel_cache.borrow_mut().clear();
+        {
+            let mut pending = self.pending_fs_probes.borrow_mut();
+            pending.project_files.clear();
+            pending.in_flight_project_files.clear();
+            pending.mentioned_files.clear();
+            pending.in_flight_mentioned_files.clear();
+            pending.image_rels.clear();
+            pending.in_flight_image_rels.clear();
+        }
         self.visual_parts_cache.borrow_mut().clear();
         *self.turn_folds_cache.borrow_mut() = None;
         *self.turn_edit_summaries_cache.borrow_mut() = None;
@@ -1307,6 +1326,8 @@ impl ChatWindow {
         parsed
     }
 
+    /// Pure read-only lookup for project-relative image path during `render()`.
+    /// Cache misses are queued and resolved asynchronously in `flush_pending_fs_probes`.
     pub(super) fn cached_project_relative_image_path(
         &self,
         raw: &str,
@@ -1316,13 +1337,11 @@ impl ChatWindow {
         if let Some(hit) = self.image_rel_cache.borrow().get(&key) {
             return hit.clone();
         }
-        let resolved = attachments::project_relative_image_path(raw, project_root);
-        let mut cache = self.image_rel_cache.borrow_mut();
-        if cache.len() >= 128 {
-            cache.clear();
+        let mut pending = self.pending_fs_probes.borrow_mut();
+        if !pending.in_flight_image_rels.contains(&key) {
+            pending.image_rels.insert(key);
         }
-        cache.insert(key, resolved.clone());
-        resolved
+        None
     }
 
     pub(super) fn cached_visual_parts(
@@ -1351,25 +1370,24 @@ impl ChatWindow {
         parsed
     }
 
+    /// Pure read-only lookup for a project file during `render()`.
+    /// Cache misses are queued and resolved asynchronously in `flush_pending_fs_probes`.
     pub(super) fn cached_project_file(&self, pid: &str, path: &str) -> Option<files::FileInfo> {
         let key = (pid.to_string(), path.to_string());
         if let Some(hit) = self.project_file_cache.borrow().get(&key) {
             return hit.clone();
         }
-        let found = files::project_file_for_chat(
-            &self.backend.app,
-            pid,
-            self.active_session.as_deref(),
-            path,
-        );
-        let mut cache = self.project_file_cache.borrow_mut();
-        if cache.len() >= 512 {
-            cache.clear();
+        let probe_key = (pid.to_string(), self.active_session.clone(), path.to_string());
+        let mut pending = self.pending_fs_probes.borrow_mut();
+        if !pending.in_flight_project_files.contains(&probe_key) {
+            pending.project_files.insert(probe_key);
         }
-        cache.insert(key, found.clone());
-        found
+        None
     }
 
+    /// Pure read-only lookup for backtick-mentioned project files during `render()`.
+    /// Cache misses (or stale streaming revisions) are queued and resolved asynchronously in
+    /// `flush_pending_fs_probes`, returning any previous cached hit immediately to avoid flicker.
     pub(super) fn cached_mentioned_files(
         &self,
         pid: &str,
@@ -1381,25 +1399,199 @@ impl ChatWindow {
         text.hash(&mut hasher);
         let hash = hasher.finish();
         let key = (pid.to_string(), block_id);
-        if let Some((cached_len, cached_hash, hit)) = self.mentioned_files_cache.borrow().get(&key)
-            && *cached_len == text.len()
-            && *cached_hash == hash
+        let prev_hit = if let Some((cached_len, cached_hash, hit)) =
+            self.mentioned_files_cache.borrow().get(&key)
         {
-            return hit.clone();
+            if *cached_len == text.len() && *cached_hash == hash {
+                return hit.clone();
+            }
+            Some(hit.clone())
+        } else {
+            None
+        };
+        let probe_key = (pid.to_string(), self.active_session.clone(), block_id);
+        let mut pending = self.pending_fs_probes.borrow_mut();
+        if pending.in_flight_mentioned_files.get(&probe_key) != Some(&(text.len(), hash)) {
+            pending
+                .mentioned_files
+                .insert(probe_key, (text.len(), hash, text.to_string()));
         }
-        let found = files::extract_project_files_for_chat(
-            &self.backend.app,
-            pid,
-            self.active_session.as_deref(),
-            text,
-            6,
-        );
-        let mut cache = self.mentioned_files_cache.borrow_mut();
-        if cache.len() >= 256 && !cache.contains_key(&key) {
-            cache.clear();
+        prev_hit.unwrap_or_default()
+    }
+
+    /// Pure read-only lookup for installed external editors during `render()`.
+    /// Populates or refreshes the 60s cache off-thread via `flush_pending_fs_probes`.
+    pub(super) fn cached_installed_editors(&self) -> Vec<&'static str> {
+        let fresh = self
+            .editors_probe_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60));
+        if !fresh {
+            let mut pending = self.pending_fs_probes.borrow_mut();
+            if !pending.in_flight_editors {
+                pending.editors = true;
+            }
         }
-        cache.insert(key, (text.len(), hash, found.clone()));
-        found
+        self.cached_installed_editors.clone().unwrap_or_default()
+    }
+
+    /// Pure read-only resolution of the effective default code editor using the async editors cache.
+    pub(super) fn cached_resolved_default_editor(&self) -> Option<&'static str> {
+        let installed = self.cached_installed_editors();
+        if let Some(pref) = self.backend.app.default_editor()
+            && let Some(&matched) = installed.iter().find(|&&e| e == pref)
+        {
+            return Some(matched);
+        }
+        installed.into_iter().next()
+    }
+
+    /// Flushes all FS cache misses collected during `render()` in a single batched
+    /// `backend.tokio.spawn_blocking` task, then notifies GPUI once when results arrive.
+    pub(super) fn flush_pending_fs_probes(&self, cx: &mut Context<Self>) {
+        let (project_files, mentioned_files, image_rels, probe_editors) = {
+            let mut pending = self.pending_fs_probes.borrow_mut();
+            if pending.project_files.is_empty()
+                && pending.mentioned_files.is_empty()
+                && pending.image_rels.is_empty()
+                && !pending.editors
+            {
+                return;
+            }
+            let pf: Vec<ProjectFileProbeKey> = pending.project_files.drain().collect();
+            for k in &pf {
+                pending.in_flight_project_files.insert(k.clone());
+            }
+            let mf: Vec<(MentionedFilesProbeKey, MentionedFilesProbeReq)> =
+                pending.mentioned_files.drain().collect();
+            for (k, (len, hash, _)) in &mf {
+                pending
+                    .in_flight_mentioned_files
+                    .insert(k.clone(), (*len, *hash));
+            }
+            let ir: Vec<(String, std::path::PathBuf)> = pending.image_rels.drain().collect();
+            for k in &ir {
+                pending.in_flight_image_rels.insert(k.clone());
+            }
+            let ed = pending.editors;
+            if ed {
+                pending.editors = false;
+                pending.in_flight_editors = true;
+            }
+            (pf, mf, ir, ed)
+        };
+
+        let probe_gen = self.fs_probe_gen.get();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                let pf_out: Vec<(ProjectFileProbeKey, Option<files::FileInfo>)> = project_files
+                    .into_iter()
+                    .map(|(pid, sid, path)| {
+                        let found =
+                            files::project_file_for_chat(&app, &pid, sid.as_deref(), &path);
+                        ((pid, sid, path), found)
+                    })
+                    .collect();
+                type MentionedFilesProbeOut = (
+                    MentionedFilesProbeKey,
+                    usize,
+                    u64,
+                    Vec<(String, files::FileInfo)>,
+                );
+                let mf_out: Vec<MentionedFilesProbeOut> = mentioned_files
+                    .into_iter()
+                    .map(|((pid, sid, block_id), (len, hash, text))| {
+                        let found = files::extract_project_files_for_chat(
+                            &app,
+                            &pid,
+                            sid.as_deref(),
+                            &text,
+                            6,
+                        );
+                        ((pid, sid, block_id), len, hash, found)
+                    })
+                    .collect();
+                let ir_out: Vec<((String, std::path::PathBuf), Option<String>)> = image_rels
+                    .into_iter()
+                    .map(|(raw, root)| {
+                        let resolved = attachments::project_relative_image_path(&raw, &root);
+                        ((raw, root), resolved)
+                    })
+                    .collect();
+                let editors_out = probe_editors.then(files::editors);
+                (pf_out, mf_out, ir_out, editors_out)
+            })
+            .await;
+            if let Ok(batch) = res {
+                let _ = tx.send(batch);
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((pf_out, mf_out, ir_out, editors_out)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let mut changed = false;
+                if let Some(editors) = editors_out {
+                    this.pending_fs_probes.borrow_mut().in_flight_editors = false;
+                    this.cached_installed_editors = Some(editors);
+                    this.editors_probe_at = Some(Instant::now());
+                    changed = true;
+                }
+                if this.fs_probe_gen.get() == probe_gen {
+                    {
+                        let mut pending = this.pending_fs_probes.borrow_mut();
+                        for (k, _) in &pf_out {
+                            pending.in_flight_project_files.remove(k);
+                        }
+                        for (k, len, hash, _) in &mf_out {
+                            if pending.in_flight_mentioned_files.get(k) == Some(&(*len, *hash)) {
+                                pending.in_flight_mentioned_files.remove(k);
+                            }
+                        }
+                        for (k, _) in &ir_out {
+                            pending.in_flight_image_rels.remove(k);
+                        }
+                    }
+                    if !pf_out.is_empty() {
+                        let mut cache = this.project_file_cache.borrow_mut();
+                        if cache.len() + pf_out.len() >= 512 {
+                            cache.clear();
+                        }
+                        for ((pid, _, path), found) in pf_out {
+                            cache.insert((pid, path), found);
+                        }
+                        changed = true;
+                    }
+                    if !mf_out.is_empty() {
+                        let mut cache = this.mentioned_files_cache.borrow_mut();
+                        if cache.len() + mf_out.len() >= 256 {
+                            cache.clear();
+                        }
+                        for ((pid, _, block_id), len, hash, found) in mf_out {
+                            cache.insert((pid, block_id), (len, hash, found));
+                        }
+                        changed = true;
+                    }
+                    if !ir_out.is_empty() {
+                        let mut cache = this.image_rel_cache.borrow_mut();
+                        if cache.len() + ir_out.len() >= 128 {
+                            cache.clear();
+                        }
+                        for (k, resolved) in ir_out {
+                            cache.insert(k, resolved);
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn finish_turn(

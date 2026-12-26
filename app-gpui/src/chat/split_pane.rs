@@ -170,8 +170,45 @@ impl ChatWindow {
         }
     }
 
+    /// Coalesces high-frequency ACP streaming updates for the secondary split pane through
+    /// `schedule_stream_notify` (~30fps) instead of rebuilding turns and repainting on every delta.
+    pub(super) fn schedule_split_pane_refresh(&mut self, cx: &mut Context<Self>) {
+        if self
+            .split_thread_pane
+            .as_ref()
+            .is_some_and(|p| p.engine != ChatEngine::Builtin)
+        {
+            self.split_pane_refresh_pending = true;
+            self.schedule_stream_notify(cx);
+        }
+    }
+
+    /// Rebuilds the split pane's turns from cached ACP/live blocks in place (invoked from the
+    /// coalesced `schedule_stream_notify` tick).
+    pub(super) fn sync_split_pane_from_live_blocks(&mut self) {
+        let Some(pane) = self.split_thread_pane.as_mut() else {
+            return;
+        };
+        if pane.engine == ChatEngine::Builtin {
+            return;
+        }
+        let pid = pane.project_id.clone();
+        let sid = pane.session_id.clone();
+        let eng = pane.engine;
+        let live = self.acp_live_blocks.get(&(pid.clone(), sid.clone()));
+        let cached = self
+            .session_snapshot_cache
+            .get(&(pid, sid, eng.harness_key()))
+            .map(|s| &s.blocks);
+        if let Some(blocks) = live.or(cached) {
+            pane.turns = extract_split_turns_from_blocks(blocks, 24);
+        }
+        pane.loading = false;
+    }
+
     /// Reloads the split pane's transcript from disk (for Builtin threads) or cached live blocks.
     pub(super) fn refresh_split_thread_pane(&mut self, cx: &mut Context<Self>) {
+        self.split_pane_refresh_pending = false;
         let Some(pane) = self.split_thread_pane.as_mut() else {
             return;
         };
@@ -179,15 +216,7 @@ impl ChatWindow {
         let sid = pane.session_id.clone();
         let eng = pane.engine;
         if eng != ChatEngine::Builtin {
-            let live = self.acp_live_blocks.get(&(pid.clone(), sid.clone()));
-            let cached = self
-                .session_snapshot_cache
-                .get(&(pid.clone(), sid.clone(), eng.harness_key()))
-                .map(|s| &s.blocks);
-            if let Some(blocks) = live.or(cached) {
-                pane.turns = extract_split_turns_from_blocks(blocks, 24);
-            }
-            pane.loading = false;
+            self.sync_split_pane_from_live_blocks();
             cx.notify();
             return;
         }

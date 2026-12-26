@@ -1,9 +1,16 @@
 //! Integrated per-thread bottom Terminal drawer (`⌘J`), 1-click Project Scripts runner,
 //! and Live Preview panel (`Preview` tab in the unified right dock).
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
+use gpui_kit::{
+    Context, Entity, HighlightStyle, IntoElement, Render, StyledText, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, uniform_list,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 
@@ -285,8 +292,11 @@ pub(super) struct AnsiSpan {
 
 #[derive(Clone, Debug)]
 pub(super) struct TerminalLine {
-    pub(super) spans: Vec<AnsiSpan>,
     pub(super) raw: String,
+    /// Precomputed byte-range ANSI style runs over `styled_text` so `render()` builds one
+    /// `StyledText` element per line instead of one `div()` per ANSI span.
+    pub(super) styled_text: SharedString,
+    pub(super) styled_runs: Vec<(Range<usize>, AnsiColor, bool)>,
     pub(super) links: Vec<TerminalLink>,
     pub(super) is_stderr: bool,
     pub(super) is_cmd: bool,
@@ -351,19 +361,34 @@ impl TerminalTab {
     pub(super) fn push_line(&mut self, text: &str, is_stderr: bool, is_cmd: bool) -> String {
         let had_osc_7501 = !is_cmd && self.apply_osc_7501_updates(text);
         let spans = parse_ansi_spans(text);
-        let raw = spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        let mut raw = String::new();
+        let mut styled_runs = Vec::with_capacity(spans.len());
+        for sp in &spans {
+            let start = raw.len();
+            raw.push_str(&sp.text);
+            let end = raw.len();
+            if start < end {
+                styled_runs.push((start..end, sp.color, sp.bold));
+            }
+        }
         if had_osc_7501 && raw.is_empty() {
             return String::new();
         }
         let ret = raw.clone();
+        let styled_text: SharedString = if raw.is_empty() {
+            " ".into()
+        } else {
+            raw.clone().into()
+        };
         let links = if is_cmd {
             Vec::new()
         } else {
             extract_terminal_links(&raw)
         };
         self.lines.push_back(TerminalLine {
-            spans,
             raw,
+            styled_text,
+            styled_runs,
             links,
             is_stderr,
             is_cmd,
@@ -382,6 +407,243 @@ impl TerminalTab {
             .map(|l| l.raw.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+/// Renders one precomputed ANSI terminal line as a single `StyledText` element (zero per-token `div()`s).
+fn render_terminal_line_styled(
+    line: &TerminalLine,
+    p: crate::theme::Palette,
+    is_dark: bool,
+) -> StyledText {
+    if line.is_cmd {
+        return StyledText::new(line.styled_text.clone()).with_highlights([(
+            0..line.styled_text.len(),
+            HighlightStyle {
+                color: Some(p.accent),
+                font_weight: Some(gpui_kit::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )]);
+    }
+    if line.styled_runs.is_empty() {
+        return StyledText::new(line.styled_text.clone());
+    }
+    let highlights = line.styled_runs.iter().map(|(range, color, bold)| {
+        let col_hsla = if line.is_stderr && *color == AnsiColor::Default {
+            p.bad.opacity(0.9)
+        } else {
+            ansi_color_hsla(*color, p, is_dark)
+        };
+        (
+            range.clone(),
+            HighlightStyle {
+                color: Some(col_hsla),
+                font_weight: bold.then_some(gpui_kit::FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+        )
+    });
+    StyledText::new(line.styled_text.clone()).with_highlights(highlights)
+}
+
+#[derive(Default)]
+pub(super) struct TerminalOutputSnapshot {
+    pub(super) active_tab_id: Option<usize>,
+    pub(super) line_count: usize,
+    pub(super) search_match_set: HashSet<usize>,
+    pub(super) active_search_line: Option<usize>,
+    pub(super) palette: Option<crate::theme::Palette>,
+    pub(super) is_dark: bool,
+}
+
+/// Isolated child GPUI view hosting the virtualized `uniform_list` for terminal output.
+/// High-frequency stdout/stderr streaming and trackpad scrolling repaint ONLY visible terminal
+/// rows without re-rendering `ChatWindow`.
+pub(super) struct TerminalOutputView {
+    chat: WeakEntity<ChatWindow>,
+    snapshot: Rc<RefCell<TerminalOutputSnapshot>>,
+    scroll_handle: UniformListScrollHandle,
+    _chat_obs: Subscription,
+}
+
+impl TerminalOutputView {
+    pub(super) fn new(
+        chat: Entity<ChatWindow>,
+        snapshot: Rc<RefCell<TerminalOutputSnapshot>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let obs = cx.observe(&chat, |_, _, cx| cx.notify());
+        Self {
+            chat: chat.downgrade(),
+            snapshot,
+            scroll_handle: UniformListScrollHandle::new(),
+            _chat_obs: obs,
+        }
+    }
+
+    pub(super) fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.scroll_handle
+    }
+
+    pub(super) fn scroll_to_line(&self, line_idx: usize) {
+        self.scroll_handle
+            .scroll_to_item(line_idx, gpui_kit::ScrollStrategy::Center);
+    }
+
+    pub(super) fn scroll_to_bottom(&self, line_count: usize) {
+        if let Some(last) = line_count.checked_sub(1) {
+            self.scroll_handle
+                .scroll_to_item(last, gpui_kit::ScrollStrategy::Bottom);
+        }
+    }
+}
+
+impl Render for TerminalOutputView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let item_count = self.snapshot.borrow().line_count;
+        uniform_list(
+            "terminal-output-virtual",
+            item_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let Some(chat_ent) = this.chat.upgrade() else {
+                    return Vec::new();
+                };
+                let snap = this.snapshot.borrow();
+                let Some(p) = snap.palette else {
+                    return Vec::new();
+                };
+                let is_dark = snap.is_dark;
+                let mono_font = crate::design::font::mono();
+                let chat = chat_ent.read(cx);
+                let active_id = snap
+                    .active_tab_id
+                    .or_else(|| chat.terminal_tabs.first().map(|t| t.id));
+                let Some(tab) =
+                    active_id.and_then(|id| chat.terminal_tabs.iter().find(|t| t.id == id))
+                else {
+                    return Vec::new();
+                };
+
+                range
+                    .filter_map(|li| {
+                        let line = tab.lines.get(li)?;
+                        let is_active_match = snap.active_search_line == Some(li);
+                        let is_match = snap.search_match_set.contains(&li);
+                        let mut row = h_flex()
+                            .id(("term-line", li))
+                            .w_full()
+                            .h(px(18.0))
+                            .min_w_0()
+                            .items_center()
+                            .gap_x_1p5()
+                            .px_1()
+                            .rounded(px(3.0))
+                            .font_family(mono_font)
+                            .text_size(px(11.0))
+                            .when(is_active_match, |r| {
+                                r.bg(p.accent.opacity(if is_dark { 0.28 } else { 0.20 }))
+                            })
+                            .when(!is_active_match && is_match, |r| {
+                                r.bg(p.warn.opacity(if is_dark { 0.16 } else { 0.14 }))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(render_terminal_line_styled(line, p, is_dark)),
+                            );
+
+                        if !line.is_cmd {
+                            for (link_i, link) in line.links.iter().enumerate() {
+                                match link {
+                                    TerminalLink::LocalUrl { url } => {
+                                        let url_open = url.clone();
+                                        let url_tip = url.clone();
+                                        let chat_url = chat_ent.clone();
+                                        row = row.child(
+                                            div()
+                                                .id(("term-url-link", li * 8 + link_i))
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .rounded(px(4.0))
+                                                .bg(p.accent.opacity(0.14))
+                                                .text_size(px(10.0))
+                                                .text_color(p.accent)
+                                                .hover(move |d| d.bg(p.accent.opacity(0.24)))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(format!(
+                                                        "Open {url_tip} in Preview tab"
+                                                    ))
+                                                    .build(w, cx)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    chat_url.update(cx, |this, cx| {
+                                                        this.select_right_dock_tab(
+                                                            file_viewer::RightDockTab::Preview,
+                                                            cx,
+                                                        );
+                                                        this.open_preview_url(
+                                                            url_open.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(format!("↗ {url}")),
+                                        );
+                                    }
+                                    TerminalLink::FileRef {
+                                        path,
+                                        line: lno,
+                                        label,
+                                    } => {
+                                        let p_open = path.clone();
+                                        let tip_lbl = label.clone();
+                                        let lno = *lno;
+                                        let chat_file = chat_ent.clone();
+                                        row = row.child(
+                                            div()
+                                                .id(("term-file-link", li * 8 + link_i))
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .px_1p5()
+                                                .rounded(px(4.0))
+                                                .bg(p.chip)
+                                                .text_size(px(10.0))
+                                                .text_color(p.accent)
+                                                .hover(move |d| d.bg(p.hover))
+                                                .tooltip(move |w, cx| {
+                                                    Tooltip::new(format!(
+                                                        "Open {tip_lbl} in File Dialog"
+                                                    ))
+                                                    .build(w, cx)
+                                                })
+                                                .on_click(move |_, window, cx| {
+                                                    chat_file.update(cx, |this, cx| {
+                                                        this.open_file_in_modal(
+                                                            p_open.clone(),
+                                                            Some(lno),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(label.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Some(row.into_any_element())
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll_handle)
     }
 }
 
@@ -1019,10 +1281,17 @@ impl ChatWindow {
                 }
                 let had_burst = batch.len() >= 16;
                 let updated = this.update(cx, |this, cx| {
+                    let mut needs_window_notify = false;
+                    let mut new_line_count: Option<usize> = None;
+                    let is_active_tab = this
+                        .active_terminal_tab
+                        .or_else(|| this.terminal_tabs.first().map(|t| t.id))
+                        == Some(target_id);
                     if let Some(tab) = this.terminal_tabs.iter_mut().find(|t| t.id == target_id) {
                         if tab.run_gen != my_run_gen {
                             return;
                         }
+                        let prev_status = tab.program_status.clone();
                         for (line, is_stderr, finished) in batch {
                             if !line.is_empty() {
                                 let plain = tab.push_line(&line, is_stderr, false);
@@ -1035,6 +1304,7 @@ impl ChatWindow {
                                         if this.active_preview_url.is_none() {
                                             this.active_preview_url = Some(url);
                                         }
+                                        needs_window_notify = true;
                                     }
                                 }
                             }
@@ -1043,10 +1313,33 @@ impl ChatWindow {
                                 tab.exit_code = code;
                                 tab.kill_tx = None;
                                 tab.clear_transient_program_status();
+                                needs_window_notify = true;
                             }
                         }
+                        if tab.program_status != prev_status {
+                            needs_window_notify = true;
+                        }
+                        new_line_count = Some(tab.lines.len());
                     }
-                    cx.notify();
+                    if needs_window_notify || this.show_terminal_search {
+                        cx.notify();
+                    } else if is_active_tab
+                        && let Some(line_count) = new_line_count
+                    {
+                        // Fast path: repaint ONLY the isolated `TerminalOutputView` child entity
+                        // instead of re-rendering `ChatWindow` on every streaming output burst.
+                        {
+                            let mut snap = this.terminal_output_snapshot.borrow_mut();
+                            snap.active_tab_id = Some(target_id);
+                            snap.line_count = line_count;
+                        }
+                        this.terminal_output_view.update(cx, |view, cx| {
+                            if line_count > 0 {
+                                view.scroll_to_bottom(line_count);
+                            }
+                            cx.notify();
+                        });
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -1895,9 +2188,7 @@ impl ChatWindow {
         let next = (cur + delta).rem_euclid(len) as usize;
         self.terminal_search_idx = next;
         let line_idx = matches[next];
-        let target_y = (line_idx as f32 * 17.0 - 48.0).max(0.0);
-        self.terminal_output_scroll
-            .set_offset(gpui_kit::point(px(0.0), px(-target_y)));
+        self.terminal_output_view.read(cx).scroll_to_line(line_idx);
         cx.notify();
     }
 
@@ -1942,6 +2233,15 @@ impl ChatWindow {
                 search_matches.len()
             )
         };
+        {
+            let mut snap = self.terminal_output_snapshot.borrow_mut();
+            snap.active_tab_id = active_id;
+            snap.line_count = active_tab.map_or(0, |t| t.lines.len());
+            snap.search_match_set = search_match_set;
+            snap.active_search_line = active_search_line;
+            snap.palette = Some(p);
+            snap.is_dark = is_dark;
+        }
 
         v_flex()
             .w_full()
@@ -2315,139 +2615,18 @@ impl ChatWindow {
                         ),
                 )
             })
-            // Scrollable ANSI output area
+            // Virtualized ANSI output area hosted in isolated `TerminalOutputView`
+            // (`uniform_list` + `StyledText` runs; streaming output & scrolling never repaint ChatWindow)
             .child(
                 div()
-                    .id("terminal-output-scroll")
-                    .track_scroll(&self.terminal_output_scroll)
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
                     .px_3()
                     .py_1p5()
-                    .child(v_flex().w_full().gap(px(1.0)).when_some(active_tab, |col, tab| {
-                        col.children(tab.lines.iter().enumerate().map(|(li, line)| {
-                            let is_active_match = active_search_line == Some(li);
-                            let is_match = search_match_set.contains(&li);
-                            let mut row = h_flex()
-                                .id(("term-line", li))
-                                .w_full()
-                                .min_w_0()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_x_1()
-                                .px_1()
-                                .rounded(px(3.0))
-                                .font_family(mono_font)
-                                .text_size(px(11.0))
-                                .line_height(px(16.0))
-                                .when(is_active_match, |r| {
-                                    r.bg(p.accent.opacity(if is_dark { 0.28 } else { 0.20 }))
-                                })
-                                .when(!is_active_match && is_match, |r| {
-                                    r.bg(p.warn.opacity(if is_dark { 0.16 } else { 0.14 }))
-                                });
-                            if line.is_cmd {
-                                row = row
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
-                                    .child(line.raw.clone());
-                            } else {
-                                for span in &line.spans {
-                                    let col_hsla = if line.is_stderr
-                                        && span.color == AnsiColor::Default
-                                    {
-                                        p.bad.opacity(0.9)
-                                    } else {
-                                        ansi_color_hsla(span.color, p, is_dark)
-                                    };
-                                    row = row.child(
-                                        div()
-                                            .text_color(col_hsla)
-                                            .when(span.bold, |d| {
-                                                d.font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            })
-                                            .child(if span.text.is_empty() {
-                                                " ".to_string()
-                                            } else {
-                                                span.text.clone()
-                                            }),
-                                    );
-                                }
-                                for (link_i, link) in line.links.iter().enumerate() {
-                                    match link {
-                                        TerminalLink::LocalUrl { url } => {
-                                            let url_open = url.clone();
-                                            let url_tip = url.clone();
-                                            row = row.child(
-                                                div()
-                                                    .id(("term-url-link", li * 8 + link_i))
-                                                    .cursor_pointer()
-                                                    .px_1p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(p.accent.opacity(0.14))
-                                                    .text_size(px(10.0))
-                                                    .text_color(p.accent)
-                                                    .hover(move |d| d.bg(p.accent.opacity(0.24)))
-                                                    .tooltip(move |w, cx| {
-                                                        Tooltip::new(format!(
-                                                            "Open {url_tip} in Preview tab"
-                                                        ))
-                                                        .build(w, cx)
-                                                    })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.select_right_dock_tab(
-                                                            file_viewer::RightDockTab::Preview,
-                                                            cx,
-                                                        );
-                                                        this.open_preview_url(
-                                                            url_open.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(format!("↗ {url}")),
-                                            );
-                                        }
-                                        TerminalLink::FileRef { path, line: lno, label } => {
-                                            let p_open = path.clone();
-                                            let tip_lbl = label.clone();
-                                            let lno = *lno;
-                                            row = row.child(
-                                                div()
-                                                    .id(("term-file-link", li * 8 + link_i))
-                                                    .cursor_pointer()
-                                                    .px_1p5()
-                                                    .rounded(px(4.0))
-                                                    .bg(p.chip)
-                                                    .text_size(px(10.0))
-                                                    .text_color(p.accent)
-                                                    .hover(move |d| d.bg(p.hover))
-                                                    .tooltip(move |w, cx| {
-                                                        Tooltip::new(format!(
-                                                            "Open {tip_lbl} in File Dialog"
-                                                        ))
-                                                        .build(w, cx)
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_file_in_modal(
-                                                                p_open.clone(),
-                                                                Some(lno),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child(label.clone()),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            row
-                        }))
-                    })),
+                    .child(self.terminal_output_view.clone())
+                    .vertical_scrollbar(self.terminal_output_view.read(cx).scroll_handle()),
             )
             // Bottom interactive command prompt bar
             .child(

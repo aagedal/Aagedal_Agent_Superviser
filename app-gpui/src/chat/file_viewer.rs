@@ -4,7 +4,15 @@
 //! Also provides a lightweight, zero-latency line syntax tokenizer shared between the in-app
 //! Files Viewer and the Diff Review Drawer.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::{
+    Context, Entity, HighlightStyle, IntoElement, Render, StyledText, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, uniform_list,
+};
 
 use super::*;
 
@@ -33,14 +41,18 @@ impl RightDockTab {
     }
 }
 
+/// Pre-tokenized byte-range syntax spans for a single source line so `render()` builds one
+/// `StyledText` element per line instead of one `div()` per token.
+pub(super) type PrecomputedSyntaxSpans = Vec<(Range<usize>, SyntaxKind)>;
+
 /// Loaded file state for the in-app Files & Code Viewer.
 #[derive(Clone, Debug)]
 pub(super) struct ViewedFile {
     pub(super) path: String,
     pub(super) lines: Vec<String>,
-    /// Pre-tokenized syntax spans matching `lines`, computed once on load/save so render frames
-    /// never re-lex the file on every paint.
-    pub(super) highlighted_lines: Vec<Vec<(SharedString, SyntaxKind)>>,
+    /// Pre-tokenized syntax byte-range spans matching `lines`, computed once on load/save so
+    /// render frames never re-lex the file or allocate per-token `div()`s.
+    pub(super) highlighted_lines: Vec<PrecomputedSyntaxSpans>,
     pub(super) truncated: bool,
     pub(super) is_binary: bool,
     pub(super) byte_len: u64,
@@ -49,7 +61,7 @@ pub(super) struct ViewedFile {
     pub(super) selection: Option<(usize, usize)>,
 }
 
-fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<Vec<(SharedString, SyntaxKind)>> {
+fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<PrecomputedSyntaxSpans> {
     if is_binary {
         return Vec::new();
     }
@@ -63,10 +75,20 @@ fn pretokenize_lines(path: &str, lines: &[String], is_binary: bool) -> Vec<Vec<(
             if line.is_empty() {
                 Vec::new()
             } else {
-                highlight_code_line(line, lang)
-                    .into_iter()
-                    .map(|(text, kind)| (SharedString::from(text), kind))
-                    .collect()
+                let mut offset = 0usize;
+                let mut spans = Vec::new();
+                for (text, kind) in highlight_code_line(line, lang) {
+                    let end = offset + text.len();
+                    if offset < end
+                        && end <= line.len()
+                        && line.is_char_boundary(offset)
+                        && line.is_char_boundary(end)
+                    {
+                        spans.push((offset..end, kind));
+                    }
+                    offset = end;
+                }
+                spans
             }
         })
         .collect()
@@ -97,7 +119,7 @@ impl ViewedFile {
     pub(super) fn apply_pretokenized(
         &mut self,
         lines: Vec<String>,
-        highlighted_lines: Vec<Vec<(SharedString, SyntaxKind)>>,
+        highlighted_lines: Vec<PrecomputedSyntaxSpans>,
         byte_len: u64,
         truncated: bool,
     ) {
@@ -446,18 +468,365 @@ pub(super) fn syntax_color(kind: SyntaxKind, p: crate::theme::Palette, is_dark: 
     }
 }
 
-/// Renders pre-tokenized syntax spans for a code line without re-lexing per frame.
-pub(super) fn render_syntax_tokens(
-    tokens: &[(SharedString, SyntaxKind)],
+/// Renders pre-tokenized byte-range syntax spans for a code line as a single `StyledText`
+/// element (zero per-token `div()`s, zero per-frame lexing).
+pub(super) fn render_syntax_styled_text(
+    line: &str,
+    spans: Option<&[(Range<usize>, SyntaxKind)]>,
     p: crate::theme::Palette,
     is_dark: bool,
-) -> Div {
-    let mut row = h_flex().min_w_0().items_baseline().flex_wrap();
-    for (text, kind) in tokens {
-        let color = syntax_color(*kind, p, is_dark);
-        row = row.child(div().text_color(color).child(text.clone()));
+) -> StyledText {
+    if line.is_empty() {
+        return StyledText::new(" ");
     }
-    row
+    let Some(spans) = spans.filter(|s| !s.is_empty()) else {
+        return StyledText::new(line.to_string()).with_highlights([(
+            0..line.len(),
+            HighlightStyle {
+                color: Some(p.text),
+                ..Default::default()
+            },
+        )]);
+    };
+    let highlights = spans.iter().map(|(range, kind)| {
+        (
+            range.clone(),
+            HighlightStyle {
+                color: Some(syntax_color(*kind, p, is_dark)),
+                ..Default::default()
+            },
+        )
+    });
+    StyledText::new(line.to_string()).with_highlights(highlights)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileCodeSource {
+    Dock,
+    Modal,
+}
+
+#[derive(Default)]
+pub(super) struct FileCodeListSnapshot {
+    pub(super) line_count: usize,
+    pub(super) palette: Option<crate::theme::Palette>,
+    pub(super) is_dark: bool,
+}
+
+/// Isolated child GPUI view rendering virtualized syntax-highlighted source lines via
+/// `uniform_list` + `StyledText` so scrolling large files never re-renders `ChatWindow`.
+pub(super) struct FileCodeListView {
+    chat: WeakEntity<ChatWindow>,
+    source: FileCodeSource,
+    snapshot: Rc<RefCell<FileCodeListSnapshot>>,
+    scroll_handle: UniformListScrollHandle,
+    _chat_obs: Subscription,
+}
+
+impl FileCodeListView {
+    pub(super) fn new(
+        chat: Entity<ChatWindow>,
+        source: FileCodeSource,
+        snapshot: Rc<RefCell<FileCodeListSnapshot>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let obs = cx.observe(&chat, |_, _, cx| cx.notify());
+        Self {
+            chat: chat.downgrade(),
+            source,
+            snapshot,
+            scroll_handle: UniformListScrollHandle::new(),
+            _chat_obs: obs,
+        }
+    }
+
+    pub(super) fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.scroll_handle
+    }
+
+    pub(super) fn scroll_to_line(&self, line_no: usize) {
+        self.scroll_handle
+            .scroll_to_item(line_no.saturating_sub(1), gpui_kit::ScrollStrategy::Center);
+    }
+}
+
+impl Render for FileCodeListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let item_count = self.snapshot.borrow().line_count;
+        let list_id: SharedString = match self.source {
+            FileCodeSource::Dock => "file-viewer-code-virtual".into(),
+            FileCodeSource::Modal => "file-modal-code-virtual".into(),
+        };
+        uniform_list(
+            list_id,
+            item_count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let Some(chat_ent) = this.chat.upgrade() else {
+                    return Vec::new();
+                };
+                let snap = this.snapshot.borrow();
+                let Some(p) = snap.palette else {
+                    return Vec::new();
+                };
+                let is_dark = snap.is_dark;
+                let source = this.source;
+                let chat = chat_ent.read(cx);
+                let viewed = match source {
+                    FileCodeSource::Dock => chat.viewed_file.as_ref(),
+                    FileCodeSource::Modal => chat.file_modal_state().map(|m| &m.file),
+                };
+                let Some(viewed) = viewed else {
+                    return Vec::new();
+                };
+                let sel_range = viewed.selected_range();
+                let highlight_line = viewed.highlight_line;
+                let path_for_tip = viewed.path.clone();
+                let mono_font = crate::design::font::mono();
+                let lno_width = match source {
+                    FileCodeSource::Dock => px(40.0),
+                    FileCodeSource::Modal => px(44.0),
+                };
+                let id_prefix = match source {
+                    FileCodeSource::Dock => "fv",
+                    FileCodeSource::Modal => "fm",
+                };
+                let sel_opacity = match source {
+                    FileCodeSource::Dock => {
+                        if is_dark { 0.18 } else { 0.14 }
+                    }
+                    FileCodeSource::Modal => {
+                        if is_dark { 0.20 } else { 0.14 }
+                    }
+                };
+
+                range
+                    .filter_map(|idx| {
+                        let line = viewed.lines.get(idx)?;
+                        let line_no = idx + 1;
+                        let is_selected =
+                            sel_range.is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
+                        let is_target = highlight_line == Some(line_no);
+                        let chat_click = chat_ent.clone();
+                        let spans = viewed.highlighted_lines.get(idx).map(Vec::as_slice);
+                        let tip_path = path_for_tip.clone();
+                        Some(
+                            h_flex()
+                                .id((id_prefix, idx))
+                                .w_full()
+                                .h(px(19.0))
+                                .min_w_0()
+                                .items_center()
+                                .px_2()
+                                .bg(if is_selected || is_target {
+                                    p.accent.opacity(sel_opacity)
+                                } else {
+                                    hsla(0.0, 0.0, 0.0, 0.0)
+                                })
+                                .hover(move |d| d.bg(p.hover))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_prefix}-lno-{idx}")))
+                                        .w(lno_width)
+                                        .flex_shrink_0()
+                                        .pr_2p5()
+                                        .text_right()
+                                        .cursor_pointer()
+                                        .font_family(mono_font)
+                                        .text_size(px(10.5))
+                                        .text_color(if is_selected || is_target {
+                                            p.accent
+                                        } else {
+                                            p.muted.opacity(0.65)
+                                        })
+                                        .when(source == FileCodeSource::Dock, |d| {
+                                            d.tooltip(move |w, cx| {
+                                                Tooltip::new(format!(
+                                                    "Click to select @{tip_path}:{line_no} · Shift+click to select a range"
+                                                ))
+                                                .build(w, cx)
+                                            })
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                let shift = ev.modifiers.shift;
+                                                chat_click.update(cx, |this, cx| {
+                                                    match source {
+                                                        FileCodeSource::Dock => {
+                                                            if let Some(vf) =
+                                                                this.viewed_file.as_mut()
+                                                            {
+                                                                vf.select_line(line_no, shift);
+                                                            }
+                                                        }
+                                                        FileCodeSource::Modal => {
+                                                            if let Some(m) =
+                                                                this.file_modal_state_mut()
+                                                            {
+                                                                m.file.select_line(line_no, shift);
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .child(line_no.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .font_family(mono_font)
+                                        .text_size(px(11.5))
+                                        .child(render_syntax_styled_text(line, spans, p, is_dark)),
+                                )
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll_handle)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FileTreeListSnapshot {
+    pub(super) paths: Vec<String>,
+    pub(super) dirty_paths: HashSet<String>,
+    pub(super) palette: Option<crate::theme::Palette>,
+}
+
+/// Isolated child GPUI view rendering the virtualized workspace file tree via `uniform_list`
+/// so large repositories stay 120 FPS without eager DOM lists or `ChatWindow` repaints.
+pub(super) struct FileTreeListView {
+    chat: WeakEntity<ChatWindow>,
+    snapshot: Rc<RefCell<FileTreeListSnapshot>>,
+    scroll_handle: UniformListScrollHandle,
+    _chat_obs: Subscription,
+}
+
+impl FileTreeListView {
+    pub(super) fn new(
+        chat: Entity<ChatWindow>,
+        snapshot: Rc<RefCell<FileTreeListSnapshot>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let obs = cx.observe(&chat, |_, _, cx| cx.notify());
+        Self {
+            chat: chat.downgrade(),
+            snapshot,
+            scroll_handle: UniformListScrollHandle::new(),
+            _chat_obs: obs,
+        }
+    }
+
+    pub(super) fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.scroll_handle
+    }
+}
+
+impl Render for FileTreeListView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let item_count = self.snapshot.borrow().paths.len();
+        uniform_list(
+            "files-viewer-tree-virtual",
+            item_count,
+            cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                let Some(chat_ent) = this.chat.upgrade() else {
+                    return Vec::new();
+                };
+                let snap = this.snapshot.borrow();
+                let Some(p) = snap.palette else {
+                    return Vec::new();
+                };
+                let mono_font = crate::design::font::mono();
+                range
+                    .filter_map(|fi| {
+                        let rel_path = snap.paths.get(fi)?;
+                        let is_dirty = snap.dirty_paths.contains(rel_path.as_str());
+                        let open_path = rel_path.clone();
+                        let chat_open = chat_ent.clone();
+                        let (dir_part, file_part) = match rel_path.rsplit_once('/') {
+                            Some((d, f)) => (Some(d.to_string()), f.to_string()),
+                            None => (None, rel_path.clone()),
+                        };
+                        Some(
+                            h_flex()
+                                .id(("fv-tree-row", fi))
+                                .w_full()
+                                .h(px(26.0))
+                                .cursor_pointer()
+                                .px_2()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_between()
+                                .rounded(crate::design::radius::SM)
+                                .hover(move |d| d.bg(p.hover))
+                                .on_click(move |_, _, cx| {
+                                    chat_open.update(cx, |this, cx| {
+                                        this.open_file_in_viewer(open_path.clone(), None, cx);
+                                    });
+                                })
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::FileCode)
+                                                .size(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_color(if is_dirty {
+                                                    p.accent
+                                                } else {
+                                                    p.muted.opacity(0.8)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono_font)
+                                                .text_size(px(11.5))
+                                                .text_color(p.text)
+                                                .child(file_part),
+                                        )
+                                        .when_some(dir_part, |row, dir| {
+                                            row.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono_font)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.muted.opacity(0.72))
+                                                    .truncate()
+                                                    .child(dir),
+                                            )
+                                        }),
+                                )
+                                .when(is_dirty, |row| {
+                                    row.child(
+                                        div()
+                                            .size(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(p.accent),
+                                    )
+                                })
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll_handle)
+    }
 }
 
 impl ChatWindow {
@@ -629,8 +998,12 @@ impl ChatWindow {
                 this.file_viewer_loading = None;
                 match res {
                     Ok(viewed) => {
+                        let scroll_target = viewed.highlight_line;
                         this.viewed_file = Some(viewed);
                         this.file_viewer_error = None;
+                        if let Some(line_no) = scroll_target {
+                            this.file_viewer_code_view.read(cx).scroll_to_line(line_no);
+                        }
                     }
                     Err(err) => {
                         this.file_viewer_error = Some(err);
@@ -668,8 +1041,9 @@ impl ChatWindow {
             return;
         };
         let sid = self.active_session.clone();
-        self.file_modal = None;
-        self.file_modal_loading = Some(clean_path.clone());
+        self.active_modal = Some(ActiveModal::FileViewer(FileModalTarget::Loading(
+            clean_path.clone(),
+        )));
         self.file_modal_gen = self.file_modal_gen.wrapping_add(1);
         let req_gen = self.file_modal_gen;
         let app = self.backend.app.clone();
@@ -711,24 +1085,34 @@ impl ChatWindow {
                 {
                     return;
                 }
-                this.file_modal_loading = None;
                 match res {
                     Ok((viewed, edit_content)) => {
                         let can_edit = edit_content.is_some();
-                        this.file_modal = Some(FileModalState {
-                            file: viewed,
-                            editing: can_edit,
-                            saving: false,
-                            error: None,
-                        });
+                        let scroll_target = viewed.highlight_line;
+                        this.active_modal = Some(ActiveModal::FileViewer(
+                            FileModalTarget::Loaded(Box::new(FileModalState {
+                                file: viewed,
+                                editing: can_edit,
+                                saving: false,
+                                error: None,
+                            })),
+                        ));
                         if let Some(content) = edit_content {
                             this.file_modal_editor.update(cx, |ed, cx| {
                                 ed.set_value(content, window, cx);
                                 ed.focus(window, cx);
                             });
+                        } else if let Some(line_no) = scroll_target {
+                            this.file_modal_code_view.read(cx).scroll_to_line(line_no);
                         }
                     }
                     Err(err) => {
+                        if matches!(
+                            this.active_modal,
+                            Some(ActiveModal::FileViewer(FileModalTarget::Loading(_)))
+                        ) {
+                            this.active_modal = None;
+                        }
                         this.show_toast(err, None, cx);
                     }
                 }
@@ -744,7 +1128,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(modal) = self.file_modal.as_mut() else {
+        let Some(modal) = self.file_modal_state_mut() else {
             return;
         };
         if modal.file.is_binary || modal.file.truncated {
@@ -771,14 +1155,14 @@ impl ChatWindow {
             return;
         };
         let sid = self.active_session.clone();
-        let Some(modal) = self.file_modal.as_mut() else {
+        let new_content = self.file_modal_editor.read(cx).value().to_string();
+        let Some(modal) = self.file_modal_state_mut() else {
             return;
         };
         if !modal.editing || modal.saving {
             return;
         }
         let path = modal.file.path.clone();
-        let new_content = self.file_modal_editor.read(cx).value().to_string();
         modal.saving = true;
         modal.error = None;
         let req_gen = self.file_modal_gen;
@@ -818,7 +1202,9 @@ impl ChatWindow {
                 if this.file_modal_gen != req_gen {
                     return;
                 }
-                let Some(modal) = this.file_modal.as_mut() else {
+                let Some(ActiveModal::FileViewer(FileModalTarget::Loaded(modal))) =
+                    this.active_modal.as_mut()
+                else {
                     return;
                 };
                 modal.saving = false;
@@ -941,11 +1327,10 @@ impl ChatWindow {
             .justify_center()
             .p_6()
             .on_click(cx.listener(|this, _, window, cx| {
-                if this.file_modal.as_ref().is_some_and(|m| m.editing) {
+                if this.file_modal_state().is_some_and(|m| m.editing) {
                     return;
                 }
-                this.file_modal = None;
-                this.file_modal_loading = None;
+                this.active_modal = None;
                 this.focus_composer(window, cx);
                 cx.notify();
             }))
@@ -963,22 +1348,25 @@ impl ChatWindow {
                     .shadow_lg()
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .when_some(self.file_modal_loading.clone(), |card, loading| {
-                        card.child(
-                            v_flex()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(p.muted)
-                                        .child(format!("Loading `{loading}`…")),
-                                ),
-                        )
-                    })
-                    .when_some(self.file_modal.as_ref(), |card, modal| {
+                    .when_some(
+                        self.file_modal_loading_path().map(str::to_string),
+                        |card, loading| {
+                            card.child(
+                                v_flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.muted)
+                                            .child(format!("Loading `{loading}`…")),
+                                    ),
+                            )
+                        },
+                    )
+                    .when_some(self.file_modal_state(), |card, modal| {
                         let viewed = &modal.file;
                         let line_count = viewed.lines.len();
                         let sel_range = viewed.selected_range();
@@ -1062,7 +1450,7 @@ impl ChatWindow {
                                                                 this.quote_file_lines_into_composer(
                                                                     &pq, lo, hi, &lq, window, cx,
                                                                 );
-                                                                this.file_modal = None;
+                                                                this.active_modal = None;
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -1093,10 +1481,9 @@ impl ChatWindow {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             let line = this
-                                                                .file_modal
-                                                                .as_ref()
+                                                                .file_modal_state()
                                                                 .and_then(|m| m.file.highlight_line);
-                                                            this.file_modal = None;
+                                                            this.active_modal = None;
                                                             this.open_file_in_viewer(
                                                                 path_dock.clone(),
                                                                 line,
@@ -1192,7 +1579,8 @@ impl ChatWindow {
                                                     .xsmall()
                                                     .label("Cancel")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        if let Some(m) = this.file_modal.as_mut() {
+                                                        if let Some(m) = this.file_modal_state_mut()
+                                                        {
                                                             m.editing = false;
                                                             m.error = None;
                                                         }
@@ -1207,8 +1595,7 @@ impl ChatWindow {
                                                 .icon(IconName::Close)
                                                 .tooltip("Close (Esc)")
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.file_modal = None;
-                                                    this.file_modal_loading = None;
+                                                    this.active_modal = None;
                                                     this.focus_composer(window, cx);
                                                     cx.notify();
                                                 })),
@@ -1256,7 +1643,12 @@ impl ChatWindow {
                                 ))
                                 .into_any_element()
                         } else {
-                            let visible_count = line_count.min(1200);
+                            {
+                                let mut snap = self.file_modal_code_snapshot.borrow_mut();
+                                snap.line_count = line_count;
+                                snap.palette = Some(p);
+                                snap.is_dark = is_dark;
+                            }
                             v_flex()
                                 .flex_1()
                                 .min_h_0()
@@ -1276,92 +1668,14 @@ impl ChatWindow {
                                 )
                                 .child(
                                     div()
-                                        .id("file-modal-code-scroll")
+                                        .relative()
                                         .flex_1()
                                         .min_h_0()
                                         .w_full()
-                                        .overflow_y_scroll()
-                                        .child(
-                                            v_flex().w_full().py_1p5().children(
-                                                viewed
-                                                    .lines
-                                                    .iter()
-                                                    .take(visible_count)
-                                                    .enumerate()
-                                                    .map(|(idx, line)| {
-                                                        let line_no = idx + 1;
-                                                        let is_selected = sel_range.is_some_and(
-                                                            |(lo, hi)| {
-                                                                line_no >= lo && line_no <= hi
-                                                            },
-                                                        );
-                                                        let is_target = viewed.highlight_line
-                                                            == Some(line_no);
-                                                        h_flex()
-                                                            .id(("fm-line", idx))
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .items_start()
-                                                            .px_2()
-                                                            .py(px(0.5))
-                                                            .bg(if is_selected || is_target {
-                                                                p.accent.opacity(if is_dark {
-                                                                    0.20
-                                                                } else {
-                                                                    0.14
-                                                                })
-                                                            } else {
-                                                                hsla(0.0, 0.0, 0.0, 0.0)
-                                                            })
-                                                            .hover(move |d| d.bg(p.hover))
-                                                            .child(
-                                                                div()
-                                                                    .id(("fm-lno", idx))
-                                                                    .w(px(44.0))
-                                                                    .flex_shrink_0()
-                                                                    .pr_2p5()
-                                                                    .text_right()
-                                                                    .cursor_pointer()
-                                                                    .font_family(mono_font)
-                                                                    .text_size(px(10.5))
-                                                                    .line_height(px(17.0))
-                                                                    .text_color(if is_selected || is_target {
-                                                                        p.accent
-                                                                    } else {
-                                                                        p.muted.opacity(0.65)
-                                                                    })
-                                                                    .on_mouse_down(
-                                                                        MouseButton::Left,
-                                                                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                                                            if let Some(m) = this.file_modal.as_mut() {
-                                                                                m.file.select_line(line_no, ev.modifiers.shift);
-                                                                            }
-                                                                            cx.notify();
-                                                                        }),
-                                                                    )
-                                                                    .child(line_no.to_string()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .font_family(mono_font)
-                                                                    .text_size(px(11.5))
-                                                                    .line_height(px(17.0))
-                                                                    .child(if line.is_empty() {
-                                                                        div().child(" ")
-                                                                    } else if let Some(tokens) =
-                                                                        viewed.highlighted_lines.get(idx)
-                                                                    {
-                                                                        render_syntax_tokens(
-                                                                            tokens, p, is_dark,
-                                                                        )
-                                                                    } else {
-                                                                        div().text_color(p.text).child(line.clone())
-                                                                    }),
-                                                            )
-                                                    }),
-                                            ),
+                                        .py_1p5()
+                                        .child(self.file_modal_code_view.clone())
+                                        .vertical_scrollbar(
+                                            self.file_modal_code_view.read(cx).scroll_handle(),
                                         ),
                                 )
                                 .into_any_element()
@@ -1689,19 +2003,13 @@ impl ChatWindow {
             let highlight_line = viewed.highlight_line;
             let sel_range = viewed.selected_range();
             let can_edit_inline = !viewed.is_binary && !viewed.truncated;
-            const MAX_RENDER_LINES: usize = 600;
-            let show_all = self.file_viewer_untruncated;
-            let min_needed = highlight_line
-                .unwrap_or(0)
-                .saturating_add(40)
-                .min(line_count);
-            let visible_count = if show_all {
-                line_count
-            } else {
-                line_count.min(MAX_RENDER_LINES.max(min_needed))
-            };
-            let path_for_lines = viewed.path.clone();
             let mono_font = crate::design::font::mono();
+            if !viewed.is_binary {
+                let mut snap = self.file_viewer_code_snapshot.borrow_mut();
+                snap.line_count = line_count;
+                snap.palette = Some(p);
+                snap.is_dark = is_dark;
+            }
 
             return v_flex()
                 .size_full()
@@ -1931,145 +2239,58 @@ impl ChatWindow {
                         ))
                         .into_any_element()
                 } else {
-                    div()
-                        .id("file-viewer-code-scroll")
+                    v_flex()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scroll()
                         .child(
-                            v_flex()
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
                                 .w_full()
                                 .py_1p5()
-                                .children(viewed.lines.iter().take(visible_count).enumerate().map(
-                                    |(idx, line)| {
-                                        let line_no = idx + 1;
-                                        let is_selected = sel_range
-                                            .is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
-                                        let is_target = highlight_line == Some(line_no);
-                                        let cite_path = path_for_lines.clone();
-                                        h_flex()
-                                            .id(("fv-line", idx))
-                                            .w_full()
-                                            .min_w_0()
-                                            .items_start()
-                                            .px_2()
-                                            .py(px(0.5))
-                                            .bg(if is_selected || is_target {
-                                                p.accent.opacity(if is_dark { 0.18 } else { 0.14 })
-                                            } else {
-                                                hsla(0.0, 0.0, 0.0, 0.0)
-                                            })
-                                            .hover(move |d| d.bg(p.hover))
-                                            .child(
-                                                div()
-                                                    .id(("fv-lno", idx))
-                                                    .w(px(40.0))
-                                                    .flex_shrink_0()
-                                                    .pr_2p5()
-                                                    .text_right()
-                                                    .cursor_pointer()
-                                                    .font_family(mono_font)
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(17.0))
-                                                    .text_color(if is_selected || is_target {
-                                                        p.accent
-                                                    } else {
-                                                        p.muted.opacity(0.65)
-                                                    })
-                                                    .tooltip(move |w, cx| {
-                                                        Tooltip::new(format!(
-                                                            "Click to select @{cite_path}:{line_no} · Shift+click to select a range"
-                                                        ))
-                                                        .build(w, cx)
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                                            if let Some(vf) = this.viewed_file.as_mut() {
-                                                                vf.select_line(line_no, ev.modifiers.shift);
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(line_no.to_string()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .font_family(mono_font)
-                                                    .text_size(px(11.5))
-                                                    .line_height(px(17.0))
-                                                    .child(if line.is_empty() {
-                                                        div().child(" ")
-                                                    } else if let Some(tokens) =
-                                                        viewed.highlighted_lines.get(idx)
-                                                    {
-                                                        render_syntax_tokens(tokens, p, is_dark)
-                                                    } else {
-                                                        div().text_color(p.text).child(line.clone())
-                                                    }),
-                                            )
-                                    },
-                                ))
-                                .when(line_count > visible_count, |col| {
-                                    let rem = line_count - visible_count;
-                                    col.child(
-                                        h_flex()
-                                            .w_full()
-                                            .px_3()
-                                            .py_2()
-                                            .justify_between()
-                                            .items_center()
-                                            .border_t_1()
-                                            .border_color(p.line.opacity(0.5))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child(format!("… {rem} more lines")),
-                                            )
-                                            .child(
-                                                Button::new("fv-show-all-lines")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("Show all lines")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.file_viewer_untruncated = true;
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                                })
-                                .when(viewed.truncated, |col| {
-                                    col.child(
-                                        div()
-                                            .px_3()
-                                            .py_2()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child("File truncated at 512 KiB for fast preview."),
-                                    )
-                                }),
+                                .child(self.file_viewer_code_view.clone())
+                                .vertical_scrollbar(
+                                    self.file_viewer_code_view.read(cx).scroll_handle(),
+                                ),
                         )
+                        .when(viewed.truncated, |col| {
+                            col.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_3()
+                                    .py_1p5()
+                                    .border_t_1()
+                                    .border_color(p.line.opacity(0.5))
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("File truncated at 512 KiB for fast preview."),
+                            )
+                        })
                         .into_any_element()
                 })
                 .into_any_element();
         }
 
-        // File browser tree/list view
-        let matches: Vec<&String> = if query.is_empty() {
-            self.workspace_files.iter().take(300).collect()
+        // Virtualized file browser tree/list view
+        let matches: Vec<String> = if query.is_empty() {
+            self.workspace_files.clone()
         } else {
             self.workspace_files
                 .iter()
                 .filter(|f| f.to_lowercase().contains(&query))
-                .take(300)
+                .cloned()
                 .collect()
         };
         let total = self.workspace_files.len();
-        let mono_font = crate::design::font::mono();
+        let has_matches = !matches.is_empty();
+        if has_matches {
+            let mut snap = self.file_tree_snapshot.borrow_mut();
+            snap.paths = matches;
+            snap.dirty_paths = dirty_paths.into_iter().map(str::to_string).collect();
+            snap.palette = Some(p);
+        }
 
         v_flex()
             .size_full()
@@ -2122,102 +2343,29 @@ impl ChatWindow {
                         .child(err),
                 )
             })
-            .child(
+            .child(if has_matches {
                 div()
-                    .id("files-viewer-tree-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .p_1p5()
-                            .gap_0p5()
-                            .when(matches.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .px_2()
-                                        .py_4()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child(if total == 0 {
-                                            "No workspace files indexed yet."
-                                        } else {
-                                            "No files match that filter."
-                                        }),
-                                )
-                            })
-                            .children(matches.into_iter().enumerate().map(|(fi, rel_path)| {
-                                let is_dirty = dirty_paths.contains(rel_path.as_str());
-                                let open_path = rel_path.clone();
-                                let (dir_part, file_part) = match rel_path.rsplit_once('/') {
-                                    Some((d, f)) => (Some(d.to_string()), f.to_string()),
-                                    None => (None, rel_path.clone()),
-                                };
-                                h_flex()
-                                    .id(("fv-tree-row", fi))
-                                    .w_full()
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(4.5))
-                                    .gap_1p5()
-                                    .items_center()
-                                    .justify_between()
-                                    .rounded(crate::design::radius::SM)
-                                    .hover(move |d| d.bg(p.hover))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_file_in_viewer(open_path.clone(), None, cx);
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                Icon::new(IconName::FileCode)
-                                                    .size(px(12.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(if is_dirty {
-                                                        p.accent
-                                                    } else {
-                                                        p.muted.opacity(0.8)
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_family(mono_font)
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text)
-                                                    .child(file_part),
-                                            )
-                                            .when_some(dir_part, |row, dir| {
-                                                row.child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .font_family(mono_font)
-                                                        .text_size(px(10.5))
-                                                        .text_color(p.muted.opacity(0.72))
-                                                        .truncate()
-                                                        .child(dir),
-                                                )
-                                            }),
-                                    )
-                                    .when(is_dirty, |row| {
-                                        row.child(
-                                            div()
-                                                .size(px(6.0))
-                                                .flex_shrink_0()
-                                                .rounded_full()
-                                                .bg(p.accent),
-                                        )
-                                    })
-                            })),
-                    ),
-            )
+                    .p_1p5()
+                    .child(self.file_tree_view.clone())
+                    .vertical_scrollbar(self.file_tree_view.read(cx).scroll_handle())
+                    .into_any_element()
+            } else {
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(if total == 0 {
+                        "No workspace files indexed yet."
+                    } else {
+                        "No files match that filter."
+                    })
+                    .into_any_element()
+            })
             .into_any_element()
     }
 }

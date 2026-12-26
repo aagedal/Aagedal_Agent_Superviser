@@ -165,9 +165,8 @@ fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
 
 impl ChatWindow {
     pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_all_modals();
         self.close_all_header_popovers();
-        self.show_command_palette = true;
+        self.active_modal = Some(ActiveModal::CommandPalette);
         self.command_palette_selected = 0;
         self.command_palette_scroll.scroll_to_item(0);
         self.command_palette_search.update(cx, |s, cx| {
@@ -178,7 +177,9 @@ impl ChatWindow {
     }
 
     pub(super) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_command_palette = false;
+        if matches!(self.active_modal, Some(ActiveModal::CommandPalette)) {
+            self.active_modal = None;
+        }
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -1006,7 +1007,9 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_command_palette = false;
+        if matches!(self.active_modal, Some(ActiveModal::CommandPalette)) {
+            self.active_modal = None;
+        }
         match action {
             PaletteAction::NewChatQuick => self.start_quick_new_chat(window, cx),
             PaletteAction::NewChatPickProject => self.open_new_chat_modal(window, cx),
@@ -1250,7 +1253,7 @@ impl ChatWindow {
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleShortcutsHelp => {
-                self.show_shortcuts_help = true;
+                self.active_modal = Some(ActiveModal::ShortcutsHelp);
                 cx.notify();
             }
             PaletteAction::OpenSettings => {

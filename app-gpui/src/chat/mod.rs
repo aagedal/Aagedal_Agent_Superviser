@@ -106,6 +106,33 @@ use helpers::*;
 pub(crate) use helpers::{project_badge_colors, project_monogram};
 use types::*;
 
+struct PartitionedSidebarSessions {
+    pinned: SessionTree,
+    active: SessionTree,
+    working: SessionTree,
+    snoozed: SessionTree,
+    archived: SessionTree,
+    group_by_project: bool,
+    search_empty: bool,
+}
+
+type ProjectFileProbeKey = (String, Option<String>, String);
+type MentionedFilesProbeKey = (String, Option<String>, usize);
+type MentionedFilesProbeReq = (usize, u64, String);
+type DiffPrecomputedCache = HashMap<(u64, usize, bool), Arc<diff_review::PrecomputedDiffMode>>;
+
+#[derive(Default)]
+struct PendingFsProbes {
+    project_files: HashSet<ProjectFileProbeKey>,
+    in_flight_project_files: HashSet<ProjectFileProbeKey>,
+    mentioned_files: HashMap<MentionedFilesProbeKey, MentionedFilesProbeReq>,
+    in_flight_mentioned_files: HashMap<MentionedFilesProbeKey, (usize, u64)>,
+    image_rels: HashSet<(String, std::path::PathBuf)>,
+    in_flight_image_rels: HashSet<(String, std::path::PathBuf)>,
+    editors: bool,
+    in_flight_editors: bool,
+}
+
 type MentionedFilesCache =
     HashMap<(String, usize), (usize, u64, Vec<(String, files::FileInfo)>)>;
 type VisualPartsCache = HashMap<usize, (usize, u64, std::sync::Arc<Vec<visuals::MarkdownPart>>)>;
@@ -137,19 +164,18 @@ pub struct ChatWindow {
     provider_usage_loading: HashSet<SubscriptionProvider>,
     selected_project: Option<String>,
     filter_project: Option<String>,
-    show_projects_popout: bool,
+    /// Unified mutually-exclusive top-level modal overlay (`CommandPalette`, `ShortcutsHelp`,
+    /// `ProjectsPopout`, `NewChat`, `NewProject`, `RecentSwitcher`, `StashDrawer`,
+    /// `SnoozePicker`, `FileViewer`, `ImageInspector`).
+    active_modal: Option<ActiveModal>,
     projects_popout_search: Entity<InputState>,
     _projects_popout_sub: Subscription,
     projects_popout_selected: usize,
-    show_new_chat_modal: bool,
     new_chat_search: Entity<InputState>,
     _new_chat_sub: Subscription,
     new_chat_selected: usize,
-    show_new_project_modal: bool,
     new_project_name_input: Entity<InputState>,
     new_project_kind: superviser_core::project::ProjectKind,
-    new_project_error: Option<String>,
-    pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _new_project_name_sub: Subscription,
     show_model_popover: bool,
     show_reasoning_popover: bool,
@@ -166,7 +192,6 @@ pub struct ChatWindow {
     pinned: HashSet<(String, String)>,
     show_working_shelf: bool,
     show_snoozed: bool,
-    snooze_picker_target: Option<(String, String, String)>,
     last_sidebar_order: std::cell::RefCell<Vec<(String, String)>>,
     last_sidebar_shift_at: std::cell::Cell<Option<Instant>>,
     last_sidebar_user_action_at: Option<Instant>,
@@ -177,6 +202,8 @@ pub struct ChatWindow {
     sidebar_resizing: Option<(f32, f32)>,
     sidebar_list_snapshot: std::rc::Rc<std::cell::RefCell<sidebar_list::SidebarListSnapshot>>,
     sidebar_list_view: Entity<sidebar_list::SidebarListView>,
+    sidebar_partition_gen: u64,
+    sidebar_partition_cache: std::cell::RefCell<Option<(u64, Arc<PartitionedSidebarSessions>)>>,
     hovered_sidebar_session: Option<(String, String)>,
     mru_sessions: Vec<(String, String, ChatEngine)>,
     collapsed_projects: HashSet<String>,
@@ -336,11 +363,8 @@ pub struct ChatWindow {
     side_chat_input: Entity<InputState>,
     _side_chat_input_sub: Subscription,
     prompt_stash: Vec<composer_ux::StashedPrompt>,
-    show_stash_drawer: bool,
     stash_selected: usize,
-    show_recent_switcher: bool,
     recent_switcher_selected: usize,
-    inspected_image: Option<AttachedImage>,
     attach_notice: Option<String>,
     next_image_id: usize,
     confirm_delete_chat: Option<(String, String, String, ChatEngine)>, // (project_id, chat_id, title, engine)
@@ -476,7 +500,11 @@ pub struct ChatWindow {
     diff_untruncated_files: HashSet<String>,
     diff_show_filter: bool,
     diff_split_view: bool,
-    diff_expanded_context: HashMap<(String, usize), Vec<(usize, String)>>,
+    diff_precomputed_cache: DiffPrecomputedCache,
+    diff_precompute_in_flight: HashSet<(u64, bool)>,
+    diff_list_snapshot: std::rc::Rc<std::cell::RefCell<diff_review::DiffListSnapshot>>,
+    diff_list_view: Entity<diff_review::DiffListView>,
+    diff_expanded_context: HashMap<(String, usize), Vec<(usize, diff_review::PrecomputedDiffLine)>>,
     diff_review_comments: Vec<diff_review::DiffReviewComment>,
     diff_comment_draft_target: Option<(String, usize, bool, String)>,
     diff_comment_input: Entity<InputState>,
@@ -484,7 +512,6 @@ pub struct ChatWindow {
     diff_comment_next_id: usize,
     diff_filter_input: Entity<InputState>,
     _diff_filter_sub: Subscription,
-    diff_scroll_handle: ScrollHandle,
     diff_drawer_width: f32,
     diff_resizing: Option<(f32, f32)>,
     // Unified right-hand Workspace Dock (Workspace | Diff | Files | Preview | Side | Agent)
@@ -499,8 +526,12 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
-    file_modal: Option<file_viewer::FileModalState>,
-    file_modal_loading: Option<String>,
+    file_viewer_code_snapshot: std::rc::Rc<std::cell::RefCell<file_viewer::FileCodeListSnapshot>>,
+    file_viewer_code_view: Entity<file_viewer::FileCodeListView>,
+    file_modal_code_snapshot: std::rc::Rc<std::cell::RefCell<file_viewer::FileCodeListSnapshot>>,
+    file_modal_code_view: Entity<file_viewer::FileCodeListView>,
+    file_tree_snapshot: std::rc::Rc<std::cell::RefCell<file_viewer::FileTreeListSnapshot>>,
+    file_tree_view: Entity<file_viewer::FileTreeListView>,
     file_modal_gen: u64,
     file_modal_editor: Entity<TextareaState>,
     pending_user_questions_by_session:
@@ -510,6 +541,7 @@ pub struct ChatWindow {
     // Single-window side-by-side Split Thread View (⌘\)
     split_thread_pane: Option<split_pane::SplitThreadPane>,
     split_pane_gen: u64,
+    split_pane_refresh_pending: bool,
     // Integrated per-thread bottom Terminal drawer (⌘J) & Live Preview probe
     show_terminal_drawer: bool,
     terminal_drawer_height: f32,
@@ -523,7 +555,8 @@ pub struct ChatWindow {
     terminal_search_input: Entity<InputState>,
     _terminal_search_sub: Subscription,
     terminal_search_idx: usize,
-    terminal_output_scroll: ScrollHandle,
+    terminal_output_snapshot: std::rc::Rc<std::cell::RefCell<terminal_drawer::TerminalOutputSnapshot>>,
+    terminal_output_view: Entity<terminal_drawer::TerminalOutputView>,
     preview_url_input: Entity<InputState>,
     _preview_url_sub: Subscription,
     detected_preview_urls: Vec<String>,
@@ -572,8 +605,6 @@ pub struct ChatWindow {
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
     visible_turn_window: Option<usize>,
-    show_shortcuts_help: bool,
-    show_command_palette: bool,
     command_palette_search: Entity<InputState>,
     _command_palette_sub: Subscription,
     command_palette_selected: usize,
@@ -598,10 +629,18 @@ pub struct ChatWindow {
     pending_restore_scroll_y: Option<Pixels>,
     // Pending `(chat_gen, block_idx)` jump applied after expanding windowed turns or collapsed folds
     pending_jump_block: Option<(u64, usize)>,
-    // Render-time caches for filesystem `stat` lookups and context breakdown (cleared on turn end / session switch)
+    // Optimistic custom chat titles while `set_chat_title` persists off-thread
+    optimistic_chat_titles: HashMap<(String, String), (u64, Option<String>)>,
+    optimistic_title_seq: u64,
+    // Render-time read-only caches for filesystem `stat` lookups and installed editors
+    // (misses are queued into `pending_fs_probes` and resolved in batched `spawn_blocking` tasks)
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
     project_file_cache: std::cell::RefCell<ProjectFileCache>,
     image_rel_cache: std::cell::RefCell<ImageRelCache>,
+    cached_installed_editors: Option<Vec<&'static str>>,
+    editors_probe_at: Option<Instant>,
+    pending_fs_probes: std::cell::RefCell<PendingFsProbes>,
+    fs_probe_gen: std::cell::Cell<u64>,
     visual_parts_cache: std::cell::RefCell<VisualPartsCache>,
     explained_cmd_cache: std::cell::RefCell<ExplainedCmdCache>,
     turn_folds_cache: std::cell::RefCell<Option<TurnFoldsCache>>,
@@ -724,7 +763,10 @@ impl ChatWindow {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    this.new_project_error = None;
+                    if let Some(ActiveModal::NewProject { error, .. }) = this.active_modal.as_mut()
+                    {
+                        *error = None;
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -1385,6 +1427,60 @@ impl ChatWindow {
         let sidebar_list_view = cx.new(|cx| {
             sidebar_list::SidebarListView::new(chat_entity_for_sidebar, snap_for_sidebar, cx)
         });
+        let diff_list_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            diff_review::DiffListSnapshot::default(),
+        ));
+        let chat_entity_for_diff = cx.entity();
+        let snap_for_diff = diff_list_snapshot.clone();
+        let diff_list_view = cx.new(|cx| {
+            diff_review::DiffListView::new(chat_entity_for_diff, snap_for_diff, cx)
+        });
+        let file_viewer_code_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            file_viewer::FileCodeListSnapshot::default(),
+        ));
+        let file_viewer_code_view = {
+            let chat_ent = cx.entity();
+            let snap = file_viewer_code_snapshot.clone();
+            cx.new(|cx| {
+                file_viewer::FileCodeListView::new(
+                    chat_ent,
+                    file_viewer::FileCodeSource::Dock,
+                    snap,
+                    cx,
+                )
+            })
+        };
+        let file_modal_code_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            file_viewer::FileCodeListSnapshot::default(),
+        ));
+        let file_modal_code_view = {
+            let chat_ent = cx.entity();
+            let snap = file_modal_code_snapshot.clone();
+            cx.new(|cx| {
+                file_viewer::FileCodeListView::new(
+                    chat_ent,
+                    file_viewer::FileCodeSource::Modal,
+                    snap,
+                    cx,
+                )
+            })
+        };
+        let file_tree_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            file_viewer::FileTreeListSnapshot::default(),
+        ));
+        let file_tree_view = {
+            let chat_ent = cx.entity();
+            let snap = file_tree_snapshot.clone();
+            cx.new(|cx| file_viewer::FileTreeListView::new(chat_ent, snap, cx))
+        };
+        let terminal_output_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            terminal_drawer::TerminalOutputSnapshot::default(),
+        ));
+        let terminal_output_view = {
+            let chat_ent = cx.entity();
+            let snap = terminal_output_snapshot.clone();
+            cx.new(|cx| terminal_drawer::TerminalOutputView::new(chat_ent, snap, cx))
+        };
         let mut this = Self {
             backend,
             focus_handle,
@@ -1404,19 +1500,15 @@ impl ChatWindow {
             provider_usage_loading: HashSet::new(),
             selected_project: selected_project.clone(),
             filter_project: None,
-            show_projects_popout: false,
+            active_modal: None,
             projects_popout_search,
             _projects_popout_sub: projects_popout_sub,
             projects_popout_selected: 0,
-            show_new_chat_modal: false,
             new_chat_search,
             _new_chat_sub: new_chat_sub,
             new_chat_selected: 0,
-            show_new_project_modal: false,
             new_project_name_input,
             new_project_kind: superviser_core::project::ProjectKind::Develop,
-            new_project_error: None,
-            pending_core_folder_warning: None,
             _new_project_name_sub: new_project_name_sub,
             show_model_popover: false,
             show_reasoning_popover: false,
@@ -1433,7 +1525,6 @@ impl ChatWindow {
             pinned: initial_pinned,
             show_working_shelf: true,
             show_snoozed: false,
-            snooze_picker_target: None,
             last_sidebar_order: std::cell::RefCell::new(Vec::new()),
             last_sidebar_shift_at: std::cell::Cell::new(None),
             last_sidebar_user_action_at: None,
@@ -1444,6 +1535,8 @@ impl ChatWindow {
             sidebar_resizing: None,
             sidebar_list_snapshot,
             sidebar_list_view,
+            sidebar_partition_gen: 0,
+            sidebar_partition_cache: std::cell::RefCell::new(None),
             hovered_sidebar_session: None,
             mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
@@ -1602,11 +1695,8 @@ impl ChatWindow {
             side_chat_input,
             _side_chat_input_sub: side_chat_input_sub,
             prompt_stash: Vec::new(),
-            show_stash_drawer: false,
             stash_selected: 0,
-            show_recent_switcher: false,
             recent_switcher_selected: 0,
-            inspected_image: None,
             attach_notice: None,
             next_image_id: 1,
             confirm_delete_chat: None,
@@ -1726,6 +1816,10 @@ impl ChatWindow {
             diff_untruncated_files: HashSet::new(),
             diff_show_filter: false,
             diff_split_view: false,
+            diff_precomputed_cache: HashMap::new(),
+            diff_precompute_in_flight: HashSet::new(),
+            diff_list_snapshot,
+            diff_list_view,
             diff_expanded_context: HashMap::new(),
             diff_review_comments: Vec::new(),
             diff_comment_draft_target: None,
@@ -1734,7 +1828,6 @@ impl ChatWindow {
             diff_comment_next_id: 0,
             diff_filter_input,
             _diff_filter_sub: diff_filter_sub,
-            diff_scroll_handle: ScrollHandle::new(),
             diff_drawer_width: 400.0,
             diff_resizing: None,
             right_dock_tab: file_viewer::RightDockTab::Workspace,
@@ -1748,8 +1841,12 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
-            file_modal: None,
-            file_modal_loading: None,
+            file_viewer_code_snapshot,
+            file_viewer_code_view,
+            file_modal_code_snapshot,
+            file_modal_code_view,
+            file_tree_snapshot,
+            file_tree_view,
             file_modal_gen: 0,
             file_modal_editor,
             pending_user_questions_by_session: HashMap::new(),
@@ -1757,6 +1854,7 @@ impl ChatWindow {
             _ask_user_other_sub: ask_user_other_sub,
             split_thread_pane: None,
             split_pane_gen: 0,
+            split_pane_refresh_pending: false,
             show_terminal_drawer: false,
             terminal_drawer_height: 220.0,
             terminal_resizing: None,
@@ -1769,7 +1867,8 @@ impl ChatWindow {
             terminal_search_input,
             _terminal_search_sub: terminal_search_sub,
             terminal_search_idx: 0,
-            terminal_output_scroll: ScrollHandle::new(),
+            terminal_output_snapshot,
+            terminal_output_view,
             preview_url_input,
             _preview_url_sub: preview_url_sub,
             detected_preview_urls: Vec::new(),
@@ -1812,8 +1911,6 @@ impl ChatWindow {
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
-            show_shortcuts_help: false,
-            show_command_palette: false,
             command_palette_search,
             _command_palette_sub: command_palette_sub,
             command_palette_selected: 0,
@@ -1835,9 +1932,15 @@ impl ChatWindow {
             initial_probes_started: false,
             pending_restore_scroll_y: None,
             pending_jump_block: None,
+            optimistic_chat_titles: HashMap::new(),
+            optimistic_title_seq: 0,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
             image_rel_cache: std::cell::RefCell::new(HashMap::new()),
+            cached_installed_editors: None,
+            editors_probe_at: None,
+            pending_fs_probes: std::cell::RefCell::new(PendingFsProbes::default()),
+            fs_probe_gen: std::cell::Cell::new(0),
             visual_parts_cache: std::cell::RefCell::new(HashMap::new()),
             explained_cmd_cache: std::cell::RefCell::new(HashMap::new()),
             turn_folds_cache: std::cell::RefCell::new(None),
@@ -4807,7 +4910,9 @@ impl ChatWindow {
         if !self.queued_followups.is_empty() {
             dock = dock.child(self.render_followup_queue(p, cx));
         }
-        if self.show_stash_drawer && !self.prompt_stash.is_empty() {
+        if matches!(self.active_modal, Some(ActiveModal::StashDrawer))
+            && !self.prompt_stash.is_empty()
+        {
             dock = dock.child(self.render_prompt_stash_drawer(p, cx));
         } else if !self.prompt_stash.is_empty() {
             let count = self.prompt_stash.len();
@@ -4830,7 +4935,11 @@ impl ChatWindow {
                                 {
                                     this.restore_stashed_prompt(0, window, cx);
                                 } else {
-                                    this.show_stash_drawer = !this.show_stash_drawer;
+                                    if matches!(this.active_modal, Some(ActiveModal::StashDrawer)) {
+                                        this.active_modal = None;
+                                    } else {
+                                        this.active_modal = Some(ActiveModal::StashDrawer);
+                                    }
                                     this.stash_selected = 0;
                                     cx.notify();
                                 }
@@ -5418,8 +5527,14 @@ impl ChatWindow {
                                                                 })
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
-                                                                        this.inspected_image =
-                                                                            Some(to_inspect.clone());
+                                                                        this.active_modal = Some(
+                                                                            ActiveModal::ImageInspector(
+                                                                                Box::new(
+                                                                                    to_inspect
+                                                                                        .clone(),
+                                                                                ),
+                                                                            ),
+                                                                        );
                                                                         cx.notify();
                                                                     },
                                                                 ))
@@ -7498,15 +7613,14 @@ impl Render for ChatWindow {
                 Vec::new(),
             )
         } else {
-        let (
-            pinned_sessions,
-            active_sessions,
-            working_sessions,
-            snoozed_sessions,
-            archived_sessions,
-            group_by_project,
-            search_empty,
-        ) = self.partition_sidebar_sessions(cx);
+        let part = self.partition_sidebar_sessions(cx);
+        let pinned_sessions = &part.pinned;
+        let active_sessions = &part.active;
+        let working_sessions = &part.working;
+        let snoozed_sessions = &part.snoozed;
+        let archived_sessions = &part.archived;
+        let group_by_project = part.group_by_project;
+        let search_empty = part.search_empty;
         // Sidebar Shift Guard: detect non-user order changes so background arrivals/completions
         // cannot hijack a click that was already on its way.
         let current_order: Vec<(String, String)> = pinned_sessions
@@ -7529,7 +7643,7 @@ impl Render for ChatWindow {
         }
         let active_subagents = std::rc::Rc::new(self.backend.app.subagents.active_count_by_session());
         let active_pr_watches = std::rc::Rc::new(self.backend.app.pr_watcher.active_watches_by_session());
-        let chat_titles = std::rc::Rc::new(self.backend.app.chat_titles_snapshot());
+        let chat_titles = self.chat_titles_snapshot_with_optimistic();
         let sidebar_theme_cfg = std::rc::Rc::new(crate::theme::current_theme_config());
         let any_subscription_session = self.sessions.iter().any(|item| item.engine.is_subscription());
         let working_count = working_sessions.len();
@@ -7602,18 +7716,12 @@ impl Render for ChatWindow {
             })
             .collect();
 
-        // Use GPUI's `uniform_list` virtualization in flat mode whenever every active row has
-        // uniform height so scrolling stays 120 FPS even with hundreds of threads. Keep it mounted
-        // during inline rename and delete confirmation so scroll position never jumps to the top.
-        let use_virtual_active_list =
-            !group_by_project && search_empty && !active_sessions.is_empty();
-
-        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = if use_virtual_active_list {
-            Vec::new()
-        } else if group_by_project {
+        // Build virtualized items for `SidebarListView`'s `uniform_list` across ALL three active
+        // sidebar modes: flat list, grouped by project, and search results.
+        let virtual_items: Vec<sidebar_list::SidebarVirtualItem> = if group_by_project {
             // Order projects by most-recently-active chat, then append any remaining configured projects.
             let mut project_order: Vec<(String, String, Isolation)> = Vec::new();
-            for (s, _) in &active_sessions {
+            for (s, _) in active_sessions {
                 if !project_order.iter().any(|(pid, _, _)| pid == &s.project_id) {
                     project_order.push((s.project_id.clone(), s.project_name.clone(), s.isolation));
                 }
@@ -7623,9 +7731,7 @@ impl Render for ChatWindow {
                     project_order.push((pr_id.clone(), pr_name.clone(), *pr_iso));
                 }
             }
-
-            let mut sections: Vec<gpui_kit::AnyElement> = Vec::new();
-            let mut row_idx = 0usize;
+            let mut items = Vec::with_capacity(active_sessions.len() + project_order.len() + 1);
             for (gi, (pid, pname, piso)) in project_order.into_iter().enumerate() {
                 let group_items: Vec<&(SessionMeta, usize)> = active_sessions
                     .iter()
@@ -7634,8 +7740,7 @@ impl Render for ChatWindow {
                 let has_draft_here = self.active_session.is_none()
                     && self.draft_open
                     && self.selected_project.as_deref() == Some(pid.as_str());
-                let is_collapsed =
-                    self.collapsed_projects.contains(&pid) && !has_draft_here;
+                let is_collapsed = self.collapsed_projects.contains(&pid) && !has_draft_here;
                 let has_waiting_approval = group_items.iter().any(|(s, _)| {
                     self.pending_approvals_by_session
                         .get(&s.id)
@@ -7645,266 +7750,51 @@ impl Render for ChatWindow {
                 let has_busy = group_items
                     .iter()
                     .any(|(s, _)| self.working_since_by_session.contains_key(&s.id));
-                let monogram = project_monogram(&pname);
-                let (badge_bg, badge_fg) = project_badge_colors(&pid, is_dark);
-                let pid_toggle = pid.clone();
-                let pid_new = pid.clone();
-                let proj_folder = sidebar_projects
+                let folder = sidebar_projects
                     .iter()
                     .find(|(id, _, _, _)| id == &pid)
                     .map(|(_, _, _, folder)| folder.clone());
-                let new_tip = format!("New chat in {pname}");
-                let count = group_items.len();
-
-                let mut group_rows: Vec<gpui_kit::AnyElement> = Vec::new();
+                items.push(sidebar_list::SidebarVirtualItem::ProjectHeader {
+                    group_idx: gi,
+                    project_id: pid,
+                    project_name: pname,
+                    count: group_items.len(),
+                    is_collapsed,
+                    has_waiting_approval,
+                    has_busy,
+                    folder,
+                });
                 if !is_collapsed {
                     if has_draft_here {
-                        group_rows.push(
-                            v_flex()
-                                .flex_shrink_0()
-                                .w_full()
-                                .px_2p5()
-                                .py_2()
-                                .gap_1()
-                                .rounded(crate::design::radius::MD)
-                                .border_1()
-                                .border_color(p.accent.opacity(0.55))
-                                .bg(p.selected)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .child("New chat"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.accent)
-                                                .child("Draft"),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(render_isolation_icon("draft-iso-grp", piso, p))
-                                        .when_some(draft_model.clone(), |row, model| {
-                                            row.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .truncate()
-                                                    .child(model),
-                                            )
-                                        }),
-                                )
-                                .into_any_element(),
-                        );
+                        items.push(sidebar_list::SidebarVirtualItem::ProjectDraft {
+                            isolation: piso,
+                            draft_model: draft_model.clone(),
+                        });
                     }
-                    for (s, depth) in &group_items {
-                        group_rows.push(
-                            self.render_session_row(
-                                row_idx,
-                                s,
-                                *depth,
-                                false,
-                                false,
-                                search_empty,
-                                any_subscription_session,
-                                &active_subagents,
-                                &active_pr_watches,
-                                &chat_titles,
-                                &sidebar_theme_cfg,
-                                p,
-                                window,
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                        row_idx += 1;
+                    for (s, depth) in group_items {
+                        items.push(sidebar_list::SidebarVirtualItem::Session {
+                            session: s.clone(),
+                            depth: *depth,
+                            show_project_header: false,
+                            in_group: true,
+                        });
                     }
-                } else {
-                    row_idx += group_items.len();
                 }
-
-                let proj_hdr_grp: SharedString = format!("proj-hdr-{gi}").into();
-                sections.push(
-                    v_flex()
-                        .w_full()
-                        .gap_0p5()
-                        .when(gi > 0, |col| col.mt_2())
-                        .child(
-                            h_flex()
-                                .group(proj_hdr_grp.clone())
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .gap_1()
-                                .px_1p5()
-                                .py(px(3.0))
-                                .rounded(crate::design::radius::SM)
-                                .hover(|d| d.bg(p.hover))
-                                .child(
-                                    h_flex()
-                                        .id(("proj-group-hdr", gi))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .cursor_pointer()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mark_sidebar_user_action();
-                                            if !this.collapsed_projects.remove(&pid_toggle) {
-                                                this.collapsed_projects.insert(pid_toggle.clone());
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            Icon::new(if is_collapsed {
-                                                IconName::ChevronRight
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .size(px(11.0))
-                                            .flex_shrink_0()
-                                            .text_color(p.muted.opacity(0.8)),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .size(px(16.0))
-                                                .flex_shrink_0()
-                                                .rounded(crate::design::radius::XS)
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(badge_bg)
-                                                .text_color(badge_fg)
-                                                .text_size(px(8.5))
-                                                .font_weight(gpui_kit::FontWeight::BOLD)
-                                                .child(monogram),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(p.text.opacity(0.86))
-                                                .truncate()
-                                                .child(pname),
-                                        )
-                                        .when(is_collapsed && has_waiting_approval, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.warn)
-                                                    .child("⚠"),
-                                            )
-                                        })
-                                        .when(
-                                            is_collapsed && !has_waiting_approval && has_busy,
-                                            |row| {
-                                                row.child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .flex_shrink_0()
-                                                        .rounded_full()
-                                                        .bg(p.accent),
-                                                )
-                                            },
-                                        )
-                                        .when(is_collapsed && count > 0, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .text_color(p.muted)
-                                                    .child(format!("{count}")),
-                                            )
-                                        }),
-                                )
-                                .when_some(proj_folder, |row, folder| {
-                                    let tip = format!("Open {} in Finder", folder.display());
-                                    let grp_open = proj_hdr_grp.clone();
-                                    row.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .opacity(0.0)
-                                            .group_hover(grp_open, |s| s.opacity(1.0))
-                                            .child(
-                                                Button::new(("proj-group-open", gi))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::FolderOpen)
-                                                    .tooltip(tip)
-                                                    .on_click(move |_, _, _| {
-                                                        open_folder_in_file_manager(&folder);
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .opacity(0.55)
-                                        .group_hover(proj_hdr_grp, |s| s.opacity(1.0))
-                                        .child(
-                                            Button::new(("proj-group-new", gi))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Plus)
-                                                .tooltip(new_tip)
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.collapsed_projects.remove(&pid_new);
-                                                    this.start_new_chat_in_project(
-                                                        pid_new.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .when(!is_collapsed && !group_rows.is_empty(), |col| {
-                            col.child(v_flex().w_full().pl_1p5().gap_0p5().children(group_rows))
-                        })
-                        .into_any_element(),
-                );
             }
-            sections
+            items
         } else {
             active_sessions
                 .iter()
-                .enumerate()
-                .map(|(i, (s, depth))| {
-                    self.render_session_row(
-                        i,
-                        s,
-                        *depth,
-                        false,
-                        true,
-                        search_empty,
-                        any_subscription_session,
-                        &active_subagents,
-                        &active_pr_watches,
-                        &chat_titles,
-                        &sidebar_theme_cfg,
-                        p,
-                        window,
-                        cx,
-                    )
-                    .into_any_element()
+                .map(|(s, depth)| sidebar_list::SidebarVirtualItem::Session {
+                    session: s.clone(),
+                    depth: *depth,
+                    show_project_header: true,
+                    in_group: false,
                 })
                 .collect()
         };
+        let use_virtual_active_list = !virtual_items.is_empty();
+        let rendered_active_sessions: Vec<gpui_kit::AnyElement> = Vec::new();
         let rendered_working_sessions: Vec<gpui_kit::AnyElement> = if working_expanded {
             working_sessions
                 .iter()
@@ -8013,7 +7903,9 @@ impl Render for ChatWindow {
         let virtual_active_list: Option<gpui_kit::AnyElement> = if use_virtual_active_list {
             {
                 let mut snap = self.sidebar_list_snapshot.borrow_mut();
-                snap.active_sessions = active_sessions;
+                snap.items = virtual_items;
+                snap.search_empty = search_empty;
+                snap.group_by_project = group_by_project;
                 snap.active_subagents = std::rc::Rc::clone(&active_subagents);
                 snap.active_pr_watches = std::rc::Rc::clone(&active_pr_watches);
                 snap.chat_titles = std::sync::Arc::clone(&chat_titles);
@@ -8328,18 +8220,12 @@ impl Render for ChatWindow {
             && self.active_right_dock_tab() == file_viewer::RightDockTab::Workspace;
         self.info_panel_last_rendered
             .set(show_floating_info_panel.then(Instant::now));
-        let any_modal_over_preview = self.show_command_palette
-            || self.show_shortcuts_help
-            || self.show_projects_popout
+        let any_modal_over_preview = self
+            .active_modal
+            .as_ref()
+            .is_some_and(ActiveModal::covers_preview)
             || self.show_skills_panel
-            || self.show_new_chat_modal
-            || self.show_new_project_modal
-            || self.show_recent_switcher
-            || self.file_modal.is_some()
-            || self.file_modal_loading.is_some()
-            || self.snooze_picker_target.is_some()
             || self.git_panel.is_some()
-            || self.inspected_image.is_some()
             || self.pending_handoff.is_some()
             || self.confirm_delete_chat.is_some()
             || self.confirm_git_merge.is_some()
@@ -8357,7 +8243,7 @@ impl Render for ChatWindow {
             host.hide();
         }
 
-        h_flex()
+        let root_el = h_flex()
             .id("chat-window-root")
             .relative()
             .size_full()
@@ -8468,18 +8354,20 @@ impl Render for ChatWindow {
                 if this.active_presentation.is_some() {
                     return;
                 }
-                if this.show_command_palette {
+                if matches!(this.active_modal, Some(ActiveModal::CommandPalette)) {
                     this.close_command_palette(window, cx);
                 } else {
                     this.open_command_palette(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
-                if this.show_new_chat_modal {
+                if matches!(this.active_modal, Some(ActiveModal::NewChat)) {
                     this.close_new_chat_modal(window, cx);
                     return;
                 }
-                if this.has_blocking_modal() && !this.show_new_project_modal {
+                if this.has_blocking_modal()
+                    && !matches!(this.active_modal, Some(ActiveModal::NewProject { .. }))
+                {
                     return;
                 }
                 this.open_new_chat_modal(window, cx);
@@ -8550,12 +8438,12 @@ impl Render for ChatWindow {
                 }
             }))
             .on_action(cx.listener(|this, _: &AddProject, window, cx| {
-                if this.show_new_chat_modal {
+                if matches!(this.active_modal, Some(ActiveModal::NewChat)) {
                     let query = this.new_chat_search.read(cx).value().trim().to_string();
                     this.open_new_project_modal_with_initial_name(&query, window, cx);
                     return;
                 }
-                if this.show_new_project_modal {
+                if matches!(this.active_modal, Some(ActiveModal::NewProject { .. })) {
                     this.choose_existing_project_folder_in_modal(window, cx);
                     return;
                 }
@@ -8609,7 +8497,7 @@ impl Render for ChatWindow {
                 if this.active_presentation.is_some() {
                     return;
                 }
-                if this.show_projects_popout {
+                if matches!(this.active_modal, Some(ActiveModal::ProjectsPopout)) {
                     this.close_projects_popout(window, cx);
                 } else {
                     this.open_projects_popout(window, cx);
@@ -8675,10 +8563,11 @@ impl Render for ChatWindow {
                 if this.active_presentation.is_some() {
                     return;
                 }
-                let next = !this.show_shortcuts_help;
+                let next = !matches!(this.active_modal, Some(ActiveModal::ShortcutsHelp));
                 this.close_all_modals();
-                this.show_shortcuts_help = next;
-                if !next {
+                if next {
+                    this.active_modal = Some(ActiveModal::ShortcutsHelp);
+                } else {
                     this.focus_composer(window, cx);
                 }
                 cx.notify();
@@ -9120,14 +9009,14 @@ impl Render for ChatWindow {
                                                                 .rounded(crate::design::radius::SM)
                                                                 .bg(if is_dark { p.surface_subtle } else { p.panel })
                                                                 .border_1()
-                                                                .border_color(if self.show_projects_popout {
+                                                                .border_color(if matches!(self.active_modal, Some(ActiveModal::ProjectsPopout)) {
                                                                     p.accent
                                                                 } else {
                                                                     p.accent.opacity(0.55)
                                                                 })
                                                                 .hover(|d| d.bg(p.hover))
                                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                                    if this.show_projects_popout {
+                                                                    if matches!(this.active_modal, Some(ActiveModal::ProjectsPopout)) {
                                                                         this.close_projects_popout(window, cx);
                                                                     } else {
                                                                         this.open_projects_popout(window, cx);
@@ -9201,14 +9090,14 @@ impl Render for ChatWindow {
                                                         .rounded(crate::design::radius::SM)
                                                         .bg(if is_dark { p.surface_subtle } else { p.panel })
                                                         .border_1()
-                                                        .border_color(if self.show_projects_popout {
+                                                        .border_color(if matches!(self.active_modal, Some(ActiveModal::ProjectsPopout)) {
                                                             p.accent
                                                         } else {
                                                             p.line
                                                         })
                                                         .hover(|d| d.bg(p.hover))
                                                         .on_click(cx.listener(|this, _, window, cx| {
-                                                            if this.show_projects_popout {
+                                                            if matches!(this.active_modal, Some(ActiveModal::ProjectsPopout)) {
                                                                 this.close_projects_popout(window, cx);
                                                             } else {
                                                                 this.open_projects_popout(window, cx);
@@ -9282,7 +9171,9 @@ impl Render for ChatWindow {
                                     )
                                 })
                                 .when(
-                                    self.active_session.is_none() && self.draft_open,
+                                    self.active_session.is_none()
+                                        && self.draft_open
+                                        && !group_by_project,
                                     |col| {
                                         col.when_some(
                                             active_proj_badge.clone(),
@@ -9973,12 +9864,16 @@ impl Render for ChatWindow {
                                             .icon(IconName::Keyboard)
                                             .tooltip("Keyboard shortcuts (⌘/)")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let next = !this.show_shortcuts_help;
+                                                let next = !matches!(
+                                                    this.active_modal,
+                                                    Some(ActiveModal::ShortcutsHelp)
+                                                );
+                                                this.close_all_modals();
                                                 if next {
-                                                    this.close_all_modals();
                                                     this.close_all_header_popovers();
+                                                    this.active_modal =
+                                                        Some(ActiveModal::ShortcutsHelp);
                                                 }
-                                                this.show_shortcuts_help = next;
                                                 cx.notify();
                                             })),
                                     )
@@ -11767,176 +11662,179 @@ impl Render for ChatWindow {
                     )
                 },
             )
-            .when(self.show_projects_popout, |root| {
-                root.child(self.render_projects_popout(p, cx))
-            })
-            .when(self.show_new_chat_modal, |root| {
-                root.child(self.render_new_chat_modal(p, cx))
-            })
-            .when(self.show_new_project_modal, |root| {
-                root.child(self.render_new_project_modal(p, cx))
-            })
-            .when_some(self.snooze_picker_target.clone(), |root, (pid, sid, title)| {
-                let now = now_unix_secs();
-                root.child(
-                    div()
-                        .id("snooze-picker-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.42))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.snooze_picker_target = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            v_flex()
-                                .id("snooze-picker-card")
-                                .w(px(340.0))
-                                .p_4()
-                                .gap_3()
-                                .rounded(crate::design::radius::LG)
-                                .bg(p.panel)
-                                .border_1()
-                                .border_color(p.line)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    Icon::new(IconName::Clock)
-                                                        .size(px(14.0))
-                                                        .text_color(p.warn),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(p.text)
-                                                        .child("Snooze thread"),
-                                                ),
-                                        )
-                                        .child(
-                                            Button::new("snooze-picker-close")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Close)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.snooze_picker_target = None;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .truncate()
-                                        .child(format!(
-                                            "Hide “{}” from Active until:",
-                                            thought_preview(&title)
-                                        )),
-                                )
-                                .child(
-                                    v_flex()
-                                        .w_full()
-                                        .gap_1()
-                                        .children(SnoozePreset::ALL.iter().copied().enumerate().map(
-                                            |(idx, preset)| {
-                                                let wake_at = preset.wake_at_from(now);
-                                                let preview = format_snooze_until(wake_at, now);
-                                                let pid_c = pid.clone();
-                                                let sid_c = sid.clone();
+            .when_some(self.active_modal.clone(), |root, modal| match modal {
+                ActiveModal::ProjectsPopout => root.child(self.render_projects_popout(p, cx)),
+                ActiveModal::NewChat => root.child(self.render_new_chat_modal(p, cx)),
+                ActiveModal::NewProject { .. } => root.child(self.render_new_project_modal(p, cx)),
+                ActiveModal::SnoozePicker {
+                    project_id: pid,
+                    session_id: sid,
+                    title,
+                } => {
+                    let now = now_unix_secs();
+                    root.child(
+                        div()
+                            .id("snooze-picker-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(hsla(0.0, 0.0, 0.0, 0.42))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_modal = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("snooze-picker-card")
+                                    .w(px(340.0))
+                                    .p_4()
+                                    .gap_3()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.panel)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
                                                 h_flex()
-                                                    .id(("snooze-preset", idx))
-                                                    .w_full()
-                                                    .px_2p5()
-                                                    .py_1p5()
+                                                    .gap_1p5()
                                                     .items_center()
-                                                    .justify_between()
-                                                    .rounded(crate::design::radius::MD)
-                                                    .cursor_pointer()
-                                                    .hover(|d| d.bg(p.hover))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.snooze_picker_target = None;
-                                                            this.snooze_chat(
-                                                                pid_c.clone(),
-                                                                sid_c.clone(),
-                                                                Some(wake_at),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
                                                     .child(
-                                                        h_flex()
-                                                            .gap_2()
-                                                            .items_center()
-                                                            .child(
-                                                                div()
-                                                                    .px_1p5()
-                                                                    .py(px(1.0))
-                                                                    .rounded(crate::design::radius::SM)
-                                                                    .bg(p.chip)
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(p.muted)
-                                                                    .child(preset.shortcut()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(p.text)
-                                                                    .child(preset.label()),
-                                                            ),
+                                                        Icon::new(IconName::Clock)
+                                                            .size(px(14.0))
+                                                            .text_color(p.warn),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(preview),
-                                                    )
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(p.muted.opacity(0.85))
-                                        .child("Press 1–5 to choose or Esc to cancel. Wakes automatically on new messages."),
-                                ),
-                        ),
-                )
-            })
-            .when(self.show_shortcuts_help, |root| {
-                root.child(self.render_shortcuts_help(p, cx))
-            })
-            .when(self.show_command_palette, |root| {
-                root.child(self.render_command_palette(p, cx))
-            })
-            .when(self.show_recent_switcher, |root| {
-                root.child(self.render_recent_switcher(p, is_dark, cx))
-            })
-            .when(self.file_modal.is_some() || self.file_modal_loading.is_some(), |root| {
-                root.child(self.render_file_modal(p, is_dark, window, cx))
-            })
-            .when_some(self.inspected_image.as_ref(), |root, attached| {
-                root.child(self.render_image_lightbox(attached, p, window, cx))
-            })
+                                                            .text_sm()
+                                                            .font_weight(
+                                                                gpui_kit::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text)
+                                                            .child("Snooze thread"),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("snooze-picker-close")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.active_modal = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .truncate()
+                                            .child(format!(
+                                                "Hide “{}” from Active until:",
+                                                thought_preview(&title)
+                                            )),
+                                    )
+                                    .child(
+                                        v_flex().w_full().gap_1().children(
+                                            SnoozePreset::ALL.iter().copied().enumerate().map(
+                                                |(idx, preset)| {
+                                                    let wake_at = preset.wake_at_from(now);
+                                                    let preview =
+                                                        format_snooze_until(wake_at, now);
+                                                    let pid_c = pid.clone();
+                                                    let sid_c = sid.clone();
+                                                    h_flex()
+                                                        .id(("snooze-preset", idx))
+                                                        .w_full()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .rounded(crate::design::radius::MD)
+                                                        .cursor_pointer()
+                                                        .hover(|d| d.bg(p.hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.active_modal = None;
+                                                                this.snooze_chat(
+                                                                    pid_c.clone(),
+                                                                    sid_c.clone(),
+                                                                    Some(wake_at),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_2()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py(px(1.0))
+                                                                        .rounded(
+                                                                            crate::design::radius::SM,
+                                                                        )
+                                                                        .bg(p.chip)
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(p.muted)
+                                                                        .child(preset.shortcut()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(p.text)
+                                                                        .child(preset.label()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(p.muted)
+                                                                .child(preview),
+                                                        )
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.muted.opacity(0.85))
+                                            .child("Press 1–5 to choose or Esc to cancel. Wakes automatically on new messages."),
+                                    ),
+                            ),
+                    )
+                }
+                ActiveModal::ShortcutsHelp => root.child(self.render_shortcuts_help(p, cx)),
+                ActiveModal::CommandPalette => root.child(self.render_command_palette(p, cx)),
+                ActiveModal::RecentSwitcher => {
+                    root.child(self.render_recent_switcher(p, is_dark, cx))
+                }
+                ActiveModal::FileViewer(_) => {
+                    root.child(self.render_file_modal(p, is_dark, window, cx))
+                }
+                ActiveModal::ImageInspector(attached) => {
+                    root.child(self.render_image_lightbox(&attached, p, window, cx))
+                }
+                ActiveModal::StashDrawer => root,
+            });
+        self.flush_pending_fs_probes(cx);
+        root_el
     }
 }
 
