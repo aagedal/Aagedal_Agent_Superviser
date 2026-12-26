@@ -905,66 +905,11 @@ fn find_extracted_basalt_root(extract_dir: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn verify_no_escaping_symlinks(root: &Path, dir: &Path) -> anyhow::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            let raw_target = std::fs::read_link(&path).with_context(|| {
-                format!("reading symlink {} in Basalt archive", path.display())
-            })?;
-            anyhow::ensure!(
-                !raw_target.is_absolute(),
-                "Basalt archive symlink {} uses an absolute target",
-                path.display()
-            );
-            let target = std::fs::canonicalize(&path).with_context(|| {
-                format!("resolving symlink {} in Basalt archive", path.display())
-            })?;
-            anyhow::ensure!(
-                target.starts_with(root),
-                "Basalt archive symlink {} escapes extraction root",
-                path.display()
-            );
-        } else if meta.is_dir() {
-            verify_no_escaping_symlinks(root, &path)?;
-        }
-    }
-    Ok(())
+    crate::managed::verify_no_escaping_symlinks(root, dir, "Basalt")
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&from)?;
-        if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                let link_target = std::fs::read_link(&from)?;
-                std::os::unix::fs::symlink(link_target, &to)?;
-            }
-            #[cfg(not(unix))]
-            {
-                if from.is_dir() {
-                    copy_dir_recursive(&from, &to)?;
-                } else {
-                    std::fs::copy(&from, &to)?;
-                }
-            }
-        } else if meta.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)?;
-            #[cfg(unix)]
-            {
-                let _ = std::fs::set_permissions(&to, meta.permissions());
-            }
-        }
-    }
-    Ok(())
+    crate::managed::copy_dir_recursive(src, dst)
 }
 
 fn prune_old_basalt_versions(managed_root: &Path, keep_tag: &str) {
@@ -1019,9 +964,7 @@ async fn download_and_activate_basalt(
     }
 
     let managed_root = paths.managed_basalt_dir();
-    let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
+    let nonce_hex = crate::managed::random_nonce_hex(6)?;
 
     let tmp_root = paths.cache.join(format!("basalt-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;

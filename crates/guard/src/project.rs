@@ -1422,6 +1422,20 @@ impl ProjectRules {
                         ));
                     }
                 }
+                for code in interpreter_inline_codes(cmd) {
+                    for token in inline_code_path_tokens(code) {
+                        if let Some(rule) = self
+                            .hidden_paths
+                            .iter()
+                            .find(|r| path_matches_rule(token, r))
+                        {
+                            return Some(format!(
+                                "`{token}` matches hidden path rule `{rule}` for project {}",
+                                self.name
+                            ));
+                        }
+                    }
+                }
                 for (_, target, _) in &cmd.redirects {
                     let target = target.as_str();
                     if !target.starts_with("/dev/")
@@ -1490,6 +1504,22 @@ impl ProjectRules {
                         }
                     }
                 }
+                for code in interpreter_inline_codes(cmd) {
+                    if inline_code_looks_like_write(code) {
+                        for token in inline_code_path_tokens(code) {
+                            if let Some(rule) = self
+                                .write_protected_paths
+                                .iter()
+                                .find(|r| path_matches_rule(token, r))
+                            {
+                                return Some(format!(
+                                    "`{token}` matches write-protected path rule `{rule}` for project {}",
+                                    self.name
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         if !script.complete
@@ -1528,84 +1558,15 @@ impl ProjectRules {
                     return Some(format!("`{program}` is blocked for project {}", self.name));
                 }
                 let prog_lower = program.to_ascii_lowercase();
-                let is_versioned = |prefix: &str| {
-                    prog_lower == prefix
-                        || prog_lower
-                            .strip_prefix(prefix)
-                            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
-                };
-                let is_python = is_versioned("python");
-                let is_ruby = is_versioned("ruby");
-                let is_perl = is_versioned("perl");
-                let is_php = is_versioned("php");
-                let is_node = matches!(prog_lower.as_str(), "node" | "nodejs" | "deno" | "bun");
-                let is_interpreter = is_python || is_ruby || is_perl || is_php || is_node;
+                let is_interpreter = is_inline_code_interpreter(&prog_lower);
                 if (matches!(prog_lower.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash") || is_interpreter)
                     && (text.contains('<') || text.contains('|'))
                 {
                     has_pipe_to_shell = true;
                 }
-                if is_interpreter {
-                    let inline_short: &[char] = if is_python {
-                        &['c']
-                    } else if is_node {
-                        &['e', 'p']
-                    } else if is_ruby {
-                        &['e']
-                    } else if is_perl {
-                        &['e', 'E']
-                    } else if is_php {
-                        &['r']
-                    } else {
-                        &[]
-                    };
-                    let value_short: &[char] = if is_python {
-                        &['W', 'X', 'm', 'Q']
-                    } else {
-                        &[]
-                    };
-                    let argv: Vec<&str> = cmd.argv().into_iter().map(|(w, _)| w).collect();
-                    let mut take_inline = false;
-                    for arg in argv.iter().skip(1) {
-                        if take_inline {
-                            if let Some(blocked) = self.blocked_programs.iter().find(|p| contains_word_ci(arg, p)) {
-                                return Some(format!("`{blocked}` is blocked for project {}", self.name));
-                            }
-                            take_inline = false;
-                            continue;
-                        }
-                        if *arg == "--" {
-                            break;
-                        }
-                        if matches!(*arg, "--eval" | "--print") {
-                            take_inline = true;
-                            continue;
-                        }
-                        if let Some(code) = arg.strip_prefix("--eval=").or_else(|| arg.strip_prefix("--print=")) {
-                            if let Some(blocked) = self.blocked_programs.iter().find(|p| contains_word_ci(code, p)) {
-                                return Some(format!("`{blocked}` is blocked for project {}", self.name));
-                            }
-                            continue;
-                        }
-                        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-                            let cluster = &arg[1..];
-                            for (cidx, ch) in cluster.char_indices() {
-                                let tail = &cluster[cidx + ch.len_utf8()..];
-                                if inline_short.contains(&ch) {
-                                    if tail.is_empty() {
-                                        take_inline = true;
-                                    } else if let Some(blocked) =
-                                        self.blocked_programs.iter().find(|p| contains_word_ci(tail, p))
-                                    {
-                                        return Some(format!("`{blocked}` is blocked for project {}", self.name));
-                                    }
-                                    break;
-                                }
-                                if value_short.contains(&ch) {
-                                    break;
-                                }
-                            }
-                        }
+                for code in interpreter_inline_codes(cmd) {
+                    if let Some(blocked) = self.blocked_programs.iter().find(|p| contains_word_ci(code, p)) {
+                        return Some(format!("`{blocked}` is blocked for project {}", self.name));
                     }
                 }
             }
@@ -1625,6 +1586,158 @@ impl ProjectRules {
         }
         None
     }
+}
+
+fn is_versioned_prog(prog_lower: &str, prefix: &str) -> bool {
+    prog_lower == prefix
+        || prog_lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
+fn is_inline_code_interpreter(prog_lower: &str) -> bool {
+    is_versioned_prog(prog_lower, "python")
+        || is_versioned_prog(prog_lower, "ruby")
+        || is_versioned_prog(prog_lower, "perl")
+        || is_versioned_prog(prog_lower, "php")
+        || matches!(prog_lower, "node" | "nodejs" | "deno" | "bun")
+}
+
+/// Extracts inline code arguments (`-c`, `-e`, `-p`, `-r`, `--eval`, `--print`) passed to common
+/// scripting interpreters (`python*`, `node`, `deno`, `bun`, `ruby*`, `perl*`, `php*`).
+fn interpreter_inline_codes(cmd: &shell::Command) -> Vec<&str> {
+    let Some(program) = cmd.name() else {
+        return Vec::new();
+    };
+    let prog_lower = program.to_ascii_lowercase();
+    let is_python = is_versioned_prog(&prog_lower, "python");
+    let is_ruby = is_versioned_prog(&prog_lower, "ruby");
+    let is_perl = is_versioned_prog(&prog_lower, "perl");
+    let is_php = is_versioned_prog(&prog_lower, "php");
+    let is_node = matches!(prog_lower.as_str(), "node" | "nodejs" | "deno" | "bun");
+    if !(is_python || is_ruby || is_perl || is_php || is_node) {
+        return Vec::new();
+    }
+    let inline_short: &[char] = if is_python {
+        &['c']
+    } else if is_node {
+        &['e', 'p']
+    } else if is_ruby {
+        &['e']
+    } else if is_perl {
+        &['e', 'E']
+    } else if is_php {
+        &['r']
+    } else {
+        &[]
+    };
+    let value_short: &[char] = if is_python { &['W', 'X', 'm', 'Q'] } else { &[] };
+    let mut codes = Vec::new();
+    let mut take_inline = false;
+    for (arg, _) in cmd.argv().into_iter().skip(1) {
+        if take_inline {
+            codes.push(arg);
+            take_inline = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "--eval" | "--print") {
+            take_inline = true;
+            continue;
+        }
+        if let Some(code) = arg
+            .strip_prefix("--eval=")
+            .or_else(|| arg.strip_prefix("--print="))
+        {
+            codes.push(code);
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let cluster = &arg[1..];
+            for (cidx, ch) in cluster.char_indices() {
+                let tail = &cluster[cidx + ch.len_utf8()..];
+                if inline_short.contains(&ch) {
+                    if tail.is_empty() {
+                        take_inline = true;
+                    } else {
+                        codes.push(tail);
+                    }
+                    break;
+                }
+                if value_short.contains(&ch) {
+                    break;
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// Splits an inline interpreter snippet into candidate path-like string tokens.
+fn inline_code_path_tokens(code: &str) -> impl Iterator<Item = &str> {
+    code.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '(' | ')' | ',' | ';' | '=' | '{' | '}' | '[' | ']'
+            )
+    })
+    .filter(|t| !t.is_empty())
+}
+
+/// Conservative check for whether an inline interpreter snippet may write/modify/delete files.
+fn inline_code_looks_like_write(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    const WRITE_INDICATORS: &[&str] = &[
+        "write",
+        "append",
+        "unlink",
+        "remove",
+        "rename",
+        "replace",
+        "truncate",
+        "chmod",
+        "chown",
+        "symlink",
+        "mkdir",
+        "rmdir",
+        "rmtree",
+        "shutil",
+        "copyfile",
+        "rmsync",
+        "file_put_contents",
+        "touch(",
+        "open(",
+        "create(",
+        "os.link",
+        "fs.link",
+        "fs.rm",
+        "fs.cp",
+        "file.delete",
+        "fileutils",
+    ];
+    if WRITE_INDICATORS.iter().any(|kw| lower.contains(kw)) {
+        // Allow clearly read-only `open("path")` / `open("path", "r")` / `open("path", "rb")`
+        // when no other write indicator is present.
+        if !WRITE_INDICATORS
+            .iter()
+            .filter(|&&kw| kw != "open(")
+            .any(|kw| lower.contains(kw))
+        {
+            return lower.contains("'w")
+                || lower.contains("\"w")
+                || lower.contains("'a")
+                || lower.contains("\"a")
+                || lower.contains("'x")
+                || lower.contains("\"x")
+                || lower.contains('+')
+                || lower.contains("mode=");
+        }
+        return true;
+    }
+    false
 }
 
 /// `/projects/<id>/rest?query` → (`id`, `/rest?query`); `None` for other paths.
@@ -1771,6 +1884,25 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    #[test]
+    fn blocks_inline_interpreter_hidden_and_write_protected_paths() {
+        let mut r = rules();
+        r.hidden_paths = vec![".env".into(), "secrets/**".into()];
+        r.write_protected_paths = vec![".github/workflows/**".into(), "Cargo.lock".into()];
+        let check = |command: &str| r.check("bash", &serde_json::json!({ "command": command }).to_string());
+
+        // Hidden paths blocked for any inline interpreter reference (even reads).
+        assert!(check("python3 -c 'print(open(\".env\").read())'").is_some());
+        assert!(check("node -e 'console.log(fs.readFileSync(\"secrets/token.txt\", \"utf8\"))'").is_some());
+        assert!(check("ruby -e 'puts File.read(\".env\")'").is_some());
+
+        // Write-protected paths blocked for write/mutation inline scripts, allowed for plain reads.
+        assert!(check("python3 -c 'open(\".github/workflows/ci.yml\", \"w\").write(\"x\")'").is_some());
+        assert!(check("node -e 'fs.writeFileSync(\".github/workflows/ci.yml\", \"x\")'").is_some());
+        assert!(check("python3 -c 'import os; os.unlink(\"Cargo.lock\")'").is_some());
+        assert_eq!(check("python3 -c 'print(open(\"Cargo.lock\").read())'"), None);
     }
 
     #[test]

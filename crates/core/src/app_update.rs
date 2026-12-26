@@ -1036,7 +1036,7 @@ fn verify_macos_app_bundle_signature_and_version(
         );
     }
 
-    if let Some(current_app) = current_app {
+    let expected_team = if let Some(current_app) = current_app {
         let cur_info_out = Command::new("/usr/bin/codesign")
             .args(["-dvv"])
             .arg(current_app)
@@ -1050,36 +1050,40 @@ fn verify_macos_app_bundle_signature_and_version(
             );
         }
         let cur_info = String::from_utf8_lossy(&cur_info_out.stderr);
-        if let Some(expected_team) = parse_codesign_team_id(&cur_info) {
-            if !expected_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                bail!("current bundle has an invalid TeamIdentifier");
-            }
-            let new_team = parse_codesign_team_id(&new_info)
-                .context("update bundle is missing a Developer ID TeamIdentifier")?;
-            if new_team != expected_team {
-                bail!(
-                    "update signing TeamIdentifier mismatch (expected {expected_team}, got {new_team})"
-                );
-            }
-            // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
-            let designated_req = developer_id_codesign_requirement(Some(&expected_team));
-            let req_verify = Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict", "-R"])
-                .arg(&designated_req)
-                .arg(new_app)
-                .output()
-                .context("verifying Developer ID trust chain on update bundle")?;
-            if !req_verify.status.success() {
-                let stderr = String::from_utf8_lossy(&req_verify.stderr);
-                bail!(
-                    "update bundle failed Apple Developer ID trust verification: {}",
-                    stderr.trim()
-                );
-            }
+        parse_codesign_team_id(&cur_info)
+    } else {
+        None
+    };
+
+    if let Some(expected_team) = expected_team {
+        if !expected_team.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            bail!("current bundle has an invalid TeamIdentifier");
+        }
+        let new_team = parse_codesign_team_id(&new_info)
+            .context("update bundle is missing a Developer ID TeamIdentifier")?;
+        if new_team != expected_team {
+            bail!(
+                "update signing TeamIdentifier mismatch (expected {expected_team}, got {new_team})"
+            );
+        }
+        // Enforce Apple Developer ID Application trust chain anchored to Apple and the same team.
+        let designated_req = developer_id_codesign_requirement(Some(&expected_team));
+        let req_verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "-R"])
+            .arg(&designated_req)
+            .arg(new_app)
+            .output()
+            .context("verifying Developer ID trust chain on update bundle")?;
+        if !req_verify.status.success() {
+            let stderr = String::from_utf8_lossy(&req_verify.stderr);
+            bail!(
+                "update bundle failed Apple Developer ID trust verification: {}",
+                stderr.trim()
+            );
         }
     } else {
-        // Without a running .app bundle (e.g. App Translocation), still require a valid Apple
-        // Developer ID Application certificate chain.
+        // Without a running TeamIdentifier (e.g. App Translocation or ad-hoc dev bundle), still
+        // require a valid Apple Developer ID Application certificate chain on the downloaded update.
         let designated_req = developer_id_codesign_requirement(None);
         let req_verify = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict", "-R"])
@@ -1331,6 +1335,7 @@ fn random_nonce_hex() -> anyhow::Result<String> {
 pub fn launch_staged_update_and_relaunch(staged: &StagedAppUpdate) -> anyhow::Result<()> {
     match staged {
         StagedAppUpdate::MacosAppBundle {
+            version,
             current_app,
             staged_app,
             ..
@@ -1349,6 +1354,22 @@ pub fn launch_staged_update_and_relaunch(staged: &StagedAppUpdate) -> anyhow::Re
                         staged_app.display()
                     );
                 }
+                // Re-verify the staged bundle's signature, Team ID, and Info.plist version right
+                // before spawning the swap helper to close the staging-to-swap TOCTOU window.
+                verify_macos_app_bundle_signature_and_version(
+                    staged_app,
+                    Some(current_app),
+                    version,
+                )
+                .context("re-verifying staged update bundle before relaunch")?;
+                let cur_team = Command::new("/usr/bin/codesign")
+                    .args(["-dvv"])
+                    .arg(current_app)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| parse_codesign_team_id(&String::from_utf8_lossy(&o.stderr)));
+                let designated_req = developer_id_codesign_requirement(cur_team.as_deref());
                 let parent = current_app
                     .parent()
                     .context("current app bundle has no parent directory")?;
@@ -1358,12 +1379,13 @@ pub fn launch_staged_update_and_relaunch(staged: &StagedAppUpdate) -> anyhow::Re
                 ));
                 let pid = std::process::id().to_string();
 
-                // Positional arguments ($1..$4) avoid all shell interpolation/injection.
+                // Positional arguments ($1..$5) avoid all shell interpolation/injection.
                 let script = r#"
 pid="$1"
 current="$2"
 staged="$3"
 backup="$4"
+req="$5"
 i=0
 while kill -0 "$pid" 2>/dev/null; do
   i=$((i + 1))
@@ -1372,6 +1394,7 @@ while kill -0 "$pid" 2>/dev/null; do
   fi
   /bin/sleep 0.1
 done
+/usr/bin/codesign --verify --deep --strict -R "$req" "$staged" || exit 1
 /bin/mv "$current" "$backup" || exit 1
 if ! /bin/mv "$staged" "$current"; then
   /bin/mv "$backup" "$current" 2>/dev/null || true
@@ -1389,6 +1412,7 @@ fi
                     .arg(current_app)
                     .arg(staged_app)
                     .arg(&backup_app)
+                    .arg(&designated_req)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
@@ -1399,7 +1423,7 @@ fi
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (current_app, staged_app);
+                let _ = (version, current_app, staged_app);
                 bail!("in-place .app bundle updates are only supported on macOS");
             }
         }

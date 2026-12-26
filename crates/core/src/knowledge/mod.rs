@@ -293,6 +293,20 @@ impl InstalledLibrary {
     }
 }
 
+/// Staging payload produced by [`KnowledgeStore::prepare_local_zim_import`] outside any store lock.
+#[derive(Debug, Clone)]
+pub struct PreparedLocalZimImport {
+    key: String,
+    inferred_name: String,
+    title: String,
+    release_tag: String,
+    filename: String,
+    final_path: PathBuf,
+    released_at: Option<String>,
+    size_bytes: u64,
+    managed: bool,
+}
+
 /// Persisted contents of `<data>/knowledge/state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -506,9 +520,10 @@ impl KnowledgeStore {
         self.save()
     }
 
-    /// Removes a guide pack from the store; deletes its directory on disk only if `managed == true`
-    /// and strictly inside `<data>/knowledge/packs/`.
-    pub fn delete_pack(&mut self, key: &str) -> anyhow::Result<u64> {
+    /// Removes a guide pack from the store's metadata and persists state, returning
+    /// `(reclaimed_bytes, dir_to_delete_if_managed)` so callers can perform directory deletion
+    /// without holding any store mutex.
+    pub fn detach_pack(&mut self, key: &str) -> anyhow::Result<(u64, Option<PathBuf>)> {
         let idx = self
             .state
             .packs
@@ -516,6 +531,7 @@ impl KnowledgeStore {
             .position(|p| p.key == key)
             .with_context(|| format!("guide pack not found: {key}"))?;
         let pack = self.state.packs.remove(idx);
+        let mut dir_to_remove = None;
         let reclaimed = if pack.managed {
             let root = self.paths.knowledge_packs_dir();
             if let (Ok(canon_root), Ok(canon_pack)) = (
@@ -524,13 +540,23 @@ impl KnowledgeStore {
             ) && canon_pack.starts_with(&canon_root)
                 && canon_pack != canon_root
             {
-                let _ = std::fs::remove_dir_all(&canon_pack);
+                dir_to_remove = Some(canon_pack);
             }
             pack.size_bytes
         } else {
             0
         };
         self.save()?;
+        Ok((reclaimed, dir_to_remove))
+    }
+
+    /// Removes a guide pack from the store; deletes its directory on disk only if `managed == true`
+    /// and strictly inside `<data>/knowledge/packs/`.
+    pub fn delete_pack(&mut self, key: &str) -> anyhow::Result<u64> {
+        let (reclaimed, dir_to_remove) = self.detach_pack(key)?;
+        if let Some(dir) = dir_to_remove {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         Ok(reclaimed)
     }
 
@@ -776,15 +802,15 @@ impl KnowledgeStore {
         })
     }
 
-    /// Imports an existing `.zim` file from disk. When `copy_into_store` is `true`, copies it
-    /// into `<data>/knowledge/` as a managed snapshot; otherwise references it in place
-    /// (`managed = false`) without moving or deleting the user's original file.
-    pub fn import_local_zim(
-        &mut self,
+    /// Prepares a local `.zim` import (validating filename and optionally copying the file into
+    /// `<data>/knowledge/`) WITHOUT requiring `&mut KnowledgeStore`, so callers can run multi-GB
+    /// copies outside any mutex lock and then call [`Self::commit_local_zim_import`].
+    pub fn prepare_local_zim_import(
+        paths: &Paths,
         source: &Path,
         copy_into_store: bool,
         title_override: Option<&str>,
-    ) -> anyhow::Result<InstallOutcome> {
+    ) -> anyhow::Result<PreparedLocalZimImport> {
         if !source.is_file() {
             bail!("ZIM file does not exist: {}", source.display());
         }
@@ -802,7 +828,7 @@ impl KnowledgeStore {
         let size_bytes = std::fs::metadata(source)?.len();
 
         let (final_path, managed) = if copy_into_store {
-            let dest = self.snapshot_dest_path(&key, &release_tag, &filename);
+            let dest = snapshot_dest_path_for(paths, &key, &release_tag, &filename);
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -843,24 +869,41 @@ impl KnowledgeStore {
             .map(ToString::to_string)
             .unwrap_or_else(|| inferred_name.replace('_', " "));
 
-        let snapshot = SnapshotRecord {
-            id: self.unique_snapshot_id(&key, &release_tag),
+        Ok(PreparedLocalZimImport {
+            key,
+            inferred_name,
+            title,
+            release_tag,
             filename,
-            path: final_path,
+            final_path,
             released_at: inferred_date.map(|d| format!("{d}-01T00:00:00Z")),
-            downloaded_at_secs: now_unix_secs(),
             size_bytes,
+            managed,
+        })
+    }
+
+    /// Commits a previously prepared local `.zim` import into store metadata and saves state.
+    pub fn commit_local_zim_import(
+        &mut self,
+        prepared: PreparedLocalZimImport,
+    ) -> anyhow::Result<InstallOutcome> {
+        let snapshot = SnapshotRecord {
+            id: self.unique_snapshot_id(&prepared.key, &prepared.release_tag),
+            filename: prepared.filename,
+            path: prepared.final_path,
+            released_at: prepared.released_at,
+            downloaded_at_secs: now_unix_secs(),
+            size_bytes: prepared.size_bytes,
             sha256: None,
             active: true,
-            managed,
+            managed: prepared.managed,
         };
-
         let outcome = self.register_snapshot(
             InstalledLibrary {
-                key,
-                name: inferred_name,
+                key: prepared.key,
+                name: prepared.inferred_name,
                 flavour: String::new(),
-                title,
+                title: prepared.title,
                 summary: String::new(),
                 language: String::new(),
                 category: "imported".into(),
@@ -871,6 +914,20 @@ impl KnowledgeStore {
         )?;
         self.save()?;
         Ok(outcome)
+    }
+
+    /// Imports an existing `.zim` file from disk. When `copy_into_store` is `true`, copies it
+    /// into `<data>/knowledge/` as a managed snapshot; otherwise references it in place
+    /// (`managed = false`) without moving or deleting the user's original file.
+    pub fn import_local_zim(
+        &mut self,
+        source: &Path,
+        copy_into_store: bool,
+        title_override: Option<&str>,
+    ) -> anyhow::Result<InstallOutcome> {
+        let prepared =
+            Self::prepare_local_zim_import(&self.paths, source, copy_into_store, title_override)?;
+        self.commit_local_zim_import(prepared)
     }
 
     /// Switches which snapshot is active for `key`.
@@ -902,11 +959,13 @@ impl KnowledgeStore {
         self.save()
     }
 
-    /// Deletes one snapshot from `key`. Removes the file on disk only if `managed == true`.
-    /// If the active snapshot is deleted, promotes the most recently downloaded remaining
-    /// snapshot (or removes the library entry if none remain).
-    pub fn delete_snapshot(&mut self, key: &str, snapshot_id: &str) -> anyhow::Result<u64> {
-        let root = self.paths.knowledge();
+    /// Detaches one snapshot from `key`, persists state, and returns `(reclaimed_bytes, files_to_delete)`
+    /// so callers can remove multi-GB `.zim` files after dropping any store lock.
+    pub fn detach_snapshot(
+        &mut self,
+        key: &str,
+        snapshot_id: &str,
+    ) -> anyhow::Result<(u64, Vec<PathBuf>)> {
         let lib_idx = self
             .state
             .libraries
@@ -920,8 +979,9 @@ impl KnowledgeStore {
             .position(|s| s.id == snapshot_id)
             .with_context(|| format!("snapshot {snapshot_id} not found in library {key}"))?;
         let removed = lib.snapshots.remove(snap_idx);
+        let mut to_remove = Vec::new();
         let reclaimed = if removed.managed {
-            remove_managed_file(&removed.path, &root);
+            to_remove.push(removed.path);
             removed.size_bytes
         } else {
             0
@@ -938,12 +998,21 @@ impl KnowledgeStore {
             newest.active = true;
         }
         self.save()?;
+        Ok((reclaimed, to_remove))
+    }
+
+    /// Deletes one snapshot from `key`. Removes the file on disk only if `managed == true`.
+    /// If the active snapshot is deleted, promotes the most recently downloaded remaining
+    /// snapshot (or removes the library entry if none remain).
+    pub fn delete_snapshot(&mut self, key: &str, snapshot_id: &str) -> anyhow::Result<u64> {
+        let root = self.paths.knowledge();
+        let (reclaimed, files) = self.detach_snapshot(key, snapshot_id)?;
+        Self::remove_managed_files_under(&root, &files);
         Ok(reclaimed)
     }
 
-    /// Deletes all archived (non-active) snapshots for `key`, returning reclaimed bytes.
-    pub fn delete_old_versions(&mut self, key: &str) -> anyhow::Result<u64> {
-        let root = self.paths.knowledge();
+    /// Detaches all archived (non-active) snapshots for `key` and returns `(reclaimed_bytes, files_to_delete)`.
+    pub fn detach_old_versions(&mut self, key: &str) -> anyhow::Result<(u64, Vec<PathBuf>)> {
         let lib = self
             .state
             .libraries
@@ -960,19 +1029,27 @@ impl KnowledgeStore {
                 false
             }
         });
+        let mut to_remove = Vec::new();
         for snap in archived {
             if snap.managed {
                 reclaimed = reclaimed.saturating_add(snap.size_bytes);
-                remove_managed_file(&snap.path, &root);
+                to_remove.push(snap.path);
             }
         }
         self.save()?;
+        Ok((reclaimed, to_remove))
+    }
+
+    /// Deletes all archived (non-active) snapshots for `key`, returning reclaimed bytes.
+    pub fn delete_old_versions(&mut self, key: &str) -> anyhow::Result<u64> {
+        let root = self.paths.knowledge();
+        let (reclaimed, files) = self.detach_old_versions(key)?;
+        Self::remove_managed_files_under(&root, &files);
         Ok(reclaimed)
     }
 
-    /// Removes an entire library and all of its managed snapshots from disk.
-    pub fn delete_library(&mut self, key: &str) -> anyhow::Result<u64> {
-        let root = self.paths.knowledge();
+    /// Detaches an entire library from metadata and returns `(reclaimed_bytes, files_to_delete)`.
+    pub fn detach_library(&mut self, key: &str) -> anyhow::Result<(u64, Vec<PathBuf>)> {
         let idx = self
             .state
             .libraries
@@ -981,14 +1058,30 @@ impl KnowledgeStore {
             .with_context(|| format!("library not found: {key}"))?;
         let lib = self.state.libraries.remove(idx);
         let mut reclaimed = 0u64;
+        let mut to_remove = Vec::new();
         for snap in lib.snapshots {
             if snap.managed {
                 reclaimed = reclaimed.saturating_add(snap.size_bytes);
-                remove_managed_file(&snap.path, &root);
+                to_remove.push(snap.path);
             }
         }
         self.save()?;
+        Ok((reclaimed, to_remove))
+    }
+
+    /// Removes an entire library and all of its managed snapshots from disk.
+    pub fn delete_library(&mut self, key: &str) -> anyhow::Result<u64> {
+        let root = self.paths.knowledge();
+        let (reclaimed, files) = self.detach_library(key)?;
+        Self::remove_managed_files_under(&root, &files);
         Ok(reclaimed)
+    }
+
+    /// Safely unlinks managed `.zim` files strictly under `knowledge_root` without holding any store lock.
+    pub fn remove_managed_files_under(knowledge_root: &Path, files: &[PathBuf]) {
+        for path in files {
+            remove_managed_file(path, knowledge_root);
+        }
     }
 
     /// Checks all installed libraries for newer releases on Kiwix OPDS and evaluates staleness

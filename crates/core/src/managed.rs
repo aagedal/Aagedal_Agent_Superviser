@@ -8,6 +8,117 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 
+/// Generates `bytes` OS CSPRNG bytes and encodes them as lowercase hex.
+pub(crate) fn random_nonce_hex(bytes: usize) -> anyhow::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf)
+        .map_err(|e| anyhow::anyhow!("generating random staging nonce failed: {e}"))?;
+    Ok(hex::encode(buf))
+}
+
+/// Iteratively verifies that no symlink anywhere under `dir` uses an absolute target or resolves
+/// outside `canon_root` (bounded by entry count and depth to avoid stack overflow or zip/tar bombs).
+pub(crate) fn verify_no_escaping_symlinks(
+    canon_root: &Path,
+    dir: &Path,
+    label: &str,
+) -> anyhow::Result<()> {
+    const MAX_ENTRIES: usize = 500_000;
+    const MAX_DEPTH: usize = 64;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut seen: usize = 0;
+    while let Some((cur, depth)) = stack.pop() {
+        anyhow::ensure!(
+            depth <= MAX_DEPTH,
+            "{label} archive exceeds maximum directory nesting depth ({MAX_DEPTH})"
+        );
+        let entries = std::fs::read_dir(&cur)
+            .with_context(|| format!("reading extracted {label} directory {}", cur.display()))?;
+        for entry in entries {
+            let entry = entry?;
+            seen += 1;
+            anyhow::ensure!(
+                seen <= MAX_ENTRIES,
+                "{label} archive exceeds maximum file entry limit ({MAX_ENTRIES})"
+            );
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let raw_target = std::fs::read_link(&path).with_context(|| {
+                    format!("reading symlink {} in {label} archive", path.display())
+                })?;
+                anyhow::ensure!(
+                    !raw_target.is_absolute(),
+                    "extracted {label} symlink {} uses an absolute target",
+                    path.display()
+                );
+                let target = std::fs::canonicalize(&path).with_context(|| {
+                    format!("resolving symlink {} in {label} archive", path.display())
+                })?;
+                anyhow::ensure!(
+                    target.starts_with(canon_root),
+                    "extracted {label} symlink {} escapes archive root",
+                    path.display()
+                );
+            } else if meta.is_dir() {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Iteratively copies a directory tree from `src` to `dst` with bounded depth/entries.
+/// Preserves relative symlinks on Unix and refuses to recursively dereference symlinked
+/// directories on non-Unix platforms (preventing infinite cycles).
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    const MAX_ENTRIES: usize = 500_000;
+    const MAX_DEPTH: usize = 64;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> = vec![(src.to_path_buf(), dst.to_path_buf(), 0)];
+    let mut seen: usize = 0;
+    while let Some((cur_src, cur_dst, depth)) = stack.pop() {
+        anyhow::ensure!(
+            depth <= MAX_DEPTH,
+            "directory copy exceeded maximum nesting depth ({MAX_DEPTH})"
+        );
+        std::fs::create_dir_all(&cur_dst)?;
+        for entry in std::fs::read_dir(&cur_src)? {
+            let entry = entry?;
+            seen += 1;
+            anyhow::ensure!(
+                seen <= MAX_ENTRIES,
+                "directory copy exceeded maximum entry limit ({MAX_ENTRIES})"
+            );
+            let from = entry.path();
+            let to = cur_dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&from)?;
+            if meta.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    let link_target = std::fs::read_link(&from)?;
+                    std::os::unix::fs::symlink(link_target, &to)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    // Avoid dereferencing symlinked directories on non-Unix (prevents cycles).
+                    if from.is_file() {
+                        std::fs::copy(&from, &to)?;
+                    }
+                }
+            } else if meta.is_dir() {
+                stack.push((from, to, depth + 1));
+            } else if meta.is_file() {
+                std::fs::copy(&from, &to)?;
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::set_permissions(&to, meta.permissions());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a single release asset filename before joining it onto a staging directory.
 /// Rejects empty names, dot segments (`.`, `..`), embedded path separators, `..`, and NUL bytes.
 pub(crate) fn is_safe_asset_name(name: &str) -> bool {
