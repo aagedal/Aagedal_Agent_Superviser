@@ -114,7 +114,10 @@ impl ChatWindow {
                     cx.notify();
                 }
             }
-            AppEvent::LoadProgress { .. } | AppEvent::Reasoning | AppEvent::Knowledge => {
+            AppEvent::LoadProgress { .. } => {
+                self.schedule_stream_notify(cx);
+            }
+            AppEvent::Reasoning | AppEvent::Knowledge => {
                 cx.notify();
             }
             AppEvent::Speech => {
@@ -1849,12 +1852,25 @@ impl ChatWindow {
         {
             if replace {
                 *raw_text = chunk.to_string();
+                let (clean, notes) = split_guard_notes(raw_text);
+                *text = clean;
+                *guard_notes = notes;
             } else {
+                // Fast path: avoid O(N^2) full-string rescanning & cloning during streaming when
+                // neither the incoming chunk nor the boundary tail of `raw_text` can form `[guard]`.
+                let prev_len = raw_text.len();
                 raw_text.push_str(chunk);
+                let boundary_start = prev_len.saturating_sub(6);
+                let may_contain_guard = !guard_notes.is_empty()
+                    || raw_text.as_bytes()[boundary_start..].contains(&b'[');
+                if may_contain_guard {
+                    let (clean, notes) = split_guard_notes(raw_text);
+                    *text = clean;
+                    *guard_notes = notes;
+                } else {
+                    text.push_str(chunk);
+                }
             }
-            let (clean, notes) = split_guard_notes(raw_text);
-            *text = clean;
-            *guard_notes = notes;
             return;
         }
         let (clean, notes) = split_guard_notes(chunk);

@@ -1814,25 +1814,25 @@ impl Engine {
             {
                 let pgid = format!("-{pid}");
                 let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pgid]).status();
-                // Escalate to SIGKILL asynchronously if the child process group ignores SIGTERM,
-                // but stop immediately once `child.wait()` reaps it so a recycled PID is never hit.
-                let reaped = self.reaped.clone();
+                // Escalate to SIGKILL asynchronously if any process in the child process group
+                // ignores SIGTERM. Checking `kill -0 -<pid>` checks the whole process group (not
+                // just the group leader, which may exit cleanly while grandchildren stay alive);
+                // POSIX guarantees `pid` is not recycled as a PGID while any member remains.
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_millis(1500);
+                    let group_alive = || {
+                        std::process::Command::new("/bin/kill")
+                            .args(["-0", &pgid])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    };
                     while Instant::now() < deadline {
-                        if reaped.load(Ordering::SeqCst) {
+                        if !group_alive() {
                             return;
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    if reaped.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let alive = std::process::Command::new("/bin/kill")
-                        .args(["-0", &pid.to_string()])
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if alive && !reaped.load(Ordering::SeqCst) {
+                    if group_alive() {
                         let _ = std::process::Command::new("/bin/kill").args(["-KILL", &pgid]).status();
                     }
                 });

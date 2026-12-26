@@ -25,6 +25,7 @@ pub mod skills;
 pub mod speech;
 pub mod state;
 pub mod subagents;
+pub mod t3_import;
 pub mod threads;
 pub mod usage_history;
 
@@ -44,9 +45,12 @@ pub use automations::{
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use docs::{
     DocsToolProvider, ProjectDocumentSummary, ProjectPresentationSummary,
-    delete_project_presentation, export_project_presentation_pdf,
-    export_project_presentation_pdf_from_deck, list_project_documents,
-    list_project_presentations,
+    delete_project_presentation, delete_project_presentation_for_project,
+    export_project_presentation_pdf, export_project_presentation_pdf_for_project,
+    export_project_presentation_pdf_from_deck,
+    export_project_presentation_pdf_from_deck_for_project, list_project_documents,
+    list_project_documents_for_project, list_project_presentations,
+    list_project_presentations_for_project,
 };
 pub use feeds::{
     FeedEntry, FeedHeadline, FeedsManager, FeedsSettings, FeedsToolProvider, TOOL_GET_WEATHER,
@@ -88,7 +92,8 @@ pub use state::{
     LoadedModel,
     ModelPerfStats, ModelRunConfig, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room,
     ServerStatus, Settings,
-    StalePinWarning, StartupModelPolicy, WorktreeMode, group_cloud_models,
+    StalePinWarning, StartupModelPolicy, WorktreeCleanupReport, WorktreeMode,
+    WorktreeStorageSummary, group_cloud_models,
     is_model_unavailable_error, recommended_default_reasoning, resolve_cloud_model,
     selection_from_legacy_raw_id,
 };
@@ -98,9 +103,13 @@ pub use threads::{
     ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,
     format_referenced_threads_prompt,
 };
+pub use t3_import::{
+    T3ImportOptions, T3ImportPreview, T3ImportReport, default_t3_userdata_dir,
+    import_from_t3_code, inspect_t3_userdata,
+};
 pub use usage_history::{
-    DailyModelUsage, DailyUsage, ModelUsageTotal, UsageHistoryStore, UsagePeriod, UsageSummary,
-    estimate_cloud_savings_usd,
+    DailyModelUsage, DailyUsage, ExternalUsageBucket, ImportedUsageSummary, ModelUsageTotal,
+    UsageHistoryStore, UsagePeriod, UsageSummary, estimate_cloud_savings_usd,
 };
 pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{

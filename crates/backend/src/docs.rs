@@ -322,14 +322,125 @@ fn rel_to_project_main(project: &Project, resolved_path: &Path) -> String {
 const MAX_LISTED_DOCUMENTS: usize = 80;
 const MAX_SCANNED_DOCUMENTS: usize = 1_000;
 
+/// Merges a project's configured `hidden_paths` and `write_protected_paths` with any repo-level
+/// `.entropy/config.toml` rules at `project_root`.
+fn merged_path_rules(project_root: &Path, project: Option<&Project>) -> (Vec<String>, Vec<String>) {
+    let mut hidden: Vec<String> = project
+        .map(|p| p.hidden_paths.clone())
+        .unwrap_or_default();
+    let mut write_protected: Vec<String> = project
+        .map(|p| p.write_protected_paths.clone())
+        .unwrap_or_default();
+    let loaded = crate::agent::load_project_entropy_config(project_root);
+    for rule in loaded.config.permissions.hidden_paths {
+        if !hidden.contains(&rule) {
+            hidden.push(rule);
+        }
+    }
+    for rule in loaded.config.permissions.write_protected_paths {
+        if !write_protected.contains(&rule) {
+            write_protected.push(rule);
+        }
+    }
+    (hidden, write_protected)
+}
+
+fn check_read_path_with_rules(
+    project_root: &Path,
+    project: Option<&Project>,
+    path: &Path,
+    hidden_paths: &[String],
+) -> anyhow::Result<()> {
+    if hidden_paths.is_empty() {
+        return Ok(());
+    }
+    let roots = project
+        .map(project_roots)
+        .unwrap_or_else(|| vec![project_root.to_path_buf()]);
+    if let Some(rule) =
+        superviser_core::project::matching_path_rule_for_roots(path, &roots, hidden_paths)
+    {
+        bail!(
+            "Blocked: `{}` matches hidden path rule `{rule}` (no read/write).",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn check_write_path_with_rules(
+    project_root: &Path,
+    project: Option<&Project>,
+    path: &Path,
+    hidden_paths: &[String],
+    write_protected_paths: &[String],
+) -> anyhow::Result<()> {
+    check_read_path_with_rules(project_root, project, path, hidden_paths)?;
+    if write_protected_paths.is_empty() {
+        return Ok(());
+    }
+    let roots = project
+        .map(project_roots)
+        .unwrap_or_else(|| vec![project_root.to_path_buf()]);
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        path,
+        &roots,
+        write_protected_paths,
+    ) {
+        bail!(
+            "Blocked: `{}` matches write-protected path rule `{rule}` (read-only).",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_deck_slide_images_with_rules(
+    project_root: &Path,
+    project: Option<&Project>,
+    deck: &PresentationDeck,
+    hidden_paths: &[String],
+) -> anyhow::Result<()> {
+    if let Some(proj) = project {
+        validate_deck_slide_images(proj, deck)?;
+    }
+    if hidden_paths.is_empty() {
+        return Ok(());
+    }
+    let canon_root = std::fs::canonicalize(project_root)
+        .with_context(|| format!("locating project root {}", project_root.display()))?;
+    for (idx, slide) in deck.slides.iter().enumerate() {
+        for img_path in slide.image_paths() {
+            let joined = canon_root.join(img_path.trim());
+            check_read_path_with_rules(&canon_root, project, &joined, hidden_paths).with_context(
+                || format!("Slide {} image '{}' blocked by hidden path rule", idx + 1, img_path),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Lists readable documents (PDF, DOCX, PPTX, XLSX/ODS, CSV) in `project_root` (up to depth 2,
-/// skipping build caches, `.git`, `meetings/`, and `presentations/`), newest first.
+/// skipping build caches, `.git`, `meetings/`, `presentations/`, and any `hidden_paths`), newest first.
 pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary> {
+    list_project_documents_inner(project_root, None)
+}
+
+/// Lists readable documents for `project`, excluding both project and `.entropy/config.toml` `hidden_paths`.
+pub fn list_project_documents_for_project(project: &Project) -> Vec<ProjectDocumentSummary> {
+    list_project_documents_inner(project.main(), Some(project))
+}
+
+fn list_project_documents_inner(
+    project_root: &Path,
+    project: Option<&Project>,
+) -> Vec<ProjectDocumentSummary> {
     let Ok(canon_root) = std::fs::canonicalize(project_root) else {
         return Vec::new();
     };
+    let (hidden_paths, _) = merged_path_rules(&canon_root, project);
     let mut out = Vec::new();
-    collect_documents(&canon_root, &canon_root, 0, &mut out);
+    collect_documents(&canon_root, &canon_root, project, &hidden_paths, 0, &mut out);
     out.sort_by(|a, b| {
         b.modified_unix
             .cmp(&a.modified_unix)
@@ -342,6 +453,8 @@ pub fn list_project_documents(project_root: &Path) -> Vec<ProjectDocumentSummary
 fn collect_documents(
     canon_root: &Path,
     dir: &Path,
+    project: Option<&Project>,
+    hidden_paths: &[String],
     depth: usize,
     out: &mut Vec<ProjectDocumentSummary>,
 ) {
@@ -372,8 +485,11 @@ fn collect_documents(
         {
             continue;
         }
+        if check_read_path_with_rules(canon_root, project, &path, hidden_paths).is_err() {
+            continue;
+        }
         if ft.is_dir() {
-            collect_documents(canon_root, &path, depth + 1, out);
+            collect_documents(canon_root, &path, project, hidden_paths, depth + 1, out);
         } else if ft.is_file()
             && let Some(kind) = detect_document_kind(&path)
         {
@@ -381,6 +497,9 @@ fn collect_documents(
                 continue;
             };
             if !canon_path.starts_with(canon_root) {
+                continue;
+            }
+            if check_read_path_with_rules(canon_root, project, &canon_path, hidden_paths).is_err() {
                 continue;
             }
             let rel_path = canon_path
@@ -410,9 +529,22 @@ fn collect_documents(
 
 /// Lists saved presentation decks (`<project_root>/presentations/*.deck.json`), newest first.
 pub fn list_project_presentations(project_root: &Path) -> Vec<ProjectPresentationSummary> {
+    list_project_presentations_inner(project_root, None)
+}
+
+/// Lists saved presentation decks for `project`, excluding any matching `hidden_paths`.
+pub fn list_project_presentations_for_project(project: &Project) -> Vec<ProjectPresentationSummary> {
+    list_project_presentations_inner(project.main(), Some(project))
+}
+
+fn list_project_presentations_inner(
+    project_root: &Path,
+    project: Option<&Project>,
+) -> Vec<ProjectPresentationSummary> {
     let Ok(canon_dir) = ensure_project_subdir(project_root, "presentations", false) else {
         return Vec::new();
     };
+    let (hidden_paths, _) = merged_path_rules(project_root, project);
     let Ok(entries) = std::fs::read_dir(&canon_dir) else {
         return Vec::new();
     };
@@ -429,6 +561,9 @@ pub fn list_project_presentations(project_root: &Path) -> Vec<ProjectPresentatio
             continue;
         };
         if canon_path.parent() != Some(canon_dir.as_path()) {
+            continue;
+        }
+        if check_read_path_with_rules(project_root, project, &canon_path, &hidden_paths).is_err() {
             continue;
         }
         let filename = canon_path
@@ -478,9 +613,36 @@ pub fn export_project_presentation_pdf(
     project_root: &Path,
     deck_path: &Path,
 ) -> anyhow::Result<PathBuf> {
+    export_project_presentation_pdf_inner(project_root, None, deck_path)
+}
+
+/// Exports the 16:9 vector PDF for `project`, enforcing `hidden_paths`, `write_protected_paths`,
+/// and slide-image containment.
+pub fn export_project_presentation_pdf_for_project(
+    project: &Project,
+    deck_path: &Path,
+) -> anyhow::Result<PathBuf> {
+    export_project_presentation_pdf_inner(project.main(), Some(project), deck_path)
+}
+
+fn export_project_presentation_pdf_inner(
+    project_root: &Path,
+    project: Option<&Project>,
+    deck_path: &Path,
+) -> anyhow::Result<PathBuf> {
     let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
+    let (hidden_paths, write_protected_paths) = merged_path_rules(project_root, project);
+    check_read_path_with_rules(project_root, project, &canon_deck, &hidden_paths)?;
     let deck = load_deck(&canon_deck)?;
+    validate_deck_slide_images_with_rules(project_root, project, &deck, &hidden_paths)?;
     let pdf_path = canon_dir.join(format!("{stem}.pdf"));
+    check_write_path_with_rules(
+        project_root,
+        project,
+        &pdf_path,
+        &hidden_paths,
+        &write_protected_paths,
+    )?;
     atomic_write_file_with(&pdf_path, |tmp| {
         export_deck_to_pdf_with_base(tmp, &deck, Some(project_root))
     })?;
@@ -494,8 +656,37 @@ pub fn export_project_presentation_pdf_from_deck(
     deck_path: &Path,
     deck: &PresentationDeck,
 ) -> anyhow::Result<PathBuf> {
-    let (canon_dir, _canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
+    export_project_presentation_pdf_from_deck_inner(project_root, None, deck_path, deck)
+}
+
+/// Exports the 16:9 vector PDF from an in-memory [`PresentationDeck`] for `project`, enforcing
+/// `hidden_paths`, `write_protected_paths`, and slide-image containment.
+pub fn export_project_presentation_pdf_from_deck_for_project(
+    project: &Project,
+    deck_path: &Path,
+    deck: &PresentationDeck,
+) -> anyhow::Result<PathBuf> {
+    export_project_presentation_pdf_from_deck_inner(project.main(), Some(project), deck_path, deck)
+}
+
+fn export_project_presentation_pdf_from_deck_inner(
+    project_root: &Path,
+    project: Option<&Project>,
+    deck_path: &Path,
+    deck: &PresentationDeck,
+) -> anyhow::Result<PathBuf> {
+    let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
+    let (hidden_paths, write_protected_paths) = merged_path_rules(project_root, project);
+    check_read_path_with_rules(project_root, project, &canon_deck, &hidden_paths)?;
+    validate_deck_slide_images_with_rules(project_root, project, deck, &hidden_paths)?;
     let pdf_path = canon_dir.join(format!("{stem}.pdf"));
+    check_write_path_with_rules(
+        project_root,
+        project,
+        &pdf_path,
+        &hidden_paths,
+        &write_protected_paths,
+    )?;
     atomic_write_file_with(&pdf_path, |tmp| {
         export_deck_to_pdf_with_base(tmp, deck, Some(project_root))
     })?;
@@ -505,8 +696,40 @@ pub fn export_project_presentation_pdf_from_deck(
 /// Safely deletes a saved presentation deck inside `<project_root>/presentations/` and its
 /// sibling `.pdf` export (if present).
 pub fn delete_project_presentation(project_root: &Path, deck_path: &Path) -> anyhow::Result<bool> {
+    delete_project_presentation_inner(project_root, None, deck_path)
+}
+
+/// Safely deletes a saved presentation deck for `project`, enforcing `hidden_paths` and
+/// `write_protected_paths`.
+pub fn delete_project_presentation_for_project(
+    project: &Project,
+    deck_path: &Path,
+) -> anyhow::Result<bool> {
+    delete_project_presentation_inner(project.main(), Some(project), deck_path)
+}
+
+fn delete_project_presentation_inner(
+    project_root: &Path,
+    project: Option<&Project>,
+    deck_path: &Path,
+) -> anyhow::Result<bool> {
     let (canon_dir, canon_deck, stem) = validate_project_deck_path(project_root, deck_path)?;
+    let (hidden_paths, write_protected_paths) = merged_path_rules(project_root, project);
+    check_write_path_with_rules(
+        project_root,
+        project,
+        &canon_deck,
+        &hidden_paths,
+        &write_protected_paths,
+    )?;
     let pdf_candidate = canon_dir.join(format!("{stem}.pdf"));
+    check_write_path_with_rules(
+        project_root,
+        project,
+        &pdf_candidate,
+        &hidden_paths,
+        &write_protected_paths,
+    )?;
 
     std::fs::remove_file(&canon_deck)
         .with_context(|| format!("deleting presentation {}", canon_deck.display()))?;

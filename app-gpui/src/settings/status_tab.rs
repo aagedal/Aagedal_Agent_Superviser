@@ -437,6 +437,7 @@ impl SettingsWindow {
 
         let period = self.usage_period;
         let summary = self.backend.app.usage_summary(period);
+        let imported = self.backend.app.imported_usage_summary(period);
         let total_toks = summary.total_tokens();
 
         let token_detail = if total_toks == 0 {
@@ -674,6 +675,74 @@ impl SettingsWindow {
                                         ),
                                 )
                         })),
+                )
+            })
+            .when(!imported.is_empty(), |card| {
+                let imp_toks = imported.total_tokens();
+                card.child(
+                    v_flex()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(p.line)
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Imported usage (T3 Code)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(format!(
+                                            "{} tok · {} req · ${:.2} across {} day{}",
+                                            format_compact_tokens(imp_toks),
+                                            imported.total_requests,
+                                            imported.total_cost_usd,
+                                            imported.active_days,
+                                            if imported.active_days == 1 { "" } else { "s" }
+                                        )),
+                                ),
+                        )
+                        .when(!imported.top_models.is_empty(), |sec| {
+                            sec.child(
+                                v_flex()
+                                    .gap_1()
+                                    .children(imported.top_models.iter().take(4).map(|m| {
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(m.model.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .child(format!(
+                                                        "{} tok · {} req",
+                                                        format_compact_tokens(m.total_tokens()),
+                                                        m.requests
+                                                    )),
+                                            )
+                                    })),
+                            )
+                        }),
                 )
             })
     }

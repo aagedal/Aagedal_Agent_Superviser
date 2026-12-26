@@ -89,12 +89,51 @@ pub struct DailyUsage {
     pub models: BTreeMap<String, DailyModelUsage>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ExternalUsageBucket {
+    pub source: String,
+    pub date: String,
+    pub provider: String,
+    pub model: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportedUsageSummary {
+    pub active_days: usize,
+    pub total_requests: u64,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_cost_usd: f64,
+    pub top_models: Vec<ModelUsageTotal>,
+}
+
+impl ImportedUsageSummary {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_requests == 0 && self.total_tokens() == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct UsageHistoryFile {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
     days: BTreeMap<String, DailyUsage>,
+    /// Idempotent external/imported daily usage buckets (e.g. imported from T3 Code), kept
+    /// separate from local guard traffic so local cloud-savings estimates stay accurate.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    external_buckets: BTreeMap<String, ExternalUsageBucket>,
 }
 
 fn default_version() -> u32 {
@@ -429,6 +468,105 @@ impl UsageHistoryStore {
                 .then_with(|| a.model.cmp(&b.model))
         });
         models.truncate(8);
+        summary.top_models = models;
+        summary
+    }
+
+    /// Upserts external/imported daily usage buckets (keyed idempotently by
+    /// `source:date:provider:model`) and persists immediately.
+    pub fn upsert_external_buckets(&self, buckets: Vec<ExternalUsageBucket>) -> usize {
+        if buckets.is_empty() {
+            return 0;
+        }
+        let count = buckets.len();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for bucket in buckets {
+                let key = format!(
+                    "{}:{}:{}:{}",
+                    bucket.source, bucket.date, bucket.provider, bucket.model
+                );
+                inner.file.external_buckets.insert(key, bucket);
+            }
+            inner.dirty = true;
+        }
+        self.flush();
+        count
+    }
+
+    /// Aggregates imported external usage buckets (e.g. from T3 Code) over `period`.
+    pub fn imported_summary(&self, period: UsagePeriod) -> ImportedUsageSummary {
+        self.imported_summary_as_of(period, Local::now().date_naive())
+    }
+
+    pub fn imported_summary_as_of(
+        &self,
+        period: UsagePeriod,
+        today: NaiveDate,
+    ) -> ImportedUsageSummary {
+        let cutoff = match period {
+            UsagePeriod::Today => Some(today),
+            UsagePeriod::Days7 => Some(today - chrono::Duration::days(6)),
+            UsagePeriod::Days30 => Some(today - chrono::Duration::days(29)),
+            UsagePeriod::AllTime => None,
+        };
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut summary = ImportedUsageSummary::default();
+        let mut days_seen = std::collections::HashSet::new();
+        let mut by_model: BTreeMap<String, (u64, u64, u64, u64)> = BTreeMap::new();
+
+        for b in inner.file.external_buckets.values() {
+            if let Some(min_date) = cutoff {
+                let Ok(parsed) = NaiveDate::parse_from_str(&b.date, "%Y-%m-%d") else {
+                    continue;
+                };
+                if parsed < min_date || parsed > today {
+                    continue;
+                }
+            }
+            if b.requests > 0 || b.prompt_tokens > 0 || b.completion_tokens > 0 {
+                days_seen.insert(b.date.clone());
+            }
+            summary.total_requests = summary.total_requests.saturating_add(b.requests);
+            summary.prompt_tokens = summary.prompt_tokens.saturating_add(b.prompt_tokens);
+            summary.cached_tokens = summary.cached_tokens.saturating_add(b.cached_tokens);
+            summary.completion_tokens = summary
+                .completion_tokens
+                .saturating_add(b.completion_tokens);
+            summary.total_cost_usd += b.cost_usd;
+
+            let label = if b.provider.is_empty() || b.provider == "unknown" {
+                b.model.clone()
+            } else {
+                format!("{}: {}", b.provider, b.model)
+            };
+            let entry = by_model.entry(label).or_default();
+            entry.0 = entry.0.saturating_add(b.requests);
+            entry.1 = entry.1.saturating_add(b.prompt_tokens);
+            entry.2 = entry.2.saturating_add(b.completion_tokens);
+            entry.3 = entry.3.saturating_add(b.cached_tokens);
+        }
+        summary.active_days = days_seen.len();
+        let mut models: Vec<ModelUsageTotal> = by_model
+            .into_iter()
+            .map(|(model, (requests, prompt_tokens, completion_tokens, cached_tokens))| {
+                ModelUsageTotal {
+                    model,
+                    requests,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    avg_tok_per_sec: None,
+                }
+            })
+            .collect();
+        models.sort_by(|a, b| {
+            b.total_tokens()
+                .cmp(&a.total_tokens())
+                .then_with(|| b.requests.cmp(&a.requests))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        models.truncate(6);
         summary.top_models = models;
         summary
     }

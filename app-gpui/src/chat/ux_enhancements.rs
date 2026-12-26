@@ -127,6 +127,18 @@ impl Drop for ChatWindow {
                 let _ = tx.send(());
             }
         }
+        let leftover_wavs: Vec<PathBuf> = self
+            .pending_voice_drafts
+            .drain(..)
+            .map(|d| d.wav_path)
+            .collect();
+        if !leftover_wavs.is_empty() {
+            std::thread::spawn(move || {
+                for p in leftover_wavs {
+                    let _ = std::fs::remove_file(p);
+                }
+            });
+        }
     }
 }
 

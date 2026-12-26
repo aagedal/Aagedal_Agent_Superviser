@@ -8,9 +8,10 @@
 use std::path::PathBuf;
 
 use superviser_backend::{
-    MeetingDetail, MeetingSummaryTemplate, VocabularyScope, delete_project_presentation,
-    export_project_presentation_pdf, list_project_audio_files, list_project_documents,
-    list_project_meetings, list_project_presentations, read_meeting_detail,
+    MeetingDetail, MeetingSummaryTemplate, VocabularyScope,
+    delete_project_presentation_for_project, export_project_presentation_pdf_for_project,
+    list_project_audio_files, list_project_documents_for_project, list_project_meetings,
+    list_project_presentations_for_project, read_meeting_detail,
     search_project_meetings,
 };
 use superviser_core::project::ProjectKind;
@@ -265,8 +266,8 @@ impl ChatWindow {
         self.backend.tokio.spawn_blocking(move || {
             let meetings = list_project_meetings(&root);
             let audio_files = list_project_audio_files(&root);
-            let documents = list_project_documents(&root);
-            let presentations = list_project_presentations(&root);
+            let documents = list_project_documents_for_project(&proj);
+            let presentations = list_project_presentations_for_project(&proj);
             let refreshed_selected = selected_path.map(|sp| {
                 if sp.starts_with(&root) && sp.is_file() {
                     read_meeting_detail(&sp, &root).ok()
@@ -906,7 +907,6 @@ impl ChatWindow {
             return;
         };
         let origin_project = Some(proj.id.clone());
-        let root = proj.main().to_path_buf();
         self.desk_error = None;
         self.desk_notice = Some("Opening presentation PDF…".to_string());
         cx.notify();
@@ -924,7 +924,7 @@ impl ChatWindow {
                 let _ = tx.send(Ok((pdf_path, false)));
                 return;
             }
-            let res = export_project_presentation_pdf(&root, &deck_path)
+            let res = export_project_presentation_pdf_for_project(&proj, &deck_path)
                 .map(|p| (p, true))
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
@@ -988,15 +988,14 @@ impl ChatWindow {
             return;
         };
         let origin_project = Some(proj.id.clone());
-        let root = proj.main().to_path_buf();
         self.desk_confirm_delete_deck = None;
         cx.notify();
 
         let deck_path_task = deck_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res =
-                delete_project_presentation(&root, &deck_path_task).map_err(|e| format!("{e:#}"));
+            let res = delete_project_presentation_for_project(&proj, &deck_path_task)
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {

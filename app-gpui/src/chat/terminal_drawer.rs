@@ -2150,8 +2150,6 @@ impl ChatWindow {
                             })
                             .when_some(active_tab, |row, tab| {
                                 let tid = tab.id;
-                                let tail = tab.plain_text_tail(40);
-                                let tail_copy = tail.clone();
                                 row.child(
                                     Button::new("term-ask-output")
                                         .ghost()
@@ -2160,6 +2158,14 @@ impl ChatWindow {
                                         .label("Ask")
                                         .tooltip("Send recent terminal output to composer")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            let Some(tail) = this
+                                                .terminal_tabs
+                                                .iter()
+                                                .find(|x| x.id == tid)
+                                                .map(|t| t.plain_text_tail(40))
+                                            else {
+                                                return;
+                                            };
                                             let prompt = format!(
                                                 "Here is the recent terminal output:\n```\n{tail}\n```\n"
                                             );
@@ -2191,8 +2197,16 @@ impl ChatWindow {
                                         .icon(IconName::Copy)
                                         .tooltip("Copy terminal output")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            let Some(tail_copy) = this
+                                                .terminal_tabs
+                                                .iter()
+                                                .find(|x| x.id == tid)
+                                                .map(|t| t.plain_text_tail(40))
+                                            else {
+                                                return;
+                                            };
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                tail_copy.clone(),
+                                                tail_copy,
                                             ));
                                             this.show_toast(
                                                 "Copied terminal output.".into(),

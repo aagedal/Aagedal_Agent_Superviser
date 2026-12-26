@@ -940,9 +940,21 @@ impl PrWatcher {
         let pr_ref = initial_watch.pr_number.to_string();
         let snap = git::pr_snapshot_with_account(&root, Some(&pr_ref), gh_acct.as_deref()).await?;
         let logs = if !snap.failing_checks().is_empty() {
-            git::pr_ci_logs(&root, Some(&pr_ref), None, AUTO_FIX_LOG_CHARS)
-                .await
-                .ok()
+            match git::pr_ci_logs_with_account(
+                &root,
+                Some(&pr_ref),
+                None,
+                AUTO_FIX_LOG_CHARS,
+                gh_acct.as_deref(),
+            )
+            .await
+            {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    tracing::warn!("PR #{} manual fix CI log fetch failed: {e:#}", initial_watch.pr_number);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1330,9 +1342,21 @@ async fn poll_watch_once(app: &Arc<App>, watch_id: &str) -> anyhow::Result<PrWat
                     }));
                 } else {
                     let logs = if !failing_checks.is_empty() {
-                        git::pr_ci_logs(&root, Some(&pr_ref), None, AUTO_FIX_LOG_CHARS)
-                            .await
-                            .ok()
+                        match git::pr_ci_logs_with_account(
+                            &root,
+                            Some(&pr_ref),
+                            None,
+                            AUTO_FIX_LOG_CHARS,
+                            gh_acct.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(text) => Some(text),
+                            Err(e) => {
+                                tracing::warn!("PR #{} auto-fix CI log fetch failed: {e:#}", watch.pr_number);
+                                None
+                            }
+                        }
                     } else {
                         None
                     };
@@ -2393,7 +2417,15 @@ pub async fn execute_pr_tool(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(AUTO_FIX_LOG_CHARS);
-            match git::pr_ci_logs(&ctx.root, pr_arg, run_id, max_chars).await {
+            match git::pr_ci_logs_with_account(
+                &ctx.root,
+                pr_arg,
+                run_id,
+                max_chars,
+                gh_acct.as_deref(),
+            )
+            .await
+            {
                 Ok(logs) => (logs, false),
                 Err(e) => (format!("Could not fetch CI logs: {e:#}"), true),
             }

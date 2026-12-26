@@ -1,6 +1,7 @@
 //! The app's state and what it can do, independent of windows and menus.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -530,6 +531,14 @@ pub struct Settings {
     /// Optional global quick-run shell commands shown in the Chat header `▶ Run` menu for every project.
     #[serde(default)]
     pub global_scripts: Vec<superviser_core::project::ProjectScript>,
+    /// Automatically remove linked Git worktrees for threads that have been archived/settled for
+    /// at least this many days (`Some(7)` by default; `None` disables automatic worktree cleanup).
+    #[serde(default = "default_worktree_auto_cleanup_days")]
+    pub worktree_auto_cleanup_days: Option<u32>,
+    /// When `true` (default), automatic worktree cleanup skips worktrees that have uncommitted
+    /// changes or unpushed commits so user work is never lost.
+    #[serde(default = "default_true")]
+    pub worktree_cleanup_skip_dirty: bool,
     /// Default target thread when a watched PR triggers an automatic fix (`current_thread` or `new_thread`).
     #[serde(default)]
     pub pr_watch_default_fix_target: crate::pr_watch::PrFixTarget,
@@ -604,6 +613,8 @@ impl Default for Settings {
             agent_roles: crate::threads::AgentRolesConfig::default(),
             custom_system_prompt: String::new(),
             global_scripts: Vec::new(),
+            worktree_auto_cleanup_days: default_worktree_auto_cleanup_days(),
+            worktree_cleanup_skip_dirty: true,
             pr_watch_default_fix_target: crate::pr_watch::PrFixTarget::CurrentThread,
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
@@ -1250,8 +1261,9 @@ pub struct App {
     /// The model each chat uses, by `project/chat`: switching a chat's model makes the next
     /// reply read the whole chat again, so each keeps its own.
     chat_models: Mutex<HashMap<String, String>>,
-    /// Archived chats, as `project/chat`: kept, but tucked into the collapsible Archived shelf.
-    archived_chats: Mutex<BTreeSet<String>>,
+    /// Archived chats, as `project/chat -> archived_at_unix`: kept, but tucked into the
+    /// collapsible Archived shelf. Timestamps drive optional automatic worktree cleanup.
+    archived_chats: Mutex<BTreeMap<String, u64>>,
     snoozed_chats: Mutex<BTreeMap<String, u64>>,
     /// Pinned chats, as `project/chat`: kept at the top of the sidebar.
     pinned_chats: Mutex<BTreeSet<String>>,
@@ -1275,6 +1287,48 @@ pub struct App {
     app_update_cancel: Arc<AtomicBool>,
     /// Serializes concurrent app update checks/downloads.
     app_update_lock: tokio::sync::Mutex<()>,
+}
+
+fn default_worktree_auto_cleanup_days() -> Option<u32> {
+    Some(7)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeStorageSummary {
+    pub total_worktrees: usize,
+    pub archived_worktrees: usize,
+    pub eligible_for_cleanup: usize,
+    pub orphaned_dirs: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCleanupReport {
+    pub removed_worktrees: usize,
+    pub removed_orphans: usize,
+    pub skipped_dirty: usize,
+    pub skipped_active: usize,
+    pub reclaimed_bytes: u64,
+    pub errors: Vec<String>,
+}
+
+/// Loads `archived-chats.json` (or legacy `settled-chats.json`), accepting both the new
+/// `{ "project/chat": archived_at_unix }` map format and the legacy `["project/chat", ...]` array
+/// format (stamping legacy entries with `now_unix` so they get a full retention grace period).
+fn load_archived_chats_map(path: &Path, now_unix: u64) -> (BTreeMap<String, u64>, bool) {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return (BTreeMap::new(), false),
+    };
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, u64>>(&raw) {
+        return (map, false);
+    }
+    if let Ok(set) = serde_json::from_str::<BTreeSet<String>>(&raw) {
+        let map = set.into_iter().map(|k| (k, now_unix)).collect();
+        return (map, true);
+    }
+    tracing::warn!("failed parsing {}; starting fresh archived chats map", path.display());
+    (BTreeMap::new(), false)
 }
 
 /// How a new chat thread chooses between the project's main checkout and a linked Git worktree.
@@ -1659,20 +1713,23 @@ impl App {
         let initial_thermal_mode = settings.thermal_mode;
         let initial_app_update_state = AppUpdateState::load(&paths);
         let archived_chats_initial = {
-            let mut archived_set: BTreeSet<String> =
-                load_json_or_backup(&paths.archived_chats(), "archived_chats.json");
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (mut archived_map, mut migrated) =
+                load_archived_chats_map(&paths.archived_chats(), now_unix);
             let legacy_settled_path = paths.settled_chats();
             if legacy_settled_path.exists() {
-                let legacy_settled: BTreeSet<String> =
-                    load_json_or_backup(&legacy_settled_path, "settled_chats.json");
-                let mut migrated = false;
-                for key in legacy_settled {
-                    if archived_set.insert(key) {
+                let (legacy_settled, _) = load_archived_chats_map(&legacy_settled_path, now_unix);
+                for (key, ts) in legacy_settled {
+                    archived_map.entry(key).or_insert_with(|| {
                         migrated = true;
-                    }
+                        ts
+                    });
                 }
                 let persist_ok = if migrated {
-                    match serde_json::to_string(&archived_set)
+                    match serde_json::to_string(&archived_map)
                         .map_err(anyhow::Error::from)
                         .and_then(|payload| {
                             superviser_core::paths::write_private(
@@ -1681,7 +1738,10 @@ impl App {
                             )
                             .map_err(anyhow::Error::from)
                         }) {
-                        Ok(()) => true,
+                        Ok(()) => {
+                            migrated = false;
+                            true
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 "failed migrating legacy settled chats into archived_chats: {e}"
@@ -1696,7 +1756,16 @@ impl App {
                     let _ = std::fs::remove_file(&legacy_settled_path);
                 }
             }
-            archived_set
+            if migrated
+                && let Ok(payload) = serde_json::to_string(&archived_map)
+                && let Err(e) = superviser_core::paths::write_private(
+                    &paths.archived_chats(),
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed upgrading archived_chats to timestamped format: {e}");
+            }
+            archived_map
         };
         let snoozed_chats_initial: BTreeMap<String, u64> =
             load_json_or_backup(&paths.snoozed_chats(), "snoozed_chats.json");
@@ -3511,6 +3580,14 @@ impl App {
         self.usage_history.summary(period)
     }
 
+    /// Persistent daily imported external usage summary (e.g. from T3 Code) over `period`.
+    pub fn imported_usage_summary(
+        &self,
+        period: crate::usage_history::UsagePeriod,
+    ) -> crate::usage_history::ImportedUsageSummary {
+        self.usage_history.imported_summary(period)
+    }
+
     /// Returns `(active_calls, idle_secs)` for a running model id.
     pub fn model_runtime_activity(&self, id: &str) -> (usize, Option<u64>) {
         let active = self.active_calls.lock().unwrap().get(id).copied().unwrap_or(0);
@@ -4836,10 +4913,12 @@ impl App {
             self.bus.emit(AppEvent::Judge);
         }
 
-        // 2b. Reap idle warm MCP child processes whose projects have no active turn so RAM stays
-        // available for local model weights and KV caches.
+        // 2b. Reap idle warm MCP and stdio LSP child processes whose projects have no active turn
+        // so RAM stays available for local model weights and KV caches.
         self.chats
             .reap_idle_mcp_managers(crate::agent::DEFAULT_MCP_IDLE_TIMEOUT);
+        self.chats
+            .reap_idle_lsp_managers(crate::agent::DEFAULT_LSP_IDLE_TIMEOUT);
 
         // 3. Idle auto-unload (only when no active guard call or chat turn is running).
         let Some(mins) = self.idle_unload_minutes().filter(|&m| m > 0) else {
@@ -4916,6 +4995,8 @@ impl App {
             let update_running = Arc::new(AtomicBool::new(false));
             let next_app_update_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(15)));
             let app_update_running = Arc::new(AtomicBool::new(false));
+            let next_wt_cleanup_at = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(45)));
+            let wt_cleanup_running = Arc::new(AtomicBool::new(false));
             let call_detector = Arc::new(Mutex::new(superviser_speech::CallStartDetector::new()));
             loop {
                 interval.tick().await;
@@ -5018,6 +5099,42 @@ impl App {
                             Duration::from_secs(60 * 60)
                         };
                         *next_bg.lock().unwrap() = Instant::now() + backoff;
+                    });
+                }
+
+                // Periodic automatic cleanup of worktrees belonging to threads archived for >= N days.
+                let wt_cleanup_due = {
+                    let next = *next_wt_cleanup_at.lock().unwrap_or_else(|e| e.into_inner());
+                    Instant::now() >= next
+                };
+                if wt_cleanup_due
+                    && app.worktree_auto_cleanup_days().is_some()
+                    && !wt_cleanup_running.swap(true, Ordering::AcqRel)
+                {
+                    let app_bg = Arc::clone(&app);
+                    let next_bg = Arc::clone(&next_wt_cleanup_at);
+                    let running_bg = Arc::clone(&wt_cleanup_running);
+                    tokio::spawn(async move {
+                        struct RunningFlagGuard(Arc<AtomicBool>);
+                        impl Drop for RunningFlagGuard {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::Release);
+                            }
+                        }
+                        let _running_guard = RunningFlagGuard(running_bg);
+                        let report = app_bg.cleanup_archived_worktrees(true, false).await;
+                        if report.removed_worktrees > 0 || report.removed_orphans > 0 {
+                            tracing::info!(
+                                "auto-cleaned {} archived worktree(s) and {} orphan dir(s), reclaimed {} bytes (skipped {} dirty, {} active)",
+                                report.removed_worktrees,
+                                report.removed_orphans,
+                                report.reclaimed_bytes,
+                                report.skipped_dirty,
+                                report.skipped_active
+                            );
+                        }
+                        *next_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Instant::now() + Duration::from_secs(6 * 60 * 60);
                     });
                 }
             }
@@ -7128,6 +7245,287 @@ impl App {
         Ok(scripts)
     }
 
+    /// Number of days an archived/settled thread keeps its linked Git worktree before automatic
+    /// cleanup (`Some(7)` by default; `None` disables automatic cleanup).
+    pub fn worktree_auto_cleanup_days(&self) -> Option<u32> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worktree_auto_cleanup_days
+            .filter(|&d| d > 0)
+    }
+
+    /// Configures how many days archived/settled threads retain linked Git worktrees (`None` = Off).
+    pub fn set_worktree_auto_cleanup_days(&self, days: Option<u32>) -> anyhow::Result<()> {
+        let normalized = days.filter(|&d| d > 0).map(|d| d.min(365));
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worktree_auto_cleanup_days = normalized;
+        self.save_settings()
+    }
+
+    /// Whether automatic worktree cleanup skips worktrees with uncommitted or unpushed changes.
+    pub fn worktree_cleanup_skip_dirty(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worktree_cleanup_skip_dirty
+    }
+
+    /// Sets whether automatic worktree cleanup skips dirty/unpushed worktrees.
+    pub fn set_worktree_cleanup_skip_dirty(&self, skip_dirty: bool) -> anyhow::Result<()> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worktree_cleanup_skip_dirty = skip_dirty;
+        self.save_settings()
+    }
+
+    /// Summarizes disk usage and cleanup eligibility across all Agent Superviser Git worktrees.
+    /// Intended to be called from `spawn_blocking` since it walks worktree directories on disk.
+    pub fn worktree_storage_summary(&self) -> WorktreeStorageSummary {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let retention_secs = self
+            .worktree_auto_cleanup_days()
+            .map(|d| u64::from(d) * 86_400);
+        let archived_map = self
+            .archived_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let all_wts = self.all_chat_worktrees();
+
+        let mut summary = WorktreeStorageSummary::default();
+        let mut tracked_canons: HashSet<PathBuf> = HashSet::new();
+        for (pid, sid, wt) in &all_wts {
+            if wt.path.exists() {
+                if let Ok(canon) = std::fs::canonicalize(&wt.path) {
+                    tracked_canons.insert(canon);
+                }
+                summary.total_worktrees += 1;
+                summary.total_bytes = summary
+                    .total_bytes
+                    .saturating_add(crate::git::directory_disk_usage_bytes(&wt.path));
+            }
+            let key = format!("{pid}/{sid}");
+            if let Some(&archived_at) = archived_map.get(&key) {
+                summary.archived_worktrees += 1;
+                if let Some(limit) = retention_secs
+                    && now.saturating_sub(archived_at) >= limit
+                {
+                    summary.eligible_for_cleanup += 1;
+                }
+            }
+        }
+
+        let wt_dir = self.paths.worktrees_dir();
+        if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
+                if !tracked_canons.contains(&canon) {
+                    summary.orphaned_dirs += 1;
+                    summary.total_bytes = summary
+                        .total_bytes
+                        .saturating_add(crate::git::directory_disk_usage_bytes(&canon));
+                }
+            }
+        }
+
+        summary
+    }
+
+    /// Removes linked Git worktrees for archived/settled threads whose archive age meets the
+    /// configured retention window (or all archived threads when `ignore_age_threshold` is `true`).
+    /// Chat transcripts remain intact; only the checked-out worktree folder and worktree binding
+    /// are removed.
+    pub async fn cleanup_archived_worktrees(
+        &self,
+        include_orphans: bool,
+        ignore_age_threshold: bool,
+    ) -> WorktreeCleanupReport {
+        let worktrees_dir = self.paths.worktrees_dir();
+        self.cleanup_archived_worktrees_in(&worktrees_dir, include_orphans, ignore_age_threshold)
+            .await
+    }
+
+    pub(crate) async fn cleanup_archived_worktrees_in(
+        &self,
+        worktrees_dir: &Path,
+        include_orphans: bool,
+        ignore_age_threshold: bool,
+    ) -> WorktreeCleanupReport {
+        let mut report = WorktreeCleanupReport::default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let retention_secs = if ignore_age_threshold {
+            Some(0u64)
+        } else {
+            self.worktree_auto_cleanup_days()
+                .map(|d| u64::from(d) * 86_400)
+        };
+        let skip_dirty = self.worktree_cleanup_skip_dirty();
+        let worktrees_dir = worktrees_dir.to_path_buf();
+
+        if let Some(min_age_secs) = retention_secs {
+            let archived_snapshot = self
+                .archived_chats
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let all_wts = self.all_chat_worktrees();
+
+            for (pid, sid, wt) in all_wts {
+                let key = format!("{pid}/{sid}");
+                let Some(&archived_at) = archived_snapshot.get(&key) else {
+                    continue;
+                };
+                if now.saturating_sub(archived_at) < min_age_secs {
+                    continue;
+                }
+                // Never disturb a thread that is actively running or has active subagents.
+                let is_busy = self.chats.busy(&sid)
+                    || self
+                        .subagents
+                        .for_session(&pid, &sid)
+                        .iter()
+                        .any(|r| r.state.is_active())
+                    || crate::acp::AcpBackend::ALL.iter().any(|&b| {
+                        self.engines.busy_for(b, &pid).contains_key(&sid)
+                    });
+                if is_busy {
+                    report.skipped_active += 1;
+                    continue;
+                }
+
+                // Re-verify the thread wasn't unarchived while we were iterating.
+                if self.archived_chat_timestamp(&pid, &sid).is_none() {
+                    continue;
+                }
+
+                if wt.path.exists()
+                    && skip_dirty
+                    && crate::git::worktree_has_unsaved_work(&wt.path, &wt.base_branch).await
+                {
+                    report.skipped_dirty += 1;
+                    continue;
+                }
+
+                let bytes = if wt.path.exists() {
+                    let p = wt.path.clone();
+                    tokio::task::spawn_blocking(move || crate::git::directory_disk_usage_bytes(&p))
+                        .await
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+
+                self.chats.drop_workspace_managers(&pid, &wt.path);
+                let remove_res = if let Some(proj) = self.project(&pid) {
+                    // Use `--force` once we've already passed the `worktree_has_unsaved_work`
+                    // safety check so ignored build caches (`target/`, `node_modules/`) don't
+                    // block cleanup of clean worktrees.
+                    crate::git::remove_worktree(proj.main(), &worktrees_dir, &wt.path, true).await
+                } else {
+                    let wt_dir_clone = worktrees_dir.clone();
+                    let wt_path_clone = wt.path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::git::remove_orphan_worktree_dir(&wt_dir_clone, &wt_path_clone)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("worktree cleanup task failed: {e}")))
+                };
+
+                match remove_res {
+                    Ok(()) => {
+                        let _ = self.set_chat_worktree(&pid, &sid, None);
+                        report.removed_worktrees += 1;
+                        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                    }
+                    Err(e) => {
+                        report.errors.push(format!("{}: {e:#}", wt.branch));
+                    }
+                }
+            }
+        }
+
+        if include_orphans && worktrees_dir.is_dir() {
+            let tracked_canons: HashSet<PathBuf> = self
+                .all_chat_worktrees()
+                .into_iter()
+                .filter_map(|(_, _, wt)| std::fs::canonicalize(&wt.path).ok())
+                .collect();
+            let active_automation_running = self
+                .automations
+                .list()
+                .into_iter()
+                .any(|a| a.status == crate::automations::AutomationStatus::Running);
+            if !active_automation_running {
+                let wt_dir_clone = worktrees_dir.clone();
+                let orphan_res = tokio::task::spawn_blocking(move || {
+                    let mut removed = 0usize;
+                    let mut reclaimed = 0u64;
+                    let mut errs = Vec::new();
+                    let min_orphan_age = Duration::from_secs(3600);
+                    let sys_now = SystemTime::now();
+                    if let Ok(entries) = std::fs::read_dir(&wt_dir_clone) {
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            if ft.is_symlink() || !ft.is_dir() {
+                                continue;
+                            }
+                            let Ok(canon) = std::fs::canonicalize(&path) else {
+                                continue;
+                            };
+                            if tracked_canons.contains(&canon) {
+                                continue;
+                            }
+                            let mtime = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(UNIX_EPOCH);
+                            if sys_now.duration_since(mtime).is_ok_and(|age| age < min_orphan_age) {
+                                continue;
+                            }
+                            let bytes = crate::git::directory_disk_usage_bytes(&canon);
+                            match crate::git::remove_orphan_worktree_dir(&wt_dir_clone, &canon) {
+                                Ok(()) => {
+                                    removed += 1;
+                                    reclaimed = reclaimed.saturating_add(bytes);
+                                }
+                                Err(e) => errs.push(format!("{}: {e:#}", canon.display())),
+                            }
+                        }
+                    }
+                    (removed, reclaimed, errs)
+                })
+                .await;
+                if let Ok((removed, reclaimed, errs)) = orphan_res {
+                    report.removed_orphans += removed;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(reclaimed);
+                    report.errors.extend(errs);
+                }
+            }
+        }
+
+        report
+    }
+
     /// Records (or with `None` forgets) a model server's pid in `run/`, for [`runtime::stop_leftovers`].
     fn remember_pid(&self, name: &str, pid: Option<u32>) {
         match pid {
@@ -7616,24 +8014,60 @@ impl App {
         self.archived_chats
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
+            .keys()
             .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
             .collect()
     }
 
-    /// Archives a chat, or restores it back to the active list.
+    /// Returns the Unix timestamp when `(project, chat)` was archived, if currently archived.
+    pub fn archived_chat_timestamp(&self, project: &str, chat: &str) -> Option<u64> {
+        self.archived_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format!("{project}/{chat}"))
+            .copied()
+    }
+
+    /// All archived `(project_id, chat_id, archived_at_unix)` entries across projects.
+    pub fn archived_chats_with_timestamps(&self) -> Vec<(String, String, u64)> {
+        self.archived_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(key, &ts)| {
+                let (p, c) = key.split_once('/')?;
+                Some((p.to_string(), c.to_string(), ts))
+            })
+            .collect()
+    }
+
+    /// Archives a chat (recording the archive timestamp), or restores it back to the active list.
     pub fn set_chat_archived(&self, project: &str, chat: &str, archived: bool) -> anyhow::Result<()> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.set_chat_archived_at(project, chat, archived, now_unix)
+    }
+
+    pub(crate) fn set_chat_archived_at(
+        &self,
+        project: &str,
+        chat: &str,
+        archived: bool,
+        archived_at_unix: u64,
+    ) -> anyhow::Result<()> {
         let mut chats = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
         let key = format!("{project}/{chat}");
         let would_change = if archived {
-            !chats.contains(&key)
+            !chats.contains_key(&key)
         } else {
-            chats.contains(&key)
+            chats.contains_key(&key)
         };
         if would_change {
             let mut next = chats.clone();
             if archived {
-                next.insert(key);
+                next.insert(key, archived_at_unix);
             } else {
                 next.remove(&key);
             }
@@ -7984,7 +8418,12 @@ impl App {
                     should_invalidate_managers = existing.isolation != project.isolation
                         || existing.network != project.network
                         || existing.mcp_off != project.mcp_off
-                        || existing.main() != project.main();
+                        || existing.main() != project.main()
+                        || existing.folders != project.folders
+                        || existing.hidden_paths != project.hidden_paths
+                        || existing.write_protected_paths != project.write_protected_paths
+                        || existing.blocked_programs != project.blocked_programs
+                        || existing.allow_common_dirs != project.allow_common_dirs;
                     *existing = project.clone();
                 }
                 None => candidate.projects.insert(0, project.clone()),
@@ -8188,7 +8627,7 @@ impl App {
         {
             let mut archived = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
             let before = archived.len();
-            archived.retain(|key| !key.starts_with(&project_prefix));
+            archived.retain(|key, _| !key.starts_with(&project_prefix));
             if archived.len() != before
                 && let Ok(payload) = serde_json::to_string(&*archived)
                 && let Err(e) = superviser_core::paths::write_private(
@@ -9446,8 +9885,130 @@ mod tests {
 
         let reloaded = App::new_with_paths(paths, false).unwrap();
         assert_eq!(reloaded.archived_chats("proj-a"), vec!["chat-1".to_string()]);
+        assert!(reloaded.archived_chat_timestamp("proj-a", "chat-1").is_some());
         reloaded.forget_chat("proj-a", "chat-1").unwrap();
         assert!(reloaded.archived_chats("proj-a").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_auto_cleanup_settings_default_and_null_round_trip() {
+        // Missing field in older settings.json defaults to 7 days + skip_dirty = true.
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.worktree_auto_cleanup_days, Some(7));
+        assert!(legacy.worktree_cleanup_skip_dirty);
+
+        // Explicit `null` disables automatic cleanup instead of snapping back to 7 days.
+        let disabled: Settings =
+            serde_json::from_str(r#"{"worktree_auto_cleanup_days": null, "worktree_cleanup_skip_dirty": false}"#)
+                .unwrap();
+        assert_eq!(disabled.worktree_auto_cleanup_days, None);
+        assert!(!disabled.worktree_cleanup_skip_dirty);
+    }
+
+    #[tokio::test]
+    async fn archived_worktree_cleanup_removes_old_clean_and_skips_dirty_and_recent() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-wt-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let worktrees = dir.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktrees).unwrap();
+
+        // Initialize a tiny git repo with one commit.
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        let app = App::new_with_paths(Paths::at(dir.join("data")), false).unwrap();
+        let proj = app.save_project(Project::new(repo.clone())).unwrap();
+
+        let wt_old_clean = crate::git::create_worktree(&repo, &worktrees, "repo", "old-clean", None)
+            .await
+            .unwrap();
+        let wt_old_dirty = crate::git::create_worktree(&repo, &worktrees, "repo", "old-dirty", None)
+            .await
+            .unwrap();
+        let wt_recent = crate::git::create_worktree(&repo, &worktrees, "repo", "recent", None)
+            .await
+            .unwrap();
+
+        // Make `wt_old_dirty` have an uncommitted edit.
+        std::fs::write(wt_old_dirty.path.join("dirty.txt"), "unsaved\n").unwrap();
+
+        app.set_chat_worktree(
+            &proj.id,
+            "chat-old-clean",
+            Some(ChatWorktree {
+                path: wt_old_clean.path.clone(),
+                branch: wt_old_clean.branch.clone(),
+                base_branch: wt_old_clean.base_branch.clone(),
+            }),
+        )
+        .unwrap();
+        app.set_chat_worktree(
+            &proj.id,
+            "chat-old-dirty",
+            Some(ChatWorktree {
+                path: wt_old_dirty.path.clone(),
+                branch: wt_old_dirty.branch.clone(),
+                base_branch: wt_old_dirty.base_branch.clone(),
+            }),
+        )
+        .unwrap();
+        app.set_chat_worktree(
+            &proj.id,
+            "chat-recent",
+            Some(ChatWorktree {
+                path: wt_recent.path.clone(),
+                branch: wt_recent.branch.clone(),
+                base_branch: wt_recent.base_branch.clone(),
+            }),
+        )
+        .unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let ten_days_ago = now.saturating_sub(10 * 86_400);
+        let one_day_ago = now.saturating_sub(86_400);
+        app.set_chat_archived_at(&proj.id, "chat-old-clean", true, ten_days_ago)
+            .unwrap();
+        app.set_chat_archived_at(&proj.id, "chat-old-dirty", true, ten_days_ago)
+            .unwrap();
+        app.set_chat_archived_at(&proj.id, "chat-recent", true, one_day_ago)
+            .unwrap();
+
+        let report = app
+            .cleanup_archived_worktrees_in(&worktrees, false, false)
+            .await;
+        assert_eq!(report.removed_worktrees, 1, "report={report:?}");
+        assert_eq!(report.skipped_dirty, 1, "report={report:?}");
+        assert!(!wt_old_clean.path.exists());
+        assert!(app.chat_worktree(&proj.id, "chat-old-clean").is_none());
+        // Archived thread record itself stays intact.
+        assert!(app.archived_chat_timestamp(&proj.id, "chat-old-clean").is_some());
+        // Dirty and recent worktrees remain untouched.
+        assert!(wt_old_dirty.path.exists());
+        assert!(wt_recent.path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

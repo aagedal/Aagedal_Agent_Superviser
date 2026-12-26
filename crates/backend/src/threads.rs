@@ -391,16 +391,31 @@ impl ThreadCoordinator {
         while entry.turns.len() > MAX_MIRRORED_TURNS_PER_THREAD {
             entry.turns.pop_front();
         }
+        const MAX_MIRRORED_THREADS: usize = 128;
+        if map.len() > MAX_MIRRORED_THREADS {
+            let current_key = (project_id.to_string(), session_id.to_string());
+            if let Some(oldest_key) = map
+                .iter()
+                .filter(|(k, _)| **k != current_key)
+                .min_by_key(|(_, v)| v.turns.back().map(|t| t.ts_secs).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
     }
 
     /// Checks and records an inter-thread message hop to prevent runaway agent ping-pong loops.
     fn check_and_record_hop(&self, target_project: &str, target_session: &str) -> anyhow::Result<()> {
         let now = Instant::now();
         let mut map = self.hop_history.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, list| {
+            list.retain(|ts| now.duration_since(*ts) < HOP_WINDOW);
+            !list.is_empty()
+        });
         let list = map
             .entry((target_project.to_string(), target_session.to_string()))
             .or_default();
-        list.retain(|ts| now.duration_since(*ts) < HOP_WINDOW);
         if list.len() >= MAX_INTER_THREAD_HOPS as usize {
             bail!(
                 "Inter-thread message limit reached for thread `{target_session}` ({MAX_INTER_THREAD_HOPS} messages within 5 minutes). Ask the user before sending more."
@@ -415,9 +430,12 @@ impl ThreadCoordinator {
     fn check_and_record_spawn(&self, origin_project: &str, origin_session: &str) -> anyhow::Result<()> {
         let now = Instant::now();
         let mut map = self.hop_history.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, list| {
+            list.retain(|ts| now.duration_since(*ts) < HOP_WINDOW);
+            !list.is_empty()
+        });
         let key = (format!("create:{origin_project}"), origin_session.to_string());
         let list = map.entry(key).or_default();
-        list.retain(|ts| now.duration_since(*ts) < HOP_WINDOW);
         if list.len() >= MAX_INTER_THREAD_HOPS as usize {
             bail!(
                 "Thread creation rate limit reached ({MAX_INTER_THREAD_HOPS} threads spawned within 5 minutes). Ask the user before creating more."
@@ -1302,8 +1320,39 @@ async fn exec_thread_create(
     }
 
     let wt_branch = created_wt.as_ref().map(|w| w.branch.clone());
-    let wt_path_for_cleanup = created_wt.as_ref().map(|w| w.path.clone());
     let worktrees_dir = app.paths.worktrees_dir();
+
+    // Ensure a newly created linked worktree is cleaned up even if this future is cancelled
+    // mid-flight (e.g., via `tokio::select!`) while awaiting engine startup or session creation.
+    struct WorktreeCleanupGuard {
+        main_root: std::path::PathBuf,
+        worktrees_dir: std::path::PathBuf,
+        wt_path: Option<std::path::PathBuf>,
+    }
+    impl WorktreeCleanupGuard {
+        fn disarm(&mut self) {
+            self.wt_path = None;
+        }
+    }
+    impl Drop for WorktreeCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(wt_path) = self.wt_path.take() {
+                let main_root = self.main_root.clone();
+                let worktrees_dir = self.worktrees_dir.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = git::remove_worktree(&main_root, &worktrees_dir, &wt_path, true).await;
+                    });
+                }
+            }
+        }
+    }
+    let mut wt_cleanup_guard = WorktreeCleanupGuard {
+        main_root: proj.main().to_path_buf(),
+        worktrees_dir: worktrees_dir.clone(),
+        wt_path: created_wt.as_ref().map(|w| w.path.clone()),
+    };
+
     let launch_res: anyhow::Result<(String, String)> = match dispatch {
         DispatchTarget::Builtin { model_id } => {
             let turn_opts = TurnOptions {
@@ -1360,9 +1409,12 @@ async fn exec_thread_create(
         }
     };
     let (new_sid, harness_key) = match launch_res {
-        Ok(res) => res,
+        Ok(res) => {
+            wt_cleanup_guard.disarm();
+            res
+        }
         Err(e) => {
-            if let Some(wt_path) = wt_path_for_cleanup {
+            if let Some(wt_path) = wt_cleanup_guard.wt_path.take() {
                 let _ = git::remove_worktree(proj.main(), &worktrees_dir, &wt_path, true).await;
             }
             return Err(e);
