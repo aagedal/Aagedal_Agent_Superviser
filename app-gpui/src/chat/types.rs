@@ -450,7 +450,7 @@ pub(super) struct ThreadUiState {
     pub(super) active_skill: Option<superviser_backend::skills::Skill>,
     pub(super) queued_followups: Vec<QueuedFollowup>,
     pub(super) queue_paused: bool,
-    pub(super) scroll_offset_y: Option<Pixels>,
+    pub(super) scroll_offset: Option<gpui_kit::ListOffset>,
 }
 
 #[derive(Clone)]

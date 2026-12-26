@@ -1031,22 +1031,14 @@ impl ChatWindow {
         }
     }
 
-    pub(super) fn scroll_messages_by_pages(&mut self, delta_pages: f32) {
-        let bounds = self.scroll_handle.bounds();
-        let step = (bounds.size.height * 0.8).max(px(160.0)) * delta_pages;
-        let cur = self.scroll_handle.offset();
-        let max = self.scroll_handle.max_offset();
-        let next_y = (cur.y - step).clamp(-max.y, px(0.0));
-        self.scroll_handle.set_offset(point(cur.x, next_y));
-        self.auto_scroll = (max.y + next_y) <= px(16.0);
-        self.last_offset_y = next_y;
+    pub(super) fn scroll_messages_by_pages(&mut self, delta_pages: f32, cx: &mut Context<Self>) {
+        self.transcript_list_view
+            .update(cx, |v, cx| v.scroll_by_pages(delta_pages, cx));
     }
 
-    pub(super) fn scroll_messages_to_top(&mut self) {
-        let cur = self.scroll_handle.offset();
-        self.scroll_handle.set_offset(point(cur.x, px(0.0)));
-        self.auto_scroll = self.scroll_handle.max_offset().y <= px(0.0);
-        self.last_offset_y = px(0.0);
+    pub(super) fn scroll_messages_to_top(&mut self, cx: &mut Context<Self>) {
+        self.transcript_list_view
+            .update(cx, |v, cx| v.scroll_to_top(cx));
     }
 
     pub(super) fn respond_pending_permission(&mut self, allow: bool, cx: &mut Context<Self>) -> bool {
@@ -2493,6 +2485,8 @@ impl ChatWindow {
             self.memory_notice = None;
             self.focus_composer(window, cx);
             cx.notify();
+        } else if self.show_terminal_find {
+            self.toggle_terminal_find(window, cx);
         } else if self.show_transcript_find {
             self.show_transcript_find = false;
             self.transcript_find_input
@@ -2678,24 +2672,21 @@ impl ChatWindow {
         if !mods.platform && !mods.control {
             match key {
                 "pageup" if !text_focused || mods.alt => {
-                    self.scroll_messages_by_pages(-1.0);
+                    self.scroll_messages_by_pages(-1.0, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
                 "pagedown" if !text_focused || mods.alt => {
-                    self.scroll_messages_by_pages(1.0);
+                    self.scroll_messages_by_pages(1.0, cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
                 "home" if !text_focused && !mods.alt => {
-                    self.scroll_messages_to_top();
+                    self.scroll_messages_to_top(cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
                 "end" if !text_focused && !mods.alt => {
-                    self.jump_to_bottom();
+                    self.transcript_list_view
+                        .update(cx, |v, cx| v.jump_to_bottom(cx));
                     cx.stop_propagation();
-                    cx.notify();
                 }
                 _ => {}
             }

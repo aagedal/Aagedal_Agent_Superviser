@@ -700,47 +700,15 @@ impl ChatWindow {
                 .text_color(p.muted.opacity(0.75)),
             );
 
-        let make_tops_canvas = |indices: Vec<usize>| {
-            let tops_ref = self.block_content_tops.clone();
-            let scroll_handle = self.scroll_handle.clone();
-            canvas(
-                move |bounds: Bounds<Pixels>, _, _| {
-                    let vp = scroll_handle.bounds();
-                    let off_y = scroll_handle.offset().y;
-                    let content_y = (bounds.origin.y - vp.origin.y - off_y).as_f32();
-                    if content_y.is_finite() {
-                        let mut map = tops_ref.borrow_mut();
-                        for &bidx in &indices {
-                            map.insert(bidx, content_y);
-                        }
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(px(0.0))
-        };
-
+        let _ = block_indices;
         let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
         if group_open {
             if pure_cli.is_some() {
-                for (i, block) in blocks.iter().enumerate() {
-                    let bidx = block_indices.get(i).copied();
-                    let el = self.render_work_item(block, loaded_model_name, p, window, cx);
-                    if let Some(orig_idx) = bidx {
-                        items.push(
-                            div()
-                                .relative()
-                                .w_full()
-                                .child(el)
-                                .child(make_tops_canvas(vec![orig_idx]))
-                                .into_any_element(),
-                        );
-                    } else {
-                        items.push(el.into_any_element());
-                    }
+                for block in blocks {
+                    items.push(
+                        self.render_work_item(block, loaded_model_name, p, window, cx)
+                            .into_any_element(),
+                    );
                 }
             } else {
                 let sub_ranges = cli_sub_group_ranges(blocks);
@@ -755,10 +723,6 @@ impl ChatWindow {
                             }
                             _ => "shell".into(),
                         };
-                        let sub_indices: Vec<usize> = block_indices
-                            .get(cstart..cend)
-                            .map(|s| s.to_vec())
-                            .unwrap_or_default();
                         let sub_el = self.render_cli_sub_group(
                             cid,
                             &cli_name,
@@ -768,47 +732,24 @@ impl ChatWindow {
                             window,
                             cx,
                         );
-                        items.push(
-                            div()
-                                .relative()
-                                .w_full()
-                                .child(sub_el)
-                                .when(!sub_indices.is_empty(), |d| {
-                                    d.child(make_tops_canvas(sub_indices))
-                                })
-                                .into_any_element(),
-                        );
+                        items.push(sub_el.into_any_element());
                         idx = cend;
                     } else {
-                        let bidx = block_indices.get(idx).copied();
-                        let el = self.render_work_item(&blocks[idx], loaded_model_name, p, window, cx);
-                        if let Some(orig_idx) = bidx {
-                            items.push(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .child(el)
-                                    .child(make_tops_canvas(vec![orig_idx]))
-                                    .into_any_element(),
-                            );
-                        } else {
-                            items.push(el.into_any_element());
-                        }
+                        items.push(
+                            self.render_work_item(&blocks[idx], loaded_model_name, p, window, cx)
+                                .into_any_element(),
+                        );
                         idx += 1;
                     }
                 }
             }
         }
 
-        let group_indices = block_indices.to_vec();
         v_flex()
             .relative()
             .w_full()
             .flex_shrink_0()
             .gap(px(2.0))
-            .when(!group_open && !group_indices.is_empty(), |col| {
-                col.child(make_tops_canvas(group_indices))
-            })
             .child(header)
             .when(group_open, |col| {
                 col.child(
@@ -1110,8 +1051,12 @@ impl ChatWindow {
                         .text_xs()
                         .text_color(p.text.opacity(0.88))
                         .child(
-                            TextView::markdown(("md-thought", block_id), text.to_string())
-                                .selectable(true),
+                            self.cached_markdown_text_view(
+                                transcript_list::MarkdownCacheKey::Thought(block_id),
+                                text,
+                                cx,
+                            )
+                            .selectable(true),
                         ),
                 )
             })
@@ -1952,6 +1897,83 @@ impl ChatWindow {
         out
     }
 
+    /// Computes per-turn edit summaries for turns that ended in a `StatusNote` (stopped or
+    /// errored) after modifying files without a subsequent non-empty `Assistant` reply.
+    /// Returns `status_block_idx -> (file_count, adds, dels, is_latest_edit_turn, user_msg_index)`.
+    pub(super) fn compute_failed_turn_edit_summaries(
+        blocks: &[ChatBlock],
+    ) -> HashMap<usize, (usize, usize, usize, bool, Option<usize>)> {
+        let is_successful_edit = |tc: &ToolCallBlock| -> bool {
+            (matches!(tc.kind.as_str(), "edit" | "delete" | "move") || !tc.diff.is_empty())
+                && !matches!(
+                    tc.status.as_str(),
+                    "declined"
+                        | "failed"
+                        | "blocked"
+                        | "blocked by guard"
+                        | "running…"
+                        | "waiting for you"
+                )
+        };
+        let last_edit_idx = blocks
+            .iter()
+            .rposition(|b| matches!(b, ChatBlock::ToolCall(tc) if is_successful_edit(tc)));
+        let Some(last_edit_idx) = last_edit_idx else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        let mut files: HashSet<&str> = HashSet::new();
+        let mut adds = 0usize;
+        let mut dels = 0usize;
+        let mut count = 0usize;
+        let mut turn_user_msg_idx: Option<usize> = None;
+        let mut had_assistant_after_edits = false;
+
+        for (pos, b) in blocks.iter().enumerate() {
+            match b {
+                ChatBlock::User { msg_index, .. } => {
+                    files.clear();
+                    adds = 0;
+                    dels = 0;
+                    count = 0;
+                    turn_user_msg_idx = *msg_index;
+                    had_assistant_after_edits = false;
+                }
+                ChatBlock::ToolCall(tc) if is_successful_edit(tc) => {
+                    count += 1;
+                    had_assistant_after_edits = false;
+                    let subj = tc.subject.trim();
+                    if !subj.is_empty() {
+                        files.insert(subj);
+                    }
+                    for line in &tc.diff {
+                        match line.kind {
+                            DiffKind::Add => adds += 1,
+                            DiffKind::Del => dels += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => {
+                    had_assistant_after_edits = true;
+                }
+                ChatBlock::StatusNote { text, is_error }
+                    if count > 0
+                        && !had_assistant_after_edits
+                        && (*is_error || text == "Stopped.") =>
+                {
+                    let is_latest = last_edit_idx <= pos;
+                    out.insert(
+                        pos,
+                        (files.len().max(1), adds, dels, is_latest, turn_user_msg_idx),
+                    );
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_block(
         &self,
@@ -1968,8 +1990,8 @@ impl ChatWindow {
 
         let find_match_state: Option<(bool, usize, usize)> = if self.show_transcript_find {
             active_find_matches
-                .iter()
-                .position(|&idx| idx == block_idx)
+                .binary_search(&block_idx)
+                .ok()
                 .map(|pos| {
                     let active_pos =
                         self.transcript_find_idx % active_find_matches.len().max(1);
@@ -2120,9 +2142,6 @@ impl ChatWindow {
                                                                     this.expanded_user_prompts
                                                                         .insert(block_idx);
                                                                 }
-                                                                this.block_content_tops
-                                                                    .borrow_mut()
-                                                                    .clear();
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -2351,15 +2370,19 @@ impl ChatWindow {
                                     .w_full()
                                     .text_sm()
                                     .child(
-                                        TextView::markdown(("md-msg", block_id), text.clone())
-                                            .selectable(true)
-                                            .code_block_actions(make_code_block_actions(
-                                                block_id,
-                                                None,
-                                                chat_entity,
-                                                p,
-                                                loaded_model_name,
-                                            )),
+                                        self.cached_markdown_text_view(
+                                            transcript_list::MarkdownCacheKey::Message(block_id),
+                                            text,
+                                            cx,
+                                        )
+                                        .selectable(true)
+                                        .code_block_actions(make_code_block_actions(
+                                            block_id,
+                                            None,
+                                            chat_entity,
+                                            p,
+                                            loaded_model_name,
+                                        )),
                                     ),
                             )
                         } else {
@@ -2376,20 +2399,21 @@ impl ChatWindow {
                                                 .w_full()
                                                 .text_sm()
                                                 .child(
-                                                    TextView::markdown(
-                                                        ("md-msg-seg", seg_seed as usize),
-                                                        md.clone(),
+                                                    self.cached_markdown_text_view(
+                                                        transcript_list::MarkdownCacheKey::MessageSegment(seg_seed),
+                                                        md,
+                                                        cx,
                                                     )
-                                                        .selectable(true)
-                                                        .code_block_actions(
-                                                            make_code_block_actions(
-                                                                block_id,
-                                                                Some(seg_ix),
-                                                                chat_entity.clone(),
-                                                                p,
-                                                                loaded_model_name.clone(),
-                                                            ),
+                                                    .selectable(true)
+                                                    .code_block_actions(
+                                                        make_code_block_actions(
+                                                            block_id,
+                                                            Some(seg_ix),
+                                                            chat_entity.clone(),
+                                                            p,
+                                                            loaded_model_name.clone(),
                                                         ),
+                                                    ),
                                                 )
                                                 .into_any_element(),
                                             visuals::MarkdownPart::Visual { raw, spec } => {
@@ -3097,15 +3121,19 @@ impl ChatWindow {
                                 .text_xs()
                                 .text_color(p.muted)
                                 .child(
-                                    TextView::markdown(("md-compact", block_id), summary.clone())
-                                        .selectable(true)
-                                        .code_block_actions(make_code_block_actions(
-                                            block_id,
-                                            None,
-                                            cx.entity().clone(),
-                                            p,
-                                            self.loaded_explain_model().map(|(_, name)| name),
-                                        )),
+                                    self.cached_markdown_text_view(
+                                        transcript_list::MarkdownCacheKey::Compaction(block_id),
+                                        summary,
+                                        cx,
+                                    )
+                                    .selectable(true)
+                                    .code_block_actions(make_code_block_actions(
+                                        block_id,
+                                        None,
+                                        cx.entity().clone(),
+                                        p,
+                                        self.loaded_explain_model().map(|(_, name)| name),
+                                    )),
                                 ),
                         )
                     })
@@ -3132,80 +3160,217 @@ impl ChatWindow {
                 } else {
                     text.clone()
                 };
-                h_flex()
+                let failed_edits = (!self.busy
+                    && !self.compacting
+                    && status_idx > 0
+                    && (*is_error || text == "Stopped."))
+                    .then(|| {
+                        Self::compute_failed_turn_edit_summaries(&self.blocks)
+                            .get(&status_idx)
+                            .copied()
+                    })
+                    .flatten();
+                let failed_review_scope =
+                    if self.engine == ChatEngine::Builtin && !self.checkpoints.is_empty() {
+                        DiffScope::ThisChat
+                    } else {
+                        DiffScope::WorkingTree
+                    };
+                v_flex()
                     .w_full()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .rounded(px(6.0))
-                    .bg(if *is_error {
-                        p.bad.opacity(0.14)
-                    } else {
-                        p.chip
-                    })
-                    .text_color(if *is_error { p.bad } else { p.muted })
-                    .text_xs()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                TextView::markdown(("status-note", status_idx), status_md)
-                                    .selectable(true),
-                            ),
-                    )
+                    .gap_1p5()
                     .child(
                         h_flex()
+                            .w_full()
                             .flex_shrink_0()
-                            .gap_1()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
                             .items_center()
-                            .when(*is_error, |row| {
-                                row.child(
-                                    Button::new(("copy-status-note", status_idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(if copied_status {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .label(if copied_status { "Copied" } else { "Copy" })
-                                        .tooltip("Copy error message")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_text.clone(),
-                                            ));
-                                            this.copied_block = Some(status_copy_id);
-                                            cx.notify();
-                                            cx.spawn(async move |this, cx| {
-                                                cx.background_executor()
-                                                    .timer(Duration::from_secs(2))
-                                                    .await;
-                                                let _ = this.update(cx, |this, cx| {
-                                                    if this.copied_block == Some(status_copy_id) {
-                                                        this.copied_block = None;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            })
-                                            .detach();
-                                        })),
-                                )
+                            .justify_between()
+                            .rounded(px(6.0))
+                            .bg(if *is_error {
+                                p.bad.opacity(0.14)
+                            } else {
+                                p.chip
                             })
-                            .when(can_retry, |row| {
-                                row.child(
-                                    Button::new(("retry-last-turn", status_idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Retry")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.retry_last_turn(window, cx);
-                                        })),
-                                )
-                            }),
+                            .text_color(if *is_error { p.bad } else { p.muted })
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        self.cached_markdown_text_view(
+                                            transcript_list::MarkdownCacheKey::StatusNote(
+                                                status_idx,
+                                            ),
+                                            &status_md,
+                                            cx,
+                                        )
+                                        .selectable(true),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(*is_error, |row| {
+                                        row.child(
+                                            Button::new(("copy-status-note", status_idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(if copied_status {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                })
+                                                .label(if copied_status {
+                                                    "Copied"
+                                                } else {
+                                                    "Copy"
+                                                })
+                                                .tooltip("Copy error message")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_text.clone(),
+                                                        ),
+                                                    );
+                                                    this.copied_block = Some(status_copy_id);
+                                                    cx.notify();
+                                                    cx.spawn(async move |this, cx| {
+                                                        cx.background_executor()
+                                                            .timer(Duration::from_secs(2))
+                                                            .await;
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            if this.copied_block
+                                                                == Some(status_copy_id)
+                                                            {
+                                                                this.copied_block = None;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    })
+                                                    .detach();
+                                                })),
+                                        )
+                                    })
+                                    .when(can_retry, |row| {
+                                        row.child(
+                                            Button::new(("retry-last-turn", status_idx))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Retry")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.retry_last_turn(window, cx);
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when_some(
+                        failed_edits,
+                        |col, (file_count, adds, dels, is_latest, turn_user_msg_idx)| {
+                            let turn_scope = if self.engine == ChatEngine::Builtin
+                                && let Some(u_idx) = turn_user_msg_idx
+                                && self.checkpoints.contains(&u_idx)
+                            {
+                                DiffScope::Turn(u_idx)
+                            } else {
+                                failed_review_scope
+                            };
+                            let can_undo = is_latest
+                                && self.engine == ChatEngine::Builtin
+                                && !self.chat_mode.is_plan()
+                                && !self.checkpoint_busy
+                                && !self.checkpoints.is_empty();
+                            col.child(
+                                h_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(crate::design::radius::SM)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.warn.opacity(0.4))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(p.text)
+                                                    .child(format!(
+                                                        "Partial edits left behind ({} {})",
+                                                        file_count,
+                                                        if file_count == 1 {
+                                                            "file"
+                                                        } else {
+                                                            "files"
+                                                        }
+                                                    )),
+                                            )
+                                            .when(adds > 0 || dels > 0, |row| {
+                                                row.child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .font_family(crate::design::font::MONO)
+                                                        .text_size(px(10.5))
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.good)
+                                                                .child(format!("+{adds}")),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.bad)
+                                                                .child(format!("-{dels}")),
+                                                        ),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                Button::new(("failed-turn-diff", status_idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Review diff")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_diff_drawer(
+                                                                Some(turn_scope),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .when(can_undo, |row| {
+                                                row.child(
+                                                    Button::new(("failed-turn-undo", status_idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("↩ Undo")
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.undo_latest_checkpoint(cx);
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        },
                     )
             }
             ChatBlock::SessionDivider { id, label } => div()
@@ -3273,25 +3438,7 @@ impl ChatWindow {
         } else {
             inner
         };
-        let tops_ref = self.block_content_tops.clone();
-        let scroll_handle = self.scroll_handle.clone();
-        result.relative().child(
-            canvas(
-                move |bounds: Bounds<Pixels>, _, _| {
-                    let vp = scroll_handle.bounds();
-                    let off_y = scroll_handle.offset().y;
-                    let content_y = (bounds.origin.y - vp.origin.y - off_y).as_f32();
-                    if content_y.is_finite() {
-                        tops_ref.borrow_mut().insert(block_idx, content_y);
-                    }
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size(px(0.0)),
-        )
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5621,5 +5768,77 @@ echo foo \\
         assert_eq!(summaries.get(&10), Some(&(2, 5, 1, false)));
         assert_eq!(summaries.get(&20), Some(&(1, 4, 2, true)));
         assert_eq!(summaries.get(&30), None);
+    }
+
+    #[test]
+    fn compute_failed_turn_edit_summaries_captures_stopped_and_errored_partial_edits() {
+        let make_edit = |id: usize, subject: &str, adds: usize, dels: usize| {
+            let mut diff = Vec::new();
+            for _ in 0..adds {
+                diff.push(DiffLine {
+                    kind: DiffKind::Add,
+                    text: "+line".into(),
+                });
+            }
+            for _ in 0..dels {
+                diff.push(DiffLine {
+                    kind: DiffKind::Del,
+                    text: "-line".into(),
+                });
+            }
+            ChatBlock::ToolCall(Box::new(ToolCallBlock {
+                id,
+                call_id: format!("c{id}"),
+                kind: "edit".into(),
+                verb: "Edit".into(),
+                subject: subject.into(),
+                status: String::new(),
+                open: false,
+                diff,
+                output: None,
+                approval: None,
+                raw: Value::Null,
+            }))
+        };
+        let blocks = vec![
+            ChatBlock::User {
+                key: None,
+                text: "Turn 1 (completed)".into(),
+                images: Vec::new(),
+                msg_index: Some(0),
+                steered: false,
+            },
+            make_edit(1, "src/ok.rs", 2, 1),
+            ChatBlock::Assistant {
+                id: 10,
+                key: "a1".into(),
+                raw_text: "All done".into(),
+                text: "All done".into(),
+                guard_notes: Vec::new(),
+                msg_index: Some(1),
+            },
+            ChatBlock::StatusNote {
+                text: "Stopped.".into(),
+                is_error: false,
+            },
+            ChatBlock::User {
+                key: None,
+                text: "Turn 2 (failed mid-edit)".into(),
+                images: Vec::new(),
+                msg_index: Some(2),
+                steered: false,
+            },
+            make_edit(2, "src/partial.rs", 5, 2),
+            ChatBlock::StatusNote {
+                text: "Connection dropped".into(),
+                is_error: true,
+            },
+        ];
+
+        let failed = ChatWindow::compute_failed_turn_edit_summaries(&blocks);
+        // StatusNote at idx 3 followed a completed assistant reply -> not a failed-turn edit.
+        assert_eq!(failed.get(&3), None);
+        // StatusNote at idx 6 followed an edit with no assistant reply -> captured with latest=true.
+        assert_eq!(failed.get(&6), Some(&(1, 5, 2, true, Some(2))));
     }
 }

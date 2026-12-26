@@ -4,13 +4,9 @@
 
 use super::*;
 
-/// Default number of most-recent user turns mounted eagerly in the GPUI transcript.
-/// Older turns stay collapsed behind a one-click `"Show earlier N turns"` bar (and auto-reveal
-/// on Minimap or Transcript Find jumps) so opening 100–200+ turn threads stays fast.
-pub(super) const DEFAULT_VISIBLE_TURNS: usize = 24;
-
 /// Computes `(start_block_idx, hidden_turn_count)` for trailing turn windowing.
 /// Returns `(0, 0)` when `visible_turns` is `None` or the thread has `<= limit` user turns.
+#[cfg(test)]
 pub(super) fn compute_visible_window_start(
     blocks: &[ChatBlock],
     visible_turns: Option<usize>,
@@ -35,6 +31,7 @@ pub(super) fn compute_visible_window_start(
 
 /// Returns the updated `visible_turn_window` needed to ensure `block_idx` is mounted
 /// (with a small leading buffer of 4 turns, or `None` when reaching the start of the thread).
+#[cfg(test)]
 pub(super) fn window_for_block_idx(
     blocks: &[ChatBlock],
     current_window: Option<usize>,
@@ -366,7 +363,6 @@ pub(super) fn derive_turn_folds(
 impl ChatWindow {
     pub(super) fn cycle_tool_visibility(&mut self, cx: &mut Context<Self>) {
         self.tool_visibility = self.tool_visibility.next();
-        self.block_content_tops.borrow_mut().clear();
         self.show_toast(
             format!("Tool calls in chat: {}", self.tool_visibility.label()),
             None,
@@ -402,7 +398,6 @@ impl ChatWindow {
                 if !this.expanded_turn_folds.remove(&turn_key) {
                     this.expanded_turn_folds.insert(turn_key);
                 }
-                this.block_content_tops.borrow_mut().clear();
                 cx.notify();
             }))
             .child(

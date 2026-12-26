@@ -28,7 +28,7 @@ use gpui_kit::{
     ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, canvas, div, hsla, img, point, px, rgb,
+    Subscription, Window, canvas, div, hsla, img, px, rgb,
 };
 use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
@@ -95,6 +95,7 @@ mod side_chat;
 mod sidebar_list;
 mod skills_panel;
 mod subagents_panel;
+mod transcript_list;
 mod turn_folding;
 mod types;
 mod ux_enhancements;
@@ -333,9 +334,12 @@ pub struct ChatWindow {
     next_image_id: usize,
     confirm_delete_chat: Option<(String, String, String, ChatEngine)>, // (project_id, chat_id, title, engine)
     composer: Entity<TextareaState>,
-    scroll_handle: ScrollHandle,
-    auto_scroll: bool,
-    last_offset_y: Pixels,
+    transcript_list_state: gpui_kit::ListState,
+    transcript_snapshot: std::rc::Rc<std::cell::RefCell<transcript_list::TranscriptSnapshot>>,
+    transcript_list_view: Entity<transcript_list::TranscriptListView>,
+    timeline_minimap_view: Entity<transcript_list::TimelineMinimapView>,
+    transcript_synced_chat_gen: u64,
+    markdown_state_cache: std::cell::RefCell<transcript_list::MarkdownStateCache>,
     busy: bool,
     working_since: Option<Instant>,
     working_phase: WorkingPhase,
@@ -487,6 +491,7 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
+    file_viewer_selection: Option<(usize, usize)>,
     pending_user_questions_by_session:
         HashMap<String, std::collections::VecDeque<ask_user_card::PendingUserQuestion>>,
     ask_user_other_input: Entity<InputState>,
@@ -503,6 +508,12 @@ pub struct ChatWindow {
     terminal_next_tab_id: usize,
     terminal_cmd_input: Entity<InputState>,
     _terminal_cmd_sub: Subscription,
+    show_terminal_find: bool,
+    terminal_find_input: Entity<InputState>,
+    _terminal_find_sub: Subscription,
+    terminal_find_idx: usize,
+    terminal_output_scroll: ScrollHandle,
+    draft_persist_gen: u64,
     preview_url_input: Entity<InputState>,
     _preview_url_sub: Subscription,
     detected_preview_urls: Vec<String>,
@@ -534,23 +545,17 @@ pub struct ChatWindow {
     transcript_find_input: Entity<InputState>,
     _transcript_find_sub: Subscription,
     transcript_find_idx: usize,
-    // Thread chapter indicator (TimelineMinimap) + exact block scroll coordinates
-    block_content_tops: std::rc::Rc<std::cell::RefCell<HashMap<usize, f32>>>,
+    // Thread chapter indicator (TimelineMinimap) item cache
     minimap_items_cache: std::cell::RefCell<Option<minimap::MinimapCacheEntry>>,
-    minimap_last_visible_turns: std::cell::RefCell<(Vec<bool>, Option<usize>)>,
-    minimap_hover_idx: Option<usize>,
-    minimap_rail_hovered: bool,
-    minimap_rail_bounds: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
     // Opening highlighted files
     file_open_error: Option<String>,
     // Collapsible work sections (hammer groups + consecutive same-CLI command sub-groups)
     expanded_work_groups: HashSet<usize>,
     expanded_cli_groups: HashSet<usize>,
-    // Whole-turn folding, tool-call visibility mode, long-thread turn windowing, and long user-prompt folding
+    // Whole-turn folding, tool-call visibility mode, and long user-prompt folding
     tool_visibility: turn_folding::ToolCallVisibility,
     expanded_turn_folds: HashSet<usize>,
     expanded_user_prompts: HashSet<usize>,
-    visible_turn_window: Option<usize>,
     show_shortcuts_help: bool,
     show_command_palette: bool,
     command_palette_search: Entity<InputState>,
@@ -574,8 +579,8 @@ pub struct ChatWindow {
     stream_notify_pending: bool,
     initial_probes_started: bool,
     // Pending scroll offset restored after async chat load completes (prevents loading frame reset)
-    pending_restore_scroll_y: Option<Pixels>,
-    // Pending `(chat_gen, block_idx)` jump applied after expanding windowed turns or collapsed folds
+    pending_restore_scroll_offset: Option<gpui_kit::ListOffset>,
+    // Pending `(chat_gen, block_idx)` jump applied after expanding collapsed folds
     pending_jump_block: Option<(u64, usize)>,
     // Render-time caches for filesystem `stat` lookups and context breakdown (cleared on turn end / session switch)
     mentioned_files_cache: std::cell::RefCell<MentionedFilesCache>,
@@ -993,6 +998,34 @@ impl ChatWindow {
                 }
             },
         );
+        let terminal_find_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Find in terminal output… (Enter next, Shift+Enter prev)")
+        });
+        let terminal_find_sub = cx.subscribe_in(
+            &terminal_find_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.terminal_find_idx = 0;
+                    if let Some(tab) = this
+                        .active_terminal_tab
+                        .or_else(|| this.terminal_tabs.first().map(|t| t.id))
+                        .and_then(|id| this.terminal_tabs.iter().find(|t| t.id == id))
+                    {
+                        let q = this.terminal_find_input.read(cx).value().to_string();
+                        if let Some(&first_line) = tab.find_matching_lines(&q).first() {
+                            this.terminal_output_scroll.scroll_to_item(first_line);
+                        }
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_terminal_find(!*shift, cx);
+                }
+                _ => {}
+            },
+        );
         let preview_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("http://localhost:3000")
         });
@@ -1161,6 +1194,11 @@ impl ChatWindow {
                     if let Some(sid) = this.active_session.as_deref() {
                         this.done_sessions.remove(sid);
                     }
+                    if this.composer.read(cx).value().trim().is_empty() {
+                        this.flush_composer_drafts_to_disk(cx);
+                    } else {
+                        this.schedule_draft_persist(cx);
+                    }
                     let val = this.composer.read(cx).value().trim_start().to_string();
                     if this.slash_dismissed_query.as_deref() != Some(val.as_str()) {
                         this.slash_dismissed_query = None;
@@ -1327,11 +1365,57 @@ impl ChatWindow {
         let sidebar_list_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
             sidebar_list::SidebarListSnapshot::default(),
         ));
+        let persisted_drafts =
+            ux_enhancements::load_composer_drafts(&backend.app.paths.data);
+        let initial_draft_text = persisted_drafts
+            .get(&(selected_project.clone(), None))
+            .cloned();
+        if let Some(draft) = initial_draft_text.as_deref()
+            && !draft.trim().is_empty()
+        {
+            composer.update(cx, |s, cx| s.set_value(draft.to_string(), window, cx));
+        }
+        let initial_thread_ui_states: HashMap<(Option<String>, Option<String>), ThreadUiState> =
+            persisted_drafts
+                .into_iter()
+                .map(|(key, draft_text)| {
+                    (
+                        key,
+                        ThreadUiState {
+                            draft_text,
+                            ..ThreadUiState::default()
+                        },
+                    )
+                })
+                .collect();
+
         let chat_entity_for_sidebar = cx.entity();
         let snap_for_sidebar = sidebar_list_snapshot.clone();
         let sidebar_list_view = cx.new(|cx| {
             sidebar_list::SidebarListView::new(chat_entity_for_sidebar, snap_for_sidebar, cx)
         });
+        let transcript_list_state = gpui_kit::ListState::new(
+            0,
+            gpui_kit::ListAlignment::Top,
+            transcript_list::TRANSCRIPT_LIST_OVERDRAW,
+        );
+        transcript_list_state.set_follow_mode(gpui_kit::FollowMode::Tail);
+        let transcript_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
+            transcript_list::TranscriptSnapshot::default(),
+        ));
+        let timeline_minimap_view = {
+            let chat_ent = cx.entity();
+            let snap = transcript_snapshot.clone();
+            let ls = transcript_list_state.clone();
+            cx.new(|cx| transcript_list::TimelineMinimapView::new(chat_ent, snap, ls, cx))
+        };
+        let transcript_list_view = {
+            let chat_ent = cx.entity();
+            let snap = transcript_snapshot.clone();
+            let ls = transcript_list_state.clone();
+            let mm = timeline_minimap_view.downgrade();
+            cx.new(|cx| transcript_list::TranscriptListView::new(chat_ent, snap, ls, mm, cx))
+        };
         let mut this = Self {
             backend,
             focus_handle,
@@ -1549,9 +1633,14 @@ impl ChatWindow {
             next_image_id: 1,
             confirm_delete_chat: None,
             composer,
-            scroll_handle: ScrollHandle::new(),
-            auto_scroll: true,
-            last_offset_y: px(0.0),
+            transcript_list_state,
+            transcript_snapshot,
+            transcript_list_view,
+            timeline_minimap_view,
+            transcript_synced_chat_gen: u64::MAX,
+            markdown_state_cache: std::cell::RefCell::new(
+                transcript_list::MarkdownStateCache::default(),
+            ),
             busy: false,
             working_since: None,
             working_phase: WorkingPhase::ReadingPrompt,
@@ -1560,7 +1649,7 @@ impl ChatWindow {
             pending_approvals_by_session: HashMap::new(),
             done_sessions: HashSet::new(),
             errored_sessions: HashSet::new(),
-            thread_ui_states: HashMap::new(),
+            thread_ui_states: initial_thread_ui_states,
             toast: None,
             slash_menu_scroll: ScrollHandle::new(),
             creating_session: false,
@@ -1686,6 +1775,7 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
+            file_viewer_selection: None,
             pending_user_questions_by_session: HashMap::new(),
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
@@ -1699,6 +1789,12 @@ impl ChatWindow {
             terminal_next_tab_id: 0,
             terminal_cmd_input,
             _terminal_cmd_sub: terminal_cmd_sub,
+            show_terminal_find: false,
+            terminal_find_input,
+            _terminal_find_sub: terminal_find_sub,
+            terminal_find_idx: 0,
+            terminal_output_scroll: ScrollHandle::new(),
+            draft_persist_gen: 0,
             preview_url_input,
             _preview_url_sub: preview_url_sub,
             detected_preview_urls: Vec::new(),
@@ -1728,19 +1824,13 @@ impl ChatWindow {
             transcript_find_input,
             _transcript_find_sub: transcript_find_sub,
             transcript_find_idx: 0,
-            block_content_tops: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
             minimap_items_cache: std::cell::RefCell::new(None),
-            minimap_last_visible_turns: std::cell::RefCell::new((Vec::new(), None)),
-            minimap_hover_idx: None,
-            minimap_rail_hovered: false,
-            minimap_rail_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             file_open_error: None,
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
-            visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
             show_shortcuts_help: false,
             show_command_palette: false,
             command_palette_search,
@@ -1762,7 +1852,7 @@ impl ChatWindow {
             isolation_choices: HashMap::new(),
             stream_notify_pending: false,
             initial_probes_started: false,
-            pending_restore_scroll_y: None,
+            pending_restore_scroll_offset: None,
             pending_jump_block: None,
             mentioned_files_cache: std::cell::RefCell::new(HashMap::new()),
             project_file_cache: std::cell::RefCell::new(HashMap::new()),
@@ -4693,7 +4783,7 @@ impl ChatWindow {
 
         // Sticky approval card right above the composer when scrolled away from the inline card.
         if !centered
-            && !self.auto_scroll
+            && !self.is_following_tail()
             && let Some(approval_card) = self.render_sticky_approval_dock(steer_supported, p, cx)
         {
             dock = dock.child(approval_card);
@@ -4970,8 +5060,14 @@ impl ChatWindow {
                             let jump_idx = q.source_block_idx;
                             let source_project_id = q.source_project_id.clone();
                             let source_session_id = q.source_session_id.clone();
+                            let source_file = q.source_file.clone();
+                            let is_file_quote = source_file.is_some();
                             let label = q.label.clone();
-                            let tip = format!("“{}” — click to jump to source", q.excerpt);
+                            let tip = if is_file_quote {
+                                format!("{label} — click to open in Files viewer")
+                            } else {
+                                format!("“{}” — click to jump to source", q.excerpt)
+                            };
                             h_flex()
                                 .id(("composer-quote-chip", rm_id))
                                 .cursor_pointer()
@@ -4987,6 +5083,14 @@ impl ChatWindow {
                                 .hover(|d| d.bg(p.accent.opacity(0.16)))
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some((ref rel_path, start_line, _)) = source_file {
+                                        this.open_file_in_viewer(
+                                            rel_path.clone(),
+                                            Some(start_line),
+                                            cx,
+                                        );
+                                        return;
+                                    }
                                     if source_project_id != this.selected_project
                                         || source_session_id != this.active_session
                                         || jump_idx >= this.blocks.len()
@@ -5014,7 +5118,6 @@ impl ChatWindow {
                                         }
                                     }
                                     if expanded {
-                                        this.block_content_tops.borrow_mut().clear();
                                         this.pending_jump_block = Some((this.chat_gen, jump_idx));
                                         cx.notify();
                                     } else {
@@ -5022,10 +5125,14 @@ impl ChatWindow {
                                     }
                                 }))
                                 .child(
-                                    Icon::new(IconName::MessageSquare)
-                                        .size(px(11.0))
-                                        .flex_shrink_0()
-                                        .text_color(p.accent),
+                                    Icon::new(if is_file_quote {
+                                        IconName::FileCode
+                                    } else {
+                                        IconName::MessageSquare
+                                    })
+                                    .size(px(11.0))
+                                    .flex_shrink_0()
+                                    .text_color(p.accent),
                                 )
                                 .child(
                                     div()
@@ -5035,7 +5142,11 @@ impl ChatWindow {
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(format!("“{label}”")),
+                                        .child(if is_file_quote {
+                                            label
+                                        } else {
+                                            format!("“{label}”")
+                                        }),
                                 )
                                 .child(
                                     Button::new(("composer-quote-rm", rm_id))
@@ -7104,9 +7215,6 @@ impl Drop for RenderPerfGuard {
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut _perf_guard = RenderPerfGuard::start(self.blocks.len(), self.busy);
-        if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
-            self.sync_scroll_state();
-        }
         if let Some((target_gen, target_block)) = self.pending_jump_block.take()
             && target_gen == self.chat_gen
         {
@@ -7810,181 +7918,18 @@ impl Render for ChatWindow {
         // Never flash the centered empty-state hero while an existing thread is loading from disk.
         let centered_empty =
             is_empty && proj.is_some() && self.loading_chat_gen.is_none() && self.active_session.is_none();
-        let mut rendered_blocks: Vec<gpui_kit::AnyElement> = Vec::new();
         let turn_folds = self.turn_folds_cached();
         let turn_edit_summaries = self.turn_edit_summaries_cached();
-        let loaded_explain_ref = loaded_explain_model_name.as_deref();
         let active_find_matches: Vec<usize> = if self.show_transcript_find {
             let q = self.transcript_find_input.read(cx).value().to_string();
             self.transcript_find_matches(&q)
         } else {
             Vec::new()
         };
-        let (render_start_idx, hidden_earlier_turns) =
-            turn_folding::compute_visible_window_start(&self.blocks, self.visible_turn_window);
-        if hidden_earlier_turns > 0 {
-            let step = turn_folding::DEFAULT_VISIBLE_TURNS;
-            let show_more_count = hidden_earlier_turns.min(step);
-            let plural = if hidden_earlier_turns == 1 { "" } else { "s" };
-            rendered_blocks.push(
-                h_flex()
-                    .id("earlier-turns-window-bar")
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .rounded(crate::design::radius::SM)
-                    .bg(p.surface_subtle)
-                    .border_1()
-                    .border_color(p.line.opacity(0.75))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!(
-                                "{hidden_earlier_turns} earlier turn{plural} collapsed for fast scrolling"
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .items_center()
-                            .child(
-                                Button::new("show-earlier-turns-step")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(format!("Show {show_more_count} earlier"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = this
-                                            .visible_turn_window
-                                            .map(|n| n.saturating_add(step));
-                                        this.visible_turn_window = next;
-                                        this.block_content_tops.borrow_mut().clear();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("show-all-turns")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Show all")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.visible_turn_window = None;
-                                        this.block_content_tops.borrow_mut().clear();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
-        let mut bi = render_start_idx;
-        let mut expanded_fold_end: usize = 0;
-        while bi < self.blocks.len() {
-            if let Some(fold) = turn_folds.iter().find(|f| f.start == bi) {
-                let has_find_hit = active_find_matches
-                    .iter()
-                    .any(|&m| m >= fold.start && m < fold.end);
-                let fold_expanded =
-                    self.expanded_turn_folds.contains(&fold.turn_key) || has_find_hit;
-                rendered_blocks.push(
-                    self.render_turn_fold_row(fold, fold_expanded, p, cx)
-                        .into_any_element(),
-                );
-                if !fold_expanded {
-                    bi = fold.end;
-                    continue;
-                }
-                expanded_fold_end = expanded_fold_end.max(fold.end);
-            }
-            if is_work_block(&self.blocks[bi]) {
-                let start = bi;
-                while bi < self.blocks.len() && is_work_block(&self.blocks[bi]) {
-                    bi += 1;
-                }
-                let slice = &self.blocks[start..bi];
-                let group_id = work_group_id(&slice[0]).unwrap_or(start);
-                let is_live = self.busy && bi == self.blocks.len();
-                let has_find_hit = active_find_matches
-                    .iter()
-                    .any(|&m| m >= start && m < bi);
-                let inside_expanded_fold = start < expanded_fold_end;
-                if self.tool_visibility == turn_folding::ToolCallVisibility::ShowAll
-                    || has_find_hit
-                    || inside_expanded_fold
-                {
-                    let indices: Vec<usize> = (start..bi).collect();
-                    rendered_blocks.push(
-                        self.render_work_group(
-                            group_id,
-                            &indices,
-                            slice,
-                            is_live,
-                            loaded_explain_ref,
-                            window,
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                } else {
-                    let mut filtered_indices = Vec::new();
-                    let mut filtered_blocks = Vec::new();
-                    for (offset, b) in slice.iter().enumerate() {
-                        if turn_folding::work_block_visible(b, self.tool_visibility) {
-                            filtered_indices.push(start + offset);
-                            filtered_blocks.push(b.clone());
-                        }
-                    }
-                    if !filtered_blocks.is_empty() {
-                        rendered_blocks.push(
-                            self.render_work_group(
-                                group_id,
-                                &filtered_indices,
-                                &filtered_blocks,
-                                is_live,
-                                loaded_explain_ref,
-                                window,
-                                cx,
-                            )
-                            .into_any_element(),
-                        );
-                    }
-                }
-            } else {
-                let empty_assistant = matches!(
-                    &self.blocks[bi],
-                    ChatBlock::Assistant {
-                        text,
-                        guard_notes,
-                        ..
-                    } if text.trim().is_empty() && guard_notes.is_empty()
-                );
-                if !empty_assistant {
-                    rendered_blocks.push(
-                        self.render_block(
-                            bi,
-                            &self.blocks[bi],
-                            &active_find_matches,
-                            &turn_edit_summaries,
-                            loaded_explain_ref,
-                            window,
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
-                }
-                bi += 1;
-            }
-        }
-        _perf_guard.set_counts(
-            rendered_blocks.len(),
-            rendered_pinned_sessions.len()
-                + rendered_active_sessions.len()
-                + rendered_working_sessions.len()
-                + rendered_archived_sessions.len(),
-        );
+        let sidebar_row_count = rendered_pinned_sessions.len()
+            + rendered_active_sessions.len()
+            + rendered_working_sessions.len()
+            + rendered_archived_sessions.len();
 
         let archived_toggle_focus = window
             .use_keyed_state("toggle-archived-focus", cx, |_, cx| cx.focus_handle())
@@ -8304,6 +8249,18 @@ impl Render for ChatWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusChatSearch, window, cx| {
                 if this.has_blocking_modal() {
+                    return;
+                }
+                if this.show_terminal_drawer
+                    && (this.terminal_cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                        || this.terminal_find_input.read(cx).focus_handle(cx).is_focused(window))
+                {
+                    if !this.show_terminal_find {
+                        this.toggle_terminal_find(window, cx);
+                    } else {
+                        this.terminal_find_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    }
                     return;
                 }
                 if this.sidebar_collapsed {
@@ -10942,9 +10899,17 @@ impl Render for ChatWindow {
                             .then(|| self.git_status.as_ref().filter(|s| s.is_repo).cloned())
                             .flatten();
                         let chat_area_w = (viewport_w - sidebar_w - right_drawers_w).max(320.0);
-                        let minimap_elem = (!centered_empty && !is_empty)
-                            .then(|| self.render_timeline_minimap(chat_area_w, p, is_dark, cx))
-                            .flatten();
+                        let virtual_row_count = self.sync_transcript_snapshot(
+                            &turn_folds,
+                            active_find_matches,
+                            turn_edit_summaries,
+                            loaded_explain_model_name,
+                            chat_area_w,
+                            p,
+                            is_dark,
+                            cx,
+                        );
+                        _perf_guard.set_counts(virtual_row_count, sidebar_row_count);
                         let show_working_line = self.busy || self.compacting;
 
                         h_flex()
@@ -11067,195 +11032,41 @@ impl Render for ChatWindow {
                                                                 ),
                                                         )
                                                         .into_any_element()
-                                                } else {
+                                                } else if is_empty {
+                                                    let empty_el: gpui_kit::AnyElement = if self.loading_chat_gen.is_some() {
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .text_sm()
+                                                            .text_color(p.muted)
+                                                            .child("Loading conversation…")
+                                                            .into_any_element()
+                                                    } else if self.selected_project.is_some() {
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(p.muted)
+                                                            .child("No messages yet — type below to get started.")
+                                                            .into_any_element()
+                                                    } else {
+                                                        self.render_empty_state(cx).into_any_element()
+                                                    };
                                                     div()
-                                                        .id("chat-messages")
-                                                        .track_scroll(&self.scroll_handle)
+                                                        .id("chat-messages-empty")
                                                         .size_full()
-                                                        .overflow_y_scroll()
-                                                        .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
-                                                            // Immediately release bottom-following on any upward wheel/trackpad gesture
-                                                            // so gentle scroll-ups never fight rapid streaming token output.
-                                                            let dy = ev.delta.pixel_delta(px(20.0)).y;
-                                                            if dy > px(0.0) && this.auto_scroll {
-                                                                this.auto_scroll = false;
-                                                                cx.notify();
-                                                            }
-                                                            let ent = cx.entity().downgrade();
-                                                            window.defer(cx, move |_, cx| {
-                                                                if let Some(view) = ent.upgrade() {
-                                                                    view.update(cx, |this, cx| {
-                                                                        let prev = this.auto_scroll;
-                                                                        this.sync_scroll_state();
-                                                                        let minimap_changed = {
-                                                                            let items =
-                                                                                this.minimap_items_cached();
-                                                                            if items.len()
-                                                                                < minimap::MINIMAP_MIN_ITEMS
-                                                                            {
-                                                                                false
-                                                                            } else {
-                                                                                let scroll_bounds = this
-                                                                                    .scroll_handle
-                                                                                    .bounds();
-                                                                                let viewport_h =
-                                                                                    scroll_bounds
-                                                                                        .size
-                                                                                        .height
-                                                                                        .as_f32()
-                                                                                        .max(320.0);
-                                                                                let view_top = (-this
-                                                                                    .scroll_handle
-                                                                                    .offset()
-                                                                                    .y
-                                                                                    .as_f32())
-                                                                                .max(0.0);
-                                                                                let view_bottom =
-                                                                                    view_top + viewport_h;
-                                                                                let content_h = this
-                                                                                    .scroll_handle
-                                                                                    .max_offset()
-                                                                                    .y
-                                                                                    .as_f32()
-                                                                                    .max(0.0)
-                                                                                    + viewport_h;
-                                                                                let (window_start, _) =
-                                                                                    turn_folding::compute_visible_window_start(
-                                                                                        &this.blocks,
-                                                                                        this.visible_turn_window,
-                                                                                    );
-                                                                                let tops = this
-                                                                                    .block_content_tops
-                                                                                    .borrow();
-                                                                                let vis =
-                                                                                    minimap::resolve_visible_turns(
-                                                                                        &items,
-                                                                                        this.blocks.len(),
-                                                                                        window_start,
-                                                                                        &tops,
-                                                                                        view_top,
-                                                                                        view_bottom,
-                                                                                        content_h,
-                                                                                    );
-                                                                                drop(tops);
-                                                                                let mut prev_vis = this
-                                                                                    .minimap_last_visible_turns
-                                                                                    .borrow_mut();
-                                                                                if *prev_vis != vis {
-                                                                                    *prev_vis = vis;
-                                                                                    true
-                                                                                } else {
-                                                                                    false
-                                                                                }
-                                                                            }
-                                                                        };
-                                                                        if this.auto_scroll != prev
-                                                                            || minimap_changed
-                                                                        {
-                                                                            cx.notify();
-                                                                        }
-                                                                    });
-                                                                }
-                                                            });
-                                                        }))
-                                                        .child(
-                                                            v_flex()
-                                                                .w_full()
-                                                                .when(is_empty, |box_| {
-                                                                    let empty_el: gpui_kit::AnyElement = if self.loading_chat_gen.is_some() {
-                                                                        h_flex()
-                                                                            .items_center()
-                                                                            .gap_2()
-                                                                            .text_sm()
-                                                                            .text_color(p.muted)
-                                                                            .child("Loading conversation…")
-                                                                            .into_any_element()
-                                                                    } else if self.selected_project.is_some() {
-                                                                        div()
-                                                                            .text_sm()
-                                                                            .text_color(p.muted)
-                                                                            .child("No messages yet — type below to get started.")
-                                                                            .into_any_element()
-                                                                    } else {
-                                                                        self.render_empty_state(cx).into_any_element()
-                                                                    };
-                                                                    box_.min_h_full()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .px_6()
-                                                                        .py_8()
-                                                                        .child(empty_el)
-                                                                })
-                                                                .when(!is_empty, |box_| {
-                                                                    box_.max_w(px(780.0))
-                                                                        .mx_auto()
-                                                                        .px_6()
-                                                                        .pt_5()
-                                                                        .pb_6()
-                                                                        .gap_4()
-                                                                        .children(rendered_blocks)
-                                                                }),
-                                                        )
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .px_6()
+                                                        .py_8()
+                                                        .child(empty_el)
+                                                        .into_any_element()
+                                                } else {
+                                                    self.transcript_list_view
+                                                        .clone()
                                                         .into_any_element()
                                                 })
-                                                .when(!centered_empty, |wrap| {
-                                                    wrap.vertical_scrollbar(&self.scroll_handle)
-                                                })
-                                                .when_some(minimap_elem, |wrap, rail| {
-                                                    wrap.child(rail)
-                                                })
-                                                .when(!centered_empty && !self.auto_scroll && !is_empty, |wrap| {
-                                                    let is_busy_now = self.busy || self.compacting;
-                                                    wrap.child(
-                                                        div()
-                                                            .absolute()
-                                                            .bottom(px(14.0))
-                                                            .left_0()
-                                                            .right_0()
-                                                            .flex()
-                                                            .justify_center()
-                                                            .child(
-                                                                h_flex()
-                                                                    .id("jump-bottom-floating")
-                                                                    .cursor_pointer()
-                                                                    .px_3()
-                                                                    .py_1p5()
-                                                                    .gap_1p5()
-                                                                    .items_center()
-                                                                    .rounded_full()
-                                                                    .bg(p.panel)
-                                                                    .shadow(crate::design::shadow::popover(is_dark))
-                                                                    .hover(move |d| d.bg(p.surface_subtle))
-                                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                                        this.jump_to_bottom();
-                                                                        cx.notify();
-                                                                    }))
-                                                                    .when(is_busy_now, |pill| {
-                                                                        pill.child(
-                                                                            div()
-                                                                                .size(px(6.5))
-                                                                                .rounded_full()
-                                                                                .bg(p.accent),
-                                                                        )
-                                                                    })
-                                                                    .child(
-                                                                        Icon::new(IconName::ArrowDown)
-                                                                            .size(px(12.0))
-                                                                            .text_color(p.text),
-                                                                    )
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                            .text_color(p.text)
-                                                                            .child(if is_busy_now {
-                                                                                "Follow output"
-                                                                            } else {
-                                                                                "Jump to bottom"
-                                                                            }),
-                                                                    ),
-                                                            ),
-                                                    )
+                                                .when(!centered_empty && !is_empty, |wrap| {
+                                                    wrap.child(self.timeline_minimap_view.clone())
                                                 }),
                                         )
                                     })

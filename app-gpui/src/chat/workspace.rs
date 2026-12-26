@@ -3194,7 +3194,6 @@ impl ChatWindow {
                 }
             }
         }
-        self.block_content_tops.borrow_mut().clear();
         cx.notify();
     }
 
@@ -3266,7 +3265,6 @@ impl ChatWindow {
                 }
             }
         }
-        self.block_content_tops.borrow_mut().clear();
         cx.notify();
     }
 
@@ -3346,13 +3344,6 @@ impl ChatWindow {
         self.transcript_find_idx = idx;
         let block_idx = matches[idx];
         let mut expanded = false;
-        let expanded_window =
-            turn_folding::window_for_block_idx(&self.blocks, self.visible_turn_window, block_idx);
-        if expanded_window != self.visible_turn_window {
-            self.visible_turn_window = expanded_window;
-            self.block_content_tops.borrow_mut().clear();
-            expanded = true;
-        }
         // Expand standalone Compaction blocks directly (they are outside `work_group_ranges`).
         if let Some(ChatBlock::Compaction { open, .. }) = self.blocks.get_mut(block_idx)
             && !*open
@@ -3402,7 +3393,6 @@ impl ChatWindow {
             }
         }
         if expanded {
-            self.block_content_tops.borrow_mut().clear();
             self.pending_jump_block = Some((self.chat_gen, block_idx));
             cx.notify();
         } else {

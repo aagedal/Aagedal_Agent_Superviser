@@ -533,6 +533,13 @@ impl ChatWindow {
                 match res {
                     Ok(preview) => {
                         let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                        let path_changed = this
+                            .viewed_file
+                            .as_ref()
+                            .is_none_or(|cur| cur.path != preview.path);
+                        if path_changed {
+                            this.file_viewer_selection = None;
+                        }
                         this.viewed_file = Some(ViewedFile {
                             path: preview.path,
                             lines,
@@ -880,7 +887,12 @@ impl ChatWindow {
             } else {
                 line_count.min(MAX_RENDER_LINES.max(min_needed))
             };
-            let path_for_lines = viewed.path.clone();
+            let sel_range = self.file_viewer_selection.map(|(a, b)| (a.min(b), a.max(b)));
+            let sel_snippet = sel_range.map(|(s, e)| {
+                extract_file_lines_snippet(&viewed.lines, s, e)
+            });
+            let path_for_sel = viewed.path.clone();
+            let path_for_sel_cite = viewed.path.clone();
             let mono_font = crate::design::font::mono();
 
             return v_flex()
@@ -914,6 +926,7 @@ impl ChatWindow {
                                             this.viewed_file = None;
                                             this.file_viewer_error = None;
                                             this.file_viewer_untruncated = false;
+                                            this.file_viewer_selection = None;
                                             cx.notify();
                                         })),
                                 )
@@ -1010,6 +1023,103 @@ impl ChatWindow {
                                 ),
                         ),
                 )
+                .when_some(sel_range, |col, (sel_start, sel_end)| {
+                    let count = sel_end.saturating_sub(sel_start) + 1;
+                    let range_label = if sel_start == sel_end {
+                        format!("L{sel_start} selected")
+                    } else {
+                        format!("L{sel_start}–L{sel_end} ({count} lines)")
+                    };
+                    let cite_tag = if sel_start == sel_end {
+                        format!("@{path_for_sel_cite}:{sel_start}")
+                    } else {
+                        format!("@{path_for_sel_cite}:{sel_start}-{sel_end}")
+                    };
+                    let quote_path = path_for_sel.clone();
+                    let quote_snippet = sel_snippet.clone().unwrap_or_default();
+                    col.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_2p5()
+                            .py_1()
+                            .gap_1p5()
+                            .items_center()
+                            .justify_between()
+                            .bg(p.accent.opacity(if is_dark { 0.14 } else { 0.10 }))
+                            .border_b_1()
+                            .border_color(p.accent.opacity(0.32))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.accent)
+                                    .child(range_label),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        Button::new("file-viewer-quote-selection")
+                                            .primary()
+                                            .xsmall()
+                                            .label("Quote in chat")
+                                            .tooltip("Attach selected lines as a quote chip in the composer")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let id = this.alloc_image_id();
+                                                this.pending_quotes.push(
+                                                    side_chat::AssistantQuote::from_file_selection(
+                                                        id,
+                                                        &quote_path,
+                                                        sel_start,
+                                                        sel_end,
+                                                        &quote_snippet,
+                                                    ),
+                                                );
+                                                this.file_viewer_selection = None;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("file-viewer-cite-selection")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Cite")
+                                            .tooltip(format!("Insert {cite_tag} in composer"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let cur = this.composer.read(cx).value().to_string();
+                                                let mention = format!("{cite_tag} ");
+                                                let next = if cur.trim().is_empty() {
+                                                    mention
+                                                } else if cur.ends_with(char::is_whitespace) {
+                                                    format!("{cur}{mention}")
+                                                } else {
+                                                    format!("{cur} {mention}")
+                                                };
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value(next, window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                this.file_viewer_selection = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("file-viewer-clear-selection")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Close)
+                                            .tooltip("Clear line selection")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.file_viewer_selection = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
                 .when_some(self.file_viewer_loading.clone(), |col, loading_path| {
                     col.child(
                         div()
@@ -1064,8 +1174,9 @@ impl ChatWindow {
                                 .children(viewed.lines.iter().take(visible_count).enumerate().map(
                                     |(idx, line)| {
                                         let line_no = idx + 1;
+                                        let is_selected = sel_range
+                                            .is_some_and(|(s, e)| line_no >= s && line_no <= e);
                                         let is_target = highlight_line == Some(line_no);
-                                        let cite_path = path_for_lines.clone();
                                         h_flex()
                                             .id(("fv-line", idx))
                                             .w_full()
@@ -1073,8 +1184,10 @@ impl ChatWindow {
                                             .items_start()
                                             .px_2()
                                             .py(px(0.5))
-                                            .bg(if is_target {
-                                                p.accent.opacity(if is_dark { 0.18 } else { 0.14 })
+                                            .bg(if is_selected {
+                                                p.accent.opacity(if is_dark { 0.22 } else { 0.16 })
+                                            } else if is_target {
+                                                p.accent.opacity(if is_dark { 0.14 } else { 0.10 })
                                             } else {
                                                 hsla(0.0, 0.0, 0.0, 0.0)
                                             })
@@ -1090,36 +1203,35 @@ impl ChatWindow {
                                                     .font_family(mono_font)
                                                     .text_size(px(10.5))
                                                     .line_height(px(17.0))
-                                                    .text_color(if is_target {
+                                                    .text_color(if is_selected || is_target {
                                                         p.accent
                                                     } else {
                                                         p.muted.opacity(0.65)
                                                     })
                                                     .tooltip(move |w, cx| {
-                                                        Tooltip::new(format!(
-                                                            "Cite @{cite_path}:{line_no} in composer"
-                                                        ))
+                                                        Tooltip::new(
+                                                            "Click to select line · Shift+click to select a range to quote in chat",
+                                                        )
                                                         .build(w, cx)
                                                     })
-                                                    .on_click({
-                                                        let cite_click = path_for_lines.clone();
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            let cur = this.composer.read(cx).value().to_string();
-                                                            let mention = format!("@{cite_click}:{line_no} ");
-                                                            let next = if cur.trim().is_empty() {
-                                                                mention
-                                                            } else if cur.ends_with(char::is_whitespace) {
-                                                                format!("{cur}{mention}")
-                                                            } else {
-                                                                format!("{cur} {mention}")
-                                                            };
-                                                            this.composer.update(cx, |s, cx| {
-                                                                s.set_value(next, window, cx);
-                                                                s.focus(window, cx);
-                                                            });
+                                                    .on_click(cx.listener(
+                                                        move |this, ev: &gpui_kit::ClickEvent, _, cx| {
+                                                            let shift = ev.modifiers().shift;
+                                                            this.file_viewer_selection =
+                                                                match (shift, this.file_viewer_selection) {
+                                                                    (true, Some((anchor, _))) => {
+                                                                        Some((anchor, line_no))
+                                                                    }
+                                                                    (false, Some((a, b)))
+                                                                        if a == line_no && b == line_no =>
+                                                                    {
+                                                                        None
+                                                                    }
+                                                                    _ => Some((line_no, line_no)),
+                                                                };
                                                             cx.notify();
-                                                        })
-                                                    })
+                                                        },
+                                                    ))
                                                     .child(line_no.to_string()),
                                             )
                                             .child(
@@ -1346,9 +1458,35 @@ impl ChatWindow {
     }
 }
 
+/// Extracts 1-based inclusive `[start_line..=end_line]` lines for quoting into the composer.
+pub(super) fn extract_file_lines_snippet(
+    lines: &[String],
+    start_line: usize,
+    end_line: usize,
+) -> String {
+    if lines.is_empty() || start_line == 0 {
+        return String::new();
+    }
+    let s = start_line.min(end_line).saturating_sub(1);
+    let e = start_line.max(end_line).min(lines.len());
+    if s >= e {
+        return String::new();
+    }
+    lines[s..e].join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_clamped_file_line_ranges() {
+        let lines = vec!["a".into(), "b".into(), "c".into(), "d".into()];
+        assert_eq!(extract_file_lines_snippet(&lines, 2, 3), "b\nc");
+        assert_eq!(extract_file_lines_snippet(&lines, 4, 2), "b\nc\nd");
+        assert_eq!(extract_file_lines_snippet(&lines, 3, 99), "c\nd");
+        assert_eq!(extract_file_lines_snippet(&lines, 0, 2), "");
+    }
 
     #[test]
     fn detects_languages_and_tokenizes_rust_and_json() {

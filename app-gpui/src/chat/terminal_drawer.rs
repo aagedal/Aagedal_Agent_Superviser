@@ -95,6 +95,19 @@ impl TerminalTab {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Returns 0-based line indices in `self.lines` matching `query` case-insensitively.
+    pub(super) fn find_matching_lines(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.raw.to_lowercase().contains(&q).then_some(i))
+            .collect()
+    }
 }
 
 /// Finds the best default `index.html` / `index.htm` file in `workspace_files` to render
@@ -1444,6 +1457,49 @@ impl ChatWindow {
             })
     }
 
+    /// Toggles the inline Find bar inside the integrated Terminal drawer.
+    pub(super) fn toggle_terminal_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_terminal_find = !self.show_terminal_find;
+        if self.show_terminal_find {
+            self.terminal_find_idx = 0;
+            self.terminal_find_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.terminal_find_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.terminal_cmd_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Steps to the next or previous search match in the active terminal tab and scrolls it into view.
+    pub(super) fn step_terminal_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let active_id = self
+            .active_terminal_tab
+            .or_else(|| self.terminal_tabs.first().map(|t| t.id));
+        let Some(tab) = active_id.and_then(|id| self.terminal_tabs.iter().find(|t| t.id == id))
+        else {
+            return;
+        };
+        let query = self.terminal_find_input.read(cx).value().to_string();
+        let matches = tab.find_matching_lines(&query);
+        if matches.is_empty() {
+            self.terminal_find_idx = 0;
+            cx.notify();
+            return;
+        }
+        let len = matches.len();
+        self.terminal_find_idx = if forward {
+            (self.terminal_find_idx + 1) % len
+        } else {
+            (self.terminal_find_idx + len - 1) % len
+        };
+        let target_line = matches[self.terminal_find_idx];
+        self.terminal_output_scroll.scroll_to_item(target_line);
+        cx.notify();
+    }
+
     /// Renders the integrated resizable bottom Terminal drawer inside the chat column.
     pub(super) fn render_terminal_drawer(
         &self,
@@ -1459,6 +1515,20 @@ impl ChatWindow {
         let mono_font = crate::design::font::mono();
         let is_resizing = self.terminal_resizing.is_some();
         let detected_url = self.detected_preview_urls.first().cloned();
+        let term_find_query = if self.show_terminal_find {
+            self.terminal_find_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let term_find_matches: Vec<usize> = if self.show_terminal_find {
+            active_tab
+                .map(|t| t.find_matching_lines(&term_find_query))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let active_term_match_line = (!term_find_matches.is_empty())
+            .then(|| term_find_matches[self.terminal_find_idx % term_find_matches.len()]);
 
         v_flex()
             .w_full()
@@ -1672,6 +1742,16 @@ impl ChatWindow {
                                         })),
                                 )
                                 .child(
+                                    Button::new("term-toggle-find")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Search)
+                                        .tooltip("Search terminal output")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_terminal_find(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("term-clear-output")
                                         .ghost()
                                         .xsmall()
@@ -1700,10 +1780,91 @@ impl ChatWindow {
                             ),
                     ),
             )
+            // Optional inline terminal search bar
+            .when(self.show_terminal_find, |drawer| {
+                let match_summary = if term_find_query.trim().is_empty() {
+                    String::new()
+                } else if term_find_matches.is_empty() {
+                    "No matches".to_string()
+                } else {
+                    format!(
+                        "{}/{}",
+                        (self.terminal_find_idx % term_find_matches.len()) + 1,
+                        term_find_matches.len()
+                    )
+                };
+                drawer.child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .bg(p.surface_subtle)
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.6))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(12.0))
+                                .text_color(p.muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.terminal_find_input).small()),
+                        )
+                        .when(!match_summary.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(if term_find_matches.is_empty() {
+                                        p.bad
+                                    } else {
+                                        p.muted
+                                    })
+                                    .child(match_summary),
+                            )
+                        })
+                        .child(
+                            Button::new("term-find-prev")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .tooltip("Previous match (Shift+Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_terminal_find(false, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-find-next")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .tooltip("Next match (Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_terminal_find(true, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-find-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Close terminal search")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_terminal_find(window, cx);
+                                })),
+                        ),
+                )
+            })
             // Scrollable ANSI output area
             .child(
                 div()
                     .id("terminal-output-scroll")
+                    .track_scroll(&self.terminal_output_scroll)
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1712,11 +1873,22 @@ impl ChatWindow {
                     .py_1p5()
                     .child(v_flex().w_full().gap(px(1.0)).when_some(active_tab, |col, tab| {
                         col.children(tab.lines.iter().enumerate().map(|(li, line)| {
+                            let is_active_hit = active_term_match_line == Some(li);
+                            let is_hit = is_active_hit
+                                || (!term_find_matches.is_empty()
+                                    && term_find_matches.binary_search(&li).is_ok());
                             let mut row = h_flex()
                                 .id(("term-line", li))
                                 .w_full()
                                 .min_w_0()
                                 .flex_wrap()
+                                .rounded(px(3.0))
+                                .when(is_active_hit, |r| {
+                                    r.bg(p.accent.opacity(if is_dark { 0.28 } else { 0.20 }))
+                                })
+                                .when(is_hit && !is_active_hit, |r| {
+                                    r.bg(p.accent.opacity(if is_dark { 0.12 } else { 0.09 }))
+                                })
                                 .font_family(mono_font)
                                 .text_size(px(11.0))
                                 .line_height(px(16.0));
@@ -2839,5 +3011,19 @@ mod tests {
             find_default_preview_index(&files, &["public/".into()]),
             Some("docs/nested/index.html".into())
         );
+    }
+
+    #[test]
+    fn terminal_tab_finds_case_insensitive_matching_lines() {
+        let mut tab = TerminalTab::new(1, "Shell 1".into(), PathBuf::from("/tmp"));
+        tab.push_line("Running cargo test...", false, false);
+        tab.push_line("\x1b[31merror[E0308]\x1b[0m: mismatched types", true, false);
+        tab.push_line("test result: ok", false, false);
+        tab.push_line("ERROR summary: 1 failure", true, false);
+
+        assert_eq!(tab.find_matching_lines("error"), vec![1, 3]);
+        assert_eq!(tab.find_matching_lines("CARGO"), vec![0]);
+        assert!(tab.find_matching_lines("   ").is_empty());
+        assert!(tab.find_matching_lines("not-present").is_empty());
     }
 }
