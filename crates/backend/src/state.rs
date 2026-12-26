@@ -2810,11 +2810,7 @@ impl App {
                         .api_key()
                         .map(str::to_string)
                         .or_else(|| secrets::upstream_api_key(&self.paths).ok());
-                    let client = reqwest::Client::builder()
-                        .no_proxy()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let client = self.local_http.clone();
                     self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
                     *self.judge_status.lock().unwrap() = JudgeStatus::Running;
                     self.bus.emit(AppEvent::Judge);
@@ -2876,11 +2872,7 @@ impl App {
                                 .api_key()
                                 .map(str::to_string)
                                 .or_else(|| secrets::upstream_api_key(&self.paths).ok());
-                            let client = reqwest::Client::builder()
-                                .no_proxy()
-                                .redirect(reqwest::redirect::Policy::none())
-                                .build()
-                                .unwrap_or_else(|_| reqwest::Client::new());
+                            let client = self.local_http.clone();
                             self.set_guard_judge(Some(Judge::new(client, &base, key, options)), global_on);
                             *self.judge_status.lock().unwrap() = JudgeStatus::Running;
                             self.bus.emit(AppEvent::Judge);
@@ -4067,34 +4059,38 @@ impl App {
         }
     }
 
-    /// Starts downloading an offline Kiwix ZIM library on the current Tokio runtime, streaming
-    /// progress through [`AppEvent::Download`] and keeping the Mac awake while it runs.
-    pub fn start_download_knowledge(
+    fn spawn_knowledge_download<F, Fut>(
         self: &Arc<Self>,
-        remote: superviser_core::knowledge::RemoteLibrary,
-        delete_existing_first: bool,
-    ) -> anyhow::Result<String> {
-        let key = remote.key();
-        let id = format!("knowledge:{key}");
+        id: String,
+        name: String,
+        already_downloading_label: &str,
+        initial_total: u64,
+        work: F,
+    ) -> anyhow::Result<String>
+    where
+        F: FnOnce(
+                Arc<Self>,
+                Arc<AtomicBool>,
+                Box<dyn FnMut(superviser_core::knowledge::DownloadProgress) + Send>,
+            ) -> Fut
+            + Send
+            + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut downloads = self.downloads.lock().unwrap();
             if downloads.contains_key(&id) {
-                bail!("already downloading {}", remote.title);
+                bail!("already downloading {already_downloading_label}");
             }
             downloads.insert(id.clone(), cancel.clone());
         }
-        let name = if remote.title.is_empty() {
-            key.clone()
-        } else {
-            remote.title.clone()
-        };
         let initial = DownloadEvent {
             id: id.clone(),
             name: name.clone(),
             needs: None,
             done: 0,
-            total: remote.size_bytes,
+            total: initial_total,
             finished: false,
             error: None,
         };
@@ -4109,38 +4105,38 @@ impl App {
         tokio::spawn(async move {
             let _awake = Awake::hold();
             let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
-            if delete_existing_first
-                && let Err(e) = app.knowledge.delete_library(&key).await
-            {
-                tracing::warn!("failed deleting previous knowledge library {key} before re-download: {e:#}");
-            }
-            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            let progress_app = app.clone();
+            let progress_id = task_id.clone();
+            let progress_name = name.clone();
             let mut last = Instant::now();
-            let result = app
-                .knowledge
-                .install_remote(&client, &remote, &cancel, |p| {
-                    if last.elapsed().as_millis() >= 250 || (p.bytes_total > 0 && p.bytes_done == p.bytes_total) {
-                        last = Instant::now();
-                        let ev = DownloadEvent {
-                            id: task_id.clone(),
-                            name: name.clone(),
-                            needs: None,
-                            done: p.bytes_done,
-                            total: p.bytes_total,
-                            finished: false,
-                            error: None,
-                        };
-                        app.active_downloads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(task_id.clone(), ev.clone());
-                        app.bus.emit(AppEvent::Download(ev));
-                    }
-                })
-                .await;
+            let on_progress: Box<
+                dyn FnMut(superviser_core::knowledge::DownloadProgress) + Send,
+            > = Box::new(move |p| {
+                if last.elapsed().as_millis() >= 250
+                    || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
+                {
+                    last = Instant::now();
+                    let ev = DownloadEvent {
+                        id: progress_id.clone(),
+                        name: progress_name.clone(),
+                        needs: None,
+                        done: p.bytes_done,
+                        total: p.bytes_total,
+                        finished: false,
+                        error: None,
+                    };
+                    progress_app
+                        .active_downloads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(progress_id.clone(), ev.clone());
+                    progress_app.bus.emit(AppEvent::Download(ev));
+                }
+            });
+            let result = work(app.clone(), cancel, on_progress).await;
             dl_guard.finish();
             let (finished, error) = match result {
-                Ok(_) => (true, None),
+                Ok(()) => (true, None),
                 Err(e) => (false, Some(format!("{e:#}"))),
             };
             app.bus.emit(AppEvent::Download(DownloadEvent {
@@ -4155,6 +4151,36 @@ impl App {
             app.bus.emit(AppEvent::Knowledge);
         });
         Ok(id)
+    }
+
+    /// Starts downloading an offline Kiwix ZIM library on the current Tokio runtime, streaming
+    /// progress through [`AppEvent::Download`] and keeping the Mac awake while it runs.
+    pub fn start_download_knowledge(
+        self: &Arc<Self>,
+        remote: superviser_core::knowledge::RemoteLibrary,
+        delete_existing_first: bool,
+    ) -> anyhow::Result<String> {
+        let key = remote.key();
+        let id = format!("knowledge:{key}");
+        let name = if remote.title.is_empty() {
+            key.clone()
+        } else {
+            remote.title.clone()
+        };
+        let label = remote.title.clone();
+        let total = remote.size_bytes;
+        self.spawn_knowledge_download(id, name, &label, total, move |app, cancel, mut on_progress| async move {
+            if delete_existing_first
+                && let Err(e) = app.knowledge.delete_library(&key).await
+            {
+                tracing::warn!("failed deleting previous knowledge library {key} before re-download: {e:#}");
+            }
+            let client = superviser_core::knowledge::KiwixCatalogClient::new();
+            app.knowledge
+                .install_remote(&client, &remote, &cancel, &mut on_progress)
+                .await
+                .map(|_| ())
+        })
     }
 
     /// Resolves a curated Kiwix `(name, flavour)` slug via OPDS and downloads its latest release.
@@ -4167,82 +4193,23 @@ impl App {
     ) -> anyhow::Result<String> {
         let key = superviser_core::knowledge::library_key(&slug_name, &flavour);
         let id = format!("knowledge:{key}");
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut downloads = self.downloads.lock().unwrap();
-            if downloads.contains_key(&id) {
-                bail!("already downloading {display_title}");
-            }
-            downloads.insert(id.clone(), cancel.clone());
-        }
-        let initial = DownloadEvent {
-            id: id.clone(),
-            name: display_title.clone(),
-            needs: None,
-            done: 0,
-            total: approx_bytes,
-            finished: false,
-            error: None,
-        };
-        self.active_downloads
-            .lock()
-            .unwrap()
-            .insert(id.clone(), initial.clone());
-        self.bus.emit(AppEvent::Download(initial));
-
-        let app = self.clone();
-        let task_id = id.clone();
-        tokio::spawn(async move {
-            let _awake = Awake::hold();
-            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
-            let client = superviser_core::knowledge::KiwixCatalogClient::new();
-            let result = async {
+        let label = display_title.clone();
+        self.spawn_knowledge_download(
+            id,
+            display_title,
+            &label,
+            approx_bytes,
+            move |app, cancel, mut on_progress| async move {
+                let client = superviser_core::knowledge::KiwixCatalogClient::new();
                 let Some(remote) = client.lookup_by_name(&slug_name, &flavour).await? else {
                     bail!("No Kiwix release found for {slug_name} ({flavour})");
                 };
-                let mut last = Instant::now();
                 app.knowledge
-                    .install_remote(&client, &remote, &cancel, |p| {
-                        if last.elapsed().as_millis() >= 250
-                            || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
-                        {
-                            last = Instant::now();
-                            let ev = DownloadEvent {
-                                id: task_id.clone(),
-                                name: display_title.clone(),
-                                needs: None,
-                                done: p.bytes_done,
-                                total: p.bytes_total,
-                                finished: false,
-                                error: None,
-                            };
-                            app.active_downloads
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(task_id.clone(), ev.clone());
-                            app.bus.emit(AppEvent::Download(ev));
-                        }
-                    })
+                    .install_remote(&client, &remote, &cancel, &mut on_progress)
                     .await
-            }
-            .await;
-            dl_guard.finish();
-            let (finished, error) = match result {
-                Ok(_) => (true, None),
-                Err(e) => (false, Some(format!("{e:#}"))),
-            };
-            app.bus.emit(AppEvent::Download(DownloadEvent {
-                id: task_id,
-                name: display_title,
-                needs: None,
-                done: 0,
-                total: 0,
-                finished,
-                error,
-            }));
-            app.bus.emit(AppEvent::Knowledge);
-        });
-        Ok(id)
+                    .map(|_| ())
+            },
+        )
     }
 
     /// Downloads and installs (or updates) a resolved GitHub Agent Guide Pack.
@@ -4252,81 +4219,19 @@ impl App {
     ) -> anyhow::Result<String> {
         let key = remote.key.clone();
         let id = format!("pack:{key}");
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut downloads = self.downloads.lock().unwrap();
-            if downloads.contains_key(&id) {
-                bail!("already downloading {}", remote.title);
-            }
-            downloads.insert(id.clone(), cancel.clone());
-        }
         let name = if remote.title.is_empty() {
-            key.clone()
+            key
         } else {
             remote.title.clone()
         };
-        let initial = DownloadEvent {
-            id: id.clone(),
-            name: name.clone(),
-            needs: None,
-            done: 0,
-            total: remote.approx_size_bytes,
-            finished: false,
-            error: None,
-        };
-        self.active_downloads
-            .lock()
-            .unwrap()
-            .insert(id.clone(), initial.clone());
-        self.bus.emit(AppEvent::Download(initial));
-
-        let app = self.clone();
-        let task_id = id.clone();
-        tokio::spawn(async move {
-            let _awake = Awake::hold();
-            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
-            let mut last = Instant::now();
-            let result = app
-                .knowledge
-                .install_remote_pack(&remote, &cancel, |p| {
-                    if last.elapsed().as_millis() >= 250
-                        || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
-                    {
-                        last = Instant::now();
-                        let ev = DownloadEvent {
-                            id: task_id.clone(),
-                            name: name.clone(),
-                            needs: None,
-                            done: p.bytes_done,
-                            total: p.bytes_total,
-                            finished: false,
-                            error: None,
-                        };
-                        app.active_downloads
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(task_id.clone(), ev.clone());
-                        app.bus.emit(AppEvent::Download(ev));
-                    }
-                })
-                .await;
-            dl_guard.finish();
-            let (finished, error) = match result {
-                Ok(_) => (true, None),
-                Err(e) => (false, Some(format!("{e:#}"))),
-            };
-            app.bus.emit(AppEvent::Download(DownloadEvent {
-                id: task_id,
-                name,
-                needs: None,
-                done: 0,
-                total: 0,
-                finished,
-                error,
-            }));
-            app.bus.emit(AppEvent::Knowledge);
-        });
-        Ok(id)
+        let label = remote.title.clone();
+        let total = remote.approx_size_bytes;
+        self.spawn_knowledge_download(id, name, &label, total, move |app, cancel, mut on_progress| async move {
+            app.knowledge
+                .install_remote_pack(&remote, &cancel, &mut on_progress)
+                .await
+                .map(|_| ())
+        })
     }
 
     /// Resolves a curated Agent Guide Pack by `key` via GitHub and downloads its latest release.
@@ -4337,38 +4242,15 @@ impl App {
         let pack = superviser_core::knowledge::curated_guide_pack(&pack_key)
             .with_context(|| format!("unknown curated guide pack: {pack_key}"))?;
         let id = format!("pack:{}", pack.key);
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut downloads = self.downloads.lock().unwrap();
-            if downloads.contains_key(&id) {
-                bail!("already downloading {}", pack.title);
-            }
-            downloads.insert(id.clone(), cancel.clone());
-        }
         let display_title = pack.title.to_string();
         let approx_bytes = pack.approx_size_mb * 1024 * 1024;
-        let initial = DownloadEvent {
-            id: id.clone(),
-            name: display_title.clone(),
-            needs: None,
-            done: 0,
-            total: approx_bytes,
-            finished: false,
-            error: None,
-        };
-        self.active_downloads
-            .lock()
-            .unwrap()
-            .insert(id.clone(), initial.clone());
-        self.bus.emit(AppEvent::Download(initial));
-
-        let app = self.clone();
-        let task_id = id.clone();
-        tokio::spawn(async move {
-            let _awake = Awake::hold();
-            let dl_guard = DownloadCleanupGuard::new(app.clone(), task_id.clone());
-            let http = superviser_core::knowledge::github_http_client();
-            let result = async {
+        self.spawn_knowledge_download(
+            id,
+            display_title,
+            pack.title,
+            approx_bytes,
+            move |app, cancel, mut on_progress| async move {
+                let http = superviser_core::knowledge::github_http_client();
                 let remote = superviser_core::knowledge::resolve_github_pack(
                     &http,
                     pack.key,
@@ -4379,49 +4261,12 @@ impl App {
                     approx_bytes,
                 )
                 .await?;
-                let mut last = Instant::now();
                 app.knowledge
-                    .install_remote_pack(&remote, &cancel, |p| {
-                        if last.elapsed().as_millis() >= 250
-                            || (p.bytes_total > 0 && p.bytes_done == p.bytes_total)
-                        {
-                            last = Instant::now();
-                            let ev = DownloadEvent {
-                                id: task_id.clone(),
-                                name: display_title.clone(),
-                                needs: None,
-                                done: p.bytes_done,
-                                total: p.bytes_total,
-                                finished: false,
-                                error: None,
-                            };
-                            app.active_downloads
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(task_id.clone(), ev.clone());
-                            app.bus.emit(AppEvent::Download(ev));
-                        }
-                    })
+                    .install_remote_pack(&remote, &cancel, &mut on_progress)
                     .await
-            }
-            .await;
-            dl_guard.finish();
-            let (finished, error) = match result {
-                Ok(_) => (true, None),
-                Err(e) => (false, Some(format!("{e:#}"))),
-            };
-            app.bus.emit(AppEvent::Download(DownloadEvent {
-                id: task_id,
-                name: display_title,
-                needs: None,
-                done: 0,
-                total: 0,
-                finished,
-                error,
-            }));
-            app.bus.emit(AppEvent::Knowledge);
-        });
-        Ok(id)
+                    .map(|_| ())
+            },
+        )
     }
 
     pub fn active_downloads(&self) -> Vec<DownloadEvent> {
@@ -4576,13 +4421,7 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        let Ok(client) = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
-            return;
-        };
+        let client = self.local_http.clone();
         for (alias, base_url, api_key) in targets {
             let url = format!("{base_url}/v1/gpu-share");
             let mut req = client
@@ -8331,10 +8170,11 @@ impl App {
                 }
             }
         }
+        let project_prefix = format!("{id}/");
         {
             let mut chat_models = self.chat_models.lock().unwrap_or_else(|e| e.into_inner());
             let before = chat_models.len();
-            chat_models.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            chat_models.retain(|key, _| !key.starts_with(&project_prefix));
             if chat_models.len() != before
                 && let Ok(payload) = serde_json::to_string(&*chat_models)
                 && let Err(e) = superviser_core::paths::write_private(
@@ -8348,7 +8188,7 @@ impl App {
         {
             let mut archived = self.archived_chats.lock().unwrap_or_else(|e| e.into_inner());
             let before = archived.len();
-            archived.retain(|key| !key.starts_with(&format!("{id}/")));
+            archived.retain(|key| !key.starts_with(&project_prefix));
             if archived.len() != before
                 && let Ok(payload) = serde_json::to_string(&*archived)
                 && let Err(e) = superviser_core::paths::write_private(
@@ -8362,7 +8202,7 @@ impl App {
         {
             let mut snoozed = self.snoozed_chats.lock().unwrap_or_else(|e| e.into_inner());
             let before = snoozed.len();
-            snoozed.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            snoozed.retain(|key, _| !key.starts_with(&project_prefix));
             if snoozed.len() != before
                 && let Ok(payload) = serde_json::to_string(&*snoozed)
                 && let Err(e) = superviser_core::paths::write_private(
@@ -8376,7 +8216,7 @@ impl App {
         {
             let mut pinned = self.pinned_chats.lock().unwrap_or_else(|e| e.into_inner());
             let before = pinned.len();
-            pinned.retain(|key| !key.starts_with(&format!("{id}/")));
+            pinned.retain(|key| !key.starts_with(&project_prefix));
             if pinned.len() != before
                 && let Ok(payload) = serde_json::to_string(&*pinned)
                 && let Err(e) = superviser_core::paths::write_private(
@@ -8389,11 +8229,10 @@ impl App {
         }
         {
             let mut titles = self.chat_titles.lock().unwrap_or_else(|e| e.into_inner());
-            let prefix = format!("{id}/");
-            let has_match = titles.keys().any(|k| k.starts_with(&prefix));
+            let has_match = titles.keys().any(|k| k.starts_with(&project_prefix));
             if has_match {
                 let map = Arc::make_mut(&mut *titles);
-                map.retain(|key, _| !key.starts_with(&prefix));
+                map.retain(|key, _| !key.starts_with(&project_prefix));
                 if let Ok(payload) = serde_json::to_string(map)
                     && let Err(e) = superviser_core::paths::write_private(
                         &self.paths.chat_titles(),
@@ -8406,14 +8245,13 @@ impl App {
         }
         let removed_worktrees: Vec<std::path::PathBuf> = {
             let mut wts = self.chat_worktrees.lock().unwrap_or_else(|e| e.into_inner());
-            let prefix = format!("{id}/");
             let removed: Vec<std::path::PathBuf> = wts
                 .iter()
-                .filter(|(key, _)| key.starts_with(&prefix))
+                .filter(|(key, _)| key.starts_with(&project_prefix))
                 .map(|(_, wt)| wt.path.clone())
                 .collect();
             let before = wts.len();
-            wts.retain(|key, _| !key.starts_with(&prefix));
+            wts.retain(|key, _| !key.starts_with(&project_prefix));
             if wts.len() != before
                 && let Ok(payload) = serde_json::to_string(&*wts)
                 && let Err(e) = superviser_core::paths::write_private(

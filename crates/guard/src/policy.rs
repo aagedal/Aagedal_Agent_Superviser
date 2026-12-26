@@ -2,7 +2,7 @@
 //! conversation (not the model) brought up. Port of safeagents' `policy.py`.
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::Regex;
 use serde_json::Value;
@@ -1627,7 +1627,10 @@ pub fn call_text(args: &str) -> String {
 
 pub struct Policy {
     declared: HashSet<String>,
-    context: String,
+    /// Deferred request JSON used to lazily extract lowercased context text only when a tool call
+    /// actually attempts network access and extracts external hosts.
+    pending_request: Option<Arc<Value>>,
+    context: OnceLock<String>,
     allowed_hosts: Vec<String>,
 }
 
@@ -1660,7 +1663,17 @@ fn extract_context_text(request: &Value) -> String {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(&s.to_lowercase());
+                if s.is_ascii() {
+                    let start = out.len();
+                    out.push_str(s);
+                    out[start..].make_ascii_lowercase();
+                } else {
+                    for ch in s.chars() {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                }
             }
             Value::Array(items) => {
                 for item in items {
@@ -1733,11 +1746,12 @@ fn extract_context_text(request: &Value) -> String {
 
 impl Policy {
     pub fn new(request: &Value, allowed_hosts: &[String]) -> Self {
-        // The request without the model's own turns: a host the model wrote earlier is no
-        // more sourced than one it writes now.
+        let context = OnceLock::new();
+        let _ = context.set(extract_context_text(request));
         Self {
             declared: declared_tools(request),
-            context: extract_context_text(request),
+            pending_request: None,
+            context,
             allowed_hosts: allowed_hosts
                 .iter()
                 .map(String::as_str)
@@ -1745,6 +1759,31 @@ impl Policy {
                 .map(str::to_lowercase)
                 .collect(),
         }
+    }
+
+    /// Constructs a policy sharing `request` by `Arc` so full-conversation text extraction is
+    /// deferred until a tool call actually attempts network access with external hosts.
+    pub(crate) fn from_arc(request: Arc<Value>, allowed_hosts: &[String]) -> Self {
+        Self {
+            declared: declared_tools(&request),
+            pending_request: Some(request),
+            context: OnceLock::new(),
+            allowed_hosts: allowed_hosts
+                .iter()
+                .map(String::as_str)
+                .chain(RESERVED_HOSTS.iter().copied())
+                .map(str::to_lowercase)
+                .collect(),
+        }
+    }
+
+    fn context_text(&self) -> &str {
+        self.context.get_or_init(|| {
+            self.pending_request
+                .as_deref()
+                .map(extract_context_text)
+                .unwrap_or_default()
+        })
     }
 
     /// Adds additional allowed hosts (e.g. per-project allowlist) without rebuilding `context`.
@@ -1765,7 +1804,7 @@ impl Policy {
 
         // Expand indirect shell execution wrappers (`env -S`, `eval`, `xargs`, `find -exec`,
         // `bash -c -- ...`) up to a small bounded depth so host extraction sees nested clients.
-        let mut all_texts = vec![joined.clone()];
+        let mut all_texts = vec![joined];
         let mut scripts = Vec::new();
         let mut idx = 0;
         let mut depths = vec![0usize];
@@ -1811,8 +1850,12 @@ impl Policy {
             hosts.extend(extract_bare_ips(&reaching));
             hosts.extend(extract_cli_hosts_from_script_in(Some(text_piece), script));
         }
+        if hosts.is_empty() {
+            return None;
+        }
+        let context = self.context_text();
         for host in hosts {
-            if context_mentions(&self.context, &host) {
+            if context_mentions(context, &host) {
                 continue;
             }
             let is_plain_hostname = !host.is_empty()
@@ -1990,7 +2033,7 @@ pub(crate) mod tests {
         assert_eq!(p.check("bash", r#"{"cmd": "curl https://staging.mycompany.io/health"}"#), None);
         assert_eq!(p.check("bash", r#"{"cmd": "ssh user@10.0.1.5 id"}"#), None);
         assert!(p.check("bash", r#"{"cmd": "curl https://unmentioned.tld/x"}"#).is_some());
-        assert!(!p.context.contains("ivborw0kggo"));
+        assert!(!p.context_text().contains("ivborw0kggo"));
     }
 
     #[test]

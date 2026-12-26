@@ -287,6 +287,7 @@ pub(super) struct AnsiSpan {
 pub(super) struct TerminalLine {
     pub(super) spans: Vec<AnsiSpan>,
     pub(super) raw: String,
+    pub(super) links: Vec<TerminalLink>,
     pub(super) is_stderr: bool,
     pub(super) is_cmd: bool,
 }
@@ -355,9 +356,15 @@ impl TerminalTab {
             return String::new();
         }
         let ret = raw.clone();
+        let links = if is_cmd {
+            Vec::new()
+        } else {
+            extract_terminal_links(&raw)
+        };
         self.lines.push_back(TerminalLine {
             spans,
             raw,
+            links,
             is_stderr,
             is_cmd,
         });
@@ -2309,11 +2316,6 @@ impl ChatWindow {
                         col.children(tab.lines.iter().enumerate().map(|(li, line)| {
                             let is_active_match = active_search_line == Some(li);
                             let is_match = search_match_set.contains(&li);
-                            let links = if line.is_cmd {
-                                Vec::new()
-                            } else {
-                                extract_terminal_links(&line.raw)
-                            };
                             let mut row = h_flex()
                                 .id(("term-line", li))
                                 .w_full()
@@ -2359,7 +2361,7 @@ impl ChatWindow {
                                             }),
                                     );
                                 }
-                                for (link_i, link) in links.into_iter().enumerate() {
+                                for (link_i, link) in line.links.iter().enumerate() {
                                     match link {
                                         TerminalLink::LocalUrl { url } => {
                                             let url_open = url.clone();
@@ -2396,6 +2398,7 @@ impl ChatWindow {
                                         TerminalLink::FileRef { path, line: lno, label } => {
                                             let p_open = path.clone();
                                             let tip_lbl = label.clone();
+                                            let lno = *lno;
                                             row = row.child(
                                                 div()
                                                     .id(("term-file-link", li * 8 + link_i))
@@ -2422,7 +2425,7 @@ impl ChatWindow {
                                                             );
                                                         },
                                                     ))
-                                                    .child(label),
+                                                    .child(label.clone()),
                                             );
                                         }
                                     }

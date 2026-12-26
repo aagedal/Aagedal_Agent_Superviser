@@ -141,13 +141,7 @@ fn is_safe_entropy_tag(tag: &str) -> bool {
     tag == format!("v{maj}.{min}.{pat}")
 }
 
-fn is_safe_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
-        && !name.contains('\0')
-}
+use crate::managed::{self, StagingDirGuard, is_safe_asset_name, read_version_file};
 
 fn binary_filename() -> &'static str {
     if cfg!(target_os = "windows") {
@@ -174,13 +168,6 @@ fn target_entropy_asset_suffix() -> Option<&'static str> {
 /// Returns `true` when this platform has prebuilt `aagedal/entropy` tar.gz release binaries.
 pub fn is_supported_platform() -> bool {
     target_entropy_asset_suffix().is_some()
-}
-
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 /// Locates the app-managed Entropy sidecar in `<data>/entropy/<tag>/entropy` pointed to by
@@ -354,28 +341,11 @@ fn find_extracted_entropy_binary(root: &Path) -> Option<PathBuf> {
 /// Keeps the active managed Entropy version plus at most one previous version so a currently
 /// running sidecar process is never disrupted while older versions are cleaned up.
 fn prune_old_entropy_versions(managed_root: &Path, active_tag: &str) {
-    let Ok(entries) = std::fs::read_dir(managed_root) else {
-        return;
-    };
-    let mut others: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == active_tag || name.starts_with('.') {
-            continue;
-        }
-        let ver = parse_stable_semver(name).unwrap_or((0, 0, 0));
-        others.push((ver, path));
-    }
-    others.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, old_dir) in others.into_iter().skip(1) {
-        let _ = std::fs::remove_dir_all(old_dir);
-    }
+    managed::prune_old_version_dirs(managed_root, active_tag, 1, |a, b| {
+        let av = parse_stable_semver(a).unwrap_or((0, 0, 0));
+        let bv = parse_stable_semver(b).unwrap_or((0, 0, 0));
+        bv.cmp(&av)
+    });
 }
 
 /// Checks GitHub for a stable `aagedal/entropy` release strictly newer than both the embedded
@@ -443,18 +413,9 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         .map_err(|e| anyhow::anyhow!("generating Entropy staging nonce: {e}"))?;
     let nonce_hex = hex::encode(nonce);
 
-    struct StagingDirGuard(Option<PathBuf>);
-    impl Drop for StagingDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
     let tmp_root = paths.cache.join(format!("entropy-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
-    let _tmp_guard = StagingDirGuard(Some(tmp_root.clone()));
+    let _tmp_guard = StagingDirGuard::new(tmp_root.clone());
 
     let archive_path = tmp_root.join(&latest.name);
     let resp = client
@@ -612,7 +573,7 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         }
         std::fs::create_dir_all(&managed_root)?;
         let staging_dir_for_swap = managed_root.join(format!(".staging-{nonce_for_swap}"));
-        let mut staging_guard = StagingDirGuard(Some(staging_dir_for_swap.clone()));
+        let mut staging_guard = StagingDirGuard::new(staging_dir_for_swap.clone());
         if staging_dir_for_swap.exists() {
             let _ = std::fs::remove_dir_all(&staging_dir_for_swap);
         }
@@ -651,7 +612,7 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
             return Err(err)
                 .with_context(|| format!("moving Entropy build into {}", dest_dir.display()));
         }
-        staging_guard.0 = None;
+        staging_guard.disarm();
         if let Err(err) = paths::write_private(
             &managed_root.join("current"),
             format!("{tag_for_swap}\n").as_bytes(),

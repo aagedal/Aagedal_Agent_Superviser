@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
-use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use super::opds::{self, Metalink};
 use crate::hub;
@@ -390,24 +389,10 @@ async fn download_from_mirror(
     Ok(())
 }
 
-/// Computes lowercase hex SHA-256 of a file asynchronously, aborting early if `cancel` flips.
+/// Computes lowercase hex SHA-256 of a file on a blocking worker thread, aborting early if
+/// `cancel` flips.
 pub async fn sha256_file(path: &Path, cancel: &Arc<AtomicBool>) -> anyhow::Result<String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("opening {} for SHA-256 check", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("download cancelled");
-        }
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    crate::managed::sha256_file_cancellable(path, cancel).await
 }
 
 /// Removes any orphaned `.part` file for `dest`.
@@ -420,6 +405,7 @@ pub fn remove_partial(dest: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

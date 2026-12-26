@@ -515,13 +515,15 @@ impl SubagentTracker {
         id: &str,
         bus: &EventBus,
         mutate: impl FnOnce(&mut SubagentRecord),
-    ) -> Option<SubagentRecord> {
+    ) {
         const TRANSIENT_COALESCE: std::time::Duration = std::time::Duration::from_millis(33);
         let key = (project.to_string(), parent_session.to_string(), id.to_string());
-        let (updated, should_emit) = {
+        let updated = {
             let mut st = self.state.lock().unwrap();
             {
-                let rec = st.records.get_mut(&key)?;
+                let Some(rec) = st.records.get_mut(&key) else {
+                    return;
+                };
                 mutate(rec);
             }
             let now = std::time::Instant::now();
@@ -530,17 +532,16 @@ impl SubagentTracker {
                 .get(&key)
                 .is_none_or(|prev| now.duration_since(*prev) >= TRANSIENT_COALESCE);
             if emit {
-                st.last_transient_emit.insert(key.clone(), now);
-                (st.records.get(&key).cloned(), true)
+                let rec = st.records.get(&key).cloned();
+                st.last_transient_emit.insert(key, now);
+                rec
             } else {
-                (None, false)
+                None
             }
         };
-        if should_emit && let Some(rec) = updated {
-            bus.emit(AppEvent::Subagent(Box::new(rec.clone())));
-            return Some(rec);
+        if let Some(rec) = updated {
+            bus.emit(AppEvent::Subagent(Box::new(rec)));
         }
-        None
     }
 
     /// Active (running) sub-agent counts keyed by `(project, parent_session)` for sidebar badges.
@@ -706,12 +707,33 @@ impl SubagentTracker {
             return;
         };
 
+        let maybe_subagent = looks_like_subagent_call(update);
+        if !maybe_subagent {
+            // Fast path for normal tool calls (Read/Edit/Bash): if this session is already
+            // hydrated and has no tracked record matching `call_id`, return without taking
+            // `persist_lock` or allocating owned key strings.
+            let st = self.state.lock().unwrap();
+            let already_hydrated = st
+                .hydrated
+                .iter()
+                .any(|(p, s)| p == project && s == session);
+            if already_hydrated {
+                let has_record = st
+                    .records
+                    .keys()
+                    .any(|(p, s, id)| p == project && s == session && id == call_id);
+                if !has_record {
+                    return;
+                }
+            }
+        }
+
         self.hydrate_session(project, session);
         let key = (project.to_string(), session.to_string(), call_id.to_string());
         let updated = {
             let mut st = self.state.lock().unwrap();
             let already_tracked = st.records.contains_key(&key);
-            if !already_tracked && !looks_like_subagent_call(update) {
+            if !already_tracked && !maybe_subagent {
                 return;
             }
             if !already_tracked {

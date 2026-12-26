@@ -220,9 +220,7 @@ pub fn choices(project: &Path) -> Vec<Choice> {
         .collect()
 }
 
-pub(crate) fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
+pub(crate) use crate::managed::shell_quote;
 
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))

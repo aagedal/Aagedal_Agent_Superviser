@@ -17,10 +17,10 @@ use super::*;
 #[derive(Default)]
 pub(super) struct SidebarListSnapshot {
     pub active_sessions: Vec<(SessionMeta, usize)>,
-    pub active_subagents: HashMap<(String, String), usize>,
-    pub active_pr_watches: HashMap<String, PrWatchRecord>,
+    pub active_subagents: Rc<HashMap<(String, String), usize>>,
+    pub active_pr_watches: Rc<HashMap<String, PrWatchRecord>>,
     pub chat_titles: std::sync::Arc<HashMap<String, String>>,
-    pub theme_cfg: crate::theme::ThemeConfig,
+    pub theme_cfg: Rc<crate::theme::ThemeConfig>,
     pub any_subscription_session: bool,
     pub palette: Option<crate::theme::Palette>,
     pub is_dark: bool,

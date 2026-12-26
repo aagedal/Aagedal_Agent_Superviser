@@ -273,6 +273,7 @@ impl ChatWindow {
             .value()
             .trim()
             .to_ascii_lowercase();
+        let chat_titles = (!query.is_empty()).then(|| self.backend.app.chat_titles_snapshot());
         let mut active = Vec::new();
         let mut archived = Vec::new();
         for s in &self.sessions {
@@ -282,10 +283,13 @@ impl ChatWindow {
                 continue;
             }
             if !query.is_empty() {
-                let meta_matches = self
-                    .display_session_title(s)
-                    .to_ascii_lowercase()
-                    .contains(&query)
+                let custom_title_matches = chat_titles.as_ref().is_some_and(|titles| {
+                    !titles.is_empty()
+                        && titles
+                            .get(&format!("{}/{}", s.project_id, s.id))
+                            .is_some_and(|t| t.to_ascii_lowercase().contains(&query))
+                });
+                let meta_matches = custom_title_matches
                     || s.title.to_ascii_lowercase().contains(&query)
                     || s.project_name.to_ascii_lowercase().contains(&query)
                     || s.engine.short_label().to_ascii_lowercase().contains(&query)

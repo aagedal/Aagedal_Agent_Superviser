@@ -196,6 +196,7 @@ pub enum ThreadEvent {
 struct MirroredTurn {
     role: String,
     text: String,
+    char_count: usize,
     ts_secs: u64,
 }
 
@@ -351,10 +352,25 @@ impl ThreadCoordinator {
             && let Some(last) = entry.turns.back_mut()
             && last.role == "assistant"
         {
-            if last.text.chars().count() < MAX_MIRRORED_TURN_CHARS {
-                last.text.push_str(text);
-                if last.text.chars().count() > MAX_MIRRORED_TURN_CHARS {
-                    last.text = truncate_chars(&last.text, MAX_MIRRORED_TURN_CHARS);
+            if last.char_count < MAX_MIRRORED_TURN_CHARS {
+                let budget = MAX_MIRRORED_TURN_CHARS - last.char_count;
+                let mut added = 0usize;
+                let mut cut_byte = None;
+                for (byte_idx, _) in text.char_indices() {
+                    if added == budget {
+                        cut_byte = Some(byte_idx);
+                        break;
+                    }
+                    added += 1;
+                }
+                if let Some(byte_idx) = cut_byte {
+                    last.text.push_str(&text[..byte_idx]);
+                    last.text.pop();
+                    last.text.push('…');
+                    last.char_count = MAX_MIRRORED_TURN_CHARS;
+                } else {
+                    last.text.push_str(text);
+                    last.char_count += added;
                 }
             }
             last.ts_secs = now_unix_secs();
@@ -364,9 +380,12 @@ impl ThreadCoordinator {
         if trimmed.is_empty() {
             return;
         }
+        let truncated = truncate_chars(trimmed, MAX_MIRRORED_TURN_CHARS);
+        let char_count = truncated.chars().count();
         entry.turns.push_back(MirroredTurn {
             role: role.to_string(),
-            text: truncate_chars(trimmed, MAX_MIRRORED_TURN_CHARS),
+            text: truncated,
+            char_count,
             ts_secs: now_unix_secs(),
         });
         while entry.turns.len() > MAX_MIRRORED_TURNS_PER_THREAD {

@@ -35,12 +35,7 @@ fn kiwix_binary_name() -> &'static str {
     }
 }
 
-fn read_version_file(dir: &Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("VERSION"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
+use crate::managed::read_version_file;
 
 /// Locates the bundled `kiwix-serve` inside the `.app` bundle (or beside the executable in dev).
 pub fn bundled_kiwix_serve() -> Option<(PathBuf, Option<String>)> {
@@ -121,6 +116,7 @@ pub struct KiwixServer {
     child: tokio::process::Child,
     pgid: Option<u32>,
     port: u16,
+    client: KiwixClient,
     zim_files: Vec<PathBuf>,
     log_file: PathBuf,
     pid_file: Option<PathBuf>,
@@ -174,10 +170,13 @@ impl KiwixServer {
             let _ = crate::paths::write_private(pid_path, format!("{pid}\n{}\n", config.port).as_bytes());
         }
 
+        let client = KiwixClient::new(format!("http://127.0.0.1:{}", config.port));
+
         Ok(Self {
             child,
             pgid,
             port: config.port,
+            client,
             zim_files: config.zim_files,
             log_file: config.log_file,
             pid_file: config.pid_file,
@@ -198,7 +197,7 @@ impl KiwixServer {
     }
 
     pub fn client(&self) -> KiwixClient {
-        KiwixClient::new(self.base_url())
+        self.client.clone()
     }
 
     pub fn is_running(&mut self) -> bool {

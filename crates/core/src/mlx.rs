@@ -1351,17 +1351,8 @@ where
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("mlx-venv");
-    struct StagingDirGuard(Option<PathBuf>);
-    impl Drop for StagingDirGuard {
-        fn drop(&mut self) {
-            if let Some(dir) = self.0.take() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-    }
-
     let staging = venv.with_file_name(format!("{venv_name}.staging-{}", hex::encode(nonce)));
-    let mut staging_guard = StagingDirGuard(Some(staging.clone()));
+    let mut staging_guard = crate::managed::StagingDirGuard::new(staging.clone());
 
     let uv_result = match find_uv(paths) {
         Some(uv) => Ok(uv),
@@ -1497,7 +1488,7 @@ where
         return Ok(false);
     }
     swap_dir_atomically(&staging, &venv)?;
-    staging_guard.0 = None;
+    staging_guard.disarm();
     Ok(true)
 }
 

@@ -105,9 +105,7 @@ pub fn probe_auth() -> AuthState {
     run_probe_command(cmd, Duration::from_secs(10))
 }
 
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
+use crate::managed::shell_quote;
 
 /// Builds the Terminal `.command` script that triggers interactive Google OAuth login via
 /// `agy acp --login`.

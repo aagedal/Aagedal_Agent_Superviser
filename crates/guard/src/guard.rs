@@ -434,9 +434,10 @@ fn destructive_workspace_signals(name: &str, args: &str) -> Vec<Signal> {
 
 impl Guard {
     pub fn new(request: Value, config: Arc<Config>) -> Self {
-        let policy = Policy::new(&request, &config.allowed_hosts);
+        let request = Arc::new(request);
+        let policy = Policy::from_arc(Arc::clone(&request), &config.allowed_hosts);
         Self {
-            request: Arc::new(request),
+            request,
             config,
             policy,
             project: None,

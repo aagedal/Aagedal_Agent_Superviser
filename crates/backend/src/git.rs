@@ -1476,18 +1476,16 @@ pub(crate) fn unescape_git_c_path(raw: &str) -> String {
     }
 }
 
-/// Returns all dirty, staged, renamed/copied (both old and new), and untracked file paths in
-/// `root` using NUL-delimited `--porcelain=v2 --untracked-files=all -z` so untracked directories
-/// are expanded and rename/copy source paths are preserved without C-quoting ambiguity.
-pub(crate) async fn dirty_paths_for_policy_check(root: &Path) -> anyhow::Result<Vec<String>> {
-    check_repo_git_config_safe(root)?;
-    let hardened_env = hardened_git_config_env(root, true);
-    let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
-    let login_path = superviser_core::sandbox::seatbelt::login_path();
-
-    let mut cmd = tokio::process::Command::new(&git_bin);
+fn build_hardened_git_command(
+    root: &Path,
+    git_bin: &Path,
+    login_path: &str,
+    hardened_env: &[(String, String)],
+    args: &[&str],
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(git_bin);
     cmd.current_dir(root)
-        .env("PATH", &login_path)
+        .env("PATH", login_path)
         .env("GIT_TERMINAL_PROMPT", "0");
     for var in [
         "GIT_EXTERNAL_DIFF",
@@ -1500,20 +1498,39 @@ pub(crate) async fn dirty_paths_for_policy_check(root: &Path) -> anyhow::Result<
     ] {
         cmd.env_remove(var);
     }
-    for (k, v) in &hardened_env {
+    for (k, v) in hardened_env {
         cmd.env(k, v);
     }
-    cmd.args([
-        "status",
-        "--porcelain=v2",
-        "--untracked-files=all",
-        "--ignore-submodules=all",
-        "-z",
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Returns all dirty, staged, renamed/copied (both old and new), and untracked file paths in
+/// `root` using NUL-delimited `--porcelain=v2 --untracked-files=all -z` so untracked directories
+/// are expanded and rename/copy source paths are preserved without C-quoting ambiguity.
+pub(crate) async fn dirty_paths_for_policy_check(root: &Path) -> anyhow::Result<Vec<String>> {
+    check_repo_git_config_safe(root)?;
+    let hardened_env = hardened_git_config_env(root, true);
+    let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let login_path = superviser_core::sandbox::seatbelt::login_path();
+
+    let mut cmd = build_hardened_git_command(
+        root,
+        &git_bin,
+        &login_path,
+        &hardened_env,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+            "--ignore-submodules=all",
+            "-z",
+        ],
+    );
 
     let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
         .await
@@ -1582,29 +1599,13 @@ pub(crate) async fn patch_touched_paths_hardened(
     let git_bin = resolve_program("git").unwrap_or_else(|| PathBuf::from("git"));
     let login_path = superviser_core::sandbox::seatbelt::login_path();
 
-    let mut cmd = tokio::process::Command::new(&git_bin);
-    cmd.current_dir(root)
-        .env("PATH", &login_path)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for var in [
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_ASKPASS",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-    ] {
-        cmd.env_remove(var);
-    }
-    for (k, v) in &hardened_env {
-        cmd.env(k, v);
-    }
-    cmd.args(["apply", "--numstat", "-z", "--", patch_str])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let mut cmd = build_hardened_git_command(
+        root,
+        &git_bin,
+        &login_path,
+        &hardened_env,
+        &["apply", "--numstat", "-z", "--", patch_str],
+    );
 
     let out = tokio::time::timeout(GIT_TIMEOUT, cmd.output())
         .await
@@ -1616,8 +1617,9 @@ pub(crate) async fn patch_touched_paths_hardened(
     }
 
     let mut paths: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push_unique = |p: String| {
-        if !p.is_empty() && p != "/dev/null" && !paths.contains(&p) {
+        if !p.is_empty() && p != "/dev/null" && seen.insert(p.clone()) {
             paths.push(p);
         }
     };
@@ -1645,7 +1647,7 @@ pub(crate) async fn patch_touched_paths_hardened(
         }
     }
 
-    if let Ok(bytes) = std::fs::read(patch_path) {
+    if let Ok(bytes) = tokio::fs::read(patch_path).await {
         let text = String::from_utf8_lossy(&bytes);
         for line in text.lines() {
             for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
@@ -1689,30 +1691,7 @@ pub(crate) async fn apply_patch_file_hardened_with_options(
     let login_path = superviser_core::sandbox::seatbelt::login_path();
 
     let run_hardened_git = |args: &[&str]| {
-        let mut cmd = tokio::process::Command::new(&git_bin);
-        cmd.current_dir(root)
-            .env("PATH", &login_path)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        for var in [
-            "GIT_EXTERNAL_DIFF",
-            "GIT_SSH",
-            "GIT_SSH_COMMAND",
-            "GIT_ASKPASS",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-        ] {
-            cmd.env_remove(var);
-        }
-        for (k, v) in &hardened_env {
-            cmd.env(k, v);
-        }
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        cmd
+        build_hardened_git_command(root, &git_bin, &login_path, &hardened_env, args)
     };
 
     let check = tokio::time::timeout(

@@ -6,6 +6,8 @@
 //! calls an OpenAI-format reply wrote as text are healed into real ones ([`crate::heal`]), so
 //! they get the same checks.
 
+use std::collections::VecDeque;
+
 use serde_json::{Map, Value, json};
 
 use crate::compact_json;
@@ -404,7 +406,7 @@ pub struct StreamGuard {
     pub guard: Guard,
     held: Vec<HeldBlock>,
     held_responses: Vec<HeldResponseCall>,
-    reviewed_responses: Vec<ReviewedResponseCall>,
+    reviewed_responses: VecDeque<ReviewedResponseCall>,
     pending: Vec<((i64, i64), PendingCall)>,
     /// Last OpenAI chunk seen, the template for released tool calls.
     template: Value,
@@ -452,7 +454,7 @@ impl StreamGuard {
             guard,
             held: Vec::new(),
             held_responses: Vec::new(),
-            reviewed_responses: Vec::new(),
+            reviewed_responses: VecDeque::new(),
             pending: Vec::new(),
             template: json!({}),
             kept_tool: false,
@@ -536,9 +538,9 @@ impl StreamGuard {
 
     fn push_reviewed_response(&mut self, rec: ReviewedResponseCall) {
         if self.reviewed_responses.len() >= MAX_REVIEWED_RESPONSES {
-            self.reviewed_responses.remove(0);
+            self.reviewed_responses.pop_front();
         }
-        self.reviewed_responses.push(rec);
+        self.reviewed_responses.push_back(rec);
     }
 
     fn feed_repetition(&mut self, choice: i64, reasoning: bool, text: &str) -> Option<RepetitionHit> {
@@ -1959,23 +1961,36 @@ impl SseRewriter {
             }
         }
         let mut out = Vec::new();
-        while let Some((start, end)) = find_sse_boundary_from(&self.buffer, self.scan_from) {
+        let mut buf = std::mem::take(&mut self.buffer);
+        let mut offset = 0usize;
+        let mut scan_from = self.scan_from;
+        while let Some((start, end)) = find_sse_boundary_from(&buf[offset..], scan_from) {
             if end > self.max_buffer_bytes {
                 tracing::warn!("guard: dropping oversized SSE frame ({end} bytes)");
-                self.buffer.drain(..end);
-                self.scan_from = 0;
+                offset += end;
+                scan_from = 0;
                 self.stream.mark_held_overflowed();
                 continue;
             }
-            let raw: Vec<u8> = self.buffer.drain(..end).collect();
-            self.scan_from = 0;
-            out.extend(self.rewrite(&raw[..start], &raw).await);
+            let body = &buf[offset..offset + start];
+            let raw = &buf[offset..offset + end];
+            offset += end;
+            scan_from = 0;
+            out.extend(self.rewrite(body, raw).await);
             if self.stream.aborted() {
-                self.buffer.clear();
+                buf.clear();
+                self.buffer = buf;
+                self.scan_from = 0;
                 self.dropping_oversized_frame = false;
                 return out;
             }
         }
+        if offset == buf.len() {
+            buf.clear();
+        } else if offset > 0 {
+            buf.drain(..offset);
+        }
+        self.buffer = buf;
         if self.buffer.len() > self.max_buffer_bytes {
             tracing::warn!("guard: dropping oversized unterminated SSE frame ({} bytes)", self.buffer.len());
             self.dropping_oversized_frame = true;

@@ -176,7 +176,7 @@ impl LiveCapture {
         #[cfg(target_os = "macos")]
         let sys_handle = if source.includes_system() {
             match macos_system::MacSystemCapture::start(
-                tx.clone(),
+                tx,
                 stop_flag.clone(),
                 meters.clone(),
             ) {
