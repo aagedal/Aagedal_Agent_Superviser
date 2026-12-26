@@ -245,12 +245,13 @@ fn one() -> f32 {
     1.0
 }
 
-/// How llama-server stores the KV cache.
-/// - `Q8`: 8-bit (`q8_0` for K and V: 32 values in 34 bytes = 17/32 of F16). Default balance of
-///   precision and memory.
-/// - `Q8K4V`: asymmetric 8-bit Keys + 4-bit Values (`q8_0` K, `q4_0` V: (34 + 18) / 128 = 13/32 of
-///   F16). Keeps attention-score accuracy close to pure 8-bit while cutting KV cache RAM ~25% when
-///   a model barely misses 64k on a memory-constrained Mac.
+/// How an inference runtime stores the KV cache.
+/// - `Q8`: 8-bit (`q8_0` / `int8` / `fp8`: ~17/32 of F16). Default balance of precision and memory.
+/// - `Q8K4V`: asymmetric 8-bit Keys + 4-bit Values (`q8_0` K, `q4_0` V: 13/32 of F16). Keeps
+///   attention-score accuracy close to pure 8-bit while cutting KV cache RAM ~25% when a model
+///   barely misses its target context on GGUF / Basalt Qwen models.
+/// - `Q4`: 4-bit KV cache (~10/32 of F16) for runtimes and models trained with 4-bit KV
+///   (Splash `nvfp4` on Qwen4 and `q4_gs32_zpf16` on Muse Glimmer 1.5; Basalt `nvfp4` on Muse Glimmer 1.5).
 /// - `F16`: unquantized 16-bit fallback for architectures that reject quantized KV caches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -258,6 +259,7 @@ pub enum KvType {
     #[default]
     Q8,
     Q8K4V,
+    Q4,
     F16,
 }
 
@@ -267,6 +269,7 @@ impl KvType {
         match self {
             Self::Q8 => ((u128::from(f16) * 17) / 32).min(u128::from(u64::MAX)) as u64,
             Self::Q8K4V => ((u128::from(f16) * 13) / 32).min(u128::from(u64::MAX)) as u64,
+            Self::Q4 => ((u128::from(f16) * 10) / 32).min(u128::from(u64::MAX)) as u64,
             Self::F16 => f16,
         }
     }
@@ -275,6 +278,7 @@ impl KvType {
     pub fn llama_k_name(self) -> &'static str {
         match self {
             Self::Q8 | Self::Q8K4V => "q8_0",
+            Self::Q4 => "q4_0",
             Self::F16 => "f16",
         }
     }
@@ -283,7 +287,7 @@ impl KvType {
     pub fn llama_v_name(self) -> &'static str {
         match self {
             Self::Q8 => "q8_0",
-            Self::Q8K4V => "q4_0",
+            Self::Q8K4V | Self::Q4 => "q4_0",
             Self::F16 => "f16",
         }
     }
@@ -293,6 +297,7 @@ impl KvType {
         match self {
             Self::Q8 => "8-bit",
             Self::Q8K4V => "8/4-bit",
+            Self::Q4 => "4-bit",
             Self::F16 => "16-bit",
         }
     }
@@ -300,7 +305,7 @@ impl KvType {
     /// Next safer (higher-precision) KV type when a runtime rejects the current quantization.
     pub fn safer_fallback(self) -> Option<Self> {
         match self {
-            Self::Q8K4V => Some(Self::Q8),
+            Self::Q4 | Self::Q8K4V => Some(Self::Q8),
             Self::Q8 => Some(Self::F16),
             Self::F16 => None,
         }
@@ -930,19 +935,29 @@ impl CatalogModel {
     pub fn fit_on_gpu_with_target(&self, budget: u64, policy: KvCachePolicy, target: ContextTarget) -> Option<Fit> {
         let tiers = target.tiers();
         let q8 = self.fit_with_tiers(budget, KvType::Q8, tiers);
-        if policy == KvCachePolicy::AlwaysQ8 || !self.format.is_gguf() {
+        if policy == KvCachePolicy::AlwaysQ8 {
             return q8;
         }
+        let low_bit_kv = if self.format.is_gguf() {
+            Some(KvType::Q8K4V)
+        } else if self.format.is_splash() && crate::splash::supports_4bit_kv(&self.arch) {
+            Some(KvType::Q4)
+        } else {
+            None
+        };
+        let Some(low_kv) = low_bit_kv else {
+            return q8;
+        };
         let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
         if let Some(f) = q8
             && f.context >= target_full
         {
             return Some(f);
         }
-        // Only step Values down to 4-bit when it unlocks a larger context tier than pure 8-bit
-        // (or allows a tight model to fit at all).
-        let q8k4v = self.fit_with_tiers(budget, KvType::Q8K4V, tiers);
-        match (q8, q8k4v) {
+        // Only step down to asymmetric 8/4-bit (GGUF) or 4-bit (Splash Qwen4 / Muse Glimmer)
+        // when it unlocks a larger context tier than pure 8-bit (or lets a tight model fit at all).
+        let low_fit = self.fit_with_tiers(budget, low_kv, tiers);
+        match (q8, low_fit) {
             (Some(a), Some(b)) if b.context > a.context => Some(b),
             (Some(a), _) => Some(a),
             (None, Some(b)) => Some(b),
@@ -955,10 +970,30 @@ impl CatalogModel {
         self.fit_with_tiers(budget, kv, CONTEXTS)
     }
 
+    fn effective_fixed_kv_bytes(&self, kv: KvType) -> u64 {
+        // Splash's `q4_gs32_zpf16` quantizes only Muse Glimmer's 13 full-attention layers to
+        // 4-bit while keeping its 39 sliding-window layers in BF16.
+        if self.format.is_splash()
+            && kv == KvType::Q4
+            && crate::splash::q4_kv_keeps_fixed_bf16(&self.arch)
+        {
+            self.kv_fixed_bytes
+        } else {
+            kv.bytes(self.kv_fixed_bytes)
+        }
+    }
+
     /// Fits this model on GPU with a specific `kv` type across `tiers`.
     pub fn fit_with_tiers(&self, budget: u64, kv: KvType, tiers: &[u64]) -> Option<Fit> {
         let resident = self.resident_bytes();
-        fit_tiers(resident.saturating_add(kv.bytes(self.kv_fixed_bytes)), self.kv_bytes_per_token, self.context_length, budget, kv, tiers)
+        fit_tiers(
+            resident.saturating_add(self.effective_fixed_kv_bytes(kv)),
+            self.kv_bytes_per_token,
+            self.context_length,
+            budget,
+            kv,
+            tiers,
+        )
     }
 
     /// Fits this GGUF model with weights + compute scratch in `hardware.model_budget` (GPU/VRAM)
@@ -1109,9 +1144,15 @@ impl CatalogModel {
             })
     }
 
-    fn basalt_supports_k8v4(&self) -> bool {
+    fn basalt_low_bit_kv(&self) -> Option<KvType> {
         let lower = self.arch.to_ascii_lowercase();
-        lower.contains("qwen4") || lower.contains("qwen3")
+        if lower.contains("muse-glimmer") || lower.contains("muse_glimmer") || lower.contains("museglimmer") {
+            Some(KvType::Q4)
+        } else if lower.contains("qwen4") || lower.contains("qwen3") {
+            Some(KvType::Q8K4V)
+        } else {
+            None
+        }
     }
 
     /// Fits this model to `hardware` (considering both GPU/VRAM and host RAM budgets) under `options`.
@@ -1119,7 +1160,10 @@ impl CatalogModel {
         if self.format.is_basalt() {
             let tiers = options.context_target.tiers();
             let q8 = self.fit_basalt_with_kv(hardware, KvType::Q8, tiers);
-            if options.kv_policy == KvCachePolicy::AlwaysQ8 || !self.basalt_supports_k8v4() {
+            let Some(low_kv) = self.basalt_low_bit_kv() else {
+                return q8;
+            };
+            if options.kv_policy == KvCachePolicy::AlwaysQ8 {
                 return q8;
             }
             let target_full = self.context_length.map_or(tiers[0], |c| tiers[0].min(c));
@@ -1128,8 +1172,8 @@ impl CatalogModel {
             {
                 return Some(f);
             }
-            let q8k4v = self.fit_basalt_with_kv(hardware, KvType::Q8K4V, tiers);
-            return match (q8, q8k4v) {
+            let low_fit = self.fit_basalt_with_kv(hardware, low_kv, tiers);
+            return match (q8, low_fit) {
                 (Some(a), Some(b)) if b.context > a.context => Some(b),
                 (Some(a), _) => Some(a),
                 (None, Some(b)) => Some(b),
@@ -1220,8 +1264,16 @@ impl CatalogModel {
         let kv = match capacity_fit {
             Some(f) => f.kv,
             None => {
-                if options.kv_policy == KvCachePolicy::Auto && self.format.is_gguf() {
-                    KvType::Q8K4V
+                if options.kv_policy == KvCachePolicy::Auto {
+                    if self.format.is_gguf() {
+                        KvType::Q8K4V
+                    } else if self.format.is_splash() && crate::splash::supports_4bit_kv(&self.arch) {
+                        KvType::Q4
+                    } else if self.format.is_basalt() {
+                        self.basalt_low_bit_kv().unwrap_or(KvType::Q8)
+                    } else {
+                        KvType::Q8
+                    }
                 } else {
                     KvType::Q8
                 }
@@ -1229,7 +1281,7 @@ impl CatalogModel {
         };
         let raw_kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
         let kv_per_tok = raw_kv_per_tok.max(1);
-        let kv_fixed = kv.bytes(self.kv_fixed_bytes);
+        let kv_fixed = self.effective_fixed_kv_bytes(kv);
         let resident = self.resident_bytes();
 
         let use_ram_kv = match capacity_fit {
@@ -1578,7 +1630,19 @@ impl CatalogModel {
         name: Option<&str>,
         description: &str,
     ) -> anyhow::Result<Self> {
-        let mut model = Self::resolve(hub, repo, name, description).await?;
+        Self::resolve_splash_with_quant(hub, repo, draft_repo, name, description, None).await
+    }
+
+    /// Like [`Self::resolve_splash`], optionally selecting a preferred GGUF quant label (e.g. `"Q4_K"`).
+    pub async fn resolve_splash_with_quant(
+        hub: &Hub,
+        repo: &str,
+        draft_repo: &str,
+        name: Option<&str>,
+        description: &str,
+        preferred_quant: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let mut model = Self::resolve_with_quant(hub, repo, name, description, preferred_quant).await?;
         let draft = Self::resolve_splash_draft(hub, draft_repo).await?;
         model.format = ModelFormat::Splash;
         model.splash_draft = Some(draft);
@@ -2291,5 +2355,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn splash_and_basalt_4bit_kv_step_down_unlocks_more_context_while_keeping_q8_when_it_fits() {
+        let catalog = Catalog::bundled();
+
+        // Splash Muse Glimmer 1.5 30B (Meta INT4-Q4_K + packed INT4 draft) is in the catalog with 1M context.
+        let muse_splash = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Muse Glimmer 1.5 30B" && m.format == ModelFormat::Splash)
+            .expect("Muse Glimmer 1.5 30B Splash in catalog");
+        assert_eq!(muse_splash.context_length, Some(1_048_576));
+        assert!(muse_splash.splash_draft.is_some());
+
+        // Under Q4 (`q4_gs32_zpf16`), Muse Glimmer keeps sliding-window fixed layers at BF16 while
+        // compressing its 13 full-attention layers to 4-bit (~10/32 of F16).
+        assert_eq!(
+            muse_splash.effective_fixed_kv_bytes(KvType::Q4),
+            muse_splash.kv_fixed_bytes
+        );
+
+        // On a 36 GB M3+ Mac (~24 GiB model budget), pure 8-bit KV fits 512k while Auto steps
+        // Muse Glimmer Splash down to 4-bit KV (`q4_gs32_zpf16`) to unlock the full 1M context.
+        let mac36_m3 = Hardware {
+            total_memory: 36 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(36 * GIB, true, None),
+            ram_budget: hardware::ram_budget(36 * GIB, true),
+            unified_memory: true,
+            splash_supported: true,
+            basalt_supported: false,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let auto_fit = muse_splash
+            .fit_for_hardware(&mac36_m3, FitOptions::default())
+            .expect("Muse Glimmer Splash fits 36 GB M3+");
+        let q8_fit = muse_splash
+            .fit_for_hardware(
+                &mac36_m3,
+                FitOptions {
+                    kv_policy: KvCachePolicy::AlwaysQ8,
+                    ..FitOptions::default()
+                },
+            )
+            .expect("Muse Glimmer Splash fits 36 GB M3+ at Q8");
+        assert_eq!(auto_fit.kv, KvType::Q4);
+        assert_eq!(auto_fit.context, 1_048_576);
+        assert!(auto_fit.context > q8_fit.context);
+
+        // On a roomy 64 GB M3+ Mac where 1M fits at 8-bit, Auto keeps Q8 instead of dropping to Q4.
+        let mac64_m3 = Hardware {
+            total_memory: 64 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(64 * GIB, true, None),
+            ram_budget: hardware::ram_budget(64 * GIB, true),
+            unified_memory: true,
+            splash_supported: true,
+            basalt_supported: false,
+            os: "macos",
+            arch: "aarch64",
+        };
+        let roomy_fit = muse_splash
+            .fit_for_hardware(&mac64_m3, FitOptions::default())
+            .expect("Muse Glimmer Splash fits 64 GB M3+");
+        assert_eq!(roomy_fit.context, 1_048_576);
+        assert_eq!(roomy_fit.kv, KvType::Q8);
+
+        // Basalt Muse Glimmer 1.5 30B (NVFP4) is in the catalog and steps down to 4-bit (`nvfp4`)
+        // on a 24 GB Blackwell GPU when needed to unlock larger context.
+        let muse_basalt = catalog
+            .models
+            .iter()
+            .find(|m| m.name == "Muse Glimmer 1.5 30B" && m.format == ModelFormat::Basalt)
+            .expect("Muse Glimmer 1.5 30B Basalt in catalog");
+        assert_eq!(muse_basalt.context_length, Some(1_048_576));
+        let bw24 = Hardware::blackwell_pc(24 * GIB, 64 * GIB);
+        let bw_auto = muse_basalt
+            .fit_for_hardware(&bw24, FitOptions::default())
+            .expect("Muse Glimmer Basalt fits 24 GB Blackwell");
+        let bw_q8 = muse_basalt
+            .fit_for_hardware(
+                &bw24,
+                FitOptions {
+                    kv_policy: KvCachePolicy::AlwaysQ8,
+                    ..FitOptions::default()
+                },
+            )
+            .expect("Muse Glimmer Basalt fits 24 GB Blackwell at Q8");
+        assert_eq!(bw_auto.kv, KvType::Q4);
+        assert!(bw_auto.context > bw_q8.context);
     }
 }

@@ -1130,10 +1130,10 @@ impl ThermalMode {
                 "Runs at full speed while cool; automatically adds short GPU cooling pauses between agent turns if macOS thermal pressure rises or an NVIDIA GPU exceeds 70 °C."
             }
             Self::Quiet => {
-                "Reduces fan noise with cooler llama-server flags (--poll 0, low priority, capped prefill batch & CPU threads) plus ~65% duty-cycle cooling pauses between back-to-back turns across all runtimes."
+                "Reduces fan noise with cooler llama-server flags (--poll 0, low priority, capped prefill batch & CPU threads), Splash Energy Mode (--gpu-share 75), and ~65% duty-cycle cooling pauses between back-to-back turns."
             }
             Self::Cool => {
-                "Keeps laptops and GPUs cool during long sessions with aggressive prefill/thread caps and ~40% duty-cycle cooling pauses between back-to-back turns across all runtimes."
+                "Keeps laptops and GPUs cool during long sessions with aggressive prefill/thread caps, Splash Power Saver (--gpu-share 50), and ~40% duty-cycle cooling pauses between back-to-back turns."
             }
         }
     }
@@ -1160,6 +1160,21 @@ impl ThermalMode {
     /// (`--poll 0`, `--prio -1`, capped prefill batch & CPU threads).
     pub fn uses_cool_runtime_flags(self) -> bool {
         matches!(self, Self::Quiet | Self::Cool)
+    }
+
+    /// Splash 1.8.1+ `--gpu-share` percentage (`50..=100`) to pass at startup (`None` for 100%).
+    pub fn splash_gpu_share(self) -> Option<u8> {
+        match self {
+            Self::FullSpeed | Self::Auto => None,
+            Self::Quiet => Some(75),
+            Self::Cool => Some(50),
+        }
+    }
+
+    /// Live `POST /v1/gpu-share` percentage (`50..=100`) pushed to running Splash servers when
+    /// switching Thermal Mode without restarting.
+    pub fn splash_live_gpu_share_percent(self) -> u8 {
+        self.splash_gpu_share().unwrap_or(100)
     }
 
     /// Returns `(batch_size, ubatch_size)` caps to limit peak prompt-prefill power spikes.
@@ -1738,6 +1753,13 @@ Pages occupied by compressor:                 205050.
         assert_eq!(ThermalMode::FullSpeed.cool_threads(16), None);
         assert_eq!(ThermalMode::Quiet.cool_threads(16), Some(8));
         assert_eq!(ThermalMode::Cool.cool_threads(16), Some(5));
+        assert_eq!(ThermalMode::FullSpeed.splash_gpu_share(), None);
+        assert_eq!(ThermalMode::Auto.splash_gpu_share(), None);
+        assert_eq!(ThermalMode::Quiet.splash_gpu_share(), Some(75));
+        assert_eq!(ThermalMode::Cool.splash_gpu_share(), Some(50));
+        assert_eq!(ThermalMode::FullSpeed.splash_live_gpu_share_percent(), 100);
+        assert_eq!(ThermalMode::Quiet.splash_live_gpu_share_percent(), 75);
+        assert_eq!(ThermalMode::Cool.splash_live_gpu_share_percent(), 50);
 
         let pacer = ThermalPacer::new(ThermalMode::Cool);
         pacer.record_inference_duration(Duration::from_secs(2));

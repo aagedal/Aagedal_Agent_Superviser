@@ -792,11 +792,99 @@ pub async fn update_splash_if_installed(paths: &Paths) -> anyhow::Result<Option<
         .and_then(|info| info.version))
 }
 
+/// Returns `true` when Splash supports a model-specific 4-bit KV cache format for `arch`
+/// (`--kv-format nvfp4` on Qwen4-35B-A3B since Splash 1.8.0, `--kv-format q4_gs32_zpf16` on
+/// Muse Glimmer 1.5 since Splash 1.9.1).
+pub fn supports_4bit_kv(arch: &str) -> bool {
+    let lower = arch.to_ascii_lowercase();
+    lower.contains("qwen4") || lower.contains("muse-glimmer") || lower.contains("muse_glimmer") || lower.contains("museglimmer")
+}
+
+/// Returns `true` when Splash's 4-bit KV format keeps sliding-window (`kv_fixed_bytes`) layers
+/// in BF16 while quantizing only the full-attention layers (`q4_gs32_zpf16` on Muse Glimmer 1.5).
+pub fn q4_kv_keeps_fixed_bf16(arch: &str) -> bool {
+    let lower = arch.to_ascii_lowercase();
+    lower.contains("muse-glimmer") || lower.contains("muse_glimmer") || lower.contains("museglimmer")
+}
+
+/// Maps Agent Superviser's `(arch, KvType)` to Splash's `--kv-format` value.
+pub fn kv_format_for_arch(arch: &str, kv: KvType) -> &'static str {
+    let lower = arch.to_ascii_lowercase();
+    match kv {
+        KvType::F16 => "bf16",
+        KvType::Q8 | KvType::Q8K4V => "int8",
+        KvType::Q4 => {
+            if lower.contains("qwen4") {
+                "nvfp4"
+            } else if lower.contains("muse-glimmer")
+                || lower.contains("muse_glimmer")
+                || lower.contains("museglimmer")
+            {
+                "q4_gs32_zpf16"
+            } else {
+                "int8"
+            }
+        }
+    }
+}
+
+/// Returns `true` when Splash's startup error looks like an unrecognized CLI option
+/// (e.g. an older Splash binary on `PATH` that does not yet accept `--strict-thinking` or `--gpu-share`).
+pub fn looks_like_unknown_flag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("unrecognized arguments")
+        || lower.contains("unknown option")
+        || lower.contains("unknown flag")
+        || lower.contains("unexpected argument")
+        || lower.contains("no such option")
+}
+
+/// Extracts a suggested maximum token context from a Splash 1.9.2+ memory-plan refusal log
+/// (e.g. `"largest context that fits: 196608"` or `"fits up to 128K"`), if present.
+pub fn parse_max_context_hint(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in [
+        "largest that fits",
+        "most it holds",
+        "fits up to",
+        "max context",
+        "maximum context",
+        "--max-context ",
+    ] {
+        let Some(pos) = lower.rfind(marker) else {
+            continue;
+        };
+        let tail = &lower[pos + marker.len()..];
+        let window = &tail[..tail.len().min(64)];
+        for raw_tok in window.split(|c: char| !c.is_ascii_alphanumeric() && c != ',' && c != '_') {
+            let tok = raw_tok.replace([',', '_'], "");
+            if tok.is_empty() {
+                continue;
+            }
+            let parsed = if let Some(num) = tok.strip_suffix('k') {
+                num.parse::<u64>().ok().map(|n| n.saturating_mul(1024))
+            } else if let Some(num) = tok.strip_suffix('m') {
+                num.parse::<u64>().ok().map(|n| n.saturating_mul(1_048_576))
+            } else {
+                tok.parse::<u64>().ok()
+            };
+            if let Some(tokens) = parsed
+                && (crate::catalog::MIN_CONTEXT..=1_048_576).contains(&tokens)
+            {
+                return Some(tokens);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct SplashServerConfig {
     pub binary: PathBuf,
     /// `OWNER/REPO` string passed to `--model` (required by Splash CLI in `OWNER/REPO` format).
     pub model_repo: String,
+    /// Model architecture (e.g. `"qwen4exp"`, `"muse-glimmer"`), used to pick 4-bit `--kv-format`.
+    pub arch: String,
     /// Local path to the GGUF entry file or MLX model directory (`--model-dir`).
     pub model_dir: PathBuf,
     /// Local path to the DFlash 2 draft directory (`--draft-model`).
@@ -821,6 +909,12 @@ pub struct SplashServerConfig {
     pub sampling: Option<Sampling>,
     pub reasoning_budget: Option<u32>,
     pub kv: KvType,
+    /// Pass `--strict-thinking auto` (Splash 1.8.1+) to prevent tool-enabled agent turns from
+    /// ending prematurely on an EOS token inside an open thinking block.
+    pub strict_thinking: bool,
+    /// Optional GPU duty-cycle percentage (`50..=100`, Splash 1.8.1+ `--gpu-share`) for Thermal Mode.
+    /// `None` or `Some(100)` uses Splash's default full GPU share.
+    pub gpu_share: Option<u8>,
 }
 
 fn format_model_id_arg(repo: &str) -> String {
@@ -880,9 +974,17 @@ pub fn args(config: &SplashServerConfig) -> Vec<String> {
         args.push("--language-only".into());
     }
 
-    match config.kv {
-        KvType::F16 => args.extend(["--kv-format".into(), "bf16".into()]),
-        KvType::Q8 | KvType::Q8K4V => args.extend(["--kv-format".into(), "int8".into()]),
+    args.extend([
+        "--kv-format".into(),
+        kv_format_for_arch(&config.arch, config.kv).into(),
+    ]);
+
+    if config.strict_thinking {
+        args.extend(["--strict-thinking".into(), "auto".into()]);
+    }
+
+    if let Some(share) = config.gpu_share.filter(|&p| p < 100) {
+        args.extend(["--gpu-share".into(), share.clamp(50, 100).to_string()]);
     }
 
     if let Some(cache_dir) = &config.cache_dir {
@@ -932,6 +1034,14 @@ pub fn parse_load_progress(log: &str) -> LoadProgress {
     if lower.contains("loading") || lower.contains("tokenizer") || lower.contains("weights") {
         fraction = fraction.max(0.35);
         stage = "Loading weights into Metal…".into();
+    }
+    if lower.contains("calibrat") && (lower.contains("neural engine") || lower.contains("ane")) {
+        fraction = fraction.max(0.42);
+        stage = "Calibrating Neural Engine prefill…".into();
+    }
+    if lower.contains("compil") && (lower.contains("shader") || lower.contains("kernel") || lower.contains("pipeline")) {
+        fraction = fraction.max(0.46);
+        stage = "Compiling Metal kernels (first launch after update)…".into();
     }
 
     // Parse Splash's `Warming up · 3 of 11 steps` progress lines.
@@ -1097,6 +1207,28 @@ impl SplashServer {
         self.pgid = None;
     }
 
+    /// Updates Splash's live GPU duty-cycle share (`50..=100%`) via `POST /v1/gpu-share`
+    /// (Splash 1.8.1+), allowing Thermal Mode changes to take effect immediately without restarting.
+    pub async fn set_gpu_share(&self, percent: u8) -> anyhow::Result<()> {
+        let clamped = percent.clamp(50, 100);
+        let url = format!("{}/v1/gpu-share", self.base_url());
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(6))
+            .json(&serde_json::json!({ "percent": clamped }));
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.context("calling Splash POST /v1/gpu-share")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("Splash POST /v1/gpu-share returned {status}: {}", body.trim());
+        }
+        Ok(())
+    }
+
     /// Waits until Splash reports ready (`GET /ready` returns 200) or exits.
     pub async fn wait_ready_with_progress(
         &mut self,
@@ -1242,6 +1374,7 @@ mod tests {
         let cfg = SplashServerConfig {
             binary: "/app/splash".into(),
             model_repo: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            arch: "qwen4exp".into(),
             model_dir: "/models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf".into(),
             draft_dir: "/models/qwen4/draft".into(),
             mmproj_path: None,
@@ -1263,6 +1396,8 @@ mod tests {
             }),
             reasoning_budget: Some(16384),
             kv: KvType::Q8,
+            strict_thinking: true,
+            gpu_share: None,
         };
         let argv = args(&cfg);
         assert_eq!(argv[0], "serve");
@@ -1275,9 +1410,30 @@ mod tests {
         assert!(argv.iter().any(|a| a == "--language-only"));
         assert!(argv.windows(2).any(|w| w == ["--idle-release", "off"]));
         assert!(argv.windows(2).any(|w| w == ["--kv-format", "int8"]));
+        assert!(argv.windows(2).any(|w| w == ["--strict-thinking", "auto"]));
+        assert!(!argv.iter().any(|a| a == "--gpu-share"));
         assert!(argv.windows(2).any(|w| w == ["--persistent-cache", "--cache-dir"]));
         assert!(argv.windows(2).any(|w| w == ["--thinking-token-budget", "16384"]));
         assert!(argv.windows(2).any(|w| w == ["--sampling-default", "temperature=1"]));
+
+        let qwen4_q4 = args(&SplashServerConfig {
+            kv: KvType::Q4,
+            gpu_share: Some(75),
+            ..cfg.clone()
+        });
+        assert!(qwen4_q4.windows(2).any(|w| w == ["--kv-format", "nvfp4"]));
+        assert!(qwen4_q4.windows(2).any(|w| w == ["--gpu-share", "75"]));
+
+        let muse_q4 = args(&SplashServerConfig {
+            arch: "muse-glimmer".into(),
+            kv: KvType::Q4,
+            gpu_share: Some(30),
+            strict_thinking: false,
+            ..cfg.clone()
+        });
+        assert!(muse_q4.windows(2).any(|w| w == ["--kv-format", "q4_gs32_zpf16"]));
+        assert!(muse_q4.windows(2).any(|w| w == ["--gpu-share", "50"]));
+        assert!(!muse_q4.iter().any(|a| a == "--strict-thinking"));
 
         let with_mmproj = args(&SplashServerConfig {
             mmproj_path: Some("/models/qwen4/mmproj-BF16.gguf".into()),
@@ -1289,6 +1445,33 @@ mod tests {
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/models/qwen4/mmproj-BF16.gguf"]));
         assert!(with_mmproj.windows(2).any(|w| w == ["--kv-format", "bf16"]));
         assert!(with_mmproj.windows(2).any(|w| w == ["--max-cache-disk", "0"]));
+    }
+
+    #[test]
+    fn maps_splash_4bit_kv_formats_and_parses_context_hints() {
+        assert!(supports_4bit_kv("qwen4exp"));
+        assert!(supports_4bit_kv("muse-glimmer"));
+        assert!(supports_4bit_kv("muse_glimmer_text"));
+        assert!(!supports_4bit_kv("qwen35"));
+        assert!(q4_kv_keeps_fixed_bf16("muse-glimmer"));
+        assert!(!q4_kv_keeps_fixed_bf16("qwen4exp"));
+
+        assert_eq!(kv_format_for_arch("qwen4exp", KvType::Q4), "nvfp4");
+        assert_eq!(kv_format_for_arch("muse-glimmer", KvType::Q4), "q4_gs32_zpf16");
+        assert_eq!(kv_format_for_arch("qwen35", KvType::Q4), "int8");
+
+        assert!(looks_like_unknown_flag("splash serve: error: unrecognized arguments: --gpu-share 75"));
+        assert!(!looks_like_unknown_flag("not enough free memory to start"));
+
+        assert_eq!(
+            parse_max_context_hint("memory plan failed: largest that fits is 196,608 tokens"),
+            Some(196_608)
+        );
+        assert_eq!(
+            parse_max_context_hint("pass --max-context 128K or smaller"),
+            Some(131_072)
+        );
+        assert_eq!(parse_max_context_hint("generic crash"), None);
     }
 
     #[test]

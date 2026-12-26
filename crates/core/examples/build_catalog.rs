@@ -77,12 +77,13 @@ async fn main() -> anyhow::Result<()> {
                         m.splash_draft = Some(draft);
                         m
                     } else {
-                        CatalogModel::resolve_splash(
+                        CatalogModel::resolve_splash_with_quant(
                             &hub,
                             &source.repo,
                             draft_repo,
                             source.name.as_deref(),
                             &source.description,
+                            source.quant.as_deref(),
                         )
                         .await?
                     }
