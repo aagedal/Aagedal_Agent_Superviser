@@ -33,6 +33,7 @@ pub(super) enum PaletteAction {
     ToggleMemory,
     CopyLastReply,
     PinCurrentChat,
+    SnoozeCurrentChat,
     ArchiveCurrentChat,
     FinishCleanupWorktree,
     RenameCurrentChat,
@@ -430,6 +431,24 @@ impl ChatWindow {
                 "rename title thread chat",
                 PaletteAction::RenameCurrentChat,
                 852,
+            );
+            let snoozed_now = self.is_snoozed(pid, sid);
+            push_action(
+                if snoozed_now {
+                    "Wake snoozed thread"
+                } else {
+                    "Snooze current thread…"
+                },
+                Some(if snoozed_now {
+                    "Unsnooze this thread and return it to Active"
+                } else {
+                    "Hide this thread until later (30m, 1h, 3h, tomorrow morning, or next week)"
+                }),
+                Some("h"),
+                IconName::Clock,
+                "snooze later remind wake sleep hide thread",
+                PaletteAction::SnoozeCurrentChat,
+                851,
             );
             let archived_now = self.is_archived(pid, sid);
             push_action(
@@ -1032,6 +1051,17 @@ impl ChatWindow {
                     (self.selected_project.clone(), self.active_session.clone())
                 {
                     self.toggle_pin_chat(pid, sid, cx);
+                }
+            }
+            PaletteAction::SnoozeCurrentChat => {
+                if let (Some(pid), Some(sid)) =
+                    (self.selected_project.clone(), self.active_session.clone())
+                {
+                    if self.is_snoozed(&pid, &sid) {
+                        self.snooze_chat(pid, sid, None, window, cx);
+                    } else {
+                        self.open_snooze_picker(pid, sid, cx);
+                    }
                 }
             }
             PaletteAction::ArchiveCurrentChat => {

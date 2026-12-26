@@ -1,9 +1,9 @@
 //! The app's state and what it can do, independent of windows and menus.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -1252,6 +1252,7 @@ pub struct App {
     chat_models: Mutex<HashMap<String, String>>,
     /// Archived chats, as `project/chat`: kept, but tucked into the collapsible Archived shelf.
     archived_chats: Mutex<BTreeSet<String>>,
+    snoozed_chats: Mutex<BTreeMap<String, u64>>,
     /// Pinned chats, as `project/chat`: kept at the top of the sidebar.
     pinned_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
@@ -1689,6 +1690,8 @@ impl App {
             }
             archived_set
         };
+        let snoozed_chats_initial: BTreeMap<String, u64> =
+            load_json_or_backup(&paths.snoozed_chats(), "snoozed_chats.json");
         Ok(Self {
             conversations,
             local_http,
@@ -1742,6 +1745,7 @@ impl App {
             mcp_caps,
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(archived_chats_initial),
+            snoozed_chats: Mutex::new(snoozed_chats_initial),
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             chat_titles: Mutex::new(Arc::new(load_json_or_backup(
@@ -7601,6 +7605,108 @@ impl App {
         Ok(())
     }
 
+    /// A project's active (non-expired) snoozed chats as `(chat_id, wake_at_unix_secs)`.
+    pub fn snoozed_chats(&self, project: &str) -> Vec<(String, u64)> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prefix = format!("{project}/");
+        self.snoozed_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(key, &wake_at)| {
+                (wake_at > now)
+                    .then(|| key.strip_prefix(&prefix).map(|cid| (cid.to_string(), wake_at)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// All active (non-expired) snoozed `(project_id, chat_id, wake_at_unix_secs)` across projects.
+    pub fn all_snoozed_chats(&self) -> Vec<(String, String, u64)> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.snoozed_chats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(key, &wake_at)| {
+                (wake_at > now)
+                    .then(|| {
+                        key.split_once('/')
+                            .map(|(p, c)| (p.to_string(), c.to_string(), wake_at))
+                    })
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// Snoozes a chat until `Some(wake_at_unix_secs)` or unsnoozes it when `None`.
+    pub fn set_chat_snoozed(
+        &self,
+        project: &str,
+        chat: &str,
+        wake_at: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let mut chats = self.snoozed_chats.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{project}/{chat}");
+        let would_change = match wake_at {
+            Some(ts) => chats.get(&key).copied() != Some(ts),
+            None => chats.contains_key(&key),
+        };
+        if would_change {
+            let mut next = chats.clone();
+            match wake_at {
+                Some(ts) => {
+                    next.insert(key, ts);
+                }
+                None => {
+                    next.remove(&key);
+                }
+            }
+            let payload = serde_json::to_string(&next)?;
+            superviser_core::paths::write_private(
+                &self.paths.snoozed_chats(),
+                payload.as_bytes(),
+            )?;
+            *chats = next;
+        }
+        Ok(())
+    }
+
+    /// Removes any snoozed entries whose `wake_at <= now_unix`, persists the pruned map, and
+    /// returns the `(project_id, chat_id)` threads that woke up.
+    pub fn prune_expired_snoozed_chats(&self, now_unix: u64) -> Vec<(String, String)> {
+        let mut chats = self.snoozed_chats.lock().unwrap_or_else(|e| e.into_inner());
+        let expired: Vec<String> = chats
+            .iter()
+            .filter_map(|(k, &ts)| (ts <= now_unix).then(|| k.clone()))
+            .collect();
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        let mut woke = Vec::with_capacity(expired.len());
+        for key in &expired {
+            chats.remove(key);
+            if let Some((p, c)) = key.split_once('/') {
+                woke.push((p.to_string(), c.to_string()));
+            }
+        }
+        if let Ok(payload) = serde_json::to_string(&*chats)
+            && let Err(e) = superviser_core::paths::write_private(
+                &self.paths.snoozed_chats(),
+                payload.as_bytes(),
+            )
+        {
+            tracing::warn!("failed persisting pruned snoozed_chats: {e}");
+        }
+        woke
+    }
+
     /// A project's pinned chats.
     pub fn pinned_chats(&self, project: &str) -> Vec<String> {
         let prefix = format!("{project}/");
@@ -8047,6 +8153,20 @@ impl App {
                 )
             {
                 tracing::warn!("failed cleaning archived_chats during project delete: {e}");
+            }
+        }
+        {
+            let mut snoozed = self.snoozed_chats.lock().unwrap_or_else(|e| e.into_inner());
+            let before = snoozed.len();
+            snoozed.retain(|key, _| !key.starts_with(&format!("{id}/")));
+            if snoozed.len() != before
+                && let Ok(payload) = serde_json::to_string(&*snoozed)
+                && let Err(e) = superviser_core::paths::write_private(
+                    &self.paths.snoozed_chats(),
+                    payload.as_bytes(),
+                )
+            {
+                tracing::warn!("failed cleaning snoozed_chats during project delete: {e}");
             }
         }
         {
@@ -9131,6 +9251,50 @@ mod tests {
         assert!(app.guard_url().is_some());
 
         app.stop_server().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_reloads_and_expires_snoozed_chats() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-snoozed-chats-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        let app = App::new_with_paths(paths.clone(), false).unwrap();
+
+        let future = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let past = 1_000_000u64;
+
+        app.set_chat_snoozed("proj-a", "chat-1", Some(future)).unwrap();
+        app.set_chat_snoozed("proj-a", "chat-expired", Some(past)).unwrap();
+        app.set_chat_snoozed("proj-b", "chat-2", Some(future + 120)).unwrap();
+
+        // Active queries only surface non-expired entries.
+        assert_eq!(app.snoozed_chats("proj-a"), vec![("chat-1".to_string(), future)]);
+        assert_eq!(app.all_snoozed_chats().len(), 2);
+
+        // Reloading from disk preserves persisted snooze deadlines.
+        let reloaded = App::new_with_paths(paths, false).unwrap();
+        assert_eq!(reloaded.snoozed_chats("proj-a"), vec![("chat-1".to_string(), future)]);
+
+        // Pruning at `future` wakes both `chat-expired` and `chat-1`, leaving `chat-2`.
+        let woke = reloaded.prune_expired_snoozed_chats(future);
+        assert!(woke.contains(&("proj-a".to_string(), "chat-expired".to_string())));
+        assert!(woke.contains(&("proj-a".to_string(), "chat-1".to_string())));
+        assert_eq!(woke.len(), 2);
+        assert!(reloaded.snoozed_chats("proj-a").is_empty());
+        assert_eq!(reloaded.snoozed_chats("proj-b").len(), 1);
+
+        // Explicit unsnooze removes the entry.
+        reloaded.set_chat_snoozed("proj-b", "chat-2", None).unwrap();
+        assert!(reloaded.snoozed_chats("proj-b").is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

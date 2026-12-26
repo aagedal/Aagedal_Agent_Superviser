@@ -808,6 +808,10 @@ impl ToolProvider for FeedsToolProvider {
         }
     }
 
+    fn replay_policy(&self, _name: &str) -> entropy::ReplayPolicy {
+        entropy::ReplayPolicy::Safe
+    }
+
     fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
         false
     }

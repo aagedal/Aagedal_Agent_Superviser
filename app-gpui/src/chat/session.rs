@@ -279,9 +279,10 @@ impl ChatWindow {
                 .collect();
             let app_disk = app.clone();
             let pid_disk = project_id.clone();
-            let (archived_for_proj, updated_builtin) = tokio::task::spawn_blocking(move || {
+            let (archived_for_proj, snoozed_for_proj, updated_builtin) = tokio::task::spawn_blocking(move || {
                 let archived_ids: HashSet<String> =
                     app_disk.archived_chats(&pid_disk).into_iter().collect();
+                let snoozed_ids: Vec<(String, u64)> = app_disk.snoozed_chats(&pid_disk);
                 let mut rows: Vec<SessionMeta> = Vec::new();
                 for c in Chat::list_in(&app_disk.paths.data, &pid_disk) {
                     let model_name = app_disk
@@ -305,15 +306,15 @@ impl ChatWindow {
                         message_count: c.message_count,
                     });
                 }
-                (archived_ids, rows)
+                (archived_ids, snoozed_ids, rows)
             })
             .await
             .unwrap_or_default();
-            let _ = tx.send((project_id, archived_for_proj, updated_builtin));
+            let _ = tx.send((project_id, archived_for_proj, snoozed_for_proj, updated_builtin));
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((pid, archived_ids, updated_builtin)) = rx.await else {
+            let Ok((pid, archived_ids, snoozed_ids, updated_builtin)) = rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -339,6 +340,10 @@ impl ChatWindow {
                 for cid in archived_ids {
                     this.archived.insert((pid.clone(), cid));
                 }
+                this.snoozed.retain(|(p, _), _| p != &pid);
+                for (cid, wake_at) in snoozed_ids {
+                    this.snoozed.insert((pid.clone(), cid), wake_at);
+                }
                 this.sync_session_focus_handles(cx);
                 cx.notify();
             });
@@ -352,6 +357,7 @@ impl ChatWindow {
             self.sessions.clear();
             self.sync_session_focus_handles(cx);
             self.archived.clear();
+            self.snoozed.clear();
             self.pinned.clear();
             self.working_since_by_session.clear();
             self.working_phase_by_session.clear();
@@ -635,10 +641,16 @@ impl ChatWindow {
 
             let pinned: HashSet<(String, String)> =
                 app.all_pinned_chats().into_iter().collect();
+            let snoozed: HashMap<(String, String), u64> = app
+                .all_snoozed_chats()
+                .into_iter()
+                .map(|(p, c, ts)| ((p, c), ts))
+                .collect();
 
             let _ = tx.send((
                 sessions,
                 archived,
+                snoozed,
                 pinned,
                 busy_map,
                 provider_auth_errors,
@@ -650,6 +662,7 @@ impl ChatWindow {
             let Ok((
                 sessions,
                 archived,
+                snoozed,
                 pinned,
                 _snapshot_busy_map,
                 provider_auth_errors,
@@ -666,6 +679,7 @@ impl ChatWindow {
                 this.sessions = sessions;
                 this.sync_session_focus_handles(cx);
                 this.archived = archived;
+                this.snoozed = snoozed;
                 this.pinned = pinned;
                 for (provider, needed) in provider_auth_errors {
                     this.provider_auth_needed.insert(provider, needed);
@@ -1782,9 +1796,12 @@ impl ChatWindow {
                 .map(|s| self.display_session_title(s))
                 .unwrap_or_else(|| "chat".into());
             self.archived.insert(key.clone());
-            // Archiving a pinned thread unpins it so it leaves the top inbox cleanly.
+            // Archiving a pinned or snoozed thread clears those inbox states cleanly.
             if self.pinned.remove(&key) {
                 let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
+            }
+            if self.snoozed.remove(&key).is_some() {
+                let _ = self.backend.app.set_chat_snoozed(&project_id, &chat_id, None);
             }
             self.done_sessions.remove(&chat_id);
             self.show_toast(
@@ -1799,6 +1816,126 @@ impl ChatWindow {
             self.archived.remove(&key);
         }
         cx.notify();
+    }
+
+    /// Opens the T3 Code-style Snooze duration picker modal for a thread.
+    pub(super) fn open_snooze_picker(
+        &mut self,
+        project_id: String,
+        chat_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.project_id == project_id && s.id == chat_id)
+            .map(|s| self.display_session_title(s))
+            .unwrap_or_else(|| "chat".into());
+        self.close_all_header_popovers();
+        self.snooze_picker_target = Some((project_id, chat_id, title));
+        cx.notify();
+    }
+
+    /// Snoozes a thread until `Some(wake_at_unix_secs)`, or wakes/unsnoozes it when `None`.
+    pub(super) fn snooze_chat(
+        &mut self,
+        project_id: String,
+        chat_id: String,
+        wake_at: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_sidebar_user_action();
+        if let Err(e) = self
+            .backend
+            .app
+            .set_chat_snoozed(&project_id, &chat_id, wake_at)
+        {
+            self.blocks.push(ChatBlock::StatusNote {
+                text: format!("{e:#}"),
+                is_error: true,
+            });
+            cx.notify();
+            return;
+        }
+        let key = (project_id.clone(), chat_id.clone());
+        let entry = self
+            .builtin_refresh_gen
+            .entry(project_id.clone())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1);
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.project_id == project_id && s.id == chat_id)
+            .map(|s| self.display_session_title(s))
+            .unwrap_or_else(|| "chat".into());
+        if let Some(ts) = wake_at {
+            self.snoozed.insert(key.clone(), ts);
+            if self.pinned.remove(&key) {
+                let _ = self.backend.app.set_chat_pinned(&project_id, &chat_id, false);
+            }
+            if self.archived.remove(&key) {
+                let _ = self.backend.app.set_chat_archived(&project_id, &chat_id, false);
+            }
+            self.done_sessions.remove(&chat_id);
+            let until = format_snooze_until(ts, now_unix_secs());
+            self.show_toast_with_undo(
+                format!("Snoozed “{}” ({until})", thought_preview(&title)),
+                Some(ToastUndo::Snooze(project_id, chat_id.clone())),
+                cx,
+            );
+            if self.active_session.as_deref() == Some(chat_id.as_str()) {
+                self.show_chat(None, window, cx);
+            }
+        } else {
+            self.snoozed.remove(&key);
+            self.show_toast(
+                format!("Woke “{}” back to Active", thought_preview(&title)),
+                None,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Checks whether any snoozed threads reached their wake deadline and automatically restores
+    /// them back into the active inbox. Returns `true` if UI state changed.
+    pub(super) fn check_expired_snoozes(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.snoozed.is_empty() {
+            return false;
+        }
+        let now = now_unix_secs();
+        if !self.snoozed.values().any(|&ts| ts <= now) {
+            return false;
+        }
+        let woke = self.backend.app.prune_expired_snoozed_chats(now);
+        let mut woke_titles: Vec<String> = Vec::new();
+        self.snoozed.retain(|_, &mut ts| ts > now);
+        for (pid, sid) in &woke {
+            self.snoozed.remove(&(pid.clone(), sid.clone()));
+            if let Some(s) = self
+                .sessions
+                .iter()
+                .find(|s| &s.project_id == pid && &s.id == sid)
+            {
+                woke_titles.push(self.display_session_title(s));
+            }
+        }
+        if woke_titles.len() == 1 {
+            self.show_toast(
+                format!("Snooze ended: “{}”", thought_preview(&woke_titles[0])),
+                None,
+                cx,
+            );
+        } else if woke_titles.len() > 1 {
+            self.show_toast(
+                format!("{} snoozed threads woke up.", woke_titles.len()),
+                None,
+                cx,
+            );
+        }
+        true
     }
 
     pub(super) fn show_toast(
@@ -2806,9 +2943,12 @@ impl ChatWindow {
         let start_session_for_cb = start_session.clone();
         let handoff_prefix = self.pending_handoff.take();
         if let Some(ref sid) = start_session {
-            // Sending a message to an archived thread automatically restores it back to Active.
+            // Sending a message to an archived or snoozed thread automatically restores it back to Active.
             if self.archived.remove(&(pid.clone(), sid.clone())) {
                 let _ = self.backend.app.set_chat_archived(&pid, sid, false);
+            }
+            if self.snoozed.remove(&(pid.clone(), sid.clone())).is_some() {
+                let _ = self.backend.app.set_chat_snoozed(&pid, sid, None);
             }
             for r in &referenced_threads {
                 self.backend.app.threads.grant_read(
@@ -2976,9 +3116,10 @@ impl ChatWindow {
                     return Err("Stopped.".into());
                 }
 
-                // 2. Unarchive if sending to an archived chat.
+                // 2. Unarchive & unsnooze if sending to an archived or snoozed chat.
                 if let Some(sid) = &start_session {
                     let _ = app.set_chat_archived(&pid_task, sid, false);
+                    let _ = app.set_chat_snoozed(&pid_task, sid, None);
                 }
 
                 // 3. Dispatch to OpenCode ACP, Subscription ACP, or Built-in agent.

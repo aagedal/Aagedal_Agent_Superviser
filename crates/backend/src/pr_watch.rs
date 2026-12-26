@@ -2836,6 +2836,13 @@ impl ToolProvider for PrWatchToolProvider {
         ALL_PR_TOOL_NAMES.contains(&name)
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_PR_STATUS | TOOL_PR_CI_LOGS => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
         if policy == ApprovalPolicy::Never {
             return false;

@@ -10,6 +10,257 @@ use tokio::sync::oneshot;
 use super::*;
 
 const MAX_TERMINAL_LINES: usize = 1200;
+const MAX_OSC_7501_BYTES: usize = 4096;
+const MAX_OSC_7501_TEXT_CHARS: usize = 160;
+
+/// Program lifecycle state reported via Rex / Superlogical's OSC 7501 Program Status Protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProgramStatusState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+/// Optional reason why a program is blocked waiting on the user (`state=blocked`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProgramBlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// Structured terminal program status parsed from `ESC ] 7501 ; ... ST`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProgramStatus {
+    pub(super) state: ProgramStatusState,
+    pub(super) kind: Option<ProgramBlockedKind>,
+    pub(super) progress: Option<u8>,
+    pub(super) app: Option<String>,
+    pub(super) title: Option<String>,
+    pub(super) message: Option<String>,
+    pub(super) id: Option<String>,
+}
+
+impl ProgramStatus {
+    pub(super) fn is_transient(&self) -> bool {
+        matches!(
+            self.state,
+            ProgramStatusState::Idle | ProgramStatusState::Working | ProgramStatusState::Blocked
+        )
+    }
+
+    pub(super) fn badge_label(&self) -> Option<String> {
+        match self.state {
+            ProgramStatusState::Idle => None,
+            ProgramStatusState::Working => Some(match self.progress {
+                Some(pct) => format!("{pct}%"),
+                None => "working".to_string(),
+            }),
+            ProgramStatusState::Blocked => Some(match self.kind {
+                Some(ProgramBlockedKind::Permission) => "permission".to_string(),
+                Some(ProgramBlockedKind::Question) => "question".to_string(),
+                Some(ProgramBlockedKind::Auth) => "auth".to_string(),
+                None => "blocked".to_string(),
+            }),
+            ProgramStatusState::Done => Some("done".to_string()),
+            ProgramStatusState::Error => Some("error".to_string()),
+        }
+    }
+
+    pub(super) fn summary_text(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(app) = self.app.as_deref() {
+            parts.push(app.to_string());
+        }
+        if let Some(title) = self.title.as_deref() {
+            parts.push(title.to_string());
+        }
+        if let Some(msg) = self.message.as_deref() {
+            parts.push(msg.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" · "))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Osc7501Update {
+    Set(ProgramStatus),
+    Clear,
+}
+
+fn sanitize_osc_text(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(cleaned.chars().take(max_chars).collect())
+}
+
+fn decode_osc_base64_utf8(raw: &str) -> Option<String> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OSC_7501_BYTES {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    sanitize_osc_text(&text, MAX_OSC_7501_TEXT_CHARS)
+}
+
+fn parse_osc_7501_payload(payload: &str) -> Option<Osc7501Update> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() || trimmed == "?" || trimmed.len() > MAX_OSC_7501_BYTES {
+        return None;
+    }
+    let mut state: Option<ProgramStatusState> = None;
+    let mut clear = false;
+    let mut kind: Option<ProgramBlockedKind> = None;
+    let mut progress: Option<u8> = None;
+    let mut app: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut message: Option<String> = None;
+    let mut id: Option<String> = None;
+
+    for pair in trimmed.split(':') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "state" => match v.trim() {
+                "idle" => {
+                    clear = false;
+                    state = Some(ProgramStatusState::Idle);
+                }
+                "working" => {
+                    clear = false;
+                    state = Some(ProgramStatusState::Working);
+                }
+                "blocked" => {
+                    clear = false;
+                    state = Some(ProgramStatusState::Blocked);
+                }
+                "done" => {
+                    clear = false;
+                    state = Some(ProgramStatusState::Done);
+                }
+                "error" => {
+                    clear = false;
+                    state = Some(ProgramStatusState::Error);
+                }
+                "clear" => {
+                    clear = true;
+                    state = None;
+                }
+                _ => return None,
+            },
+            "kind" => {
+                kind = match v.trim() {
+                    "permission" => Some(ProgramBlockedKind::Permission),
+                    "question" => Some(ProgramBlockedKind::Question),
+                    "auth" => Some(ProgramBlockedKind::Auth),
+                    _ => None,
+                };
+            }
+            "progress" => {
+                if let Ok(pct) = v.trim().parse::<u8>()
+                    && pct <= 100
+                {
+                    progress = Some(pct);
+                }
+            }
+            "app" => {
+                app = sanitize_osc_text(v, 48);
+            }
+            "title" => {
+                title = decode_osc_base64_utf8(v);
+            }
+            "msg" => {
+                message = decode_osc_base64_utf8(v);
+            }
+            "id" => {
+                id = sanitize_osc_text(v, 96);
+            }
+            _ => {}
+        }
+    }
+
+    if clear {
+        return Some(Osc7501Update::Clear);
+    }
+    let state = state?;
+    Some(Osc7501Update::Set(ProgramStatus {
+        state,
+        kind: if state == ProgramStatusState::Blocked {
+            kind
+        } else {
+            None
+        },
+        progress: if matches!(state, ProgramStatusState::Working | ProgramStatusState::Blocked) {
+            progress
+        } else {
+            None
+        },
+        app,
+        title,
+        message,
+        id,
+    }))
+}
+
+/// Extracts all valid OSC 7501 Program Status updates from a raw terminal output chunk.
+pub(super) fn extract_osc_7501_updates(input: &str) -> Vec<Osc7501Update> {
+    let mut updates = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if bytes[i] == 0x1b && bytes[i + 1] == b']' {
+            let start = i + 2;
+            let mut j = start;
+            let mut end_payload = None;
+            while j < len {
+                if bytes[j] == 0x07 {
+                    end_payload = Some((j, j + 1));
+                    break;
+                }
+                if bytes[j] == 0x1b && j + 1 < len && bytes[j + 1] == b'\\' {
+                    end_payload = Some((j, j + 2));
+                    break;
+                }
+                j += 1;
+            }
+            if let Some((payload_end, next_i)) = end_payload {
+                if let Some(body) = input[start..payload_end].strip_prefix("7501;")
+                    && let Some(update) = parse_osc_7501_payload(body)
+                {
+                    updates.push(update);
+                }
+                i = next_i;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    updates
+}
 
 /// ANSI SGR color classification for lightweight styled terminal output rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +298,7 @@ pub(super) struct TerminalTab {
     pub(super) cwd: PathBuf,
     pub(super) running: bool,
     pub(super) exit_code: Option<i32>,
+    pub(super) program_status: Option<ProgramStatus>,
     pub(super) lines: VecDeque<TerminalLine>,
     pub(super) history: Vec<String>,
     pub(super) history_cursor: Option<usize>,
@@ -62,6 +314,7 @@ impl TerminalTab {
             cwd,
             running: false,
             exit_code: None,
+            program_status: None,
             lines: VecDeque::new(),
             history: Vec::new(),
             history_cursor: None,
@@ -70,9 +323,37 @@ impl TerminalTab {
         }
     }
 
+    pub(super) fn apply_osc_7501_updates(&mut self, text: &str) -> bool {
+        let updates = extract_osc_7501_updates(text);
+        if updates.is_empty() {
+            return false;
+        }
+        for update in updates {
+            match update {
+                Osc7501Update::Set(status) => self.program_status = Some(status),
+                Osc7501Update::Clear => self.program_status = None,
+            }
+        }
+        true
+    }
+
+    pub(super) fn clear_transient_program_status(&mut self) {
+        if self
+            .program_status
+            .as_ref()
+            .is_some_and(ProgramStatus::is_transient)
+        {
+            self.program_status = None;
+        }
+    }
+
     pub(super) fn push_line(&mut self, text: &str, is_stderr: bool, is_cmd: bool) -> String {
+        let had_osc_7501 = !is_cmd && self.apply_osc_7501_updates(text);
         let spans = parse_ansi_spans(text);
         let raw = spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        if had_osc_7501 && raw.is_empty() {
+            return String::new();
+        }
         let ret = raw.clone();
         self.lines.push_back(TerminalLine {
             spans,
@@ -556,6 +837,7 @@ impl ChatWindow {
                 let _ = kill.send(());
             }
             tab.running = false;
+            tab.program_status = None;
             tab.push_line("^C (stopped)", true, false);
             cx.notify();
         }
@@ -600,6 +882,7 @@ impl ChatWindow {
             tab.cwd = cwd.clone();
             tab.running = true;
             tab.exit_code = None;
+            tab.program_status = None;
             tab.kill_tx = Some(kill_tx);
             if tab.history.last().map(String::as_str) != Some(cmd_trimmed.as_str()) {
                 tab.history.push(cmd_trimmed.clone());
@@ -752,6 +1035,7 @@ impl ChatWindow {
                                 tab.running = false;
                                 tab.exit_code = code;
                                 tab.kill_tx = None;
+                                tab.clear_transient_program_status();
                             }
                         }
                     }
@@ -1723,6 +2007,30 @@ impl ChatWindow {
                             .children(self.terminal_tabs.iter().map(|tab| {
                                 let tid = tab.id;
                                 let selected = active_id == Some(tid);
+                                let status_dot_color = match tab.program_status.as_ref().map(|s| s.state) {
+                                    Some(ProgramStatusState::Blocked) => p.warn,
+                                    Some(ProgramStatusState::Error) => p.bad,
+                                    Some(ProgramStatusState::Done) => p.good,
+                                    Some(ProgramStatusState::Working) => p.accent,
+                                    Some(ProgramStatusState::Idle) => p.muted.opacity(0.6),
+                                    None => {
+                                        if tab.running {
+                                            p.accent
+                                        } else if tab.exit_code.is_some_and(|c| c != 0) {
+                                            p.bad
+                                        } else {
+                                            p.muted.opacity(0.45)
+                                        }
+                                    }
+                                };
+                                let status_badge = tab
+                                    .program_status
+                                    .as_ref()
+                                    .and_then(ProgramStatus::badge_label);
+                                let status_tooltip = tab
+                                    .program_status
+                                    .as_ref()
+                                    .and_then(ProgramStatus::summary_text);
                                 h_flex()
                                     .id(("term-tab", tid))
                                     .cursor_pointer()
@@ -1737,6 +2045,9 @@ impl ChatWindow {
                                         hsla(0.0, 0.0, 0.0, 0.0)
                                     })
                                     .hover(move |d| d.bg(p.hover))
+                                    .when_some(status_tooltip, |el, tip| {
+                                        el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active_terminal_tab = Some(tid);
                                         cx.notify();
@@ -1745,13 +2056,7 @@ impl ChatWindow {
                                         div()
                                             .size(px(6.0))
                                             .rounded_full()
-                                            .bg(if tab.running {
-                                                p.accent
-                                            } else if tab.exit_code.is_some_and(|c| c != 0) {
-                                                p.bad
-                                            } else {
-                                                p.muted.opacity(0.45)
-                                            }),
+                                            .bg(status_dot_color),
                                     )
                                     .child(
                                         div()
@@ -1764,6 +2069,18 @@ impl ChatWindow {
                                             .text_color(if selected { p.text } else { p.muted })
                                             .child(tab.title.clone()),
                                     )
+                                    .when_some(status_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(crate::design::radius::SM)
+                                                .bg(status_dot_color.opacity(0.16))
+                                                .text_color(status_dot_color)
+                                                .text_size(px(10.0))
+                                                .child(badge),
+                                        )
+                                    })
                                     .child(
                                         Button::new(("term-tab-close", tid))
                                             .ghost()
@@ -3232,5 +3549,66 @@ mod tests {
 
         assert_eq!(matching_terminal_line_indices(&tab, "error"), vec![1, 2]);
         assert!(matching_terminal_line_indices(&tab, "   ").is_empty());
+    }
+
+    #[test]
+    fn parses_osc_7501_program_status_and_handles_lifecycle() {
+        let seq = "\x1b]7501;state=blocked:kind=permission:app=terraform:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/\x1b\\";
+        let updates = extract_osc_7501_updates(seq);
+        assert_eq!(updates.len(), 1);
+        let Osc7501Update::Set(status) = &updates[0] else {
+            panic!("expected Set update");
+        };
+        assert_eq!(status.state, ProgramStatusState::Blocked);
+        assert_eq!(status.kind, Some(ProgramBlockedKind::Permission));
+        assert_eq!(status.app.as_deref(), Some("terraform"));
+        assert_eq!(
+            status.message.as_deref(),
+            Some("Apply 3 to add, 1 to change, 0 to destroy?")
+        );
+        assert_eq!(status.badge_label().as_deref(), Some("permission"));
+        assert_eq!(
+            status.summary_text().as_deref(),
+            Some("terraform · Apply 3 to add, 1 to change, 0 to destroy?")
+        );
+
+        // Pure OSC 7501 lines update tab status without polluting scrollback with empty lines.
+        let mut tab = TerminalTab::new(1, "Deploy".into(), PathBuf::from("/tmp"));
+        let plain = tab.push_line(seq, false, false);
+        assert!(plain.is_empty());
+        assert!(tab.lines.is_empty());
+        assert_eq!(
+            tab.program_status.as_ref().map(|s| s.state),
+            Some(ProgramStatusState::Blocked)
+        );
+
+        // BEL terminator + progress + inline visible text keeps visible text and updates status.
+        let mixed = "\x1b]7501;state=working:progress=65:app=cargo\x07Compiling crate...";
+        let visible = tab.push_line(mixed, false, false);
+        assert_eq!(visible, "Compiling crate...");
+        assert_eq!(tab.lines.len(), 1);
+        assert_eq!(
+            tab.program_status.as_ref().and_then(ProgramStatus::badge_label).as_deref(),
+            Some("65%")
+        );
+
+        // Transient states clear on process exit; terminal states (`done`/`error`) survive.
+        tab.clear_transient_program_status();
+        assert!(tab.program_status.is_none());
+
+        tab.push_line("\x1b]7501;state=done:app=cargo\x07", false, false);
+        tab.clear_transient_program_status();
+        assert_eq!(
+            tab.program_status.as_ref().map(|s| s.state),
+            Some(ProgramStatusState::Done)
+        );
+
+        // `state=clear` resets status; probe `?`, unknown states, and oversized payloads are ignored.
+        tab.push_line("\x1b]7501;state=clear\x1b\\", false, false);
+        assert!(tab.program_status.is_none());
+        assert!(extract_osc_7501_updates("\x1b]7501;?\x1b\\").is_empty());
+        assert!(extract_osc_7501_updates("\x1b]7501;state=bogus\x07").is_empty());
+        let huge = format!("\x1b]7501;state=working:app={}\x07", "a".repeat(5000));
+        assert!(extract_osc_7501_updates(&huge).is_empty());
     }
 }

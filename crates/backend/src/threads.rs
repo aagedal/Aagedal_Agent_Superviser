@@ -1488,6 +1488,13 @@ impl ToolProvider for ThreadToolProvider {
         }
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_THREAD_LIST | TOOL_THREAD_READ => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
         match name {
             TOOL_THREAD_LIST | TOOL_THREAD_READ => false,

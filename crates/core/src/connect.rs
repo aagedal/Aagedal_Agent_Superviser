@@ -295,7 +295,7 @@ pub fn guides(params: &ConnectParams<'_>) -> Vec<HarnessGuide> {
             file_path: "Shell environment",
             snippet: env_snippet,
             notes: format!(
-                "Works with any tool supporting OpenAI Chat Completions (/v1/chat/completions), Anthropic Messages (/v1/messages), and /v1/models.{scope_note}"
+                "Works with any tool supporting OpenAI Chat Completions (/v1/chat/completions), Anthropic Messages (/v1/messages), /v1/models, and live guard policy discovery at GET {base_url}/superviser/policy.{scope_note}"
             ),
             auto_setup: None,
         },

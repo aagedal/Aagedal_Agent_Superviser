@@ -1264,6 +1264,39 @@ fn apply_entropy_endpoint_config(
     endpoint
 }
 
+/// Classifies a built-in Entropy or Agent Superviser host tool call as safe to replay after an
+/// unexpected interruption (`ReplayPolicy::Safe`) or side-effecting (`ReplayPolicy::Unsafe`).
+///
+/// Read-only Superviser host tools (offline knowledge, document inspection, feeds/weather,
+/// meeting search/read, PR status/logs, thread listing/reading, automation listing, and workspace
+/// app listing/state reads) are explicitly safe to replay; all mutating or external-action tools
+/// (`bash`, `edit`, `write`, `pr_merge`, `pr_push_fix`, `project_app_create`,
+/// `project_app_state_write`, `thread_message`, `thread_create`, `automation_*`, `transcribe_audio`,
+/// `create_presentation`, `export_docx`, and unknown/MCP tools) default to `ReplayPolicy::Unsafe`.
+pub fn superviser_tool_replay_policy(name: &str, raw_args: &str) -> entropy::ReplayPolicy {
+    match name {
+        crate::knowledge::TOOL_KNOWLEDGE_SEARCH
+        | crate::knowledge::TOOL_KNOWLEDGE_READ
+        | crate::docs::TOOL_INSPECT_DOCUMENT
+        | crate::docs::TOOL_READ_DOCUMENT
+        | crate::docs::TOOL_READ_DOCUMENT_IMAGE
+        | crate::docs::TOOL_SEARCH_DOCUMENT
+        | crate::docs::TOOL_INSPECT_IMAGE
+        | crate::feeds::TOOL_NEWS_HEADLINES
+        | crate::feeds::TOOL_GET_WEATHER
+        | crate::speech::TOOL_READ_MEETING_TRANSCRIPT
+        | crate::speech::TOOL_SEARCH_MEETINGS
+        | crate::pr_watch::TOOL_PR_STATUS
+        | crate::pr_watch::TOOL_PR_CI_LOGS
+        | crate::threads::TOOL_THREAD_LIST
+        | crate::threads::TOOL_THREAD_READ
+        | crate::automations::TOOL_AUTOMATION_LIST
+        | crate::project_apps::TOOL_PROJECT_APP_LIST
+        | crate::project_apps::TOOL_PROJECT_APP_STATE_READ => entropy::ReplayPolicy::Safe,
+        _ => entropy::tools::replay_policy_for_args(name, raw_args),
+    }
+}
+
 /// Loads a built-in chat and, when it is not actively running, reconciles any interrupted tool
 /// calls (via `ReplayPolicy`) and orphaned `"running"` child sub-agent chats left behind by a
 /// prior crash or force-quit.
@@ -1276,7 +1309,9 @@ pub fn load_and_reconcile_chat(
     let mut chat = store.load(project_id, chat_id)?;
     let mut report = ReconcileReport::default();
     if !app.chats.busy(chat_id) {
-        report = chat.reconcile_interrupted();
+        report = chat.reconcile_interrupted_with_call(|call| {
+            superviser_tool_replay_policy(&call.name, &call.arguments)
+        });
         let orphaned = store.reconcile_orphaned_subagents(project_id, chat_id);
         report.orphaned_subagents = orphaned;
         if report.repaired_calls > 0 {
@@ -2688,7 +2723,9 @@ pub fn send_with_options(
             let (stopped, steer_rx, follow_up_rx) = session.begin_turn(id, &project.id)?;
             let loaded = match store.load(&project.id, id) {
                 Ok(mut loaded) => {
-                    loaded.reconcile_interrupted();
+                    loaded.reconcile_interrupted_with_call(|call| {
+                        superviser_tool_replay_policy(&call.name, &call.arguments)
+                    });
                     store.reconcile_orphaned_subagents(&project.id, id);
                     loaded
                 }
@@ -6930,6 +6967,49 @@ mod tests {
         let hits = store.search("proj1", "jwt_verify", 10);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].chat_id, chat.id);
+
+        // Read-only Superviser host tools classify as Safe while side-effecting ones stay Unsafe.
+        let mut mixed = Chat::new("proj1");
+        mixed.messages.push(json!({ "role": "user", "content": "Check status and update app" }));
+        mixed.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_safe_knowledge",
+                    "type": "function",
+                    "function": { "name": "knowledge_search", "arguments": "{\"query\":\"rust\"}" }
+                },
+                {
+                    "id": "call_safe_app_read",
+                    "type": "function",
+                    "function": { "name": "project_app_state_read", "arguments": "{\"slug\":\"board\"}" }
+                },
+                {
+                    "id": "call_unsafe_app_write",
+                    "type": "function",
+                    "function": { "name": "project_app_state_write", "arguments": "{\"slug\":\"board\",\"state\":{}}" }
+                },
+                {
+                    "id": "call_unsafe_pr_merge",
+                    "type": "function",
+                    "function": { "name": "pr_merge", "arguments": "{\"number\":1}" }
+                }
+            ]
+        }));
+        let mixed_report = mixed.reconcile_interrupted_with_call(|call| {
+            superviser_tool_replay_policy(&call.name, &call.arguments)
+        });
+        assert_eq!(mixed_report.repaired_calls, 4);
+        assert_eq!(mixed_report.interrupted_unsafe_calls, 2);
+        assert_eq!(
+            superviser_tool_replay_policy("knowledge_search", "{}"),
+            entropy::ReplayPolicy::Safe
+        );
+        assert_eq!(
+            superviser_tool_replay_policy("project_app_state_write", "{}"),
+            entropy::ReplayPolicy::Unsafe
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

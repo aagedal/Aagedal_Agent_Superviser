@@ -1443,6 +1443,10 @@ impl ToolProvider for KnowledgeToolProvider {
         matches!(name, TOOL_KNOWLEDGE_SEARCH | TOOL_KNOWLEDGE_READ)
     }
 
+    fn replay_policy(&self, _name: &str) -> entropy::ReplayPolicy {
+        entropy::ReplayPolicy::Safe
+    }
+
     fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
         // Offline read-only lookups never modify files, run shell commands, or touch the network.
         false

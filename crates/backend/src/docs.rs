@@ -940,6 +940,17 @@ impl ToolProvider for DocsToolProvider {
             && policy == ApprovalPolicy::Everything
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_INSPECT_DOCUMENT
+            | TOOL_READ_DOCUMENT
+            | TOOL_READ_DOCUMENT_IMAGE
+            | TOOL_SEARCH_DOCUMENT
+            | TOOL_INSPECT_IMAGE => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn needs_approval_for_args(
         &self,
         name: &str,

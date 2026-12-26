@@ -2843,6 +2843,13 @@ impl ToolProvider for AutomationToolProvider {
         }
     }
 
+    fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
+        match name {
+            TOOL_AUTOMATION_LIST => entropy::ReplayPolicy::Safe,
+            _ => entropy::ReplayPolicy::Unsafe,
+        }
+    }
+
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
         match name {
             TOOL_AUTOMATION_LIST => false,

@@ -853,6 +853,72 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             "offline knowledge MCP endpoint is not enabled",
         );
     }
+    // Dynamic policy & capabilities discovery endpoint (`/v1/superviser/policy` or
+    // `/projects/<id>/v1/superviser/policy`, inspired by Rex's live `skill show` discovery).
+    // Authenticated above and never forwarded upstream; lets external harnesses and agent skills
+    // inspect active project rules up front instead of hitting guard blocks by trial and error.
+    if parts.method == Method::GET
+        && (stripped_path.eq_ignore_ascii_case("/v1/superviser/policy")
+            || stripped_path.eq_ignore_ascii_case("/superviser/policy"))
+    {
+        let mut models: Vec<String> = Vec::new();
+        {
+            let available = state.available_models.read().unwrap_or_else(|e| e.into_inner());
+            for id in available.iter() {
+                if !models.contains(id) {
+                    models.push(id.clone());
+                }
+            }
+            let upstreams = state.upstreams.read().unwrap_or_else(|e| e.into_inner());
+            let mut loaded_keys: Vec<String> = upstreams.by_model.keys().cloned().collect();
+            loaded_keys.sort();
+            for id in loaded_keys {
+                if !models.contains(&id) {
+                    models.push(id);
+                }
+            }
+        }
+        let (judge_running, judge_default_on) = {
+            let j = state.judge.read().unwrap_or_else(|e| e.into_inner());
+            (j.0.is_some(), j.1)
+        };
+        let effective_judge = judge_running
+            && project
+                .as_ref()
+                .and_then(|r| r.judge)
+                .unwrap_or(judge_default_on);
+        let project_json = match (&project_id, &project) {
+            (Some(pid), Some(rules)) => json!({
+                "id": pid,
+                "name": rules.name,
+                "allowed_hosts": rules.allowed_hosts,
+                "blocked_tools": rules.blocked_tools,
+                "blocked_programs": rules.blocked_programs,
+                "hidden_paths": rules.hidden_paths,
+                "write_protected_paths": rules.write_protected_paths,
+                "judge": rules.judge,
+            }),
+            _ => Value::Null,
+        };
+        let body_str = json!({
+            "object": "superviser.policy",
+            "scope": if project.is_some() { "project" } else { "global" },
+            "project": project_json,
+            "judge_running": judge_running,
+            "judge_enabled": effective_judge,
+            "models": models,
+        })
+        .to_string();
+        tracker.set_status(StatusCode::OK.as_u16());
+        tracker.add_bytes_out(body_str.len() as u64);
+        tracker.finish();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            body_str,
+        )
+            .into_response();
+    }
     // Advertise every available (or loaded) model on `/v1/models` so harnesses can discover and
     // request any installed model on demand (and normalize aliases for servers like MLX).
     if parts.method == Method::GET && (stripped_path.ends_with("/v1/models") || stripped_path == "/models") {
@@ -2595,5 +2661,115 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "measured inference duration ({elapsed:?}) must not include the 120ms pre-call wait"
         );
+    }
+
+    #[tokio::test]
+    async fn policy_endpoint_exposes_active_project_rules_and_enforces_key_scope() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = GuardServer::start(
+            listener,
+            Config::default(),
+            ProxyOptions {
+                api_key: Some("global-key".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        server.set_available_models(vec!["qwen3-coder".into()]);
+        server.set_projects(HashMap::from([
+            (
+                "proj-a".into(),
+                ProjectRules {
+                    name: "Alpha".into(),
+                    allowed_hosts: vec!["docs.rs".into()],
+                    blocked_tools: vec!["webfetch".into()],
+                    blocked_programs: vec!["ssh".into(), "rex".into()],
+                    hidden_paths: vec![".env".into()],
+                    write_protected_paths: vec!["tests/".into()],
+                    judge: Some(true),
+                },
+            ),
+            (
+                "proj-b".into(),
+                ProjectRules {
+                    name: "Beta".into(),
+                    ..Default::default()
+                },
+            ),
+        ]));
+        server.set_project_keys(HashMap::from([("proj-a".into(), "sk-proj-a".into())]));
+
+        let client = reqwest::Client::new();
+
+        // Unauthenticated requests are rejected.
+        let unauth = client
+            .get(format!("http://{}/v1/superviser/policy", server.addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Global key at /v1/superviser/policy returns global scope.
+        let global: Value = client
+            .get(format!("http://{}/v1/superviser/policy", server.addr))
+            .bearer_auth("global-key")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(global["object"], "superviser.policy");
+        assert_eq!(global["scope"], "global");
+        assert!(global["project"].is_null());
+        assert_eq!(global["models"], json!(["qwen3-coder"]));
+
+        // Project-scoped URL returns that project's active rules.
+        let proj: Value = client
+            .get(format!(
+                "http://{}/projects/proj-a/v1/superviser/policy",
+                server.addr
+            ))
+            .bearer_auth("global-key")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(proj["scope"], "project");
+        assert_eq!(proj["project"]["id"], "proj-a");
+        assert_eq!(proj["project"]["name"], "Alpha");
+        assert_eq!(proj["project"]["blocked_programs"], json!(["ssh", "rex"]));
+        assert_eq!(proj["project"]["hidden_paths"], json!([".env"]));
+        assert_eq!(proj["project"]["write_protected_paths"], json!(["tests/"]));
+        assert_eq!(proj["project"]["judge"], json!(true));
+        assert_eq!(proj["judge_running"], json!(false));
+        assert_eq!(proj["judge_enabled"], json!(false));
+
+        // Project-scoped API key binds even when /projects/<id> is omitted, and cannot query proj-b.
+        let bound: Value = client
+            .get(format!("http://{}/v1/superviser/policy", server.addr))
+            .bearer_auth("sk-proj-a")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bound["scope"], "project");
+        assert_eq!(bound["project"]["id"], "proj-a");
+
+        let cross = client
+            .get(format!(
+                "http://{}/projects/proj-b/v1/superviser/policy",
+                server.addr
+            ))
+            .bearer_auth("sk-proj-a")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross.status(), StatusCode::FORBIDDEN);
     }
 }

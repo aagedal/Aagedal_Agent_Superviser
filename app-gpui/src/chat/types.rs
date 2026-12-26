@@ -458,6 +458,132 @@ pub(super) struct ThreadUiState {
 #[derive(Clone)]
 pub(super) enum ToastUndo {
     Archive(String, String),
+    Snooze(String, String),
+}
+
+/// Quick presets for T3 Code-style thread snoozing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnoozePreset {
+    ThirtyMinutes,
+    OneHour,
+    ThreeHours,
+    TomorrowMorning,
+    NextWeek,
+}
+
+impl SnoozePreset {
+    pub(super) const ALL: &'static [Self] = &[
+        Self::ThirtyMinutes,
+        Self::OneHour,
+        Self::ThreeHours,
+        Self::TomorrowMorning,
+        Self::NextWeek,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::ThirtyMinutes => "30 minutes",
+            Self::OneHour => "1 hour",
+            Self::ThreeHours => "3 hours",
+            Self::TomorrowMorning => "Tomorrow morning",
+            Self::NextWeek => "Next Monday",
+        }
+    }
+
+    pub(super) fn shortcut(self) -> &'static str {
+        match self {
+            Self::ThirtyMinutes => "1",
+            Self::OneHour => "2",
+            Self::ThreeHours => "3",
+            Self::TomorrowMorning => "4",
+            Self::NextWeek => "5",
+        }
+    }
+
+    pub(super) fn wake_at_from(self, now_unix: u64) -> u64 {
+        use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone, Weekday};
+
+        match self {
+            Self::ThirtyMinutes => now_unix.saturating_add(30 * 60),
+            Self::OneHour => now_unix.saturating_add(60 * 60),
+            Self::ThreeHours => now_unix.saturating_add(3 * 60 * 60),
+            Self::TomorrowMorning => {
+                let Some(now_dt) = Local.timestamp_opt(now_unix as i64, 0).single() else {
+                    return now_unix.saturating_add(24 * 3600);
+                };
+                let tomorrow = now_dt.date_naive() + ChronoDuration::days(1);
+                tomorrow
+                    .and_hms_opt(9, 0, 0)
+                    .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+                    .map(|dt| dt.timestamp().max(0) as u64)
+                    .unwrap_or_else(|| now_unix.saturating_add(24 * 3600))
+            }
+            Self::NextWeek => {
+                let Some(now_dt) = Local.timestamp_opt(now_unix as i64, 0).single() else {
+                    return now_unix.saturating_add(7 * 24 * 3600);
+                };
+                let days_until_mon = match now_dt.weekday() {
+                    Weekday::Mon => 7,
+                    Weekday::Tue => 6,
+                    Weekday::Wed => 5,
+                    Weekday::Thu => 4,
+                    Weekday::Fri => 3,
+                    Weekday::Sat => 2,
+                    Weekday::Sun => 1,
+                };
+                let next_mon = now_dt.date_naive() + ChronoDuration::days(days_until_mon);
+                next_mon
+                    .and_hms_opt(9, 0, 0)
+                    .and_then(|naive| Local.from_local_datetime(&naive).earliest())
+                    .map(|dt| dt.timestamp().max(0) as u64)
+                    .unwrap_or_else(|| now_unix.saturating_add(7 * 24 * 3600))
+            }
+        }
+    }
+}
+
+pub(super) fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Compact countdown or local wake-time badge for a snoozed thread (e.g. `42m`, `3h`, `Tomorrow 09:00`).
+pub(super) fn format_snooze_until(wake_at: u64, now_unix: u64) -> String {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+
+    let remaining = wake_at.saturating_sub(now_unix);
+    if remaining < 60 {
+        return "<1m".to_string();
+    }
+    if remaining < 3600 {
+        return format!("{}m", (remaining + 59) / 60);
+    }
+    if remaining < 12 * 3600 {
+        let hrs = remaining / 3600;
+        let mins = (remaining % 3600) / 60;
+        if mins >= 10 {
+            return format!("{hrs}h {mins}m");
+        }
+        return format!("{hrs}h");
+    }
+    if let (Some(now_dt), Some(wake_dt)) = (
+        Local.timestamp_opt(now_unix as i64, 0).single(),
+        Local.timestamp_opt(wake_at as i64, 0).single(),
+    ) {
+        let today = now_dt.date_naive();
+        let wake_date = wake_dt.date_naive();
+        let hhmm = wake_dt.format("%H:%M");
+        if wake_date == today {
+            return format!("Today {hhmm}");
+        }
+        if wake_date == today + ChronoDuration::days(1) {
+            return format!("Tomorrow {hhmm}");
+        }
+        return wake_dt.format("%a %H:%M").to_string();
+    }
+    format!("{}h", remaining / 3600)
 }
 
 /// Calm non-blocking toast shown at the bottom-right of the chat pane (with optional Undo action).
@@ -1561,4 +1687,26 @@ pub(super) const DESK_EMPTY_IDEAS: &[PromptIdeaPair] = &[
         ),
     ),
 ];
+
+#[cfg(test)]
+mod snooze_tests {
+    use super::*;
+
+    #[test]
+    fn snooze_presets_compute_future_deadlines_and_readable_labels() {
+        let now = 1_766_750_400u64; // 2025-12-26 12:00:00 UTC
+        assert_eq!(SnoozePreset::ThirtyMinutes.wake_at_from(now), now + 1800);
+        assert_eq!(SnoozePreset::OneHour.wake_at_from(now), now + 3600);
+        assert_eq!(SnoozePreset::ThreeHours.wake_at_from(now), now + 10_800);
+        assert!(SnoozePreset::TomorrowMorning.wake_at_from(now) > now);
+        assert!(SnoozePreset::NextWeek.wake_at_from(now) > now);
+
+        assert_eq!(format_snooze_until(now + 20, now), "<1m");
+        assert_eq!(format_snooze_until(now + 1800, now), "30m");
+        assert_eq!(format_snooze_until(now + 3600, now), "1h");
+        assert_eq!(format_snooze_until(now + 5400, now), "1h 30m");
+        assert_eq!(format_snooze_until(now + 10_800, now), "3h");
+    }
+}
+
 

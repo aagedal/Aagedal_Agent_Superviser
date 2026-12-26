@@ -65,10 +65,12 @@ pub use pr_watch::{
 };
 pub use project_apps::{
     APPS_REL_DIR, CreateProjectAppRequest, ProjectApp, ProjectAppEvent, ProjectAppManifest,
-    ProjectAppStateSource, ProjectAppToolProvider, TOOL_PROJECT_APP_CREATE, TOOL_PROJECT_APP_LIST,
-    TOOL_PROJECT_APP_STATE_READ, TOOL_PROJECT_APP_STATE_WRITE, create_project_app,
-    delete_project_app, extract_app_slug_from_rel_path, get_project_app, list_project_apps,
-    read_project_app_state, slugify_app_name, validate_app_slug, write_project_app_state,
+    ProjectAppStateSnapshot, ProjectAppStateSource, ProjectAppToolProvider, TOOL_PROJECT_APP_CREATE,
+    TOOL_PROJECT_APP_LIST, TOOL_PROJECT_APP_STATE_READ, TOOL_PROJECT_APP_STATE_WRITE,
+    create_project_app, delete_project_app, extract_app_slug_from_rel_path, get_project_app,
+    list_project_apps, read_project_app_state, read_project_app_state_with_rev, slugify_app_name,
+    validate_app_slug, validate_json_against_schema, write_project_app_state,
+    write_project_app_state_checked,
 };
 pub use speech::{
     ActiveMeetingSnapshot, DictationDraftOutcome, MeetingDetail, MeetingFileSummary,

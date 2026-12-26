@@ -57,7 +57,7 @@ pub enum Approvals {
 
 /// Programs worth suggesting for a block list: they reach other machines, accounts or
 /// containers, or act as another user.
-pub const SUGGESTED_PROGRAMS: &[&str] = &["ssh", "scp", "rsync", "sudo", "docker", "kubectl", "terraform", "aws", "gcloud", "gh"];
+pub const SUGGESTED_PROGRAMS: &[&str] = &["ssh", "scp", "rsync", "sudo", "docker", "kubectl", "terraform", "aws", "gcloud", "gh", "rex"];
 
 /// Common build/test/dev command prefixes worth suggesting for a project's allowlist.
 pub const SUGGESTED_ALLOWED_COMMANDS: &[&str] = &[
