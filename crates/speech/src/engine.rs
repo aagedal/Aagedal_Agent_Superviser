@@ -710,11 +710,12 @@ impl LoadedSpeechModel {
             }
             let end = (pos + max_window_samples).min(total_len);
             let offset_secs = pos as f32 / 16_000.0;
+            let chunk_dur_secs = (end - pos) as f32 / 16_000.0;
             let result = self
                 .model
                 .transcribe(&samples_16k[pos..end], &opts)
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
-            let mut chunk_segs = convert_segments(&result, speaker);
+            let mut chunk_segs = convert_segments_with_fallback(&result, speaker, chunk_dur_secs);
             for seg in &mut chunk_segs {
                 seg.start_secs += offset_secs;
                 seg.end_secs += offset_secs;
@@ -1103,6 +1104,14 @@ fn convert_segments(
     result: &transcribe_rs::TranscriptionResult,
     speaker: SpeakerChannel,
 ) -> Vec<TranscriptSegment> {
+    convert_segments_with_fallback(result, speaker, 0.0)
+}
+
+fn convert_segments_with_fallback(
+    result: &transcribe_rs::TranscriptionResult,
+    speaker: SpeakerChannel,
+    fallback_duration_secs: f32,
+) -> Vec<TranscriptSegment> {
     if let Some(segs) = &result.segments {
         let mut out = Vec::new();
         for seg in segs {
@@ -1128,7 +1137,7 @@ fn convert_segments(
     } else {
         vec![TranscriptSegment {
             start_secs: 0.0,
-            end_secs: 0.0,
+            end_secs: fallback_duration_secs.max(0.0),
             speaker,
             speaker_label: None,
             text,

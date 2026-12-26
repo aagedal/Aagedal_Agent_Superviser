@@ -361,6 +361,11 @@ pub(crate) fn swap_versioned_dir_and_activate(
     Ok(dest_dir)
 }
 
+fn llama_update_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Checks GitHub for a newer `ggml-org/llama.cpp` macOS build and installs it into
 /// `<data>/llama.cpp/<tag>/` (atomically flipping `<data>/llama.cpp/current`) when newer than
 /// the currently active `llama-server`.
@@ -371,6 +376,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
     let Some(suffix) = target_llama_asset_suffix() else {
         return Ok(None);
     };
+    let _guard = llama_update_lock().lock().await;
 
     let client = crate::app_update::build_trusted_updater_http_client(
         Duration::from_secs(300),
@@ -426,9 +432,7 @@ pub async fn update_llama_cpp(paths: &Paths) -> anyhow::Result<Option<String>> {
 
     let staged_root = paths.managed_llama_dir();
     let _ = tokio::fs::create_dir_all(&paths.cache).await;
-    let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
+    let nonce_hex = crate::managed::random_nonce_hex(6)?;
     let tmp_root = paths.cache.join(format!("llama-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
     let _tmp_guard = StagingDirGuard::new(tmp_root.clone());

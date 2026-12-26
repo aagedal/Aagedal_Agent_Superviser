@@ -775,6 +775,8 @@ pub struct AutomationManager {
     store_path: PathBuf,
     bus: EventBus,
     records: Mutex<Vec<AutomationRecord>>,
+    /// Serializes disk persistence without holding `self.records` across file I/O.
+    persist_lock: Mutex<()>,
     wake: Arc<Notify>,
     stopped: AtomicBool,
 }
@@ -838,11 +840,13 @@ impl AutomationManager {
             store_path,
             bus,
             records: Mutex::new(records),
+            persist_lock: Mutex::new(()),
             wake: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
         };
         if repaired {
-            mgr.persist_locked(&mgr.records.lock().unwrap_or_else(|e| e.into_inner()));
+            let snapshot = mgr.records.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            mgr.persist_snapshot(&snapshot);
         }
         mgr
     }
@@ -955,11 +959,12 @@ impl AutomationManager {
             history: Vec::new(),
         };
 
-        {
+        let snapshot = {
             let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
             guard.push(rec.clone());
-            self.persist_locked(&guard);
-        }
+            guard.clone()
+        };
+        self.persist_snapshot(&snapshot);
         self.wake.notify_one();
         self.bus.emit(AppEvent::Automations);
         Ok(rec)
@@ -1051,12 +1056,13 @@ impl AutomationManager {
             }
             candidate.updated_at = now;
             *rec = candidate.clone();
-            self.persist_locked(&guard);
-            candidate
+            let snapshot = guard.clone();
+            (candidate, snapshot)
         };
+        self.persist_snapshot(&updated.1);
         self.wake.notify_one();
         self.bus.emit(AppEvent::Automations);
-        Ok(updated)
+        Ok(updated.0)
     }
 
     pub fn set_enabled(&self, id: &str, enabled: bool) -> anyhow::Result<AutomationRecord> {
@@ -1070,53 +1076,52 @@ impl AutomationManager {
     }
 
     pub fn delete(&self, id: &str) -> Option<AutomationRecord> {
-        let removed = {
+        let (removed, snapshot) = {
             let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
             let pos = guard.iter().position(|r| r.id == id)?;
             let rec = guard.remove(pos);
-            self.persist_locked(&guard);
-            rec
+            let snapshot = guard.clone();
+            (rec, snapshot)
         };
+        self.persist_snapshot(&snapshot);
         self.wake.notify_one();
         self.bus.emit(AppEvent::Automations);
         Some(removed)
     }
 
     pub fn remove_project(&self, project_id: &str) {
-        let changed = {
+        let snapshot = {
             let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
             let before = guard.len();
             guard.retain(|r| r.project_id != project_id);
-            let changed = guard.len() != before;
-            if changed {
-                self.persist_locked(&guard);
-            }
-            changed
+            (guard.len() != before).then(|| guard.clone())
         };
-        if changed {
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(&snapshot);
             self.wake.notify_one();
             self.bus.emit(AppEvent::Automations);
         }
     }
 
     fn mutate(&self, id: &str, f: impl FnOnce(&mut AutomationRecord)) {
-        let changed = {
+        let snapshot = {
             let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = guard.iter_mut().find(|r| r.id == id) {
                 f(rec);
                 rec.updated_at = now_unix_secs();
-                self.persist_locked(&guard);
-                true
+                Some(guard.clone())
             } else {
-                false
+                None
             }
         };
-        if changed {
+        if let Some(snapshot) = snapshot {
+            self.persist_snapshot(&snapshot);
             self.bus.emit(AppEvent::Automations);
         }
     }
 
-    fn persist_locked(&self, records: &[AutomationRecord]) {
+    fn persist_snapshot(&self, records: &[AutomationRecord]) {
+        let _io_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         match serde_json::to_string_pretty(records) {
             Ok(text) => {
                 if let Err(e) =
@@ -1168,15 +1173,14 @@ impl AutomationManager {
                     due.push(rec.clone());
                 }
             }
-            if !due.is_empty() {
-                self.persist_locked(&guard);
-            }
-            due
+            let snapshot = (!due.is_empty()).then(|| guard.clone());
+            (due, snapshot)
         };
-        if !claimed.is_empty() {
+        if let Some(snapshot) = claimed.1 {
+            self.persist_snapshot(&snapshot);
             self.bus.emit(AppEvent::Automations);
         }
-        claimed
+        claimed.0
     }
 
     /// Computes how long the background scheduler should sleep until the next due automation.
@@ -1253,11 +1257,12 @@ impl AutomationManager {
             });
             rec.updated_at = now;
             let snapshot = rec.clone();
-            app.automations.persist_locked(&guard);
-            snapshot
+            let all_records = guard.clone();
+            (snapshot, all_records)
         };
+        app.automations.persist_snapshot(&rec.1);
         app.bus.emit(AppEvent::Automations);
-        Ok(execute_automation_run(app.clone(), rec, true).await)
+        Ok(execute_automation_run(app.clone(), rec.0, true).await)
     }
 }
 

@@ -21,7 +21,10 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, DisplayId, FocusHandle, Focusable, KeyDownEvent,
     PlatformDisplay, Point, Render, WeakEntity, WindowBounds, WindowOptions, canvas,
 };
-use superviser_backend::{attachments, export_project_presentation_pdf_from_deck};
+use superviser_backend::{
+    attachments, export_project_presentation_pdf_from_deck,
+    export_project_presentation_pdf_from_deck_for_project,
+};
 use superviser_docs::{
     CANONICAL_STAGE_H, CANONICAL_STAGE_W, CanvasTextAlign, CanvasTextRole, DeckAccentMotif,
     DeckBulletMotif, DeckChartKind, DeckFontRole, DeckHeaderDivider, DeckImage, DeckImageFit,
@@ -3002,11 +3005,21 @@ impl ChatWindow {
         }
         cx.notify();
 
+        let active_proj = self.active_project();
         let target_path = deck_path.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn_blocking(move || {
-            let res = export_project_presentation_pdf_from_deck(&root, &deck_path, &deck_snapshot)
-                .map_err(|e| format!("{e:#}"));
+            let res = match active_proj.as_ref() {
+                Some(proj) if proj.main() == root.as_path() => {
+                    export_project_presentation_pdf_from_deck_for_project(
+                        proj,
+                        &deck_path,
+                        &deck_snapshot,
+                    )
+                }
+                _ => export_project_presentation_pdf_from_deck(&root, &deck_path, &deck_snapshot),
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         cx.spawn(async move |this, cx| {

@@ -351,67 +351,11 @@ fn find_extracted_splash_root(root: &Path) -> Option<PathBuf> {
 
 /// Ensures no symlink anywhere inside `dir` is absolute or escapes `canon_root`.
 fn verify_no_escaping_symlinks(dir: &Path, canon_root: &Path) -> anyhow::Result<()> {
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let entries = std::fs::read_dir(&cur)
-            .with_context(|| format!("reading extracted Splash directory {}", cur.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                let raw_target = std::fs::read_link(&path).with_context(|| {
-                    format!("reading symlink {} in Splash archive", path.display())
-                })?;
-                anyhow::ensure!(
-                    !raw_target.is_absolute(),
-                    "extracted Splash symlink {} uses an absolute target",
-                    path.display()
-                );
-                let target = std::fs::canonicalize(&path).with_context(|| {
-                    format!("resolving symlink {} in Splash archive", path.display())
-                })?;
-                anyhow::ensure!(
-                    target.starts_with(canon_root),
-                    "extracted Splash symlink {} escapes archive root",
-                    path.display()
-                );
-            } else if meta.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    Ok(())
+    crate::managed::verify_no_escaping_symlinks(canon_root, dir, "Splash")
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let dest_path = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            #[cfg(unix)]
-            {
-                let link_target = std::fs::read_link(&path)?;
-                std::os::unix::fs::symlink(link_target, &dest_path)?;
-            }
-            #[cfg(not(unix))]
-            {
-                std::fs::copy(&path, &dest_path)?;
-            }
-        } else if meta.is_dir() {
-            copy_dir_recursive(&path, &dest_path)?;
-        } else if meta.is_file() {
-            std::fs::copy(&path, &dest_path)?;
-            #[cfg(unix)]
-            {
-                let perms = meta.permissions();
-                let _ = std::fs::set_permissions(&dest_path, perms);
-            }
-        }
-    }
-    Ok(())
+    crate::managed::copy_dir_recursive(src, dst)
 }
 
 fn install_lock() -> &'static tokio::sync::Mutex<()> {
@@ -497,9 +441,7 @@ async fn download_and_activate_splash(
     let managed_root = paths.managed_splash_dir();
     let start_remove_gen = SPLASH_REMOVE_GEN.load(Ordering::Acquire);
     let _ = tokio::fs::create_dir_all(&paths.cache).await;
-    let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
+    let nonce_hex = crate::managed::random_nonce_hex(6)?;
     let tmp_root = paths.cache.join(format!("splash-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
     let _tmp_guard = StagingDirGuard::new(tmp_root.clone());

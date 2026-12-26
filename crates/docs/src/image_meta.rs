@@ -894,7 +894,7 @@ fn parse_png(
                     frame_count = Some(n);
                 }
             }
-            b"iCCP" => {
+            b"iCCP" if icc_profile.is_none() => {
                 if let Some(nul) = data.iter().position(|&b| b == 0) {
                     let name = String::from_utf8_lossy(&data[..nul]).trim().to_string();
                     let mut parsed_desc = None;
@@ -1711,6 +1711,8 @@ fn parse_tiff_metadata(
     let ifd0_off = endian.u32(&data[4..8]) as usize;
     let mut exif_ifd_off: Option<usize> = None;
     let mut gps_ifd_off: Option<usize> = None;
+    let mut parsed_xmp = false;
+    let mut parsed_iptc = false;
 
     read_ifd(data, endian, ifd0_off, |tag, ty, count, raw| match tag {
         0x0100 => basic.width = read_u32_val(endian, ty, raw),
@@ -1777,9 +1779,19 @@ fn parse_tiff_metadata(
                 });
             }
         }
-        0x02BC => parse_xmp_xml(raw, xmp), // Tag 700: XMP
+        0x02BC => {
+            if !parsed_xmp {
+                parsed_xmp = true;
+                parse_xmp_xml(raw, xmp); // Tag 700: XMP
+            }
+        }
         0x8298 => insert_ascii(exif, "Copyright", raw),
-        0x83BB => parse_iptc_iim(raw, iptc), // Tag 33723: IPTC/NAA
+        0x83BB => {
+            if !parsed_iptc {
+                parsed_iptc = true;
+                parse_iptc_iim(raw, iptc); // Tag 33723: IPTC/NAA
+            }
+        }
         0x8773 => {
             // Tag 34675: ICC Profile
             if icc_profile.is_none() {

@@ -1261,7 +1261,8 @@ impl ChatWindow {
                 if this
                     .update_in(cx, |this, window, cx| {
                         // Coalesce consecutive full-snapshot `ChatEvent::Delta` events for the same
-                        // chat within this burst so only the newest snapshot runs `upsert_assistant`.
+                        // chat within this burst, only skipping an earlier delta when the next one
+                        // supersedes every non-empty channel (`content` and/or `reasoning`) it carries.
                         let mut i = 0;
                         while i < batch.len() {
                             if let AppEvent::Chat(ChatEvent::Delta { chat, content, reasoning }) =
@@ -1275,7 +1276,8 @@ impl ChatWindow {
                                         content: next_content,
                                         reasoning: next_reasoning,
                                     }) if next_chat == chat
-                                        && (!next_content.is_empty() || !next_reasoning.is_empty())
+                                        && (content.is_empty() || !next_content.is_empty())
+                                        && (reasoning.is_empty() || !next_reasoning.is_empty())
                                 )
                             {
                                 i += 1;
@@ -8333,6 +8335,8 @@ impl Render for ChatWindow {
             || self.show_new_chat_modal
             || self.show_new_project_modal
             || self.show_recent_switcher
+            || self.file_modal.is_some()
+            || self.file_modal_loading.is_some()
             || self.snooze_picker_target.is_some()
             || self.git_panel.is_some()
             || self.inspected_image.is_some()
@@ -11779,6 +11783,8 @@ impl Render for ChatWindow {
                         .id("snooze-picker-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .flex()
                         .items_center()
                         .justify_center()

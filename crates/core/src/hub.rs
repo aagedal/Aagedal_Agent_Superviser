@@ -126,6 +126,7 @@ impl Hub {
     pub fn new(token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+            .https_only(true)
             .connect_timeout(std::time::Duration::from_secs(15))
             .read_timeout(std::time::Duration::from_secs(60))
             .build()

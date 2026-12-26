@@ -1402,23 +1402,23 @@ impl ChatWindow {
         let key = keystroke.key.as_str();
         let mods = &keystroke.modifiers;
 
-        // Snooze preset picker modal (`Esc` closes, `1`–`5` picks a preset immediately).
-        if let Some((pid, sid, _)) = self.snooze_picker_target.clone()
-            && !mods.platform
-            && !mods.control
-            && !mods.alt
-        {
-            if key == "escape" {
-                self.snooze_picker_target = None;
-                cx.notify();
-                return true;
+        // Snooze preset picker modal (`Esc` closes, `1`–`5` picks a preset immediately; trap all
+        // other keystrokes so shortcuts/composer behind the backdrop cannot fire).
+        if let Some((pid, sid, _)) = self.snooze_picker_target.clone() {
+            if !mods.platform && !mods.control && !mods.alt {
+                if key == "escape" {
+                    self.snooze_picker_target = None;
+                    cx.notify();
+                    return true;
+                }
+                if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
+                    let wake_at = preset.wake_at_from(now_unix_secs());
+                    self.snooze_picker_target = None;
+                    self.snooze_chat(pid, sid, Some(wake_at), window, cx);
+                    return true;
+                }
             }
-            if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
-                let wake_at = preset.wake_at_from(now_unix_secs());
-                self.snooze_picker_target = None;
-                self.snooze_chat(pid, sid, Some(wake_at), window, cx);
-                return true;
-            }
+            return true;
         }
 
         // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing
@@ -2551,6 +2551,12 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        if self.snooze_picker_target.is_some() {
+            self.snooze_picker_target = None;
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
+        }
         if self.show_command_palette {
             self.close_command_palette(window, cx);
             return;
@@ -2898,6 +2904,9 @@ impl ChatWindow {
         self.show_new_project_modal = false;
         self.show_projects_popout = false;
         self.show_shortcuts_help = false;
+        self.snooze_picker_target = None;
+        self.file_modal = None;
+        self.file_modal_loading = None;
         self.inspected_image = None;
         self.new_project_error = None;
         self.pending_core_folder_warning = None;
@@ -2926,6 +2935,9 @@ impl ChatWindow {
     pub(super) fn has_blocking_modal(&self) -> bool {
         self.active_presentation.is_some()
             || self.inspected_image.is_some()
+            || self.file_modal.is_some()
+            || self.file_modal_loading.is_some()
+            || self.snooze_picker_target.is_some()
             || self.show_command_palette
             || self.show_recent_switcher
             || self.show_new_project_modal

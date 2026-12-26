@@ -835,11 +835,18 @@ impl KnowledgeManager {
         title_override: Option<&str>,
     ) -> anyhow::Result<InstallOutcome> {
         let store = Arc::clone(&self.store);
+        let paths = self.paths.clone();
         let source = source.to_path_buf();
         let title_override = title_override.map(str::to_string);
         let outcome = tokio::task::spawn_blocking(move || {
+            let prepared = KnowledgeStore::prepare_local_zim_import(
+                &paths,
+                &source,
+                copy_into_store,
+                title_override.as_deref(),
+            )?;
             let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            guard.import_local_zim(&source, copy_into_store, title_override.as_deref())
+            guard.commit_local_zim_import(prepared)
         })
         .await
         .context("import_local_zim task panicked")??;
@@ -871,11 +878,16 @@ impl KnowledgeManager {
 
     pub async fn delete_snapshot(&self, key: &str, snapshot_id: &str) -> anyhow::Result<u64> {
         let store = Arc::clone(&self.store);
+        let knowledge_root = self.paths.knowledge();
         let key_owned = key.to_string();
         let snap_owned = snapshot_id.to_string();
         let reclaimed = tokio::task::spawn_blocking(move || {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            guard.delete_snapshot(&key_owned, &snap_owned)
+            let (reclaimed, files) = {
+                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.detach_snapshot(&key_owned, &snap_owned)?
+            };
+            KnowledgeStore::remove_managed_files_under(&knowledge_root, &files);
+            Ok::<u64, anyhow::Error>(reclaimed)
         })
         .await
         .context("delete_snapshot task panicked")??;
@@ -887,10 +899,15 @@ impl KnowledgeManager {
 
     pub async fn delete_old_versions(&self, key: &str) -> anyhow::Result<u64> {
         let store = Arc::clone(&self.store);
+        let knowledge_root = self.paths.knowledge();
         let key_owned = key.to_string();
         let reclaimed = tokio::task::spawn_blocking(move || {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            guard.delete_old_versions(&key_owned)
+            let (reclaimed, files) = {
+                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.detach_old_versions(&key_owned)?
+            };
+            KnowledgeStore::remove_managed_files_under(&knowledge_root, &files);
+            Ok::<u64, anyhow::Error>(reclaimed)
         })
         .await
         .context("delete_old_versions task panicked")??;
@@ -900,10 +917,15 @@ impl KnowledgeManager {
 
     pub async fn delete_library(&self, key: &str) -> anyhow::Result<u64> {
         let store = Arc::clone(&self.store);
+        let knowledge_root = self.paths.knowledge();
         let key_owned = key.to_string();
         let reclaimed = tokio::task::spawn_blocking(move || {
-            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-            guard.delete_library(&key_owned)
+            let (reclaimed, files) = {
+                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                guard.detach_library(&key_owned)?
+            };
+            KnowledgeStore::remove_managed_files_under(&knowledge_root, &files);
+            Ok::<u64, anyhow::Error>(reclaimed)
         })
         .await
         .context("delete_library task panicked")??;
@@ -998,10 +1020,13 @@ impl KnowledgeManager {
     }
 
     pub fn delete_pack(&self, key: &str) -> anyhow::Result<u64> {
-        let reclaimed = {
-            let mut store = self.store.lock().unwrap();
-            store.delete_pack(key)?
+        let (reclaimed, dir_to_remove) = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.detach_pack(key)?
         };
+        if let Some(dir) = dir_to_remove {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         self.invalidate_pack_index(key);
         self.pack_updates
             .lock()

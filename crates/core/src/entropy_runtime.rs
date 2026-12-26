@@ -426,6 +426,16 @@ pub async fn update_entropy_sidecar(paths: &Paths) -> anyhow::Result<Option<Stri
         .error_for_status()
         .with_context(|| format!("download failed for {}", latest.url))?;
 
+    if let Some(len) = resp.content_length()
+        && len > MAX_ENTROPY_ARCHIVE_BYTES
+    {
+        bail!(
+            "Entropy archive {} declared size ({len} bytes) exceeds maximum allowed size ({} MiB)",
+            latest.name,
+            MAX_ENTROPY_ARCHIVE_BYTES / (1024 * 1024)
+        );
+    }
+
     let mut hasher = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut file = tokio::fs::File::create(&archive_path)

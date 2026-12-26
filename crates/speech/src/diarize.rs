@@ -149,58 +149,127 @@ pub fn diarize_segments(
         return apply_single_or_none(segments, &indices, config);
     }
 
-    // Agglomerative hierarchical clustering (average-linkage cosine similarity).
-    // Because every member embedding is already L2-normalized, the exact average-linkage cosine
-    // similarity between clusters A and B equals `(sum_A · sum_B) / (count_A * count_B)`,
-    // cutting clustering from O(N^3) to O(N^2) with identical results.
-    let mut clusters: Vec<Vec<usize>> = core_positions.iter().map(|&p| vec![p]).collect();
-    let mut cluster_sums: Vec<[f32; EMBED_DIM]> = core_positions
-        .iter()
-        .map(|&p| norm_embeddings[p].unwrap_or([0.0; EMBED_DIM]))
-        .collect();
-    let mut cluster_counts: Vec<usize> = core_positions
+    // Agglomerative hierarchical clustering (exact average-linkage cosine similarity) via a
+    // precomputed pairwise similarity matrix and Lance-Williams updates:
+    //   sim(A ∪ B, C) = (|A| * sim(A, C) + |B| * sim(B, C)) / (|A| + |B|)
+    // This eliminates repeated 30-dim dot products inside the merge loop, keeping clustering
+    // fast even on multi-hour meetings with thousands of speech segments.
+    let n = core_positions.len();
+    let mut active: Vec<bool> = vec![true; n];
+    let mut active_count = n;
+    let mut members: Vec<Vec<usize>> = core_positions.iter().map(|&p| vec![p]).collect();
+    let mut counts: Vec<usize> = core_positions
         .iter()
         .map(|&p| usize::from(norm_embeddings[p].is_some()))
         .collect();
+    let mut sim_mat = vec![f32::NEG_INFINITY; n * n];
+    for i in 0..n {
+        let Some(ei) = norm_embeddings[core_positions[i]] else {
+            continue;
+        };
+        for j in (i + 1)..n {
+            let Some(ej) = norm_embeddings[core_positions[j]] else {
+                continue;
+            };
+            let s = cosine_dot(&ei, &ej);
+            sim_mat[i * n + j] = s;
+            sim_mat[j * n + i] = s;
+        }
+    }
+    // Track each active cluster's current best partner so each merge scans O(N) instead of O(N^2).
+    let mut best_partner: Vec<(usize, f32)> = vec![(usize::MAX, f32::NEG_INFINITY); n];
+    let recompute_best = |idx: usize,
+                          active: &[bool],
+                          sim_mat: &[f32],
+                          best_partner: &mut [(usize, f32)]| {
+        let row = &sim_mat[idx * n..(idx + 1) * n];
+        let mut best_j = usize::MAX;
+        let mut best_s = f32::NEG_INFINITY;
+        for (j, &is_act) in active.iter().enumerate() {
+            if is_act && j != idx && row[j] > best_s {
+                best_s = row[j];
+                best_j = j;
+            }
+        }
+        best_partner[idx] = (best_j, best_s);
+    };
+    for i in 0..n {
+        recompute_best(i, &active, &sim_mat, &mut best_partner);
+    }
+
     let merge_threshold = config.merge_threshold.clamp(-0.5, 0.95);
 
-    while clusters.len() > 1 {
-        let mut best_pair = (0usize, 1usize);
+    while active_count > 1 {
+        let mut best_a = usize::MAX;
+        let mut best_b = usize::MAX;
         let mut best_sim = f32::NEG_INFINITY;
-
-        for i in 0..clusters.len() {
-            let ci = cluster_counts[i];
-            if ci == 0 {
+        for i in 0..n {
+            if !active[i] {
                 continue;
             }
-            for j in (i + 1)..clusters.len() {
-                let cj = cluster_counts[j];
-                if cj == 0 {
-                    continue;
-                }
-                let sim = cosine_dot(&cluster_sums[i], &cluster_sums[j]) / (ci * cj) as f32;
-                if sim > best_sim {
-                    best_sim = sim;
-                    best_pair = (i, j);
-                }
+            let (j, s) = best_partner[i];
+            if j != usize::MAX && active[j] && s > best_sim {
+                best_sim = s;
+                best_a = i.min(j);
+                best_b = i.max(j);
             }
         }
 
-        let must_merge = clusters.len() > max_k;
-        if !must_merge && best_sim < merge_threshold {
+        let must_merge = active_count > max_k;
+        if best_a == usize::MAX {
+            if !must_merge {
+                break;
+            }
+            // Fallback when remaining clusters have zero valid embeddings: merge first two active.
+            let mut it = (0..n).filter(|&i| active[i]);
+            let Some(a) = it.next() else { break };
+            let Some(b) = it.next() else { break };
+            best_a = a;
+            best_b = b;
+        } else if !must_merge && best_sim < merge_threshold {
             break;
         }
 
-        let (a, b) = best_pair;
-        let removed = clusters.remove(b);
-        let removed_sum = cluster_sums.remove(b);
-        let removed_count = cluster_counts.remove(b);
-        clusters[a].extend(removed);
-        for d in 0..EMBED_DIM {
-            cluster_sums[a][d] += removed_sum[d];
+        let ca = counts[best_a] as f32;
+        let cb = counts[best_b] as f32;
+        let combined_c = ca + cb;
+
+        let moved = std::mem::take(&mut members[best_b]);
+        members[best_a].extend(moved);
+        counts[best_a] += counts[best_b];
+        counts[best_b] = 0;
+        active[best_b] = false;
+        active_count -= 1;
+
+        for c in 0..n {
+            if !active[c] || c == best_a {
+                continue;
+            }
+            let new_sim = if combined_c > 0.0 && counts[c] > 0 {
+                let sa = if ca > 0.0 { sim_mat[best_a * n + c] } else { 0.0 };
+                let sb = if cb > 0.0 { sim_mat[best_b * n + c] } else { 0.0 };
+                (ca * sa + cb * sb) / combined_c
+            } else {
+                f32::NEG_INFINITY
+            };
+            sim_mat[best_a * n + c] = new_sim;
+            sim_mat[c * n + best_a] = new_sim;
+
+            let (partner_c, partner_sim) = best_partner[c];
+            if partner_c == best_a || partner_c == best_b {
+                recompute_best(c, &active, &sim_mat, &mut best_partner);
+            } else if new_sim > partner_sim {
+                best_partner[c] = (best_a, new_sim);
+            }
         }
-        cluster_counts[a] += removed_count;
+        recompute_best(best_a, &active, &sim_mat, &mut best_partner);
     }
+
+    let mut clusters: Vec<Vec<usize>> = members
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, m)| active[i].then_some(m))
+        .collect();
 
     // Order clusters chronologically by earliest segment start time.
     clusters.sort_by(|a, b| {

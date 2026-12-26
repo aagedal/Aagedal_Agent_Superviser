@@ -505,6 +505,14 @@ pub struct SettingsWindow {
     global_script_name_input: Entity<InputState>,
     global_script_cmd_input: Entity<InputState>,
     global_script_kind: superviser_core::project::ProjectScriptKind,
+    worktree_summary: Option<superviser_backend::WorktreeStorageSummary>,
+    worktree_summary_loading: bool,
+    worktree_cleanup_running: bool,
+    worktree_cleanup_notice: Option<String>,
+    t3_import_preview: Option<superviser_backend::T3ImportPreview>,
+    t3_import_options: superviser_backend::T3ImportOptions,
+    t3_import_busy: bool,
+    t3_import_notice: Option<(String, bool)>,
     knowledge_search_input: Entity<InputState>,
     weather_location_input: Entity<InputState>,
     custom_feed_name_input: Entity<InputState>,
@@ -1162,6 +1170,14 @@ impl SettingsWindow {
             global_script_name_input,
             global_script_cmd_input,
             global_script_kind: superviser_core::project::ProjectScriptKind::Custom,
+            worktree_summary: None,
+            worktree_summary_loading: false,
+            worktree_cleanup_running: false,
+            worktree_cleanup_notice: None,
+            t3_import_preview: None,
+            t3_import_options: superviser_backend::T3ImportOptions::default(),
+            t3_import_busy: false,
+            t3_import_notice: None,
             knowledge_search_input,
             weather_location_input,
             custom_feed_name_input,
@@ -1838,6 +1854,7 @@ impl SettingsWindow {
         if next == SettingsTab::Projects {
             self.sync_projects_editor(window, cx);
             self.refresh_project_editor_memory_in(window, cx);
+            self.refresh_worktree_summary(cx);
         }
         if switched_to_status || switched_to_connect {
             self.refresh_connect_info(cx);
@@ -3797,6 +3814,218 @@ impl SettingsWindow {
         } else {
             cx.notify();
         }
+    }
+
+    pub(super) fn refresh_worktree_summary(&mut self, cx: &mut Context<Self>) {
+        if self.worktree_summary_loading {
+            return;
+        }
+        self.worktree_summary_loading = true;
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let _ = tx.send(app.worktree_storage_summary());
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(summary) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.worktree_summary = Some(summary);
+                    this.worktree_summary_loading = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn set_worktree_auto_cleanup_days(
+        &mut self,
+        days: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.backend.app.set_worktree_auto_cleanup_days(days) {
+            self.set_notice(format!("{e:#}"), true, cx);
+            return;
+        }
+        self.worktree_summary = None;
+        self.refresh_worktree_summary(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_worktree_cleanup_skip_dirty(
+        &mut self,
+        skip_dirty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = self.backend.app.set_worktree_cleanup_skip_dirty(skip_dirty) {
+            self.set_notice(format!("{e:#}"), true, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn run_worktree_cleanup_now(&mut self, cx: &mut Context<Self>) {
+        if self.worktree_cleanup_running {
+            return;
+        }
+        self.worktree_cleanup_running = true;
+        self.worktree_cleanup_notice = None;
+        cx.notify();
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let report = app.cleanup_archived_worktrees(true, false).await;
+            let _ = tx.send(report);
+        });
+        cx.spawn(async move |this, cx| {
+            let report = rx.await.ok();
+            let _ = this.update(cx, |this, cx| {
+                this.worktree_cleanup_running = false;
+                if let Some(r) = report {
+                    let total_removed = r.removed_worktrees + r.removed_orphans;
+                    let mut msg = if total_removed > 0 {
+                        format!(
+                            "Removed {total_removed} worktree{} (freed {}).",
+                            if total_removed == 1 { "" } else { "s" },
+                            crate::format::format_bytes_compact(r.reclaimed_bytes)
+                        )
+                    } else {
+                        "No archived worktrees were eligible for cleanup.".to_string()
+                    };
+                    if r.skipped_dirty > 0 {
+                        msg.push_str(&format!(
+                            " Skipped {} with uncommitted/unpushed changes.",
+                            r.skipped_dirty
+                        ));
+                    }
+                    if r.skipped_active > 0 {
+                        msg.push_str(&format!(" Skipped {} active.", r.skipped_active));
+                    }
+                    if !r.errors.is_empty() {
+                        msg.push_str(&format!(" ({} error(s))", r.errors.len()));
+                    }
+                    this.worktree_cleanup_notice = Some(msg);
+                }
+                this.worktree_summary = None;
+                this.refresh_worktree_summary(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn scan_t3_code_userdata(&mut self, cx: &mut Context<Self>) {
+        if self.t3_import_busy {
+            return;
+        }
+        let Some(dir) = superviser_backend::default_t3_userdata_dir() else {
+            self.t3_import_notice = Some((
+                "Could not determine home directory for ~/.t3/userdata.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        self.t3_import_busy = true;
+        self.t3_import_notice = None;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::inspect_t3_userdata(&dir).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("T3 Code scan cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.t3_import_busy = false;
+                match res {
+                    Ok(preview) => {
+                        this.t3_import_preview = Some(preview);
+                        this.t3_import_notice = None;
+                    }
+                    Err(e) => {
+                        this.t3_import_preview = None;
+                        this.t3_import_notice = Some((e, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn run_t3_code_import(&mut self, cx: &mut Context<Self>) {
+        if self.t3_import_busy {
+            return;
+        }
+        let Some(dir) = self
+            .t3_import_preview
+            .as_ref()
+            .map(|p| p.userdata_dir.clone())
+            .or_else(superviser_backend::default_t3_userdata_dir)
+        else {
+            self.t3_import_notice = Some((
+                "T3 Code userdata folder not found.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let options = self.t3_import_options;
+        let app = self.backend.app.clone();
+        self.t3_import_busy = true;
+        self.t3_import_notice = None;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = superviser_backend::import_from_t3_code(&app, &dir, options)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx
+                .await
+                .unwrap_or_else(|_| Err("T3 Code import cancelled.".to_string()));
+            let _ = this.update(cx, |this, cx| {
+                this.t3_import_busy = false;
+                match res {
+                    Ok(r) => {
+                        let mut parts = Vec::new();
+                        if r.usage_buckets_imported > 0 {
+                            parts.push(format!("{} usage bucket(s)", r.usage_buckets_imported));
+                        }
+                        if r.projects_added > 0 {
+                            parts.push(format!("{} new project(s)", r.projects_added));
+                        }
+                        if r.threads_imported > 0 || r.threads_updated > 0 {
+                            parts.push(format!(
+                                "{} thread(s) ({} new, {} updated, {} msgs)",
+                                r.threads_imported + r.threads_updated,
+                                r.threads_imported,
+                                r.threads_updated,
+                                r.messages_imported
+                            ));
+                        }
+                        if !r.settings_applied.is_empty() {
+                            parts.push(r.settings_applied.join(", "));
+                        }
+                        let msg = if parts.is_empty() {
+                            "Import finished — nothing new to import.".to_string()
+                        } else {
+                            format!("Imported from T3 Code: {}.", parts.join(" · "))
+                        };
+                        this.t3_import_notice = Some((msg, false));
+                    }
+                    Err(e) => {
+                        this.t3_import_notice = Some((format!("Import failed: {e}"), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_editing_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -77,6 +77,7 @@ impl ChatWindow {
         self.confirm_git_ship = false;
         self.draft_worktree_mode = WorktreeMode::Auto;
         self.diff_gen += 1;
+        self.diff_scope = DiffScope::WorkingTree;
         self.show_diff_drawer = false;
         self.diff_report = None;
         self.diff_loading = false;
@@ -1093,6 +1094,14 @@ impl ChatWindow {
                     .as_ref()
                     .is_none_or(|(prev_r, _)| prev_r != r)
             });
+            // Always reset thread-scoped diff review state across thread switches so turn-scoped
+            // diffs and queued inline review comments never bleed into a different thread.
+            self.diff_scope = DiffScope::WorkingTree;
+            self.diff_confirm_discard = None;
+            self.diff_untruncated_files.clear();
+            self.diff_expanded_context.clear();
+            self.diff_review_comments.clear();
+            self.diff_comment_draft_target = None;
             if root_changed {
                 self.file_viewer_gen = self.file_viewer_gen.wrapping_add(1);
                 self.viewed_file = None;
@@ -1100,11 +1109,6 @@ impl ChatWindow {
                 self.file_viewer_error = None;
                 self.file_viewer_untruncated = false;
                 self.clear_preview_state(false);
-                self.diff_confirm_discard = None;
-                self.diff_untruncated_files.clear();
-                self.diff_expanded_context.clear();
-                self.diff_review_comments.clear();
-                self.diff_comment_draft_target = None;
             }
             if !same_root_fresh {
                 self.refresh_git(root_changed, cx);
@@ -1908,14 +1912,19 @@ impl ChatWindow {
             return false;
         }
         let now = now_unix_secs();
-        if !self.snoozed.values().any(|&ts| ts <= now) {
+        let expired: Vec<(String, String)> = self
+            .snoozed
+            .iter()
+            .filter(|(_, ts)| **ts <= now)
+            .map(|((pid, sid), _)| (pid.clone(), sid.clone()))
+            .collect();
+        if expired.is_empty() {
             return false;
         }
-        let woke = self.backend.app.prune_expired_snoozed_chats(now);
+        // Update UI state immediately and persist the pruned snooze map off the UI thread.
         let mut woke_titles: Vec<String> = Vec::new();
         self.snoozed.retain(|_, &mut ts| ts > now);
-        for (pid, sid) in &woke {
-            self.snoozed.remove(&(pid.clone(), sid.clone()));
+        for (pid, sid) in &expired {
             if let Some(s) = self
                 .sessions
                 .iter()
@@ -1924,6 +1933,10 @@ impl ChatWindow {
                 woke_titles.push(self.display_session_title(s));
             }
         }
+        let app = self.backend.app.clone();
+        self.backend.tokio.spawn_blocking(move || {
+            let _ = app.prune_expired_snoozed_chats(now);
+        });
         if woke_titles.len() == 1 {
             self.show_toast(
                 format!("Snooze ended: “{}”", thought_preview(&woke_titles[0])),

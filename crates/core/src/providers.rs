@@ -1039,6 +1039,8 @@ fn usage_http_client() -> Option<&'static reqwest::Client> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()
         })

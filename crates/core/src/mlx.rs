@@ -1007,10 +1007,10 @@ async fn preferred_mlx_lm_spec() -> &'static str {
     if crate::paths::find_program("git").is_none() {
         return "mlx-lm";
     }
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .user_agent("AgentSuperviser")
-        .build()
+    if let Ok(client) = crate::app_update::build_trusted_updater_http_client(
+        Duration::from_secs(5),
+        true,
+    )
         && let Ok(resp) = client.get("https://pypi.org/pypi/mlx-lm/json").send().await
         && resp.status().is_success()
         && let Ok(json) = resp.json::<Value>().await
@@ -1037,7 +1037,16 @@ fn find_extracted_uv(root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn uv_install_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
+    if let Some(existing) = find_uv(paths) {
+        return Ok(existing);
+    }
+    let _install_guard = uv_install_lock().lock().await;
     if let Some(existing) = find_uv(paths) {
         return Ok(existing);
     }
@@ -1049,8 +1058,7 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
     }
     std::fs::create_dir_all(&paths.cache)?;
 
-    let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
+    let nonce_hex = crate::managed::random_nonce_hex(6)?;
     struct TempCleanup {
         path: PathBuf,
         is_dir: bool,
@@ -1068,7 +1076,7 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
         }
     }
 
-    let tmp_dir = paths.cache.join(format!("uv-bootstrap-{}", hex::encode(nonce)));
+    let tmp_dir = paths.cache.join(format!("uv-bootstrap-{nonce_hex}"));
     std::fs::create_dir_all(&tmp_dir)?;
     let _tmp_guard = TempCleanup { path: tmp_dir.clone(), is_dir: true, armed: true };
 
@@ -1093,33 +1101,44 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             .context("downloading uv release archive")?
             .error_for_status()
             .context("uv release download returned error status")?;
-        const MAX_UV_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_UV_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
         if let Some(len) = resp.content_length()
-            && len > MAX_UV_ARCHIVE_BYTES as u64
+            && len > MAX_UV_ARCHIVE_BYTES
         {
             bail!("uv release archive is unexpectedly large ({len} bytes)");
         }
-        let mut bytes = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
-            let chunk = chunk.context("reading uv release archive")?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_UV_ARCHIVE_BYTES {
-                bail!("uv release archive exceeded {} MiB safety cap", MAX_UV_ARCHIVE_BYTES / (1024 * 1024));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let archive = tmp_dir.join(archive_name);
         let actual_sha = {
             use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(&bytes))
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::File::create(&archive)
+                .await
+                .context("creating uv archive temp file")?;
+            let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+                let chunk = chunk.context("reading uv release archive")?;
+                written = written.saturating_add(chunk.len() as u64);
+                if written > MAX_UV_ARCHIVE_BYTES {
+                    bail!(
+                        "uv release archive exceeded {} MiB safety cap",
+                        MAX_UV_ARCHIVE_BYTES / (1024 * 1024)
+                    );
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .context("writing uv archive chunk")?;
+            }
+            file.flush().await.context("flushing uv archive")?;
+            hex::encode(hasher.finalize())
         };
         if actual_sha != expected_sha {
             bail!(
                 "SHA-256 mismatch for uv {UV_PINNED_VERSION}: expected {expected_sha}, got {actual_sha}"
             );
         }
-
-        let archive = tmp_dir.join(archive_name);
-        std::fs::write(&archive, &bytes).context("writing uv archive")?;
 
         let extract_dir = tmp_dir.join("extracted");
         std::fs::create_dir_all(&extract_dir)?;
@@ -1180,7 +1199,7 @@ pub async fn ensure_uv(paths: &Paths) -> anyhow::Result<PathBuf> {
             let _ = std::fs::set_permissions(&canon_extracted, std::fs::Permissions::from_mode(0o755));
         }
 
-        let staged = target.with_extension(format!("tmp-{}", hex::encode(nonce)));
+        let staged = target.with_extension(format!("tmp-{nonce_hex}"));
         let mut staged_guard = TempCleanup { path: staged.clone(), is_dir: false, armed: true };
         std::fs::copy(&canon_extracted, &staged).context("staging uv binary")?;
         #[cfg(unix)]

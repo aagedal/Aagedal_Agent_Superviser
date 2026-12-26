@@ -804,11 +804,22 @@ fn extract_pdf_smask_bytes(
     if sw != expected_w || sh != expected_h {
         return None;
     }
+    let bpc = smask_stream
+        .dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .unwrap_or(8);
+    if !matches!(bpc, 8 | 16) {
+        return None;
+    }
+    let bytes_per_sample = if bpc == 16 { 2usize } else { 1usize };
     let filters = pdf_stream_filters(smask_stream);
-    let expected = (expected_w as usize).checked_mul(expected_h as usize)?;
-    let max_smask_bytes = expected
+    let expected_pixels = (expected_w as usize).checked_mul(expected_h as usize)?;
+    let expected_bytes = expected_pixels.checked_mul(bytes_per_sample)?;
+    let max_smask_bytes = expected_bytes
         .saturating_add(expected_h as usize)
-        .min(MAX_PDF_IMAGE_PIXELS as usize);
+        .min((MAX_PDF_IMAGE_PIXELS as usize).saturating_mul(bytes_per_sample));
     let data = if filters.is_empty() {
         if smask_stream.content.len() > max_smask_bytes {
             return None;
@@ -818,7 +829,21 @@ fn extract_pdf_smask_bytes(
         decompress_pdf_stream_bounded(smask_stream, max_smask_bytes)
             .ok()?
     };
-    (data.len() >= expected).then_some(data)
+    if data.len() < expected_bytes {
+        return None;
+    }
+    if bpc == 16 {
+        // Downsample 16-bit big-endian alpha samples to 8-bit using the MSB.
+        let downsampled: Vec<u8> = data[..expected_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0])
+            .collect();
+        Some(downsampled)
+    } else {
+        Some(data)
+    }
 }
 
 fn decompress_pdf_stream_bounded(stream: &PdfStream, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
@@ -909,12 +934,11 @@ fn resolve_pdf_colorspace(
                             .and_then(|o| match o {
                                 PdfObject::String(bytes, _) => Some(bytes.clone()),
                                 PdfObject::Stream(st) => {
-                                    decompress_pdf_stream_bounded(st, 64 * 1024)
-                                        .ok()
-                                        .or_else(|| {
-                                            (st.content.len() <= 64 * 1024)
-                                                .then(|| st.content.clone())
-                                        })
+                                    if pdf_stream_filters(st).is_empty() {
+                                        (st.content.len() <= 64 * 1024).then(|| st.content.clone())
+                                    } else {
+                                        decompress_pdf_stream_bounded(st, 64 * 1024).ok()
+                                    }
                                 }
                                 _ => None,
                             }),
@@ -1781,7 +1805,12 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
                 || e.eq_ignore_ascii_case("xlsb")
         });
     if is_zip_spreadsheet {
-        let _ = open_validated_zip_archive(path, "Spreadsheet")?;
+        let mut archive = open_validated_zip_archive(path, "Spreadsheet")?;
+        verify_zip_inflated_bytes_bounded(
+            &mut archive,
+            "Spreadsheet",
+            MAX_ARCHIVE_TOTAL_BYTES as u64,
+        )?;
     }
     let mut wb = open_workbook_auto(path)
         .with_context(|| format!("opening spreadsheet {}", path.display()))?;
@@ -2360,6 +2389,37 @@ fn open_validated_zip_archive(path: &Path, label: &str) -> anyhow::Result<zip::Z
     Ok(archive)
 }
 
+/// Streams every entry in a ZIP archive into `std::io::sink()` while enforcing a hard cap on
+/// actual decompressed bytes, defeating ZIP bombs whose central directory headers lie about
+/// `uncompressed_size` before handing the file to a third-party parser like `calamine`.
+fn verify_zip_inflated_bytes_bounded(
+    archive: &mut zip::ZipArchive<File>,
+    label: &str,
+    max_total_bytes: u64,
+) -> anyhow::Result<()> {
+    let mut total_inflated: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .with_context(|| format!("reading {label} archive entry {i}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let remaining = max_total_bytes.saturating_sub(total_inflated);
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut std::io::sink())
+            .with_context(|| format!("verifying inflated size of {label} entry {i}"))?;
+        total_inflated = total_inflated.saturating_add(copied);
+        if total_inflated > max_total_bytes {
+            bail!(
+                "{label} archive actual decompressed size exceeds safety limit ({} MiB)",
+                max_total_bytes / (1024 * 1024)
+            );
+        }
+    }
+    Ok(())
+}
+
 fn read_zip_entry_string_budgeted(
     archive: &mut zip::ZipArchive<File>,
     name: &str,
@@ -2705,6 +2765,7 @@ enum PageSelector {
 
 fn parse_page_selector(spec: &str, max_index: usize) -> PageSelector {
     let mut indices = Vec::new();
+    let mut seen = HashSet::new();
     let mut saw_token = false;
     let mut saw_zero = false;
     for part in spec.split([',', ';']) {
@@ -2726,7 +2787,7 @@ fn parse_page_selector(spec: &str, max_index: usize) -> PageSelector {
             }
             let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
             for i in lo..=hi.min(max_index) {
-                if !indices.contains(&i) {
+                if seen.insert(i) {
                     indices.push(i);
                 }
             }
@@ -2738,7 +2799,7 @@ fn parse_page_selector(spec: &str, max_index: usize) -> PageSelector {
                 saw_zero = true;
                 continue;
             }
-            if single <= max_index && !indices.contains(&single) {
+            if single <= max_index && seen.insert(single) {
                 indices.push(single);
             }
         }

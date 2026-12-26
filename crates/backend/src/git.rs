@@ -1387,7 +1387,7 @@ async fn run_output(
     if matches!(program, "git" | "gh") {
         check_repo_git_config_safe(cwd)?;
     }
-    let mut child = host_command(program, cwd)
+    let child = host_command(program, cwd)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1395,6 +1395,15 @@ async fn run_output(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("starting `{program}`"))?;
+    wait_output_bounded(child, program, args, timeout).await
+}
+
+async fn wait_output_bounded(
+    mut child: tokio::process::Child,
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
     const MAX_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_STDERR_BYTES: u64 = 512 * 1024;
     let stdout_pipe = child.stdout.take();
@@ -2550,10 +2559,7 @@ async fn run_gh_output(
         .kill_on_drop(true)
         .spawn()
         .context("starting `gh`")?;
-    let res = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| anyhow::anyhow!("`gh` timed out after {}s", timeout.as_secs()))?;
-    Ok(res?)
+    wait_output_bounded(child, "gh", args, timeout).await
 }
 
 /// Publishes a local Git repository (with no remote yet) to GitHub via `gh repo create`.
@@ -2869,6 +2875,134 @@ pub async fn remove_worktree(
     Ok(())
 }
 
+/// Returns `true` when `worktree_path` has uncommitted changes (staged, unstaged, or untracked
+/// non-ignored files) or unpushed commits ahead of its upstream or `base_branch`.
+/// Fails closed (`true`) if Git status cannot be inspected so user work is never silently lost.
+pub async fn worktree_has_unsaved_work(worktree_path: &Path, base_branch: &str) -> bool {
+    if !worktree_path.is_dir() {
+        return false;
+    }
+    // 1. Check working-tree cleanliness (modified, staged, or untracked non-ignored files).
+    let Ok(status_out) = run_output(
+        "git",
+        &["status", "--porcelain", "--ignore-submodules=all"],
+        worktree_path,
+        Duration::from_secs(10),
+    )
+    .await
+    else {
+        return true;
+    };
+    if !status_out.status.success() {
+        return true;
+    }
+    if !String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+        return true;
+    }
+
+    // 2. Check unpushed commits ahead of tracked upstream (`@{u}..HEAD`) when configured.
+    if let Ok(ahead_out) = run_output(
+        "git",
+        &["rev-list", "--count", "@{u}..HEAD"],
+        worktree_path,
+        Duration::from_secs(5),
+    )
+    .await
+        && ahead_out.status.success()
+    {
+        let n = String::from_utf8_lossy(&ahead_out.stdout)
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(1);
+        return n > 0;
+    }
+
+    // 3. No upstream branch configured: check commits ahead of `origin/<base>` or `<base>`.
+    let trimmed_base = base_branch.trim();
+    if !trimmed_base.is_empty() && !trimmed_base.starts_with('-') {
+        let candidates = if trimmed_base.contains('/') {
+            vec![trimmed_base.to_string()]
+        } else {
+            vec![format!("origin/{trimmed_base}"), trimmed_base.to_string()]
+        };
+        for base_ref in candidates {
+            let range = format!("{base_ref}..HEAD");
+            if let Ok(ahead_out) = run_output(
+                "git",
+                &["rev-list", "--count", &range],
+                worktree_path,
+                Duration::from_secs(5),
+            )
+            .await
+                && ahead_out.status.success()
+            {
+                let n = String::from_utf8_lossy(&ahead_out.stdout)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(1);
+                return n > 0;
+            }
+        }
+    }
+
+    false
+}
+
+/// Computes the total size in bytes of regular files inside `dir` (ignoring symlinks to avoid
+/// cycles or double-counting, bounded so massive trees never run indefinitely).
+pub fn directory_disk_usage_bytes(dir: &Path) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    const MAX_ENTRIES: usize = 500_000;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut total: u64 = 0;
+    let mut seen: usize = 0;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return total;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Safely removes an orphaned directory strictly inside `worktrees_dir` (not tied to any tracked
+/// thread or automation).
+pub fn remove_orphan_worktree_dir(worktrees_dir: &Path, candidate: &Path) -> anyhow::Result<()> {
+    if !candidate.exists() {
+        return Ok(());
+    }
+    let wt_base = std::fs::canonicalize(worktrees_dir)
+        .with_context(|| format!("resolving worktrees directory {}", worktrees_dir.display()))?;
+    let wt_canon = std::fs::canonicalize(candidate)
+        .with_context(|| format!("resolving orphan worktree {}", candidate.display()))?;
+    if !wt_canon.starts_with(&wt_base) || wt_canon == wt_base {
+        bail!("Refusing to remove orphan directory outside Agent Superviser's worktrees directory.");
+    }
+    std::fs::remove_dir_all(&wt_canon)
+        .with_context(|| format!("removing orphan worktree directory {}", wt_canon.display()))?;
+    Ok(())
+}
+
 /// Deterministic fallback commit message when no local model is loaded.
 fn fallback_commit_message(st: &GitStatus) -> String {
     let count = st.dirty_files.len();
@@ -2950,11 +3084,15 @@ pub async fn commit_push_and_pr(
     st = status(root).await;
 
     let pr = if st.gh_available {
-        if let Some(existing) = current_pr(root).await {
+        let gh_account = resolve_gh_account_for_root(app, root);
+        if let Some(existing) = current_pr_with_account(root, gh_account.as_deref()).await {
             Some(existing)
         } else {
             let draft = generate_pr_draft(app, root, preferred_model_id).await?;
-            Some(create_pr(root, &draft.title, &draft.body, draft_pr).await?)
+            Some(
+                create_pr_with_account(root, &draft.title, &draft.body, draft_pr, gh_account.as_deref())
+                    .await?,
+            )
         }
     } else {
         None
@@ -2983,14 +3121,22 @@ pub async fn commit_push_and_pr(
 /// Checks GitHub for an existing pull request on the current branch via `gh pr view`.
 /// Returns `None` cleanly when offline, unauthenticated, or no PR exists.
 pub async fn current_pr(root: &Path) -> Option<PullRequestInfo> {
+    current_pr_with_account(root, None).await
+}
+
+/// Account-scoped variant of [`current_pr`] honoring a project's `gh_account` preference.
+pub async fn current_pr_with_account(
+    root: &Path,
+    gh_account: Option<&str>,
+) -> Option<PullRequestInfo> {
     if !find_program("gh") {
         return None;
     }
-    let out = run_output(
-        "gh",
+    let out = run_gh_output(
         &["pr", "view", "--json", "number,title,url,state"],
         root,
         PR_CHECK_TIMEOUT,
+        gh_account,
     )
     .await
     .ok()?;
@@ -3383,6 +3529,17 @@ pub async fn pr_ci_logs(
     run_id: Option<u64>,
     max_chars: usize,
 ) -> anyhow::Result<String> {
+    pr_ci_logs_with_account(root, pr_ref, run_id, max_chars, None).await
+}
+
+/// Account-scoped variant of [`pr_ci_logs`] honoring a project's `gh_account` preference.
+pub async fn pr_ci_logs_with_account(
+    root: &Path,
+    pr_ref: Option<&str>,
+    run_id: Option<u64>,
+    max_chars: usize,
+    gh_account: Option<&str>,
+) -> anyhow::Result<String> {
     if !find_program("gh") {
         bail!("GitHub CLI (`gh`) was not found on your PATH.");
     }
@@ -3393,7 +3550,7 @@ pub async fn pr_ci_logs(
     if let Some(id) = run_id {
         run_ids.push((id, format!("Workflow run {id}")));
     } else {
-        let snap = pr_snapshot(root, pr_ref).await?;
+        let snap = pr_snapshot_with_account(root, pr_ref, gh_account).await?;
         let mut seen = std::collections::HashSet::new();
         for check in snap.failing_checks() {
             if let Some(id) = check.run_id {
@@ -3429,11 +3586,11 @@ pub async fn pr_ci_logs(
     let mut sections: Vec<String> = Vec::new();
     for (id, label) in run_ids {
         let id_str = id.to_string();
-        let out = run_output(
-            "gh",
+        let out = run_gh_output(
             &["run", "view", &id_str, "--log-failed"],
             root,
             GH_TIMEOUT,
+            gh_account,
         )
         .await;
         match out {
@@ -3732,13 +3889,14 @@ pub async fn create_pr_with_account(
 }
 
 /// Uses the currently loaded local model (tool-free, non-thinking) to draft a commit message
-/// from the working tree diff.
+/// from the working tree diff (excluding any project or `.entropy/config.toml` `hidden_paths`).
 pub async fn generate_commit_message(
     app: &App,
     root: &Path,
     preferred_model_id: Option<&str>,
 ) -> anyhow::Result<String> {
-    let summary = working_diff_summary(root, MAX_DIFF_CHARS).await?;
+    let hidden_paths = resolve_hidden_paths_for_root(app, root);
+    let summary = working_diff_summary_filtered(root, MAX_DIFF_CHARS, &hidden_paths).await?;
     let system = "Write a single concise Git commit message subject line (max 72 characters, imperative mood, no trailing period, no quotes, no markdown fences) describing these changes. Return only the commit message line.";
     let raw = complete_short(app, preferred_model_id, system, &summary, 96).await?;
     let cleaned = clean_single_line(&raw);
@@ -3746,6 +3904,90 @@ pub async fn generate_commit_message(
         bail!("The model returned an empty commit message.");
     }
     Ok(cleaned)
+}
+
+/// Resolves the project's configured `gh_account` (if any) for `root` (matching either a
+/// project's main checkout or any of its linked Git worktrees).
+fn resolve_gh_account_for_root(app: &App, root: &Path) -> Option<String> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let matched_project = {
+        let settings = app.settings.lock().unwrap_or_else(|e| e.into_inner());
+        settings
+            .projects
+            .iter()
+            .find(|p| {
+                std::fs::canonicalize(p.main()).unwrap_or_else(|_| p.main().to_path_buf())
+                    == canon_root
+            })
+            .cloned()
+    }
+    .or_else(|| {
+        let wt_project_id = app.all_chat_worktrees().into_iter().find_map(|(pid, _, wt)| {
+            let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or(wt.path);
+            (wt_canon == canon_root).then_some(pid)
+        })?;
+        app.project(&wt_project_id)
+    })?;
+    (!matched_project.gh_account.trim().is_empty()).then_some(matched_project.gh_account)
+}
+
+/// Resolves merged `hidden_paths` (project settings + repo `.entropy/config.toml`) for `root`,
+/// matching either a project's main checkout or any of its linked Git worktrees.
+fn resolve_hidden_paths_for_root(app: &App, root: &Path) -> Vec<String> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut rules: Vec<String> = Vec::new();
+    let matched_project = {
+        let settings = app.settings.lock().unwrap_or_else(|e| e.into_inner());
+        settings
+            .projects
+            .iter()
+            .find(|p| {
+                std::fs::canonicalize(p.main()).unwrap_or_else(|_| p.main().to_path_buf())
+                    == canon_root
+            })
+            .cloned()
+    }
+    .or_else(|| {
+        let wt_project_id = app.all_chat_worktrees().into_iter().find_map(|(pid, _, wt)| {
+            let wt_canon = std::fs::canonicalize(&wt.path).unwrap_or(wt.path);
+            (wt_canon == canon_root).then_some(pid)
+        })?;
+        app.project(&wt_project_id)
+    });
+    if let Some(proj) = matched_project {
+        rules.extend(proj.hidden_paths);
+    }
+    let loaded_cfg = crate::agent::load_project_entropy_config(&canon_root);
+    for rule in loaded_cfg.config.permissions.hidden_paths {
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    rules
+}
+
+fn filter_short_status_excluding_hidden(short_txt: &str, hidden_paths: &[String]) -> String {
+    if hidden_paths.is_empty() {
+        return short_txt.to_string();
+    }
+    let mut kept = Vec::new();
+    for line in short_txt.lines() {
+        let raw_path = line.get(3..).unwrap_or(line).trim();
+        let paths: Vec<&str> = if let Some((a, b)) = raw_path.split_once(" -> ") {
+            vec![a.trim_matches('"'), b.trim_matches('"')]
+        } else {
+            vec![raw_path.trim_matches('"')]
+        };
+        let is_hidden = paths.iter().any(|p| {
+            hidden_paths
+                .iter()
+                .any(|rule| superviser_core::project::path_matches_rule(p, rule))
+        });
+        if !is_hidden {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
 }
 
 /// Drafts a PR title and short summary body from branch commits (using the loaded model if
@@ -3800,7 +4042,11 @@ pub async fn generate_pr_draft(
     Ok(parse_pr_draft(&raw, &fallback_title, &fallback_body))
 }
 
-async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<String> {
+async fn working_diff_summary_filtered(
+    root: &Path,
+    max_chars: usize,
+    hidden_paths: &[String],
+) -> anyhow::Result<String> {
     let short = run_output(
         "git",
         &["status", "--short", "--ignore-submodules=all"],
@@ -3808,11 +4054,21 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
         Duration::from_secs(5),
     )
     .await?;
-    let short_txt = String::from_utf8_lossy(&short.stdout).trim().to_string();
-    if short_txt.is_empty() {
+    let raw_short_txt = String::from_utf8_lossy(&short.stdout).trim().to_string();
+    if raw_short_txt.is_empty() {
         bail!("There are no uncommitted changes to describe.");
     }
-    let diff = match run_output(
+    let short_txt = filter_short_status_excluding_hidden(&raw_short_txt, hidden_paths);
+    if short_txt.trim().is_empty() {
+        bail!("Only hidden files have uncommitted changes; refusing to disclose them to the model.");
+    }
+    let repo_prefix = run_output("git", &["rev-parse", "--show-prefix"], root, Duration::from_secs(5))
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let raw_diff = match run_output(
         "git",
         &["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD"],
         root,
@@ -3854,6 +4110,11 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
             }
             combined
         }
+    };
+    let diff = if hidden_paths.is_empty() {
+        raw_diff
+    } else {
+        crate::agent::filter_diff_excluding_hidden_with_prefix(&raw_diff, hidden_paths, &repo_prefix)
     };
     let combined = if diff.trim().is_empty() {
         format!("Changed files:\n{short_txt}")

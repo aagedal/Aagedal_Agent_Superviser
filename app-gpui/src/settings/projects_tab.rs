@@ -1125,6 +1125,284 @@ impl SettingsWindow {
                                             ),
                                     )
                             })
+                            // Worktree storage & auto-cleanup
+                            .child({
+                                let cleanup_days = self.backend.app.worktree_auto_cleanup_days();
+                                let skip_dirty = self.backend.app.worktree_cleanup_skip_dirty();
+                                let summary = self.worktree_summary.clone();
+                                let running = self.worktree_cleanup_running;
+                                let cleanup_notice = self.worktree_cleanup_notice.clone();
+                                let presets: &[(Option<u32>, &str)] = &[
+                                    (None, "Off"),
+                                    (Some(3), "3 days"),
+                                    (Some(7), "7 days"),
+                                    (Some(14), "14 days"),
+                                    (Some(30), "30 days"),
+                                ];
+                                v_flex()
+                                    .p_4()
+                                    .gap_2p5()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Worktree auto-cleanup"),
+                                            )
+                                            .child(
+                                                Button::new("worktree-cleanup-now")
+                                                    .small()
+                                                    .disabled(running)
+                                                    .label(if running { "Cleaning…" } else { "Clean up now" })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.run_worktree_cleanup_now(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Automatically remove linked Git worktrees after a thread has been archived/settled for the selected period. Chat transcripts are always kept."),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .children(presets.iter().enumerate().map(|(pi, &(val, label))| {
+                                                let active = cleanup_days == val;
+                                                Button::new(("wt-cleanup-days", pi))
+                                                    .xsmall()
+                                                    .when(active, |b| b.primary())
+                                                    .when(!active, |b| b.ghost())
+                                                    .label(label)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_worktree_auto_cleanup_days(val, cx);
+                                                    }))
+                                            })),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Button::new("wt-cleanup-skip-dirty")
+                                                    .xsmall()
+                                                    .when(skip_dirty, |b| b.primary())
+                                                    .when(!skip_dirty, |b| b.ghost())
+                                                    .label(if skip_dirty {
+                                                        "Skip uncommitted / unpushed worktrees: On"
+                                                    } else {
+                                                        "Skip uncommitted / unpushed worktrees: Off"
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_worktree_cleanup_skip_dirty(!skip_dirty, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(match summary {
+                                                Some(ref s) => format!(
+                                                    "{} worktree{} on disk ({}) · {} archived · {} eligible{}",
+                                                    s.total_worktrees,
+                                                    if s.total_worktrees == 1 { "" } else { "s" },
+                                                    crate::format::format_bytes_compact(s.total_bytes),
+                                                    s.archived_worktrees,
+                                                    s.eligible_for_cleanup,
+                                                    if s.orphaned_dirs > 0 {
+                                                        format!(" · {} orphaned", s.orphaned_dirs)
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                ),
+                                                None => "Calculating worktree disk usage…".to_string(),
+                                            }),
+                                    )
+                                    .when_some(cleanup_notice, |card, msg| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text)
+                                                .child(msg),
+                                        )
+                                    })
+                            })
+                            // Import from T3 Code
+                            .child({
+                                let preview = self.t3_import_preview.clone();
+                                let opts = self.t3_import_options;
+                                let busy = self.t3_import_busy;
+                                let imp_notice = self.t3_import_notice.clone();
+                                let any_selected = opts.import_usage
+                                    || opts.import_threads
+                                    || opts.import_projects
+                                    || opts.import_settings;
+                                v_flex()
+                                    .p_4()
+                                    .gap_2p5()
+                                    .rounded(crate::design::radius::LG)
+                                    .bg(p.surface_subtle)
+                                    .border_1()
+                                    .border_color(p.line)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child("Import from T3 Code"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        Button::new("t3-import-scan")
+                                                            .small()
+                                                            .ghost()
+                                                            .disabled(busy)
+                                                            .label(if busy && preview.is_none() {
+                                                                "Scanning…"
+                                                            } else {
+                                                                "Scan ~/.t3"
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.scan_t3_code_userdata(cx);
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        Button::new("t3-import-run")
+                                                            .small()
+                                                            .when(any_selected && !busy, |b| b.primary())
+                                                            .disabled(!any_selected || busy)
+                                                            .label(if busy && preview.is_some() {
+                                                                "Importing…"
+                                                            } else {
+                                                                "Import selected"
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.run_t3_code_import(cx);
+                                                            })),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Read-only, idempotent import from ~/.t3/userdata (token usage stats, chat threads, projects & scripts, and selected preferences). Safe to run while T3 Code is open."),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .flex_wrap()
+                                            .child(
+                                                Button::new("t3-opt-usage")
+                                                    .xsmall()
+                                                    .when(opts.import_usage, |b| b.primary())
+                                                    .when(!opts.import_usage, |b| b.ghost())
+                                                    .label("Token usage")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.t3_import_options.import_usage =
+                                                            !this.t3_import_options.import_usage;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("t3-opt-threads")
+                                                    .xsmall()
+                                                    .when(opts.import_threads, |b| b.primary())
+                                                    .when(!opts.import_threads, |b| b.ghost())
+                                                    .label("Threads")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.t3_import_options.import_threads =
+                                                            !this.t3_import_options.import_threads;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("t3-opt-projects")
+                                                    .xsmall()
+                                                    .when(opts.import_projects, |b| b.primary())
+                                                    .when(!opts.import_projects, |b| b.ghost())
+                                                    .label("Projects & scripts")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.t3_import_options.import_projects =
+                                                            !this.t3_import_options.import_projects;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("t3-opt-settings")
+                                                    .xsmall()
+                                                    .when(opts.import_settings, |b| b.primary())
+                                                    .when(!opts.import_settings, |b| b.ghost())
+                                                    .label("Settings")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.t3_import_options.import_settings =
+                                                            !this.t3_import_options.import_settings;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("t3-opt-archived")
+                                                    .xsmall()
+                                                    .when(opts.include_archived_threads, |b| b.primary())
+                                                    .when(!opts.include_archived_threads, |b| b.ghost())
+                                                    .label("Include archived")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.t3_import_options.include_archived_threads =
+                                                            !this.t3_import_options.include_archived_threads;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(preview, |card, prev| {
+                                        let mut summary = format!(
+                                            "Found {} project(s) ({} on disk) · {} thread(s) ({} msgs)",
+                                            prev.projects_found,
+                                            prev.existing_projects_on_disk,
+                                            prev.threads_found,
+                                            prev.messages_found,
+                                        );
+                                        if prev.usage_buckets_found > 0 {
+                                            summary.push_str(&format!(
+                                                " · {} tokens (${:.2}) across {} bucket(s)",
+                                                crate::format::format_tokens_compact(prev.usage_total_tokens),
+                                                prev.usage_total_cost_usd,
+                                                prev.usage_buckets_found,
+                                            ));
+                                        }
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text)
+                                                .child(summary),
+                                        )
+                                    })
+                                    .when_some(imp_notice, |card, (msg, is_err)| {
+                                        card.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_err { p.bad } else { p.text })
+                                                .child(msg),
+                                        )
+                                    })
+                            })
                             // Global custom instructions
                             .child(
                                 v_flex()

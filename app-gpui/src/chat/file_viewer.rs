@@ -933,6 +933,8 @@ impl ChatWindow {
             .id("file-link-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.36 }))
             .flex()
             .items_center()
@@ -1686,8 +1688,6 @@ impl ChatWindow {
             let line_count = viewed.lines.len();
             let highlight_line = viewed.highlight_line;
             let sel_range = viewed.selected_range();
-            let lines_for_quote = viewed.lines.clone();
-            let path_for_quote = viewed.path.clone();
             let can_edit_inline = !viewed.is_binary && !viewed.truncated;
             const MAX_RENDER_LINES: usize = 600;
             let show_all = self.file_viewer_untruncated;
@@ -1767,8 +1767,6 @@ impl ChatWindow {
                                     } else {
                                         format!("Quote L{lo}–L{hi}")
                                     };
-                                    let pq = path_for_quote.clone();
-                                    let lq = lines_for_quote.clone();
                                     row.child(
                                         Button::new("file-viewer-quote-range")
                                             .primary()
@@ -1777,6 +1775,13 @@ impl ChatWindow {
                                             .label(lbl)
                                             .tooltip("Quote selected lines into composer (Shift+click line numbers for a range)")
                                             .on_click(cx.listener(move |this, _, window, cx| {
+                                                let Some((pq, lq)) = this
+                                                    .viewed_file
+                                                    .as_ref()
+                                                    .map(|v| (v.path.clone(), v.lines.clone()))
+                                                else {
+                                                    return;
+                                                };
                                                 this.quote_file_lines_into_composer(
                                                     &pq, lo, hi, &lq, window, cx,
                                                 );

@@ -1594,6 +1594,112 @@ impl SpeechManager {
                 model.new_live_stream(&worker_models_dir, &cfg, SpeakerChannel::Other);
             drop(guard);
 
+            // Decouple lightweight AEC + WAV capture from potentially slow STT inference via a
+            // bounded channel (64 chunks ≈ 6–12 s of audio), preventing unbounded RAM growth and
+            // keeping WAV recording lossless even when a heavy Whisper model competes with an LLM.
+            let (stt_tx, stt_rx) = std::sync::mpsc::sync_channel::<(SpeakerChannel, Vec<f32>)>(64);
+            let stt_loaded = worker_loaded.clone();
+            let stt_shared = worker_shared.clone();
+            let stt_write_lock = worker_write_lock.clone();
+            let stt_bus = worker_bus.clone();
+            let stt_transcript_path = worker_transcript_path.clone();
+            let stt_audio_filename = worker_audio_filename.clone();
+            let stt_lang = worker_lang.clone();
+            let stt_model_name = worker_model_name.clone();
+            let stt_discard = worker_discard.clone();
+            let stt_handle = std::thread::Builder::new()
+                .name("superviser-meeting-stt".into())
+                .spawn(move || {
+                    while let Ok((channel, samples)) = stt_rx.recv() {
+                        if stt_discard.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (latest_title, latest_notes) = {
+                            let st = stt_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            (st.title.clone(), st.notes.clone())
+                        };
+                        let live_hint = build_meeting_context_hint(&latest_title, &latest_notes);
+                        let feed_res = {
+                            let mut guard = stt_loaded.blocking_lock();
+                            let Some(model) = guard.as_mut() else {
+                                continue;
+                            };
+                            model.set_context_hint(live_hint.as_deref());
+                            let stream = match channel {
+                                SpeakerChannel::You => &mut mic_stream,
+                                SpeakerChannel::Other | SpeakerChannel::File => &mut sys_stream,
+                            };
+                            model.feed_live(stream, &samples)
+                        };
+                        match feed_res {
+                            Ok(new_segs) if !new_segs.is_empty() => {
+                                if stt_discard.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let _wl = stt_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let (title, notes, all_segs) = {
+                                    let mut st = stt_shared.lock().unwrap_or_else(|e| e.into_inner());
+                                    st.segments.extend(new_segs);
+                                    st.segments
+                                        .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                                    (st.title.clone(), st.notes.clone(), st.segments.clone())
+                                };
+                                let _ = write_live_meeting_markdown(
+                                    &stt_transcript_path,
+                                    &title,
+                                    &stt_lang,
+                                    &stt_model_name,
+                                    effective_source,
+                                    stt_audio_filename.as_deref(),
+                                    &notes,
+                                    &all_segs,
+                                );
+                                stt_bus.emit(AppEvent::Speech);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!("live speech chunk failed: {e:#}");
+                            }
+                        }
+                    }
+
+                    if stt_discard.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut tail = Vec::new();
+                    {
+                        let mut guard = stt_loaded.blocking_lock();
+                        if let Some(model) = guard.as_mut() {
+                            if let Ok(segs) = model.finish_live(&mut mic_stream) {
+                                tail.extend(segs);
+                            }
+                            if let Ok(segs) = model.finish_live(&mut sys_stream) {
+                                tail.extend(segs);
+                            }
+                        }
+                    }
+                    let _wl = stt_write_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (title, notes, all_segs) = {
+                        let mut st = stt_shared.lock().unwrap_or_else(|e| e.into_inner());
+                        if !tail.is_empty() {
+                            st.segments.extend(tail);
+                            st.segments
+                                .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                        }
+                        (st.title.clone(), st.notes.clone(), st.segments.clone())
+                    };
+                    let _ = write_live_meeting_markdown(
+                        &stt_transcript_path,
+                        &title,
+                        &stt_lang,
+                        &stt_model_name,
+                        effective_source,
+                        stt_audio_filename.as_deref(),
+                        &notes,
+                        &all_segs,
+                    );
+                });
+
             // Incremental crash-safe WAV writer (stereo Left=You/Right=Other for Mic+System,
             // mono for Mic-only) so long calls keep bounded RAM and retain audio on crash.
             let mut wav_writer = worker_audio_path.as_ref().and_then(|p| {
@@ -1607,6 +1713,7 @@ impl SpeechManager {
             });
             let mut aec = enable_aec.then(AcousticEchoCanceller::new);
             let mut was_paused = false;
+            let mut dropped_stt_chunks: u64 = 0;
 
             while let Some(chunk) = rx.blocking_recv() {
                 if worker_discard.load(Ordering::Relaxed) {
@@ -1658,101 +1765,36 @@ impl SpeechManager {
                     }
                 }
 
-                let (latest_title, latest_notes) = {
-                    let st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
-                    (st.title.clone(), st.notes.clone())
-                };
-                let live_hint = build_meeting_context_hint(&latest_title, &latest_notes);
-                let feed_res = {
-                    let mut guard = worker_loaded.blocking_lock();
-                    let Some(model) = guard.as_mut() else {
-                        // Keep draining raw audio even if the STT model was unexpectedly cleared.
-                        continue;
-                    };
-                    model.set_context_hint(live_hint.as_deref());
-                    let stream = match chunk.channel {
-                        SpeakerChannel::You => &mut mic_stream,
-                        SpeakerChannel::Other | SpeakerChannel::File => &mut sys_stream,
-                    };
-                    model.feed_live(stream, &processed_samples)
-                };
-                match feed_res {
-                    Ok(new_segs) if !new_segs.is_empty() => {
-                        if worker_discard.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let (title, notes, all_segs) = {
-                            let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            st.segments.extend(new_segs);
-                            st.segments
-                                .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-                            (st.title.clone(), st.notes.clone(), st.segments.clone())
-                        };
-                        let _ = write_live_meeting_markdown(
-                            &worker_transcript_path,
-                            &title,
-                            &worker_lang,
-                            &worker_model_name,
-                            effective_source,
-                            worker_audio_filename.as_deref(),
-                            &notes,
-                            &all_segs,
+                if stt_tx.try_send((chunk.channel, processed_samples)).is_err() {
+                    dropped_stt_chunks += 1;
+                    if dropped_stt_chunks == 1 || dropped_stt_chunks.is_multiple_of(50) {
+                        tracing::warn!(
+                            "live meeting STT fell behind capture (dropped {dropped_stt_chunks} chunks; WAV recording unaffected)"
                         );
-                        worker_bus.emit(AppEvent::Speech);
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!("live speech chunk failed: {e:#}");
                     }
                 }
             }
 
-            // Flush any trailing buffered speech once capture closes, and ALWAYS persist markdown +
-            // finalize the streaming WAV unless explicitly discarded via `stop_for_project`.
+            // Close the STT queue so the STT worker flushes its trailing buffer, while finalizing
+            // the streaming WAV immediately without waiting on slow STT inference.
+            drop(stt_tx);
             if worker_discard.load(Ordering::Relaxed) {
                 drop(wav_writer);
                 if let Some(wav_path) = &worker_audio_path {
                     let _ = std::fs::remove_file(wav_path);
                 }
+                if let Ok(handle) = stt_handle {
+                    let _ = handle.join();
+                }
                 return;
             }
-            let mut tail = Vec::new();
-            {
-                let mut guard = worker_loaded.blocking_lock();
-                if let Some(model) = guard.as_mut() {
-                    if let Ok(segs) = model.finish_live(&mut mic_stream) {
-                        tail.extend(segs);
-                    }
-                    if let Ok(segs) = model.finish_live(&mut sys_stream) {
-                        tail.extend(segs);
-                    }
-                }
-            }
-            let _wl = worker_write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (title, notes, all_segs) = {
-                let mut st = worker_shared.lock().unwrap_or_else(|e| e.into_inner());
-                if !tail.is_empty() {
-                    st.segments.extend(tail);
-                    st.segments
-                        .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-                }
-                (st.title.clone(), st.notes.clone(), st.segments.clone())
-            };
-            let _ = write_live_meeting_markdown(
-                &worker_transcript_path,
-                &title,
-                &worker_lang,
-                &worker_model_name,
-                effective_source,
-                worker_audio_filename.as_deref(),
-                &notes,
-                &all_segs,
-            );
-            if let Some(writer) = wav_writer
+            if let Some(writer) = wav_writer.take()
                 && let Err(e) = writer.finalize()
             {
                 tracing::warn!("finalizing streaming meeting WAV failed: {e:#}");
+            }
+            if let Ok(handle) = stt_handle {
+                let _ = handle.join();
             }
             worker_bus.emit(AppEvent::Speech);
         });
@@ -2283,7 +2325,43 @@ impl SpeechManager {
         Ok(deleted_audio)
     }
 
-    /// Starts quick push-to-talk microphone capture for the chat composer.
+        /// Prunes old voice-draft WAV files in `drafts_dir` (older than `max_age` or beyond `max_keep`
+    /// newest files) so dictation drafts never grow without bound on disk.
+    fn prune_stale_voice_drafts(drafts_dir: &Path, max_keep: usize, max_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(drafts_dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("voice-draft-") || !name_str.ends_with(".wav") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        if now.duration_since(mtime).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            files.push((path, mtime));
+        }
+    }
+    if files.len() > max_keep {
+        files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (path, _) in files.into_iter().skip(max_keep) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Starts quick push-to-talk microphone capture for the chat composer.
     pub fn start_dictation(&self) -> anyhow::Result<()> {
         self.pause_audio();
         if self
@@ -2313,6 +2391,8 @@ impl SpeechManager {
         if self.resolve_active_target(Some(&settings.language)).is_none() {
             bail!("No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper (Handy models are auto-detected).");
         }
+        let rt_handle = tokio::runtime::Handle::try_current()
+            .context("voice dictation must be started from an active async runtime")?;
         let (tx, mut rx) = mpsc::unbounded_channel::<CapturedChunk>();
         let capture = LiveCapture::start(
             CaptureSource::MicOnly,
@@ -2322,7 +2402,7 @@ impl SpeechManager {
         let meters = capture.meters();
         let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
         let buf_clone = samples.clone();
-        let collector = tokio::spawn(async move {
+        let collector = rt_handle.spawn(async move {
             while let Some(chunk) = rx.recv().await {
                 if !chunk.samples_16k.is_empty() {
                     let mut buf = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
@@ -2482,11 +2562,31 @@ impl SpeechManager {
         let wav_path = {
             let samples_for_wav = samples.clone();
             let path_for_wav = draft_path.clone();
+            let drafts_dir_for_prune = drafts_dir.clone();
             tokio::task::spawn_blocking(move || {
-                let _ = std::fs::create_dir_all(path_for_wav.parent().unwrap_or(Path::new(".")));
-                superviser_speech::write_wav_16k_mono(&path_for_wav, &samples_for_wav)
-                    .ok()
-                    .map(|()| path_for_wav)
+                if let Err(e) = superviser_core::paths::private_dir(&drafts_dir_for_prune) {
+                    tracing::warn!("creating private speech drafts dir failed: {e}");
+                    return None;
+                }
+                let ok = superviser_speech::write_wav_16k_mono(&path_for_wav, &samples_for_wav).is_ok();
+                if ok {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &path_for_wav,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    Self::prune_stale_voice_drafts(
+                        &drafts_dir_for_prune,
+                        20,
+                        std::time::Duration::from_secs(24 * 3600),
+                    );
+                    Some(path_for_wav)
+                } else {
+                    None
+                }
             })
             .await
             .ok()

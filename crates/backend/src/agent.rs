@@ -1499,11 +1499,19 @@ pub struct PendingToolApproval {
 type ApprovalMap = Arc<Mutex<HashMap<(String, String), PendingToolApproval>>>;
 
 type WorkspaceKey = (String, PathBuf);
-type LspManagerMap = HashMap<WorkspaceKey, (String, Arc<LspManager>)>;
+struct WarmLspEntry {
+    fingerprint: String,
+    manager: Arc<LspManager>,
+    last_used: Instant,
+}
+type LspManagerMap = HashMap<WorkspaceKey, WarmLspEntry>;
 type McpConnectLockMap = HashMap<WorkspaceKey, Arc<tokio::sync::Mutex<()>>>;
 
 /// Default idle timeout before warm MCP child processes are reaped to free RAM for local models.
 pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Default idle timeout before warm stdio LSP servers (rust-analyzer, tsserver, pyright, etc.)
+/// are reaped to free RAM for local models.
+pub const DEFAULT_LSP_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 const MAX_CACHED_MCP_SCHEMAS: usize = 64;
 
@@ -2104,7 +2112,7 @@ impl Chats {
         self.mcp_connect_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .retain(|k, lock| k != &key || Arc::strong_count(lock) > 1);
     }
 
     /// Returns (or lazily initializes) a warm [`LspManager`] for `(project_id, root)` when either
@@ -2119,19 +2127,30 @@ impl Chats {
         let key = (project_id.to_string(), root.to_path_buf());
         let has_enabled_custom = configured.values().any(|s| !s.disabled);
         if !auto_detect && !has_enabled_custom {
-            self.lsp_managers.lock().unwrap().remove(&key);
+            self.lsp_managers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
             return None;
         }
         let cfg_sig = serde_json::to_string(configured).unwrap_or_default();
         let fingerprint = format!("{}|{}|{cfg_sig}", root.display(), auto_detect);
-        let mut guard = self.lsp_managers.lock().unwrap();
-        if let Some((fp, existing)) = guard.get(&key)
-            && fp == &fingerprint
+        let mut guard = self.lsp_managers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get_mut(&key)
+            && existing.fingerprint == fingerprint
         {
-            return Some(existing.clone());
+            existing.last_used = Instant::now();
+            return Some(existing.manager.clone());
         }
         let mgr = Arc::new(LspManager::new(root, configured.clone(), auto_detect));
-        guard.insert(key, (fingerprint, mgr.clone()));
+        guard.insert(
+            key,
+            WarmLspEntry {
+                fingerprint,
+                manager: mgr.clone(),
+                last_used: Instant::now(),
+            },
+        );
         Some(mgr)
     }
 
@@ -2142,11 +2161,34 @@ impl Chats {
         root: &Path,
     ) -> Option<Arc<LspManager>> {
         let key = (project_id.to_string(), root.to_path_buf());
-        self.lsp_managers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .map(|(_, mgr)| mgr.clone())
+        let mut guard = self.lsp_managers.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(&key)?;
+        entry.last_used = Instant::now();
+        Some(entry.manager.clone())
+    }
+
+    /// Drops warm stdio LSP managers that have been idle for at least `idle_timeout` and belong
+    /// to projects with no active built-in turns, freeing child-process RAM for local models.
+    pub fn reap_idle_lsp_managers(&self, idle_timeout: Duration) -> usize {
+        let busy_projects: HashSet<String> = {
+            let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let chat_projects = self.chat_projects.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .keys()
+                .filter_map(|chat_id| chat_projects.get(chat_id).cloned())
+                .collect()
+        };
+        let now = Instant::now();
+        let mut guard = self.lsp_managers.lock().unwrap_or_else(|e| e.into_inner());
+        let before = guard.len();
+        guard.retain(|(pid, _), entry| {
+            busy_projects.contains(pid) || now.saturating_duration_since(entry.last_used) < idle_timeout
+        });
+        let reaped = before.saturating_sub(guard.len());
+        if reaped > 0 {
+            tracing::info!("reaped {reaped} idle LSP workspace(s) to free memory");
+        }
+        reaped
     }
 
     /// Returns (or connects and caches) a warm [`McpManager`] for `(project_id, root)` when at
@@ -2393,8 +2435,8 @@ impl Chats {
         self.mcp_managers.lock().unwrap().bump_project(project);
         self.mcp_connect_locks
             .lock()
-            .unwrap()
-            .retain(|(pid, _), _| pid != project);
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(pid, _), lock| pid != project || Arc::strong_count(lock) > 1);
         let removed: Vec<Arc<SessionManager>> = {
             let mut map = self.sessions.lock().unwrap();
             chats_for_project
@@ -8692,8 +8734,10 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
 
     #[test]
     fn apply_entropy_endpoint_config_wires_text_verbosity() {
-        let mut cfg = EntropyConfig::default();
-        cfg.verbosity = Some(TextVerbosity::Low);
+        let cfg = EntropyConfig {
+            verbosity: Some(TextVerbosity::Low),
+            ..Default::default()
+        };
         let base = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "k", "m", 32_768);
         let wired = apply_entropy_endpoint_config(base, &cfg);
         assert_eq!(wired.text_verbosity, TextVerbosity::Low);

@@ -1304,6 +1304,14 @@ static void handle_unlink(pid_t pid, uint64_t id, int dirfd, uint64_t path_addr,
         reply_notif(id, 0, (flags & AT_REMOVEDIR) ? -EBUSY : -EISDIR, 0);
         return;
     }
+    char dir_path[PATH_MAX], full_path[PATH_MAX];
+    if (read_fd_path(parent_fd, dir_path, sizeof(dir_path)) < 0 ||
+        !join_path(dir_path, leaf, full_path, sizeof(full_path)) ||
+        is_protected_rename_ancestor(full_path)) {
+        close(parent_fd);
+        reply_notif(id, 0, -EACCES, 0);
+        return;
+    }
     int r = unlinkat(parent_fd, leaf, flags);
     int e = errno;
     close(parent_fd);
@@ -1397,6 +1405,16 @@ static void handle_link(
             reply_notif(id, 0, rc, 0);
             return;
         }
+        char new_dir_path[PATH_MAX], new_full[PATH_MAX];
+        if (new_self ||
+            read_fd_path(new_parent, new_dir_path, sizeof(new_dir_path)) < 0 ||
+            !join_path(new_dir_path, new_leaf, new_full, sizeof(new_full)) ||
+            is_protected_rename_ancestor(new_full)) {
+            close(fd);
+            close(new_parent);
+            reply_notif(id, 0, -EACCES, 0);
+            return;
+        }
         int r = linkat(fd, "", new_parent, new_leaf, flags);
         int e = errno;
         close(fd);
@@ -1411,6 +1429,16 @@ static void handle_link(
     if (rc < 0) {
         close(old_parent);
         reply_notif(id, 0, rc, 0);
+        return;
+    }
+    char new_dir_path[PATH_MAX], new_full[PATH_MAX];
+    if (new_self ||
+        read_fd_path(new_parent, new_dir_path, sizeof(new_dir_path)) < 0 ||
+        !join_path(new_dir_path, new_leaf, new_full, sizeof(new_full)) ||
+        is_protected_rename_ancestor(new_full)) {
+        close(old_parent);
+        close(new_parent);
+        reply_notif(id, 0, -EACCES, 0);
         return;
     }
     int r = linkat(old_parent, old_leaf, new_parent, new_leaf, flags & ~AT_SYMLINK_FOLLOW);
@@ -1435,6 +1463,14 @@ static void handle_symlink(pid_t pid, uint64_t id, uint64_t target_addr, int new
     if (is_self) {
         close(parent_fd);
         reply_notif(id, 0, -EEXIST, 0);
+        return;
+    }
+    char dir_path[PATH_MAX], full_path[PATH_MAX];
+    if (read_fd_path(parent_fd, dir_path, sizeof(dir_path)) < 0 ||
+        !join_path(dir_path, leaf, full_path, sizeof(full_path)) ||
+        is_protected_rename_ancestor(full_path)) {
+        close(parent_fd);
+        reply_notif(id, 0, -EACCES, 0);
         return;
     }
     int r = symlinkat(target, parent_fd, leaf);

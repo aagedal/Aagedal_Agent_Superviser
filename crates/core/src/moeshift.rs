@@ -487,9 +487,7 @@ async fn download_and_build_moeshift(
     let managed_root = paths.managed_moeshift_dir();
     let start_remove_gen = MOESHIFT_REMOVE_GEN.load(Ordering::Acquire);
     let _ = tokio::fs::create_dir_all(&paths.cache).await;
-    let mut nonce = [0u8; 6];
-    let _ = getrandom::fill(&mut nonce);
-    let nonce_hex = hex::encode(nonce);
+    let nonce_hex = crate::managed::random_nonce_hex(6)?;
 
     let tmp_root = paths.cache.join(format!("moeshift-update-{nonce_hex}"));
     tokio::fs::create_dir_all(&tmp_root).await?;
@@ -505,6 +503,14 @@ async fn download_and_build_moeshift(
         .with_context(|| format!("download failed for {}", latest.tarball_url))?;
 
     const MAX_SOURCE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+    if let Some(len) = resp.content_length()
+        && len > MAX_SOURCE_ARCHIVE_BYTES
+    {
+        bail!(
+            "MoEShift source archive declared size ({len} bytes) exceeds maximum allowed size ({} MiB)",
+            MAX_SOURCE_ARCHIVE_BYTES / (1024 * 1024)
+        );
+    }
     let mut downloaded: u64 = 0;
     let mut hasher = Sha256::new();
     let mut file = tokio::fs::File::create(&archive_path)
@@ -545,18 +551,23 @@ async fn download_and_build_moeshift(
         );
     }
 
-    let canon_extract = std::fs::canonicalize(&extract_dir)
-        .context("canonicalizing MoEShift extraction directory")?;
-    let src_root = find_extracted_source_root(&extract_dir)
-        .context("downloaded MoEShift archive did not contain CMakeLists.txt")?;
-    let canon_src = std::fs::canonicalize(&src_root)
-        .context("canonicalizing MoEShift source root")?;
-    anyhow::ensure!(
-        canon_src.starts_with(&canon_extract),
-        "extracted MoEShift source root escapes extraction directory"
-    );
-    crate::basalt::verify_no_escaping_symlinks(&canon_src, &canon_src)?;
-    let src_root = canon_src;
+    let extract_dir_for_verify = extract_dir.clone();
+    let src_root = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let canon_extract = std::fs::canonicalize(&extract_dir_for_verify)
+            .context("canonicalizing MoEShift extraction directory")?;
+        let src_root = find_extracted_source_root(&extract_dir_for_verify)
+            .context("downloaded MoEShift archive did not contain CMakeLists.txt")?;
+        let canon_src = std::fs::canonicalize(&src_root)
+            .context("canonicalizing MoEShift source root")?;
+        anyhow::ensure!(
+            canon_src.starts_with(&canon_extract),
+            "extracted MoEShift source root escapes extraction directory"
+        );
+        crate::basalt::verify_no_escaping_symlinks(&canon_src, &canon_src)?;
+        Ok(canon_src)
+    })
+    .await
+    .context("verifying MoEShift extraction task panicked")??;
     let build_dir = tmp_root.join("build");
 
     on_progress(0.32, "Configuring MoEShift Metal build…");
@@ -1056,10 +1067,10 @@ fn parse_gguf_tensors(path: &Path) -> anyhow::Result<ParsedGgufFile> {
     })
 }
 
-fn resolve_gguf_shards(entry_path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+fn resolve_gguf_shards(entry_path: &Path) -> anyhow::Result<(ParsedGgufFile, Vec<PathBuf>)> {
     let first = parse_gguf_tensors(entry_path)?;
     if first.split_count <= 1 {
-        return Ok(vec![entry_path.to_path_buf()]);
+        return Ok((first, vec![entry_path.to_path_buf()]));
     }
     let name = entry_path
         .file_name()
@@ -1092,7 +1103,7 @@ fn resolve_gguf_shards(entry_path: &Path) -> anyhow::Result<Vec<PathBuf>> {
         );
         paths.push(shard_path);
     }
-    Ok(paths)
+    Ok((first, paths))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1168,9 +1179,10 @@ pub fn inspect_gguf_experts(entry_path: &Path) -> anyhow::Result<InspectedGgufEx
 }
 
 fn collect_routed_experts(entry_path: &Path) -> anyhow::Result<CollectedExperts> {
-    let shard_paths = resolve_gguf_shards(entry_path)?;
+    let (first_parsed, shard_paths) = resolve_gguf_shards(entry_path)?;
     let mut parsed = Vec::with_capacity(shard_paths.len());
-    for p in &shard_paths {
+    parsed.push(first_parsed);
+    for p in shard_paths.iter().skip(1) {
         parsed.push(parse_gguf_tensors(p)?);
     }
     let first = &parsed[0];
