@@ -1613,6 +1613,14 @@ impl App {
                 std::thread::spawn(move || pruning.prune());
             } else {
                 conversations.clear();
+                let splash_cache = paths.splash_prefix_cache();
+                if splash_cache.exists() {
+                    let _ = std::fs::remove_dir_all(&splash_cache);
+                }
+                let basalt_cache = paths.basalt_cache_dir();
+                if basalt_cache.exists() {
+                    let _ = std::fs::remove_dir_all(&basalt_cache);
+                }
             }
         }
         let bus = EventBus::new();
@@ -4489,7 +4497,12 @@ impl App {
             bail!("{} belongs to {}; remove it there.", model.model.name, model.source.label());
         }
         self.conversations.forget(id);
-        let basalt_cache = self.paths.basalt_cache_dir().join(Self::model_file_key(id));
+        let file_key = Self::model_file_key(id);
+        let splash_cache = self.paths.splash_prefix_cache().join(&file_key);
+        if splash_cache.exists() {
+            let _ = std::fs::remove_dir_all(&splash_cache);
+        }
+        let basalt_cache = self.paths.basalt_cache_dir().join(&file_key);
         if basalt_cache.exists() {
             let _ = std::fs::remove_dir_all(&basalt_cache);
         }
@@ -4540,6 +4553,60 @@ impl App {
         self.save_settings()?;
         self.emit_status();
         Ok(())
+    }
+
+    /// Pushes `ThermalMode`'s Splash Energy Mode percentage (`POST /v1/gpu-share`) live to every
+    /// running Splash server without restarting models.
+    pub async fn sync_splash_gpu_share(&self, mode: ThermalMode) {
+        let percent = mode.splash_live_gpu_share_percent();
+        let targets: Vec<(String, String, Option<String>)> = {
+            let running = self.running.lock().await;
+            running
+                .values()
+                .filter_map(|r| match &r.server {
+                    ModelServer::Splash(s) => Some((
+                        s.alias.clone(),
+                        s.base_url(),
+                        s.api_key().map(str::to_string),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return;
+        };
+        for (alias, base_url, api_key) in targets {
+            let url = format!("{base_url}/v1/gpu-share");
+            let mut req = client
+                .post(&url)
+                .timeout(Duration::from_secs(6))
+                .json(&serde_json::json!({ "percent": percent }));
+            if let Some(key) = &api_key {
+                req = req.bearer_auth(key);
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    tracing::info!("{alias}: updated live Splash GPU share to {percent}%");
+                }
+                Ok(resp) => {
+                    tracing::debug!(
+                        "{alias}: Splash POST /v1/gpu-share ({percent}%) returned {}",
+                        resp.status()
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!("{alias}: Splash POST /v1/gpu-share ({percent}%) failed: {e:#}");
+                }
+            }
+        }
     }
 
     /// Cached host thermal snapshot (macOS thermal pressure or NVIDIA GPU temperature).
@@ -5846,87 +5913,214 @@ impl App {
                     .context("Splash model is missing its local DFlash 2 draft directory; re-download the model")?;
                 let cache_dir = save_conversations_pref
                     .then(|| self.paths.splash_prefix_cache().join(&file_key));
-                let hw_budget = self.model_hardware().model_budget;
-                let max_memory = fit.required.max(hw_budget / 2).min(hw_budget);
-                let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
-                let config = SplashServerConfig {
-                    binary: splash_rt.path,
-                    model_repo: model.model.repo.clone(),
-                    model_dir: entry.clone(),
-                    draft_dir,
-                    mmproj_path: mmproj_path.clone(),
-                    alias: model.alias.clone(),
-                    context: fit.context,
-                    max_memory,
-                    port: runtime::free_port()?,
-                    api_key_file: ephemeral_key.path().to_path_buf(),
-                    log_file: log_file.clone(),
-                    data_dir: self.paths.splash_data_dir(),
-                    cache_dir,
-                    sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
-                    reasoning_budget: curated.and_then(|m| m.reasoning_budget),
-                    kv: fit.kv,
+                let arch = if !model.model.arch.is_empty() {
+                    model.model.arch.clone()
+                } else {
+                    curated.map(|m| m.arch.clone()).unwrap_or_default()
                 };
-                let mut server = SplashServer::start(config.clone())
-                    .await?
-                    .with_ephemeral_key_file(ephemeral_key);
-                if let Some(pid) = server.pid() {
-                    self.loading_pids.lock().unwrap().insert(load_id, pid);
-                    self.remember_pid_port(&file_key, pid, Some(config.port));
-                }
-                if !still_active() {
-                    self.loading_pids.lock().unwrap().remove(&load_id);
-                    clear_pid_if_owned();
-                    server.stop().await;
-                    bail!("{} was unloaded while it loaded", model.model.name);
-                }
-                match server
-                    .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
-                        let fraction = if auto_installed {
-                            (0.46 + p.fraction * 0.53).min(0.99)
-                        } else {
-                            p.fraction
-                        };
-                        if let Some(m) = self
-                            .models
-                            .lock()
-                            .unwrap()
-                            .iter_mut()
-                            .find(|m| m.id == id && m.load_id == load_id)
-                        {
-                            m.state = LoadState::Loading {
-                                progress: Some(fraction),
-                                stage: Some(p.stage.clone()),
+                let sampling = self.effective_sampling_for_model(
+                    id,
+                    curated.and_then(|m| m.sampling).or(model.model.sampling),
+                );
+                let reasoning_budget = curated
+                    .and_then(|m| m.reasoning_budget)
+                    .or(model.model.reasoning_budget);
+                let mut current_fit = fit;
+                let mut strict_thinking = true;
+                let mut gpu_share = self.thermal_mode().splash_gpu_share();
+                let mut stripped_optional_flags = false;
+                let mut attempts = 0usize;
+                loop {
+                    attempts += 1;
+                    let remaining_budget = {
+                        let models = self.models.lock().unwrap();
+                        self.remaining_hardware(&models, id)
+                            .map(|h| h.model_budget)
+                            .unwrap_or_else(|| self.model_hardware().model_budget)
+                    };
+                    let max_memory = current_fit
+                        .required
+                        .max(remaining_budget / 2)
+                        .min(remaining_budget);
+                    let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
+                    let config = SplashServerConfig {
+                        binary: splash_rt.path.clone(),
+                        model_repo: model.model.repo.clone(),
+                        arch: arch.clone(),
+                        model_dir: entry.clone(),
+                        draft_dir: draft_dir.clone(),
+                        mmproj_path: mmproj_path.clone(),
+                        alias: model.alias.clone(),
+                        context: current_fit.context,
+                        max_memory,
+                        port: runtime::free_port()?,
+                        api_key_file: ephemeral_key.path().to_path_buf(),
+                        log_file: log_file.clone(),
+                        data_dir: self.paths.splash_data_dir(),
+                        cache_dir: cache_dir.clone(),
+                        sampling,
+                        reasoning_budget,
+                        kv: current_fit.kv,
+                        strict_thinking,
+                        gpu_share,
+                    };
+                    let mut server = SplashServer::start(config.clone())
+                        .await?
+                        .with_ephemeral_key_file(ephemeral_key);
+                    if let Some(pid) = server.pid() {
+                        self.loading_pids.lock().unwrap().insert(load_id, pid);
+                        self.remember_pid_port(&file_key, pid, Some(config.port));
+                    }
+                    if !still_active() {
+                        self.loading_pids.lock().unwrap().remove(&load_id);
+                        clear_pid_if_owned();
+                        server.stop().await;
+                        bail!("{} was unloaded while it loaded", model.model.name);
+                    }
+                    match server
+                        .wait_ready_with_progress(LOAD_TIMEOUT, |p| {
+                            let fraction = if auto_installed {
+                                (0.46 + p.fraction * 0.53).min(0.99)
+                            } else {
+                                p.fraction
                             };
+                            if let Some(m) = self
+                                .models
+                                .lock()
+                                .unwrap()
+                                .iter_mut()
+                                .find(|m| m.id == id && m.load_id == load_id)
+                            {
+                                m.state = LoadState::Loading {
+                                    progress: Some(fraction),
+                                    stage: Some(p.stage.clone()),
+                                };
+                            }
+                            self.bus.emit(AppEvent::LoadProgress {
+                                model: id.to_string(),
+                                name: model.model.name.clone(),
+                                progress: fraction,
+                                stage: p.stage,
+                            });
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            fit = current_fit;
+                            let vision_enabled = if config.mmproj_path.is_some() {
+                                true
+                            } else if config.model_dir.is_dir() {
+                                mlx::evaluate_local_dir(&config.model_dir, &model.model.repo)
+                                    .map(|info| info.config.has_vision)
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            };
+                            break anyhow::Ok((ModelServer::Splash(server), vision_enabled));
                         }
-                        self.bus.emit(AppEvent::LoadProgress {
-                            model: id.to_string(),
-                            name: model.model.name.clone(),
-                            progress: fraction,
-                            stage: p.stage,
-                        });
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        let vision_enabled = config.mmproj_path.is_some()
-                            || !config
-                                .model_dir
-                                .extension()
-                                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-                        anyhow::Ok((ModelServer::Splash(server), vision_enabled))
-                    }
-                    Err(_) if !still_active() => {
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        clear_pid_if_owned();
-                        server.stop().await;
-                        Err(anyhow::anyhow!("{} was unloaded while it loaded", model.model.name))
-                    }
-                    Err(e) => {
-                        self.loading_pids.lock().unwrap().remove(&load_id);
-                        clear_pid_if_owned();
-                        server.stop().await;
-                        Err(e.context(format!("see {}", log_file.display())))
+                        Err(_) if !still_active() => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            break Err(anyhow::anyhow!(
+                                "{} was unloaded while it loaded",
+                                model.model.name
+                            ));
+                        }
+                        Err(e) => {
+                            self.loading_pids.lock().unwrap().remove(&load_id);
+                            clear_pid_if_owned();
+                            server.stop().await;
+                            let err_text = format!("{e:#}");
+                            if attempts < 6
+                                && !stripped_optional_flags
+                                && (strict_thinking || gpu_share.is_some())
+                                && splash::looks_like_unknown_flag(&err_text)
+                            {
+                                tracing::warn!(
+                                    "{}: Splash binary rejected optional 1.8+ flags ({e:#}); retrying without --strict-thinking / --gpu-share",
+                                    model.alias
+                                );
+                                strict_thinking = false;
+                                gpu_share = None;
+                                stripped_optional_flags = true;
+                                continue;
+                            }
+                            let lower_err = err_text.to_ascii_lowercase();
+                            let looks_like_mem_or_ctx = splash::parse_max_context_hint(&err_text)
+                                .is_some()
+                                || lower_err.contains("max-context")
+                                || lower_err.contains("insufficient memory")
+                                || lower_err.contains("not enough free memory")
+                                || lower_err.contains("memory plan")
+                                || lower_err.contains("too large");
+                            if attempts < 6 && looks_like_mem_or_ctx {
+                                let hint_ctx = splash::parse_max_context_hint(&err_text);
+                                let next_ctx = superviser_core::catalog::EXTENDED_CONTEXTS
+                                    .iter()
+                                    .copied()
+                                    .find(|&c| {
+                                        c < current_fit.context
+                                            && hint_ctx.is_none_or(|h| c <= h)
+                                    });
+                                if let Some(smaller_ctx) = next_ctx {
+                                    let mut models = self.models.lock().unwrap();
+                                    let rem_budget = self
+                                        .remaining_hardware(&models, id)
+                                        .map(|h| h.model_budget)
+                                        .unwrap_or_else(|| self.model_hardware().model_budget);
+                                    if let Some(next_fit) = model.model.fit_with_tiers(
+                                        rem_budget,
+                                        current_fit.kv,
+                                        &[smaller_ctx],
+                                    ) {
+                                        if let Some(m) = models
+                                            .iter_mut()
+                                            .find(|m| m.id == id && m.load_id == load_id)
+                                        {
+                                            m.memory = next_fit.required;
+                                            m.ram = next_fit.required;
+                                        }
+                                        drop(models);
+                                        tracing::warn!(
+                                            "{}: Splash rejected {} context ({e:#}); retrying at {}",
+                                            model.alias,
+                                            format_context(current_fit.context),
+                                            format_context(next_fit.context)
+                                        );
+                                        current_fit = next_fit;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if attempts < 6
+                                && let Some(safer_kv) = current_fit.kv.safer_fallback()
+                            {
+                                let mut models = self.models.lock().unwrap();
+                                if let Some(next_fit) =
+                                    self.fit_beside_with(&models, &model.model, id, safer_kv)
+                                {
+                                    if let Some(m) = models
+                                        .iter_mut()
+                                        .find(|m| m.id == id && m.load_id == load_id)
+                                    {
+                                        m.memory = next_fit.required;
+                                        m.ram = next_fit.required;
+                                    }
+                                    drop(models);
+                                    tracing::warn!(
+                                        "{}: Splash load failed with {} KV ({e:#}); retrying with {} KV at {}",
+                                        model.alias,
+                                        current_fit.kv.short_label(),
+                                        safer_kv.short_label(),
+                                        format_context(next_fit.context)
+                                    );
+                                    current_fit = next_fit;
+                                    continue;
+                                }
+                            }
+                            break Err(e.context(format!("see {}", log_file.display())));
+                        }
                     }
                 }
             } else if is_moeshift {
@@ -7000,16 +7194,25 @@ impl App {
         }
     }
 
+    /// Clears all saved conversation / prefix caches across `llama.cpp`, Splash, and Basalt.
+    pub fn clear_conversation_caches(&self) {
+        self.conversations.clear();
+        let splash_cache = self.paths.splash_prefix_cache();
+        if splash_cache.exists() {
+            let _ = std::fs::remove_dir_all(&splash_cache);
+        }
+        let basalt_cache = self.paths.basalt_cache_dir();
+        if basalt_cache.exists() {
+            let _ = std::fs::remove_dir_all(&basalt_cache);
+        }
+    }
+
     /// Turns saving conversations on or off; off deletes the saved ones.
     pub fn set_save_conversations(&self, enabled: bool) -> anyhow::Result<()> {
         self.settings.lock().unwrap().save_conversations = enabled;
         self.save_settings()?;
         if !enabled {
-            self.conversations.clear();
-            let basalt_cache = self.paths.basalt_cache_dir();
-            if basalt_cache.exists() {
-                let _ = std::fs::remove_dir_all(&basalt_cache);
-            }
+            self.clear_conversation_caches();
         }
         Ok(())
     }
