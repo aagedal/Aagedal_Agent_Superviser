@@ -254,7 +254,7 @@ impl SidebarListView {
                 ));
             }
             let hint: SharedString =
-                "Click to open · a Archive · p Pin · r Rename · Drop files to attach".into();
+                "Click to open · h Snooze · a Archive · p Pin · r Rename · Drop files to attach".into();
             (title, body, points, hint)
         });
 
@@ -412,6 +412,20 @@ impl SidebarListView {
                             "end" => {
                                 cx.stop_propagation();
                                 this.focus_edge_session_row(false, window, cx);
+                            }
+                            "h" => {
+                                cx.stop_propagation();
+                                if this.is_snoozed(&pid_key, &sid_key) {
+                                    this.snooze_chat(
+                                        pid_key.clone(),
+                                        sid_key.clone(),
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.open_snooze_picker(pid_key.clone(), sid_key.clone(), cx);
+                                }
                             }
                             "a" => {
                                 cx.stop_propagation();
@@ -727,6 +741,8 @@ impl SidebarListView {
                     let hover_bg = if active { p.selected } else { p.bg };
                     let pid_p = s.project_id.clone();
                     let sid_p = s.id.clone();
+                    let pid_sn = s.project_id.clone();
+                    let sid_sn = s.id.clone();
                     let pid_a = s.project_id.clone();
                     let sid_a = s.id.clone();
                     let pid_d = s.project_id.clone();
@@ -734,6 +750,7 @@ impl SidebarListView {
                     let title_d = display_title.clone();
                     let eng_d = s.engine;
                     let ce_p = chat_ent.clone();
+                    let ce_sn = chat_ent.clone();
                     let ce_a = chat_ent.clone();
                     let ce_d = chat_ent.clone();
                     card.child(
@@ -764,6 +781,25 @@ impl SidebarListView {
                                                 this.toggle_pin_chat(
                                                     pid_p.clone(),
                                                     sid_p.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(("vsession-c-snooze", idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Clock)
+                                    .tooltip("Snooze (h)")
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        ce_sn.update(cx, |this, cx| {
+                                            if !this.sidebar_click_guarded() {
+                                                this.open_snooze_picker(
+                                                    pid_sn.clone(),
+                                                    sid_sn.clone(),
                                                     cx,
                                                 );
                                             }
@@ -1126,6 +1162,8 @@ impl SidebarListView {
                             let sid_p = s.id.clone();
                             let pid_r = s.project_id.clone();
                             let sid_r = s.id.clone();
+                            let pid_sn = s.project_id.clone();
+                            let sid_sn = s.id.clone();
                             let pid_a = s.project_id.clone();
                             let sid_a = s.id.clone();
                             let pid_d = s.project_id.clone();
@@ -1135,6 +1173,7 @@ impl SidebarListView {
                             let ce_ref = chat_ent.clone();
                             let ce_pin = chat_ent.clone();
                             let ce_ren = chat_ent.clone();
+                            let ce_sn = chat_ent.clone();
                             let ce_arc = chat_ent.clone();
                             let ce_del = chat_ent.clone();
                             row.child(
@@ -1203,6 +1242,25 @@ impl SidebarListView {
                                                             pid_r.clone(),
                                                             sid_r.clone(),
                                                             window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(("vsession-snooze", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Clock)
+                                            .tooltip("Snooze thread (h)")
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                ce_sn.update(cx, |this, cx| {
+                                                    if !this.sidebar_click_guarded() {
+                                                        this.open_snooze_picker(
+                                                            pid_sn.clone(),
+                                                            sid_sn.clone(),
                                                             cx,
                                                         );
                                                     }

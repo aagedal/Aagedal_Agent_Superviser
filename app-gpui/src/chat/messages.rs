@@ -3434,9 +3434,17 @@ impl ChatWindow {
             .is_some_and(|(hp, hs)| hp == &s.project_id && hs == &s.id);
         let show_row_actions = active || is_focused || confirming_del || is_hovered;
         let is_pinned = self.is_pinned(&s.project_id, &s.id);
+        let snooze_until_label = self
+            .snooze_wake_at(&s.project_id, &s.id)
+            .map(|ts| format_snooze_until(ts, now_unix_secs()));
+        let is_snoozed = snooze_until_label.is_some();
         let has_unsent_draft = self.session_has_unsent_draft(&s.project_id, &s.id);
         let pid_pin = s.project_id.clone();
         let sid_pin = s.id.clone();
+        let pid_sn_c = s.project_id.clone();
+        let sid_sn_c = s.id.clone();
+        let pid_sn = s.project_id.clone();
+        let sid_sn = s.id.clone();
         let pid_drop = s.project_id.clone();
         let sid_drop = s.id.clone();
         let pid_hover = s.project_id.clone();
@@ -3477,10 +3485,15 @@ impl ChatWindow {
                     "This thread has an unsent prompt waiting in its composer.".into(),
                 ));
             }
+            if let Some(ref until) = snooze_until_label {
+                points.push(("Snoozed".into(), format!("Wakes in / at {until}").into()));
+            }
             let hint: SharedString = if is_archived {
                 "Archived · Click to view · a Restore · Drop files to attach".into()
+            } else if is_snoozed {
+                "Snoozed · Click to view · h Wake now · a Archive · Drop files to attach".into()
             } else {
-                "Click to open · a Archive · p Pin · r Rename · Drop files to attach".into()
+                "Click to open · h Snooze · a Archive · p Pin · r Rename · Drop files to attach".into()
             };
             (title, body, points, hint)
         });
@@ -3631,6 +3644,14 @@ impl ChatWindow {
                     "end" => {
                         cx.stop_propagation();
                         this.focus_edge_session_row(false, window, cx);
+                    }
+                    "h" => {
+                        cx.stop_propagation();
+                        if this.is_snoozed(&pid_key, &sid_key) {
+                            this.snooze_chat(pid_key.clone(), sid_key.clone(), None, window, cx);
+                        } else {
+                            this.open_snooze_picker(pid_key.clone(), sid_key.clone(), cx);
+                        }
                     }
                     "a" => {
                         cx.stop_propagation();
@@ -3893,6 +3914,42 @@ impl ChatWindow {
                                                 sid_p_c.clone(),
                                                 cx,
                                             );
+                                        })),
+                                )
+                            })
+                            .when(!is_archived, |row| {
+                                let pid_sn_c = pid_sn_c.clone();
+                                let sid_sn_c = sid_sn_c.clone();
+                                row.child(
+                                    Button::new(("session-c-snooze", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Clock)
+                                        .tooltip(if is_snoozed {
+                                            "Wake / unsnooze (h)"
+                                        } else {
+                                            "Snooze (h)"
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.sidebar_click_guarded() {
+                                                return;
+                                            }
+                                            if is_snoozed {
+                                                this.snooze_chat(
+                                                    pid_sn_c.clone(),
+                                                    sid_sn_c.clone(),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.open_snooze_picker(
+                                                    pid_sn_c.clone(),
+                                                    sid_sn_c.clone(),
+                                                    cx,
+                                                );
+                                            }
                                         })),
                                 )
                             })
@@ -4386,6 +4443,42 @@ impl ChatWindow {
                                                 cx,
                                             );
                                         }))
+                                })
+                                .when(!is_archived, |row| {
+                                    let pid_sn = pid_sn.clone();
+                                    let sid_sn = sid_sn.clone();
+                                    row.child(
+                                        Button::new(("session-snooze", idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Clock)
+                                            .tooltip(if is_snoozed {
+                                                "Wake thread back to Active (h)"
+                                            } else {
+                                                "Snooze thread (h)"
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if this.sidebar_click_guarded() {
+                                                    return;
+                                                }
+                                                if is_snoozed {
+                                                    this.snooze_chat(
+                                                        pid_sn.clone(),
+                                                        sid_sn.clone(),
+                                                        None,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.open_snooze_picker(
+                                                        pid_sn.clone(),
+                                                        sid_sn.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
                                 })
                                 .child(
                                     Button::new(("session-arch", idx))

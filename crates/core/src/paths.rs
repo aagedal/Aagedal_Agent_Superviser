@@ -112,6 +112,11 @@ impl Paths {
         self.data.join("archived-chats.json")
     }
 
+    /// Chats snoozed until a future Unix timestamp (`project/chat` → wake_at_unix_secs).
+    pub fn snoozed_chats(&self) -> PathBuf {
+        self.data.join("snoozed-chats.json")
+    }
+
     /// Chats pinned to the top of the sidebar.
     pub fn pinned_chats(&self) -> PathBuf {
         self.data.join("pinned-chats.json")

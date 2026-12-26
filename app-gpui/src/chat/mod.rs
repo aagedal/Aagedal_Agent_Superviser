@@ -161,8 +161,11 @@ pub struct ChatWindow {
     selected_model: Option<String>,
     sessions: Vec<SessionMeta>,
     archived: HashSet<(String, String)>,
+    snoozed: HashMap<(String, String), u64>,
     pinned: HashSet<(String, String)>,
     show_working_shelf: bool,
+    show_snoozed: bool,
+    snooze_picker_target: Option<(String, String, String)>,
     last_sidebar_order: std::cell::RefCell<Vec<(String, String)>>,
     last_sidebar_shift_at: std::cell::Cell<Option<Instant>>,
     last_sidebar_user_action_at: Option<Instant>,
@@ -1303,8 +1306,9 @@ impl ChatWindow {
                             !this.sidebar_collapsed && !this.working_since_by_session.is_empty();
                         let reaped_audio = ux_enhancements::reap_finished_child(&mut this.tts_child)
                             | ux_enhancements::reap_finished_child(&mut this.voice_play_child);
+                        let woke_snoozed = this.check_expired_snoozes(cx);
                         let mut should_notify =
-                            this.busy || visible_bg_working || any_subagent_running || reaped_audio;
+                            this.busy || visible_bg_working || any_subagent_running || reaped_audio || woke_snoozed;
                         let idle_empty_chat = this.blocks.is_empty()
                             && this.active_session.is_none()
                             && !this.busy
@@ -1361,6 +1365,12 @@ impl ChatWindow {
 
         let initial_pinned: HashSet<(String, String)> =
             backend.app.all_pinned_chats().into_iter().collect();
+        let initial_snoozed: HashMap<(String, String), u64> = backend
+            .app
+            .all_snoozed_chats()
+            .into_iter()
+            .map(|(p, c, ts)| ((p, c), ts))
+            .collect();
         let sidebar_list_snapshot = std::rc::Rc::new(std::cell::RefCell::new(
             sidebar_list::SidebarListSnapshot::default(),
         ));
@@ -1413,8 +1423,11 @@ impl ChatWindow {
             selected_model,
             sessions: Vec::new(),
             archived: HashSet::new(),
+            snoozed: initial_snoozed,
             pinned: initial_pinned,
             show_working_shelf: true,
+            show_snoozed: false,
+            snooze_picker_target: None,
             last_sidebar_order: std::cell::RefCell::new(Vec::new()),
             last_sidebar_shift_at: std::cell::Cell::new(None),
             last_sidebar_user_action_at: None,
@@ -7403,6 +7416,8 @@ impl Render for ChatWindow {
             active_sessions_empty,
             working_count,
             working_expanded,
+            snoozed_count,
+            snoozed_expanded,
             archived_count,
             archived_expanded,
             search_empty,
@@ -7411,9 +7426,12 @@ impl Render for ChatWindow {
             rendered_active_sessions,
             virtual_active_list,
             rendered_working_sessions,
+            rendered_snoozed_sessions,
             rendered_archived_sessions,
         ) = if self.sidebar_collapsed {
             (
+                false,
+                0usize,
                 false,
                 0usize,
                 false,
@@ -7426,12 +7444,14 @@ impl Render for ChatWindow {
                 None,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             )
         } else {
         let (
             pinned_sessions,
             active_sessions,
             working_sessions,
+            snoozed_sessions,
             archived_sessions,
             group_by_project,
             search_empty,
@@ -7464,6 +7484,12 @@ impl Render for ChatWindow {
         let working_count = working_sessions.len();
         let working_expanded = self.show_working_shelf
             || working_sessions
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        let snoozed_count = snoozed_sessions.len();
+        let snoozed_expanded = self.show_snoozed
+            || !search_empty
+            || snoozed_sessions
                 .iter()
                 .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
         let archived_count = archived_sessions.len();
@@ -7855,6 +7881,54 @@ impl Render for ChatWindow {
         } else {
             Vec::new()
         };
+        let rendered_snoozed_sessions: Vec<gpui_kit::AnyElement> = if snoozed_expanded {
+            snoozed_sessions
+                .iter()
+                .enumerate()
+                .map(|(i, (s, depth))| {
+                    let wake_badge = self
+                        .snooze_wake_at(&s.project_id, &s.id)
+                        .map(|ts| format_snooze_until(ts, now_unix_secs()));
+                    v_flex()
+                        .w_full()
+                        .gap_0p5()
+                        .child(
+                            self.render_session_row(
+                                20_000 + i,
+                                s,
+                                *depth,
+                                false,
+                                true,
+                                search_empty,
+                                any_subscription_session,
+                                &active_subagents,
+                                &active_pr_watches,
+                                &chat_titles,
+                                &sidebar_theme_cfg,
+                                p,
+                                window,
+                                cx,
+                            ),
+                        )
+                        .when_some(wake_badge, |row, until| {
+                            row.child(
+                                h_flex()
+                                    .px_2p5()
+                                    .pb_0p5()
+                                    .gap_1()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted.opacity(0.85))
+                                    .child(Icon::new(IconName::Clock).size(px(10.0)).text_color(p.warn))
+                                    .child(format!("Wakes {until}")),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let rendered_archived_sessions: Vec<gpui_kit::AnyElement> = if archived_expanded {
             archived_sessions
                 .iter()
@@ -7914,6 +7988,8 @@ impl Render for ChatWindow {
             active_empty_all,
             working_count,
             working_expanded,
+            snoozed_count,
+            snoozed_expanded,
             archived_count,
             archived_expanded,
             search_empty,
@@ -7922,6 +7998,7 @@ impl Render for ChatWindow {
             rendered_active_sessions,
             virtual_active_list,
             rendered_working_sessions,
+            rendered_snoozed_sessions,
             rendered_archived_sessions,
         )
         };
@@ -8103,6 +8180,7 @@ impl Render for ChatWindow {
             rendered_pinned_sessions.len()
                 + rendered_active_sessions.len()
                 + rendered_working_sessions.len()
+                + rendered_snoozed_sessions.len()
                 + rendered_archived_sessions.len(),
         );
 
@@ -8184,6 +8262,7 @@ impl Render for ChatWindow {
             || self.show_new_chat_modal
             || self.show_new_project_modal
             || self.show_recent_switcher
+            || self.snooze_picker_target.is_some()
             || self.git_panel.is_some()
             || self.inspected_image.is_some()
             || self.pending_handoff.is_some()
@@ -9649,6 +9728,65 @@ impl Render for ChatWindow {
                                 )
                                 .into_any_element()
                         }
+                    })
+                    .when(snoozed_count > 0, |col| {
+                        col.child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .pt_2()
+                                .gap_1()
+                                .border_t_1()
+                                .border_color(p.line.opacity(0.7))
+                                .child(
+                                    h_flex()
+                                        .id("toggle-snoozed")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_1()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .hover(|d| d.bg(p.hover))
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child(
+                                            Icon::new(if snoozed_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_color(p.muted.opacity(0.8)),
+                                        )
+                                        .child(
+                                            Icon::new(IconName::Clock)
+                                                .size(px(11.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.warn),
+                                        )
+                                        .child(format!("Snoozed ({snoozed_count})"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_snoozed = !this.show_snoozed;
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(snoozed_expanded, |box_| {
+                                    box_.child(
+                                        div()
+                                            .id("snoozed-list")
+                                            .max_h(px(180.0))
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .child(
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_1()
+                                                    .children(rendered_snoozed_sessions),
+                                            ),
+                                    )
+                                }),
+                        )
                     })
                     .when(archived_count > 0, |col| {
                         col.child(
@@ -11534,6 +11672,9 @@ impl Render for ChatWindow {
                                                 ToastUndo::Archive(pid, sid) => {
                                                     this.archive_chat(pid, sid, false, window, cx);
                                                 }
+                                                ToastUndo::Snooze(pid, sid) => {
+                                                    this.snooze_chat(pid, sid, None, window, cx);
+                                                }
                                             }
                                         })),
                                 )
@@ -11559,6 +11700,150 @@ impl Render for ChatWindow {
             })
             .when(self.show_new_project_modal, |root| {
                 root.child(self.render_new_project_modal(p, cx))
+            })
+            .when_some(self.snooze_picker_target.clone(), |root, (pid, sid, title)| {
+                let now = now_unix_secs();
+                root.child(
+                    div()
+                        .id("snooze-picker-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(hsla(0.0, 0.0, 0.0, 0.42))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.snooze_picker_target = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            v_flex()
+                                .id("snooze-picker-card")
+                                .w(px(340.0))
+                                .p_4()
+                                .gap_3()
+                                .rounded(crate::design::radius::LG)
+                                .bg(p.panel)
+                                .border_1()
+                                .border_color(p.line)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::Clock)
+                                                        .size(px(14.0))
+                                                        .text_color(p.warn),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                        .text_color(p.text)
+                                                        .child("Snooze thread"),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("snooze-picker-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.snooze_picker_target = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(format!(
+                                            "Hide “{}” from Active until:",
+                                            thought_preview(&title)
+                                        )),
+                                )
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .gap_1()
+                                        .children(SnoozePreset::ALL.iter().copied().enumerate().map(
+                                            |(idx, preset)| {
+                                                let wake_at = preset.wake_at_from(now);
+                                                let preview = format_snooze_until(wake_at, now);
+                                                let pid_c = pid.clone();
+                                                let sid_c = sid.clone();
+                                                h_flex()
+                                                    .id(("snooze-preset", idx))
+                                                    .w_full()
+                                                    .px_2p5()
+                                                    .py_1p5()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .rounded(crate::design::radius::MD)
+                                                    .cursor_pointer()
+                                                    .hover(|d| d.bg(p.hover))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.snooze_picker_target = None;
+                                                            this.snooze_chat(
+                                                                pid_c.clone(),
+                                                                sid_c.clone(),
+                                                                Some(wake_at),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py(px(1.0))
+                                                                    .rounded(crate::design::radius::SM)
+                                                                    .bg(p.chip)
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(p.muted)
+                                                                    .child(preset.shortcut()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.text)
+                                                                    .child(preset.label()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(preview),
+                                                    )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted.opacity(0.85))
+                                        .child("Press 1–5 to choose or Esc to cancel. Wakes automatically on new messages."),
+                                ),
+                        ),
+                )
             })
             .when(self.show_shortcuts_help, |root| {
                 root.child(self.render_shortcuts_help(p, cx))

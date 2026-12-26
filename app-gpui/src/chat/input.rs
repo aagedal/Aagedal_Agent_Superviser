@@ -31,6 +31,18 @@ impl ChatWindow {
             .contains(&(project_id.to_string(), session_id.to_string()))
     }
 
+    pub(super) fn snooze_wake_at(&self, project_id: &str, session_id: &str) -> Option<u64> {
+        let wake = self
+            .snoozed
+            .get(&(project_id.to_string(), session_id.to_string()))
+            .copied()?;
+        (wake > now_unix_secs()).then_some(wake)
+    }
+
+    pub(super) fn is_snoozed(&self, project_id: &str, session_id: &str) -> bool {
+        self.snooze_wake_at(project_id, session_id).is_some()
+    }
+
     pub(super) fn is_pinned(&self, project_id: &str, session_id: &str) -> bool {
         self.pinned
             .contains(&(project_id.to_string(), session_id.to_string()))
@@ -82,7 +94,9 @@ impl ChatWindow {
         let visible = self.visible_sessions(cx);
         let Some(target) = visible
             .into_iter()
-            .filter(|s| !self.is_archived(&s.project_id, &s.id))
+            .filter(|s| {
+                !self.is_archived(&s.project_id, &s.id) && !self.is_snoozed(&s.project_id, &s.id)
+            })
             .nth(idx)
         else {
             return false;
@@ -103,9 +117,12 @@ impl ChatWindow {
         let next = !self.pinned.contains(&key);
         if next {
             self.pinned.insert(key.clone());
-            // Pinning an archived thread restores it automatically.
+            // Pinning an archived or snoozed thread restores it automatically.
             if self.archived.remove(&key) {
                 let _ = self.backend.app.set_chat_archived(&project_id, &session_id, false);
+            }
+            if self.snoozed.remove(&key).is_some() {
+                let _ = self.backend.app.set_chat_snoozed(&project_id, &session_id, None);
             }
         } else {
             self.pinned.remove(&key);
@@ -312,12 +329,13 @@ impl ChatWindow {
             .unwrap_or_else(|| s.title.clone())
     }
 
-    /// Partitions filtered sessions into `(pinned, active, working, archived, group_by_project, search_empty)`
+    /// Partitions filtered sessions into `(pinned, active, working, snoozed, archived, group_by_project, search_empty)`
     /// using the exact same rules for both sidebar rendering and keyboard navigation (`⌘1`–`⌘9`).
     pub(super) fn partition_sidebar_sessions(
         &self,
         cx: &App,
     ) -> (
+        SessionTree,
         SessionTree,
         SessionTree,
         SessionTree,
@@ -337,7 +355,12 @@ impl ChatWindow {
         let mut pinned_sessions: SessionTree = Vec::new();
         let mut active_sessions: SessionTree = Vec::new();
         let mut working_sessions: SessionTree = Vec::new();
+        let mut snoozed_sessions: SessionTree = Vec::new();
         for (s, depth) in all_active_sessions {
+            if self.is_snoozed(&s.project_id, &s.id) {
+                snoozed_sessions.push((s, 0));
+                continue;
+            }
             let needs_attention_now = self
                 .pending_approvals_by_session
                 .get(&s.id)
@@ -356,10 +379,16 @@ impl ChatWindow {
                 }
             }
         }
+        // Order snoozed threads soonest-wake-first so upcoming items sit at the top of the shelf.
+        snoozed_sessions.sort_by_key(|(s, _)| {
+            self.snooze_wake_at(&s.project_id, &s.id)
+                .unwrap_or(u64::MAX)
+        });
         (
             pinned_sessions,
             active_sessions,
             working_sessions,
+            snoozed_sessions,
             archived_sessions,
             group_by_project,
             search_empty,
@@ -367,10 +396,10 @@ impl ChatWindow {
     }
 
     pub(super) fn visible_sessions(&self, cx: &App) -> Vec<SessionMeta> {
-        let (pinned, active, working, archived, group_by_project, search_empty) =
+        let (pinned, active, working, snoozed, archived, group_by_project, search_empty) =
             self.partition_sidebar_sessions(cx);
         let mut out: Vec<SessionMeta> = Vec::with_capacity(
-            pinned.len() + active.len() + working.len() + archived.len(),
+            pinned.len() + active.len() + working.len() + snoozed.len() + archived.len(),
         );
         // 1. Pinned threads always appear at the top.
         out.extend(pinned.into_iter().map(|(s, _)| s));
@@ -409,7 +438,17 @@ impl ChatWindow {
             out.extend(working.into_iter().map(|(s, _)| s));
         }
 
-        // 4. Archived shelf (when expanded or searching).
+        // 4. Snoozed shelf (when expanded or searching).
+        let snoozed_expanded = self.show_snoozed
+            || !search_empty
+            || snoozed
+                .iter()
+                .any(|(s, _)| self.active_session.as_deref() == Some(s.id.as_str()));
+        if snoozed_expanded {
+            out.extend(snoozed.into_iter().map(|(s, _)| s));
+        }
+
+        // 5. Archived shelf (when expanded or searching).
         let archived_expanded = self.show_archived
             || !search_empty
             || archived
@@ -1340,6 +1379,23 @@ impl ChatWindow {
     ) -> bool {
         let key = keystroke.key.as_str();
         let mods = &keystroke.modifiers;
+
+        // Snooze preset picker modal (`Esc` closes, `1`–`5` picks a preset immediately).
+        if let Some((pid, sid, _)) = self.snooze_picker_target.clone() {
+            if !mods.platform && !mods.control && !mods.alt {
+                if key == "escape" {
+                    self.snooze_picker_target = None;
+                    cx.notify();
+                    return true;
+                }
+                if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
+                    let wake_at = preset.wake_at_from(now_unix_secs());
+                    self.snooze_picker_target = None;
+                    self.snooze_chat(pid, sid, Some(wake_at), window, cx);
+                    return true;
+                }
+            }
+        }
 
         // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing
         // (except while Quick Edit inputs or the inline Speaker Notes box are focused).
