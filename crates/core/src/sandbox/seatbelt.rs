@@ -75,6 +75,9 @@ const HIDDEN_IN_HOME: &[&str] = &[
     // Other agents' sessions and settings (including OpenCode's auth.json and session DB).
     ".claude", ".claude.json", ".codex", ".cursor", ".gemini", ".openhands", ".pi",
     ".local/share/opencode", ".local/state/opencode",
+    // Rex terminal multiplexer Lua config & server state (could spawn/read unsandboxed panes/hosts).
+    ".config/rex", ".local/state/rex", ".local/share/rex",
+    "Library/Application Support/Rex", "Library/Application Support/com.superlogical.rex",
     // Keychains, cookies, mail and messages, browser profiles, app containers.
     "Library/Keychains", "Library/Cookies", "Library/Mail", "Library/Messages", "Library/Safari",
     "Library/Group Containers", "Library/Application Support/Code",
@@ -253,6 +256,12 @@ impl Policy {
         // both file access (including parent fallback dir and case-insensitive APFS variants) and
         // `connect(2)` (which Seatbelt governs via `network-outbound (remote unix-socket ...)`).
         policy.protect_guard_socket(&paths.guard_socket(), &paths.data);
+        // If Agent Superviser itself was launched from inside a Rex terminal session, also block
+        // any local Unix socket named by `$REX_SERVER` so sandboxed children cannot drive sibling
+        // panes or escape onto the host/remote Rex servers.
+        if let Ok(raw_rex) = std::env::var("REX_SERVER") {
+            policy.protect_rex_server_env(&raw_rex);
+        }
         policy.readable.push(real(&paths.local_api_key()));
         Ok(policy)
     }
@@ -355,6 +364,32 @@ impl Policy {
                 if !self.hidden_regexes.contains(&re) {
                     self.hidden_regexes.push(re);
                 }
+            }
+        }
+    }
+
+    /// Blocks connecting to or reading a local Unix socket specified via `$REX_SERVER`
+    /// (e.g. `unix:///tmp/rex.sock`, `unix:/tmp/rex.sock`, or `/tmp/rex.sock`).
+    pub fn protect_rex_server_env(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        let path_str = trimmed
+            .strip_prefix("unix://")
+            .or_else(|| trimmed.strip_prefix("unix:"))
+            .unwrap_or(trimmed);
+        if !path_str.starts_with('/') {
+            return;
+        }
+        let raw_path = PathBuf::from(path_str);
+        let mut resolved = real(&raw_path);
+        if let Ok(rest) = resolved.strip_prefix("/tmp") {
+            resolved = Path::new("/private/tmp").join(rest);
+        }
+        if !self.hidden.contains(&resolved) {
+            self.hidden.push(resolved.clone());
+        }
+        for s in [raw_path, resolved] {
+            if !self.blocked_sockets.contains(&s) {
+                self.blocked_sockets.push(s);
             }
         }
     }
@@ -489,14 +524,18 @@ impl Policy {
             ));
         }
         let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
-        for p in program_paths("container") {
+        for p in program_paths("container")
+            .into_iter()
+            .chain(program_paths("rex"))
+            .chain(std::iter::once(PathBuf::from("/Applications/Rex.app/Contents/MacOS/rex")))
+        {
             if !blocked.contains(&p) {
                 blocked.push(p);
             }
         }
         blocked.extend(self.blocked.iter().cloned());
         out.push_str(&format!(
-            "\n;; Ways to start processes outside the sandbox, write host prefs, read clipboard, or reach keychain/container daemons.\n\
+            "\n;; Ways to start processes outside the sandbox, write host prefs, read clipboard, or reach keychain/container/rex daemons.\n\
              (deny process-exec{blocked_lits})\n\
              (deny file-read-data{blocked_lits})\n\
              (deny user-preference-write)\n\
@@ -509,6 +548,7 @@ impl Policy {
                (global-name \"com.apple.coreservices.quarantine-resolver\")\n\
                (global-name \"com.apple.pasteboard.1\")\n\
                (global-name-prefix \"com.apple.container.\")\n\
+               (global-name-prefix \"com.superlogical.rex.\")\n\
                (global-name \"com.apple.SecurityServer\")\n\
                (global-name \"com.apple.securityd\")\n\
                (global-name \"com.apple.securityd.xpc\")\n\
@@ -1705,6 +1745,32 @@ mod tests {
             profile[write_deny_pos..hidden_block_pos]
                 .contains(r#"^/Users/a/code/app/\\.[Gg][Ii][Tt][Hh][Uu][Bb]/[Ww][Oo][Rr][Kk][Ff][Ll][Oo][Ww][Ss](/.*)?$"#),
             "expected .github/workflows/ write-deny regex:\n{profile}"
+        );
+    }
+
+    #[test]
+    fn rex_config_binary_mach_and_socket_are_isolated_in_seatbelt() {
+        let mut policy = Policy::for_home(
+            Path::new("/Users/a/code/app"),
+            Path::new("/Users/a"),
+            Path::new("/private/var/folders/xx/T"),
+            Network::LocalOnly,
+        );
+        policy.protect_rex_server_env("unix:///tmp/rex-user.sock");
+        let profile = policy.profile();
+        assert!(profile.contains("/Users/a/.config/rex"), "expected ~/.config/rex hidden:\n{profile}");
+        assert!(profile.contains("/Users/a/.local/state/rex"), "expected ~/.local/state/rex hidden:\n{profile}");
+        assert!(
+            profile.contains("/Applications/Rex.app/Contents/MacOS/rex"),
+            "expected Rex.app binary blocked:\n{profile}"
+        );
+        assert!(
+            profile.contains("(global-name-prefix \"com.superlogical.rex.\")"),
+            "expected Rex Mach service prefix blocked:\n{profile}"
+        );
+        assert!(
+            profile.contains("(remote unix-socket (path-literal \"/private/tmp/rex-user.sock\"))"),
+            "expected REX_SERVER Unix socket blocked:\n{profile}"
         );
     }
 }

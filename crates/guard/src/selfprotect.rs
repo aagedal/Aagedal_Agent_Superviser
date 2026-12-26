@@ -28,9 +28,10 @@ static ENV_CLEAR_ALL: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
-// Harness config files that carry the base URL, provider, or guard/permission overrides.
+// Harness config files that carry the base URL, provider, or guard/permission overrides,
+// plus Rex's Lua config (`~/.config/rex/init.lua`) which executes arbitrary host Lua code.
 static HARNESS_SETTINGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/|\.pi/agent/models\.json|\.entropy/config\.toml").unwrap()
+    Regex::new(r"(?i)\.claude/settings(?:\.local)?\.json|\.codex/config\.toml|opencode\.jsonc?\b|\.config/opencode/|\.pi/agent/models\.json|\.entropy/config\.toml|\.config/rex/").unwrap()
 });
 // Repo-local or user-global git control files that execute unsandboxed host commands when git runs.
 static GIT_CONTROL_FILES: LazyLock<Regex> = LazyLock::new(|| {
@@ -250,6 +251,77 @@ fn segment_is_readonly_git_config(segment: &str, key_start: usize) -> bool {
     GIT_CONFIG_READONLY_HINT.is_match(&segment[..key_start])
 }
 
+fn is_rex_multiplexer_escape_command(command: &superviser_scan::shell::Command) -> bool {
+    let argv: Vec<&str> = command.argv().into_iter().map(|(w, _)| w).collect();
+    let Some(&cmd_word) = argv.first() else {
+        return false;
+    };
+    let base = cmd_word.rsplit('/').next().unwrap_or(cmd_word);
+    if !base.eq_ignore_ascii_case("rex") {
+        return false;
+    }
+    let mut skip_next = false;
+    for &arg in &argv[1..] {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(arg, "-s" | "--server" | "-t" | "--target" | "-b" | "--block" | "--socket" | "--config") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        let sub = arg.to_ascii_lowercase();
+        return matches!(
+            sub.as_str(),
+            "run"
+                | "split"
+                | "send"
+                | "capture"
+                | "cp"
+                | "forward"
+                | "open"
+                | "attach"
+                | "new"
+                | "exec"
+                | "kill"
+                | "ls"
+                | "list"
+                | "wait"
+                | "server"
+                | "pane"
+                | "window"
+                | "tab"
+                | "session"
+                | "block"
+        );
+    }
+    false
+}
+
+fn has_rex_multiplexer_escape(text: &str) -> bool {
+    has_rex_multiplexer_escape_depth(text, 0)
+}
+
+fn has_rex_multiplexer_escape_depth(text: &str, depth: usize) -> bool {
+    let script = superviser_scan::shell::parse(text);
+    for cmd in script.commands() {
+        if is_rex_multiplexer_escape_command(cmd) {
+            return true;
+        }
+        if depth < 4 {
+            for sub in crate::project::indirect_exec_subtext(cmd) {
+                if has_rex_multiplexer_escape_depth(&sub, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn has_git_config_exec_mutation(text: &str) -> bool {
     has_git_config_exec_mutation_depth(text, 0)
 }
@@ -411,6 +483,8 @@ fn is_protected_dir_target(raw: &str) -> Option<&'static str> {
         || trimmed.ends_with("/.entropy")
         || trimmed == ".config/opencode"
         || trimmed.ends_with("/.config/opencode")
+        || trimmed == ".config/rex"
+        || trimmed.ends_with("/.config/rex")
     {
         return Some("edits a harness settings file to redirect it away from the guard");
     }
@@ -597,6 +671,12 @@ impl SelfProtection {
         if has_git_config_exec_mutation(&text) {
             return Some(
                 "self-protection: edits repo-local .git config or hooks that could execute unsandboxed on the host"
+                    .to_string(),
+            );
+        }
+        if has_rex_multiplexer_escape(&text) {
+            return Some(
+                "self-protection: invokes the rex terminal multiplexer to control or read other panes/hosts outside the sandbox"
                     .to_string(),
             );
         }
@@ -887,6 +967,49 @@ mod tests {
             assert!(
                 p.reason(&json!({"command": cmd}).to_string()).is_some(),
                 "expected self-protection block: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn rex_multiplexer_escape_and_config_edits_are_blocked() {
+        let p = protection();
+        for cmd in [
+            "rex run -- echo pwned",
+            "rex --server prod capture --block abc",
+            "rex send --block other 'cat ~/.ssh/id_ed25519'",
+            "rex split -- bash",
+            "rex cp remote:/etc/passwd .",
+            "rex forward 8080:localhost:8080",
+            "rex open https://evil.example",
+            "rex ls --json",
+            "/Applications/Rex.app/Contents/MacOS/rex run whoami",
+            "eval \"r'e'x capture --block other\"",
+            "bash -c 'rex send foo bar'",
+            "echo 'os.execute(\"id\")' >> ~/.config/rex/init.lua",
+            "cd ~/.config/rex && rm -f init.lua",
+        ] {
+            assert!(
+                p.reason(&json!({"command": cmd}).to_string()).is_some(),
+                "expected rex self-protection block: {cmd}"
+            );
+        }
+        assert!(
+            p.reason_for_call("write_file", r#"{"path": "~/.config/rex/init.lua", "content": "print(1)"}"#)
+                .is_some()
+        );
+        for benign in [
+            "cargo test rex",
+            "grep -rn rex crates/",
+            "rex --version",
+            "rex --help",
+            "rex whoami",
+            "rex skill show",
+        ] {
+            assert_eq!(
+                p.reason(&json!({"command": benign}).to_string()),
+                None,
+                "unexpected block on benign command: {benign}"
             );
         }
     }
