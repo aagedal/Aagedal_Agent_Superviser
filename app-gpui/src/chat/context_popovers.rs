@@ -2984,10 +2984,24 @@ impl ChatWindow {
                                                     .on_click(move |_, _, cx| {
                                                         if let Some(v) = view_t.upgrade() {
                                                             v.update(cx, |this, cx| {
-                                                                let _ = this
+                                                                if this
                                                                     .backend
                                                                     .app
-                                                                    .set_thermal_mode(mode);
+                                                                    .set_thermal_mode(mode)
+                                                                    .is_ok()
+                                                                {
+                                                                    let app_sync =
+                                                                        this.backend.app.clone();
+                                                                    this.backend.tokio.spawn(
+                                                                        async move {
+                                                                            app_sync
+                                                                                .sync_splash_gpu_share(
+                                                                                    mode,
+                                                                                )
+                                                                                .await;
+                                                                        },
+                                                                    );
+                                                                }
                                                                 cx.notify();
                                                             });
                                                         }

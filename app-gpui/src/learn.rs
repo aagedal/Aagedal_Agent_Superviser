@@ -250,9 +250,9 @@ pub const SPLASH_CONCEPT: ConceptGuide = ConceptGuide {
     badge: "M3+ Speed",
     summary: "Splash (by Inco AI) is a specialized open-source inference engine built for Apple M3+ Macs that pairs precompiled Metal kernels with DFlash 2 block-diffusion speculative decoding.",
     details: &[
-        "Built for peak Apple Silicon throughput: Splash uses model-specific Metal kernels, low-bit KV decoding, and always-on DFlash 2 speculative decoding for much faster token generation and multi-request concurrency.",
+        "Built for peak Apple Silicon throughput: Splash uses model-specific Metal kernels, Neural Engine prefill, M5+ INT8 activations, automatic 4-bit KV (`nvfp4` on Qwen4, `q4_gs32_zpf16` on Muse Glimmer 1.5), live Energy Mode (`--gpu-share` / `POST /v1/gpu-share`), `--strict-thinking auto` tool-turn guards, and always-on DFlash 2 speculative decoding.",
         "On-demand download: Splash is not bundled with Agent Superviser. Choosing a Splash variant downloads the verified macOS binary automatically on first use, while `llama.cpp` remains the default.",
-        "Trade-offs vs. GGUF: requires an Apple M3 or newer Mac running macOS 26.4+, only supports selected model families, needs extra disk/RAM for its DFlash 2 draft, and has fewer precision/add-on knobs than `llama.cpp`.",
+        "Trade-offs vs. GGUF: requires an Apple M3 or newer Mac running macOS 26.4+, only supports selected model families (Qwen4, Muse Glimmer 1.5, Qwen3.8, Qwen3.6, Inkling 2), needs extra disk/RAM for its DFlash 2 draft, and has fewer precision/add-on knobs than `llama.cpp`.",
     ],
     tip: Some("Tip: Expand a model card in Settings → Models → Add models to compare GGUF, MLX, Splash, and MoEShift variants side by side."),
     related: &["runtime", "gguf", "mlx", "moeshift", "dflash", "speculative"],
@@ -282,7 +282,7 @@ pub const BASALT_CONCEPT: ConceptGuide = ConceptGuide {
     badge: "Blackwell GPU",
     summary: "Basalt is an open-source local inference engine built specifically for NVIDIA Blackwell GPUs (RTX 50-series sm_120 and DGX/RTX Spark sm_121) using native NVFP4/MXFP4 kernels and hybrid VRAM + host RAM MoE offloading.",
     details: &[
-        "Native Blackwell throughput: Basalt runs custom CUDA 13 kernels for NVFP4, MXFP4, and FP8/int8 KV caches with built-in speculative drafters (MTP, DSpark, DFlash 2) and dynamic vision encoding.",
+        "Native Blackwell throughput: Basalt runs custom CUDA 13 kernels for NVFP4, MXFP4, and FP8/INT8/NVFP4 KV caches with built-in speculative drafters (MTP, DSpark, DFlash 2) and dynamic vision encoding across Qwen4, Muse Glimmer 1.5, Mistral 5 Nano, Qwen3.8, Inkling 2, and Gemma 4.",
         "Hybrid VRAM + RAM MoE offloading: hot projections and KV cache stay in VRAM while overflow Mixture-of-Experts weights stream from pinned host RAM, so 35B–95B MoE models run on 16–32 GB RTX 50-series GPUs.",
         "Self-contained `.basalt` packs & on-demand install: each `.basalt` pack bundles weights, tokenizer, chat template, vision projector, and drafter. Choosing a Basalt variant downloads the verified GitHub release and provisions its Python environment via `uv sync` automatically.",
     ],

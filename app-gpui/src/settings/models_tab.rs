@@ -4821,17 +4821,29 @@ impl SettingsWindow {
                                                     this.backend.app.set_thermal_mode(mode)
                                                 {
                                                     this.set_notice(format!("{e:#}"), true, cx);
-                                                } else if prev.uses_cool_runtime_flags()
-                                                    != mode.uses_cool_runtime_flags()
-                                                    && !this.backend.app.loaded_models().is_empty()
-                                                {
-                                                    this.set_notice(
-                                                        "Thermal mode saved. Cooling pauses apply immediately; reload running llama.cpp models to update runtime flags.",
-                                                        false,
-                                                        cx,
-                                                    );
                                                 } else {
-                                                    cx.notify();
+                                                    let app_sync = this.backend.app.clone();
+                                                    this.backend.tokio.spawn(async move {
+                                                        app_sync.sync_splash_gpu_share(mode).await;
+                                                    });
+                                                    let has_running_llama = this
+                                                        .backend
+                                                        .app
+                                                        .loaded_models()
+                                                        .iter()
+                                                        .any(|(m, _)| m.model.format.is_gguf());
+                                                    if prev.uses_cool_runtime_flags()
+                                                        != mode.uses_cool_runtime_flags()
+                                                        && has_running_llama
+                                                    {
+                                                        this.set_notice(
+                                                            "Thermal mode saved. Cooling pauses and Splash Energy Mode apply immediately; reload running llama.cpp models to update runtime flags.",
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        cx.notify();
+                                                    }
                                                 }
                                             }))
                                         }),
@@ -6360,7 +6372,7 @@ fn format_tradeoff_copy(format: ModelFormat) -> (&'static str, &'static str) {
         ),
         ModelFormat::Splash => (
             "Fastest · M3+ Metal & DFlash 2 (on-demand)",
-            "Fastest decode and multi-agent concurrency on M3+ Macs (macOS 26.4+) using model-specific Metal kernels and DFlash 2 speculative decoding. Trades some quant/add-on flexibility for peak speed; downloads Splash on demand on first use.",
+            "Fastest decode and multi-agent concurrency on M3+ Macs (macOS 26.4+) using model-specific Metal kernels, DFlash 2 speculative decoding, 4-bit KV (nvfp4 / q4_gs32_zpf16), and live Energy Mode (--gpu-share). Trades some quant/add-on flexibility for peak speed; downloads Splash on demand on first use.",
         ),
         ModelFormat::Moeshift => (
             "Low RAM · SSD expert streaming (16 GB+ Macs)",

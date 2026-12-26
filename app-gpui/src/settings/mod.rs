@@ -2324,7 +2324,7 @@ impl SettingsWindow {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let _ = tokio::task::spawn_blocking(move || {
-                app.conversations.clear();
+                app.clear_conversation_caches();
             })
             .await;
             let _ = tx.send(());

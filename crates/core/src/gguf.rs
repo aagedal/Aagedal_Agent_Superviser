@@ -269,7 +269,13 @@ impl GgufInfo {
     }
 
     pub fn context_length(&self) -> Option<u64> {
-        self.int("context_length")
+        self.int("context_length").or_else(|| {
+            // Meta's official `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` omits `muse-glimmer.context_length`
+            // because its 13 full-attention layers are NoPE with a native 1M context window.
+            let lower = self.arch.to_ascii_lowercase();
+            (lower == "muse-glimmer" || lower == "muse_glimmer" || lower == "museglimmer")
+                .then_some(1_048_576)
+        })
     }
 
     /// The KV cache at f16, summed over the layers that keep one.
@@ -776,5 +782,31 @@ pub(crate) mod tests {
         // 20 physical layers + 16 looped layers = 36 KV slots; per slot = (512*2 + 64)*2 + 128*2*2 = 2176 + 512 = 2688
         assert_eq!(kv.fixed, 0);
         assert_eq!(kv.per_token, 36 * ((512 * 2 + 64) * 2 + 128 * 2 * 2));
+    }
+
+    #[test]
+    fn muse_glimmer_omitted_context_length_defaults_to_1m() {
+        let mut swa_pattern = Vec::new();
+        for i in 0..52 {
+            swa_pattern.push(if i % 4 == 3 { 0 } else { 1 });
+        }
+        let data = header(
+            "muse-glimmer",
+            &[
+                ("block_count", 52),
+                ("embedding_length", 6656),
+                ("attention.head_count", 32),
+                ("attention.head_count_kv", 2),
+                ("attention.key_length", 128),
+                ("attention.value_length", 128),
+                ("attention.sliding_window", 2048),
+            ],
+            &[("attention.sliding_window_pattern", swa_pattern)],
+        );
+        let info = parse(&data).unwrap();
+        assert_eq!(info.context_length(), Some(1_048_576));
+        let kv = info.kv_cache().unwrap();
+        assert_eq!(kv.per_token, 13 * 2 * 256 * 2);
+        assert_eq!(kv.fixed, 39 * (2048 + SWA_BATCH) * 2 * 256 * 2);
     }
 }

@@ -71,6 +71,7 @@ pub fn is_mlx_repo_file(path: &str) -> bool {
         || filename == "model.safetensors.index.json"
         || filename == "weights.safetensors.index.json"
         || filename == "config.json"
+        || filename == "packed_quant_config.json"
         || filename == "generation_config.json"
         || filename == "preprocessor_config.json"
         || filename == "processor_config.json"
@@ -1588,7 +1589,7 @@ pub fn args(config: &MlxServerConfig) -> Vec<String> {
                 "--log-level".into(),
                 "INFO".into(),
             ]);
-            if matches!(config.kv, KvType::Q8 | KvType::Q8K4V) {
+            if matches!(config.kv, KvType::Q8 | KvType::Q8K4V | KvType::Q4) {
                 // Attention on a quantized MLX KV cache is unfused, allocating a
                 // `prefill_step_size × context_length` score matrix; keeping step size at 512
                 // avoids eating back the memory saved by 8-bit KV quantization (per mlx-lm SERVER.md).
@@ -2801,5 +2802,40 @@ mod tests {
             Some("0.33.0")
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_muse_glimmer_1_5_mlx_config_and_recognizes_packed_quant_config() {
+        assert!(is_mlx_repo_file("packed_quant_config.json"));
+        let mut layer_types = Vec::new();
+        for i in 0..52 {
+            layer_types.push(if i % 4 == 3 { "full_attention" } else { "sliding_attention" });
+        }
+        let val = serde_json::json!({
+            "model_type": "muse_glimmer",
+            "quantization": { "group_size": 64, "bits": 4, "mode": "affine" },
+            "vision_config": { "hidden_size": 1408 },
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "num_hidden_layers": 52,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 2,
+                "head_dim": 128,
+                "hidden_size": 6656,
+                "max_position_embeddings": 1048576,
+                "sliding_window": 2048,
+                "layer_types": layer_types
+            }
+        });
+        let cfg = MlxConfig::parse(&val, "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit").unwrap();
+        assert_eq!(cfg.arch, "muse_glimmer_text");
+        assert_eq!(cfg.context_length, Some(1_048_576));
+        assert_eq!(cfg.bits, Some(4));
+        assert!(cfg.has_vision);
+        let kv = cfg.kv.expect("kv estimate");
+        // 13 full-attention layers × 2 kv_heads × 128 head_dim × 2 (K+V) × 2 (F16) = 13,312 B/token.
+        assert_eq!(kv.per_token, 13 * 2 * 128 * 2 * 2);
+        // 39 sliding-window layers × (2048 + 512) cells × 2 × 128 × 2 × 2 = 102,236,160 B.
+        assert_eq!(kv.fixed, 39 * (2048 + SWA_BATCH) * 2 * 128 * 2 * 2);
     }
 }

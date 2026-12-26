@@ -400,7 +400,7 @@ impl UsageHistoryStore {
             }
         }
 
-        summary.avg_tok_per_sec = (tps_count > 0).then(|| tps_sum / tps_count as f64);
+        summary.avg_tok_per_sec = (tps_count > 0).then_some(tps_sum / tps_count as f64);
         summary.estimated_cloud_savings_usd = estimate_cloud_savings_usd(
             summary.prompt_tokens,
             summary.cached_tokens,
@@ -417,7 +417,7 @@ impl UsageHistoryStore {
                         prompt_tokens,
                         completion_tokens,
                         cached_tokens,
-                        avg_tok_per_sec: (mc > 0).then(|| ms / mc as f64),
+                        avg_tok_per_sec: (mc > 0).then_some(ms / mc as f64),
                     }
                 },
             )

@@ -604,6 +604,15 @@ fn ple_lazy_bytes_from_meta(meta: &Value, gguf: &GgufInfo, has_engram_section: b
     }
 }
 
+fn meta_has_vision(meta: &Value) -> bool {
+    meta.get("gguf_kv")
+        .and_then(Value::as_object)
+        .is_some_and(|kv| {
+            kv.keys()
+                .any(|k| k.ends_with(".vision.block_count") || k.starts_with("clip.vision."))
+        })
+}
+
 /// Combines a parsed [`BasaltHeader`] with its `meta` JSON payload into [`BasaltFileInfo`].
 pub fn parse_file_info(header: BasaltHeader, meta_bytes: &[u8]) -> anyhow::Result<BasaltFileInfo> {
     let meta: Value =
@@ -614,8 +623,8 @@ pub fn parse_file_info(header: BasaltHeader, meta_bytes: &[u8]) -> anyhow::Resul
     let lazy_bytes = ple_in_gguf.saturating_add(engram_sec);
     let experts_bytes = header.experts_bytes();
     let vram_core_bytes = header.vram_core_bytes(ple_in_gguf);
-    let has_vision = header.has_vision();
-    let has_drafter = header.has_drafter();
+    let has_vision = header.has_vision() || meta_has_vision(&meta);
+    let has_drafter = header.has_drafter() || meta.get("drafter").is_some_and(Value::is_object);
     let context_length = gguf.context_length();
     let kv = gguf.kv_cache();
     let sampling = sampling_from_meta(&meta);
@@ -1401,6 +1410,9 @@ pub fn kv_flag_for_arch(arch: &str, kv: KvType) -> &'static str {
         || lower.contains("inkling")
         || lower.contains("hy4")
         || lower.contains("ernie");
+    let is_muse_glimmer = lower.contains("muse-glimmer")
+        || lower.contains("muse_glimmer")
+        || lower.contains("museglimmer");
     match kv {
         KvType::F16 => "fp16",
         KvType::Q8 => {
@@ -1412,6 +1424,17 @@ pub fn kv_flag_for_arch(arch: &str, kv: KvType) -> &'static str {
         }
         KvType::Q8K4V => {
             if lower.contains("qwen4") || lower.contains("qwen3") {
+                "k8v4"
+            } else if prefers_fp8 {
+                "fp8"
+            } else {
+                "int8"
+            }
+        }
+        KvType::Q4 => {
+            if is_muse_glimmer {
+                "nvfp4"
+            } else if lower.contains("qwen4") || lower.contains("qwen3") {
                 "k8v4"
             } else if prefers_fp8 {
                 "fp8"
@@ -1960,6 +1983,42 @@ mod tests {
 
         let v3_part2 = build_fake_basalt_header(3, 1, 0, 120_000_000_000, &[], &[]);
         assert!(BasaltHeader::parse(&v3_part2).is_err());
+
+        // Integrated vision tower (`*.vision.block_count`) and top-level `drafter` in `meta`
+        // (as in Muse Glimmer 1.5 packs without a separate `vision/*` section) are detected.
+        let integrated_hdr = BasaltHeader::parse(&build_fake_basalt_header(
+            2,
+            0,
+            0,
+            19_300_000_000,
+            &[("gguf", 0, 16 << 20, 19_275_000_000), ("meta", 0, 19_295_000_000, 1024)],
+            &[],
+        ))
+        .unwrap();
+        let integrated_meta = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "name": "Muse Glimmer 1.5 30B NVFP4",
+            "drafter": { "dir": "assistant" },
+            "gguf_kv": {
+                "general.architecture": "museglimmer",
+                "museglimmer.block_count": 52,
+                "museglimmer.context_length": 1048576,
+                "museglimmer.embedding_length": 6656,
+                "museglimmer.attention.head_count": 32,
+                "museglimmer.attention.head_count_kv": 2,
+                "museglimmer.attention.key_length": 128,
+                "museglimmer.attention.value_length": 128,
+                "museglimmer.vision.block_count": 27
+            }
+        });
+        let integrated = parse_file_info(
+            integrated_hdr,
+            &serde_json::to_vec(&integrated_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(integrated.has_vision);
+        assert!(integrated.has_drafter);
     }
 
     #[test]
@@ -1989,6 +2048,9 @@ mod tests {
     fn builds_v2_config_and_selects_kv_flag_per_arch() {
         assert_eq!(kv_flag_for_arch("qwen4exp", KvType::Q8), "int8");
         assert_eq!(kv_flag_for_arch("qwen4exp", KvType::Q8K4V), "k8v4");
+        assert_eq!(kv_flag_for_arch("museglimmer", KvType::Q8), "int8");
+        assert_eq!(kv_flag_for_arch("museglimmer", KvType::Q4), "nvfp4");
+        assert_eq!(kv_flag_for_arch("muse-glimmer", KvType::Q4), "nvfp4");
         assert_eq!(kv_flag_for_arch("gemma4", KvType::Q8), "fp8");
         assert_eq!(kv_flag_for_arch("nemochonk", KvType::Q8), "fp8");
         assert_eq!(kv_flag_for_arch("inkling2_loop", KvType::Q8), "fp8");

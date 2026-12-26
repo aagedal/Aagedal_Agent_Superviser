@@ -17,6 +17,7 @@ pub const PREFERRED: &[&str] = &[
     "Q4_K_M",
     "UD-Q4_K_M",
     "UD-Q4_K_XL",
+    "Q4_K",
     "Q4_K_S",
     "UD-Q4_K_S",
     "MXFP4_MOE",
@@ -222,6 +223,9 @@ mod tests {
         assert_eq!(label("Qwen3.5-4B-IQ4_XS.gguf").as_deref(), Some("IQ4_XS"));
         assert_eq!(label("x-UD-TQ1_0.gguf").as_deref(), Some("UD-TQ1_0"));
         assert_eq!(label("Muse-Spark-NVFP4.gguf").as_deref(), Some("NVFP4"));
+        assert_eq!(label("Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf").as_deref(), Some("Q4_K"));
+        assert!(allowed("Q4_K"));
+        assert_eq!(preferred(["Q8_0", "Q4_K"]), Some("Q4_K"));
         assert_eq!(label("README.md"), None);
     }
 

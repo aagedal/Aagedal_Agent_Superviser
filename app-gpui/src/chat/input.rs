@@ -1381,19 +1381,21 @@ impl ChatWindow {
         let mods = &keystroke.modifiers;
 
         // Snooze preset picker modal (`Esc` closes, `1`–`5` picks a preset immediately).
-        if let Some((pid, sid, _)) = self.snooze_picker_target.clone() {
-            if !mods.platform && !mods.control && !mods.alt {
-                if key == "escape" {
-                    self.snooze_picker_target = None;
-                    cx.notify();
-                    return true;
-                }
-                if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
-                    let wake_at = preset.wake_at_from(now_unix_secs());
-                    self.snooze_picker_target = None;
-                    self.snooze_chat(pid, sid, Some(wake_at), window, cx);
-                    return true;
-                }
+        if let Some((pid, sid, _)) = self.snooze_picker_target.clone()
+            && !mods.platform
+            && !mods.control
+            && !mods.alt
+        {
+            if key == "escape" {
+                self.snooze_picker_target = None;
+                cx.notify();
+                return true;
+            }
+            if let Some(preset) = SnoozePreset::ALL.iter().copied().find(|p| p.shortcut() == key) {
+                let wake_at = preset.wake_at_from(now_unix_secs());
+                self.snooze_picker_target = None;
+                self.snooze_chat(pid, sid, Some(wake_at), window, cx);
+                return true;
             }
         }
 
