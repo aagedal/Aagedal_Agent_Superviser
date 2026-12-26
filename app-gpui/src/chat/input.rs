@@ -1641,6 +1641,36 @@ impl ChatWindow {
             return false;
         }
 
+        // -2.75. File link quick-view / inline-edit modal handles Esc and ⌘S cleanly.
+        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
+            let is_editing = self.file_modal.as_ref().is_some_and(|m| m.editing);
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                if let Some(modal) = self.file_modal.as_mut()
+                    && modal.editing
+                {
+                    modal.editing = false;
+                    modal.error = None;
+                    cx.notify();
+                    return true;
+                }
+                self.file_modal = None;
+                self.file_modal_loading = None;
+                self.focus_composer(window, cx);
+                cx.notify();
+                return true;
+            }
+            if is_editing
+                && (mods.platform || mods.control)
+                && !mods.alt
+                && !mods.shift
+                && key == "s"
+            {
+                self.save_file_modal(window, cx);
+                return true;
+            }
+            return !is_editing && !mods.platform && !mods.control;
+        }
+
         // -2.7. Shortcuts help modal traps non-dismiss keys.
         if self.show_shortcuts_help {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
@@ -2175,8 +2205,18 @@ impl ChatWindow {
             return true;
         }
 
-        // Prompt Stash (`⌘S` / `Ctrl+S` in composer), `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
+        // Prompt Stash (`⌘S` / `Ctrl+S` in composer), inline file modal save (`⌘S` while editing),
+        // `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
         let primary_mod = mods.platform || mods.control;
+        if primary_mod
+            && !mods.alt
+            && !mods.shift
+            && key == "s"
+            && self.file_modal.as_ref().is_some_and(|m| m.editing)
+        {
+            self.save_file_modal(window, cx);
+            return true;
+        }
         if composer_focused && primary_mod && !mods.alt && !mods.shift && key == "s" {
             self.handle_prompt_stash_shortcut(window, cx);
             return true;
@@ -2420,6 +2460,21 @@ impl ChatWindow {
         }
         if self.show_command_palette {
             self.close_command_palette(window, cx);
+            return;
+        }
+        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
+            if let Some(modal) = self.file_modal.as_mut()
+                && modal.editing
+            {
+                modal.editing = false;
+                modal.error = None;
+                cx.notify();
+                return;
+            }
+            self.file_modal = None;
+            self.file_modal_loading = None;
+            self.focus_composer(window, cx);
+            cx.notify();
             return;
         }
         if self.show_shortcuts_help {

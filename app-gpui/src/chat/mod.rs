@@ -492,6 +492,10 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
+    file_modal: Option<file_viewer::FileModalState>,
+    file_modal_loading: Option<String>,
+    file_modal_gen: u64,
+    file_modal_editor: Entity<TextareaState>,
     pending_user_questions_by_session:
         HashMap<String, std::collections::VecDeque<ask_user_card::PendingUserQuestion>>,
     ask_user_other_input: Entity<InputState>,
@@ -972,6 +976,12 @@ impl ChatWindow {
         });
         let files_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter workspace files…")
+        });
+        let file_modal_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Edit file content…")
+                .rows(20)
+                .auto_grow(16, 40)
         });
         let diff_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Write an inline review comment… (Enter to add)")
@@ -1694,6 +1704,10 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
+            file_modal: None,
+            file_modal_loading: None,
+            file_modal_gen: 0,
+            file_modal_editor,
             pending_user_questions_by_session: HashMap::new(),
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
@@ -11527,6 +11541,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_recent_switcher, |root| {
                 root.child(self.render_recent_switcher(p, is_dark, cx))
+            })
+            .when(self.file_modal.is_some() || self.file_modal_loading.is_some(), |root| {
+                root.child(self.render_file_modal(p, is_dark, window, cx))
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, window, cx))

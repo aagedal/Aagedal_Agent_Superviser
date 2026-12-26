@@ -42,6 +42,35 @@ pub(super) struct ViewedFile {
     pub(super) is_binary: bool,
     pub(super) byte_len: u64,
     pub(super) highlight_line: Option<usize>,
+    /// Optional 1-indexed `(anchor, end)` line selection for multi-line quoting into composer.
+    pub(super) selection: Option<(usize, usize)>,
+}
+
+impl ViewedFile {
+    pub(super) fn select_line(&mut self, line: usize, extend: bool) {
+        if extend
+            && let Some((anchor, _)) = self.selection
+        {
+            self.selection = Some((anchor, line));
+        } else {
+            self.selection = Some((line, line));
+        }
+        self.highlight_line = Some(line);
+    }
+
+    pub(super) fn selected_range(&self) -> Option<(usize, usize)> {
+        self.selection.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+    }
+}
+
+/// Modal quick-view & inline edit state for file links clicked in chat or terminal output
+/// (preserves the active Diff / Preview / Desk tab in the right-hand Workspace Dock).
+#[derive(Clone, Debug)]
+pub(super) struct FileModalState {
+    pub(super) file: ViewedFile,
+    pub(super) editing: bool,
+    pub(super) saving: bool,
+    pub(super) error: Option<String>,
 }
 
 /// Token classification for lightweight per-line syntax highlighting.
@@ -540,6 +569,7 @@ impl ChatWindow {
                             is_binary: preview.is_binary,
                             byte_len: preview.byte_len,
                             highlight_line: target_line,
+                            selection: target_line.map(|l| (l, l)),
                         });
                         this.file_viewer_error = None;
                     }
@@ -551,6 +581,711 @@ impl ChatWindow {
             });
         })
         .detach();
+    }
+
+    /// Opens a workspace file in the dedicated quick-view & inline-edit modal dialog without
+    /// replacing the active Diff, Preview, or Desk tab in the right-hand Workspace Dock.
+    pub(super) fn open_file_in_modal(
+        &mut self,
+        raw_path: String,
+        explicit_line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_in_modal_with_edit(raw_path, explicit_line, false, window, cx);
+    }
+
+    pub(super) fn open_file_in_modal_with_edit(
+        &mut self,
+        raw_path: String,
+        explicit_line: Option<usize>,
+        start_editing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (clean_path, parsed_line) = files::parse_file_line_ref(&raw_path);
+        let target_line = explicit_line.or(parsed_line);
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let sid = self.active_session.clone();
+        self.file_modal = None;
+        self.file_modal_loading = Some(clean_path.clone());
+        self.file_modal_gen = self.file_modal_gen.wrapping_add(1);
+        let req_gen = self.file_modal_gen;
+        let app = self.backend.app.clone();
+        let pid_check = pid.clone();
+        let sid_check = sid.clone();
+        let path_bg = clean_path.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                files::read_project_file_for_chat(&app, &pid, sid.as_deref(), &path_bg)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.file_modal_gen != req_gen
+                    || this.selected_project.as_deref() != Some(pid_check.as_str())
+                    || this.active_session != sid_check
+                {
+                    return;
+                }
+                this.file_modal_loading = None;
+                match res {
+                    Ok(preview) => {
+                        let content = preview.content.clone();
+                        let can_edit = start_editing && !preview.is_binary && !preview.truncated;
+                        let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                        this.file_modal = Some(FileModalState {
+                            file: ViewedFile {
+                                path: preview.path,
+                                lines,
+                                truncated: preview.truncated,
+                                is_binary: preview.is_binary,
+                                byte_len: preview.byte_len,
+                                highlight_line: target_line,
+                                selection: target_line.map(|l| (l, l)),
+                            },
+                            editing: can_edit,
+                            saving: false,
+                            error: None,
+                        });
+                        if can_edit {
+                            this.file_modal_editor.update(cx, |ed, cx| {
+                                ed.set_value(content, window, cx);
+                                ed.focus(window, cx);
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        this.show_toast(err, None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn enter_file_modal_edit_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.file_modal.as_mut() else {
+            return;
+        };
+        if modal.file.is_binary || modal.file.truncated {
+            modal.error = Some("Only non-truncated text files can be edited inline.".into());
+            cx.notify();
+            return;
+        }
+        let body = modal.file.lines.join("\n");
+        modal.editing = true;
+        modal.error = None;
+        self.file_modal_editor.update(cx, |ed, cx| {
+            ed.set_value(body, window, cx);
+            ed.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn save_file_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let sid = self.active_session.clone();
+        let Some(modal) = self.file_modal.as_mut() else {
+            return;
+        };
+        if !modal.editing || modal.saving {
+            return;
+        }
+        let path = modal.file.path.clone();
+        let new_content = self.file_modal_editor.read(cx).value().to_string();
+        modal.saving = true;
+        modal.error = None;
+        let req_gen = self.file_modal_gen;
+        let app = self.backend.app.clone();
+        let path_bg = path.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                files::save_project_file_for_chat(
+                    &app,
+                    &pid,
+                    sid.as_deref(),
+                    &path_bg,
+                    &new_content,
+                )
+                .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.file_modal_gen != req_gen {
+                    return;
+                }
+                let Some(modal) = this.file_modal.as_mut() else {
+                    return;
+                };
+                modal.saving = false;
+                match res {
+                    Ok(preview) => {
+                        let lines: Vec<String> = preview.content.lines().map(str::to_string).collect();
+                        let saved_path = preview.path.clone();
+                        modal.file.lines = lines.clone();
+                        modal.file.byte_len = preview.byte_len;
+                        modal.file.truncated = preview.truncated;
+                        modal.editing = false;
+                        modal.error = None;
+                        if let Some(viewed) = this.viewed_file.as_mut()
+                            && viewed.path == saved_path
+                        {
+                            viewed.lines = lines;
+                            viewed.byte_len = preview.byte_len;
+                            viewed.truncated = preview.truncated;
+                        }
+                        this.refresh_git(false, cx);
+                        this.refresh_diff_drawer(cx);
+                        this.show_toast(format!("Saved `{saved_path}`."), None, cx);
+                        this.focus_composer(window, cx);
+                    }
+                    Err(err) => {
+                        modal.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Quotes a 1-indexed inclusive line range from a workspace file directly into the composer
+    /// as a clean quote chip (`@path:start-end` + selected snippet).
+    pub(super) fn quote_file_lines_into_composer(
+        &mut self,
+        path: &str,
+        start: usize,
+        end: usize,
+        lines: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.alloc_image_id();
+        let quote = side_chat::AssistantQuote::from_file_lines(id, path, start, end, lines);
+        let label = quote.label.clone();
+        self.pending_quotes.push(quote);
+        self.show_toast(format!("Quoted `{label}` into composer."), None, cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Copies the actual workspace file object onto the OS clipboard so the user can paste it
+    /// straight into Finder, Slack, or Mail.
+    pub(super) fn copy_file_to_finder_clipboard(
+        &mut self,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pid) = self.selected_project.clone() else {
+            return;
+        };
+        let sid = self.active_session.clone();
+        let app = self.backend.app.clone();
+        let path_label = path.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                files::copy_project_file_to_clipboard_for_chat(&app, &pid, sid.as_deref(), &path)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(_) => this.show_toast(
+                    format!("Copied file `{path_label}` to clipboard (paste into Finder or Slack)."),
+                    None,
+                    cx,
+                ),
+                Err(err) => this.show_toast(err, None, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Renders the quick-view & inline-edit File Link Modal Dialog.
+    pub(super) fn render_file_modal(
+        &self,
+        p: crate::theme::Palette,
+        is_dark: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mono_font = crate::design::font::mono();
+        let ed_lbl = self.effective_editor_label();
+
+        div()
+            .id("file-link-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(hsla(0.0, 0.0, 0.0, if is_dark { 0.56 } else { 0.36 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.file_modal.as_ref().is_some_and(|m| m.editing) {
+                    return;
+                }
+                this.file_modal = None;
+                this.file_modal_loading = None;
+                this.focus_composer(window, cx);
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("file-link-modal-card")
+                    .w(px(780.0))
+                    .max_w_full()
+                    .h(px(580.0))
+                    .max_h_full()
+                    .rounded(px(12.0))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.line)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .when_some(self.file_modal_loading.clone(), |card, loading| {
+                        card.child(
+                            v_flex()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(p.muted)
+                                        .child(format!("Loading `{loading}`…")),
+                                ),
+                        )
+                    })
+                    .when_some(self.file_modal.as_ref(), |card, modal| {
+                        let viewed = &modal.file;
+                        let lang = detect_syntax_lang(&viewed.path);
+                        let line_count = viewed.lines.len();
+                        let sel_range = viewed.selected_range();
+                        let path_copy = viewed.path.clone();
+                        let path_file_copy = viewed.path.clone();
+                        let path_dock = viewed.path.clone();
+                        let path_ed = viewed.path.clone();
+                        let path_finder = viewed.path.clone();
+                        let path_quote = viewed.path.clone();
+                        let lines_quote = viewed.lines.clone();
+                        let editing = modal.editing;
+                        let saving = modal.saving;
+                        let can_edit = !viewed.is_binary && !viewed.truncated;
+
+                        card.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .gap_2()
+                                .items_center()
+                                .justify_between()
+                                .bg(p.surface_subtle)
+                                .border_b_1()
+                                .border_color(p.line)
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Icon::new(IconName::FileText)
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family(mono_font)
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(viewed.path.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(p.muted)
+                                                .child(format!("{line_count}L")),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(!editing, |row| {
+                                            row.when_some(sel_range, |r, (lo, hi)| {
+                                                let lbl = if lo == hi {
+                                                    format!("Quote L{lo}")
+                                                } else {
+                                                    format!("Quote L{lo}–L{hi}")
+                                                };
+                                                let pq = path_quote.clone();
+                                                let lq = lines_quote.clone();
+                                                r.child(
+                                                    Button::new("file-modal-quote-lines")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .icon(IconName::MessageSquareDiff)
+                                                        .label(lbl)
+                                                        .tooltip("Quote selected lines into composer")
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.quote_file_lines_into_composer(
+                                                                    &pq, lo, hi, &lq, window, cx,
+                                                                );
+                                                                this.file_modal = None;
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .when(can_edit, |r| {
+                                                r.child(
+                                                    Button::new("file-modal-edit")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Edit")
+                                                        .tooltip("Edit this file inline")
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.enter_file_modal_edit_mode(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("file-modal-dock")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Dock")
+                                                    .tooltip("Open in right-hand Files dock")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            let line = this
+                                                                .file_modal
+                                                                .as_ref()
+                                                                .and_then(|m| m.file.highlight_line);
+                                                            this.file_modal = None;
+                                                            this.open_file_in_viewer(
+                                                                path_dock.clone(),
+                                                                line,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("file-modal-copy-file")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Copy file")
+                                                    .tooltip("Copy file object to clipboard for Finder / Slack")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.copy_file_to_finder_clipboard(
+                                                                path_file_copy.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("file-modal-copy-path")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Copy)
+                                                    .tooltip("Copy relative path")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    path_copy.clone(),
+                                                                ),
+                                                            );
+                                                            this.show_toast(
+                                                                format!("Copied `{path_copy}`."),
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .when_some(ed_lbl.clone(), |r, ed| {
+                                                r.child(
+                                                    Button::new("file-modal-open-editor")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label(ed.clone())
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.open_project_file(
+                                                                    path_ed.clone(),
+                                                                    "editor",
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("file-modal-finder")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::FolderOpen)
+                                                    .tooltip("Reveal in Finder")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.open_project_file(
+                                                                path_finder.clone(),
+                                                                "finder",
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .when(editing, |row| {
+                                            row.child(
+                                                Button::new("file-modal-save")
+                                                    .primary()
+                                                    .xsmall()
+                                                    .disabled(saving)
+                                                    .label(if saving { "Saving…" } else { "Save (⌘S)" })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_file_modal(window, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("file-modal-cancel-edit")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Cancel")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(m) = this.file_modal.as_mut() {
+                                                            m.editing = false;
+                                                            m.error = None;
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("file-modal-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Close)
+                                                .tooltip("Close (Esc)")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.file_modal = None;
+                                                    this.file_modal_loading = None;
+                                                    this.focus_composer(window, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .when_some(modal.error.clone(), |c, err| {
+                            c.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .px_3()
+                                    .py_1p5()
+                                    .bg(p.bad.opacity(0.12))
+                                    .border_b_1()
+                                    .border_color(p.bad.opacity(0.35))
+                                    .text_xs()
+                                    .text_color(p.bad)
+                                    .child(err),
+                            )
+                        })
+                        .child(if editing {
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .p_2p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .font_family(mono_font)
+                                        .child(Textarea::new(&self.file_modal_editor).h_full()),
+                                )
+                                .into_any_element()
+                        } else if viewed.is_binary {
+                            div()
+                                .p_4()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "Binary file ({}) — open in an external app or Finder to inspect.",
+                                    attachments::format_bytes(viewed.byte_len as usize)
+                                ))
+                                .into_any_element()
+                        } else {
+                            let visible_count = line_count.min(1200);
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .px_3()
+                                        .py_1()
+                                        .bg(p.surface_subtle.opacity(0.6))
+                                        .border_b_1()
+                                        .border_color(p.line.opacity(0.45))
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child("Click a line number to select · Shift+click to select a range to quote"),
+                                )
+                                .child(
+                                    div()
+                                        .id("file-modal-code-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .w_full()
+                                        .overflow_y_scroll()
+                                        .child(
+                                            v_flex().w_full().py_1p5().children(
+                                                viewed
+                                                    .lines
+                                                    .iter()
+                                                    .take(visible_count)
+                                                    .enumerate()
+                                                    .map(|(idx, line)| {
+                                                        let line_no = idx + 1;
+                                                        let is_selected = sel_range.is_some_and(
+                                                            |(lo, hi)| {
+                                                                line_no >= lo && line_no <= hi
+                                                            },
+                                                        );
+                                                        let is_target = viewed.highlight_line
+                                                            == Some(line_no);
+                                                        h_flex()
+                                                            .id(("fm-line", idx))
+                                                            .w_full()
+                                                            .min_w_0()
+                                                            .items_start()
+                                                            .px_2()
+                                                            .py(px(0.5))
+                                                            .bg(if is_selected || is_target {
+                                                                p.accent.opacity(if is_dark {
+                                                                    0.20
+                                                                } else {
+                                                                    0.14
+                                                                })
+                                                            } else {
+                                                                hsla(0.0, 0.0, 0.0, 0.0)
+                                                            })
+                                                            .hover(move |d| d.bg(p.hover))
+                                                            .child(
+                                                                div()
+                                                                    .id(("fm-lno", idx))
+                                                                    .w(px(44.0))
+                                                                    .flex_shrink_0()
+                                                                    .pr_2p5()
+                                                                    .text_right()
+                                                                    .cursor_pointer()
+                                                                    .font_family(mono_font)
+                                                                    .text_size(px(10.5))
+                                                                    .line_height(px(17.0))
+                                                                    .text_color(if is_selected || is_target {
+                                                                        p.accent
+                                                                    } else {
+                                                                        p.muted.opacity(0.65)
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                                            if let Some(m) = this.file_modal.as_mut() {
+                                                                                m.file.select_line(line_no, ev.modifiers.shift);
+                                                                            }
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )
+                                                                    .child(line_no.to_string()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .font_family(mono_font)
+                                                                    .text_size(px(11.5))
+                                                                    .line_height(px(17.0))
+                                                                    .child(if line.is_empty() {
+                                                                        div().child(" ")
+                                                                    } else {
+                                                                        render_syntax_line(
+                                                                            line, lang, p, is_dark,
+                                                                        )
+                                                                    }),
+                                                            )
+                                                    }),
+                                            ),
+                                        ),
+                                )
+                                .into_any_element()
+                        })
+                    }),
+            )
     }
 
     /// Renders the single unified right-hand Workspace Dock hosting `Workspace`, `Diff`, `Files`,
@@ -863,12 +1598,18 @@ impl ChatWindow {
         if let Some(ref viewed) = self.viewed_file {
             let lang = detect_syntax_lang(&viewed.path);
             let path_copy = viewed.path.clone();
+            let path_file_copy = viewed.path.clone();
+            let path_edit_modal = viewed.path.clone();
             let path_ask = viewed.path.clone();
             let path_ed = viewed.path.clone();
             let path_finder = viewed.path.clone();
             let ed_lbl = self.effective_editor_label();
             let line_count = viewed.lines.len();
             let highlight_line = viewed.highlight_line;
+            let sel_range = viewed.selected_range();
+            let lines_for_quote = viewed.lines.clone();
+            let path_for_quote = viewed.path.clone();
+            let can_edit_inline = !viewed.is_binary && !viewed.truncated;
             const MAX_RENDER_LINES: usize = 600;
             let show_all = self.file_viewer_untruncated;
             let min_needed = highlight_line
@@ -941,28 +1682,83 @@ impl ChatWindow {
                                 .flex_shrink_0()
                                 .gap_0p5()
                                 .items_center()
+                                .when_some(sel_range, |row, (lo, hi)| {
+                                    let lbl = if lo == hi {
+                                        format!("Quote L{lo}")
+                                    } else {
+                                        format!("Quote L{lo}–L{hi}")
+                                    };
+                                    let pq = path_for_quote.clone();
+                                    let lq = lines_for_quote.clone();
+                                    row.child(
+                                        Button::new("file-viewer-quote-range")
+                                            .primary()
+                                            .xsmall()
+                                            .icon(IconName::MessageSquareDiff)
+                                            .label(lbl)
+                                            .tooltip("Quote selected lines into composer (Shift+click line numbers for a range)")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.quote_file_lines_into_composer(
+                                                    &pq, lo, hi, &lq, window, cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(sel_range.is_none(), |row| {
+                                    row.child(
+                                        Button::new("file-viewer-ask")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::MessageSquareDiff)
+                                            .label("Ask")
+                                            .tooltip("Mention this file in the composer")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let cur = this.composer.read(cx).value().to_string();
+                                                let mention = format!("@{path_ask} ");
+                                                let next = if cur.trim().is_empty() {
+                                                    mention
+                                                } else if cur.ends_with(char::is_whitespace) {
+                                                    format!("{cur}{mention}")
+                                                } else {
+                                                    format!("{cur} {mention}")
+                                                };
+                                                this.composer.update(cx, |s, cx| {
+                                                    s.set_value(next, window, cx);
+                                                    s.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(can_edit_inline, |row| {
+                                    row.child(
+                                        Button::new("file-viewer-inline-edit")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Edit")
+                                            .tooltip("Open inline editor dialog for this file")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_file_in_modal_with_edit(
+                                                    path_edit_modal.clone(),
+                                                    highlight_line,
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    Button::new("file-viewer-ask")
+                                    Button::new("file-viewer-copy-file")
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::MessageSquareDiff)
-                                        .label("Ask")
-                                        .tooltip("Mention this file in the composer")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let cur = this.composer.read(cx).value().to_string();
-                                            let mention = format!("@{path_ask} ");
-                                            let next = if cur.trim().is_empty() {
-                                                mention
-                                            } else if cur.ends_with(char::is_whitespace) {
-                                                format!("{cur}{mention}")
-                                            } else {
-                                                format!("{cur} {mention}")
-                                            };
-                                            this.composer.update(cx, |s, cx| {
-                                                s.set_value(next, window, cx);
-                                                s.focus(window, cx);
-                                            });
-                                            cx.notify();
+                                        .label("Copy file")
+                                        .tooltip("Copy file object to clipboard for Finder / Slack")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.copy_file_to_finder_clipboard(
+                                                path_file_copy.clone(),
+                                                cx,
+                                            );
                                         })),
                                 )
                                 .child(
@@ -1064,6 +1860,8 @@ impl ChatWindow {
                                 .children(viewed.lines.iter().take(visible_count).enumerate().map(
                                     |(idx, line)| {
                                         let line_no = idx + 1;
+                                        let is_selected = sel_range
+                                            .is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
                                         let is_target = highlight_line == Some(line_no);
                                         let cite_path = path_for_lines.clone();
                                         h_flex()
@@ -1073,7 +1871,7 @@ impl ChatWindow {
                                             .items_start()
                                             .px_2()
                                             .py(px(0.5))
-                                            .bg(if is_target {
+                                            .bg(if is_selected || is_target {
                                                 p.accent.opacity(if is_dark { 0.18 } else { 0.14 })
                                             } else {
                                                 hsla(0.0, 0.0, 0.0, 0.0)
@@ -1090,36 +1888,26 @@ impl ChatWindow {
                                                     .font_family(mono_font)
                                                     .text_size(px(10.5))
                                                     .line_height(px(17.0))
-                                                    .text_color(if is_target {
+                                                    .text_color(if is_selected || is_target {
                                                         p.accent
                                                     } else {
                                                         p.muted.opacity(0.65)
                                                     })
                                                     .tooltip(move |w, cx| {
                                                         Tooltip::new(format!(
-                                                            "Cite @{cite_path}:{line_no} in composer"
+                                                            "Click to select @{cite_path}:{line_no} · Shift+click to select a range"
                                                         ))
                                                         .build(w, cx)
                                                     })
-                                                    .on_click({
-                                                        let cite_click = path_for_lines.clone();
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            let cur = this.composer.read(cx).value().to_string();
-                                                            let mention = format!("@{cite_click}:{line_no} ");
-                                                            let next = if cur.trim().is_empty() {
-                                                                mention
-                                                            } else if cur.ends_with(char::is_whitespace) {
-                                                                format!("{cur}{mention}")
-                                                            } else {
-                                                                format!("{cur} {mention}")
-                                                            };
-                                                            this.composer.update(cx, |s, cx| {
-                                                                s.set_value(next, window, cx);
-                                                                s.focus(window, cx);
-                                                            });
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                                            if let Some(vf) = this.viewed_file.as_mut() {
+                                                                vf.select_line(line_no, ev.modifiers.shift);
+                                                            }
                                                             cx.notify();
-                                                        })
-                                                    })
+                                                        }),
+                                                    )
                                                     .child(line_no.to_string()),
                                             )
                                             .child(
@@ -1365,5 +2153,32 @@ mod tests {
         let json = highlight_code_line(r#"  "name": "superviser""#, SyntaxLang::Data);
         assert!(json.iter().any(|(t, k)| t == "\"name\"" && *k == SyntaxKind::Key));
         assert!(json.iter().any(|(t, k)| t == "\"superviser\"" && *k == SyntaxKind::StringLit));
+    }
+
+    #[test]
+    fn line_range_selection_and_quote_chip_work_in_both_directions() {
+        let mut vf = ViewedFile {
+            path: "src/lib.rs".into(),
+            lines: vec![
+                "line 1".into(),
+                "line 2".into(),
+                "line 3".into(),
+                "line 4".into(),
+            ],
+            truncated: false,
+            is_binary: false,
+            byte_len: 28,
+            highlight_line: None,
+            selection: None,
+        };
+        vf.select_line(3, false);
+        assert_eq!(vf.selected_range(), Some((3, 3)));
+        vf.select_line(1, true);
+        assert_eq!(vf.selected_range(), Some((1, 3)));
+
+        let q = side_chat::AssistantQuote::from_file_lines(7, &vf.path, 3, 1, &vf.lines);
+        assert_eq!(q.label, "src/lib.rs:1-3");
+        assert!(q.excerpt.contains("`@src/lib.rs:1-3`"));
+        assert!(q.excerpt.contains("line 1\nline 2\nline 3"));
     }
 }

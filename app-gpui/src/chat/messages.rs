@@ -2568,11 +2568,11 @@ impl ChatWindow {
                                                     .text_color(p.accent)
                                                     .hover(|d| d.underline())
                                                     .tooltip(|w, cx| {
-                                                        Tooltip::new("Open in built-in Files viewer")
+                                                        Tooltip::new("Quick-view & edit file in dialog (preserves active dock tab)")
                                                             .build(w, cx)
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.open_file_in_viewer(p_view.clone(), None, cx);
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.open_file_in_modal(p_view.clone(), None, window, cx);
                                                     }))
                                                     .child(label)
                                             })
