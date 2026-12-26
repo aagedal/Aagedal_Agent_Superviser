@@ -26,6 +26,7 @@ pub mod speech;
 pub mod state;
 pub mod subagents;
 pub mod threads;
+pub mod usage_history;
 
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{
@@ -94,6 +95,10 @@ pub use threads::{
     AgentRole, AgentRoleEngine, AgentRoleTarget, AgentRolesConfig, ReferencedThread,
     ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,
     format_referenced_threads_prompt,
+};
+pub use usage_history::{
+    DailyModelUsage, DailyUsage, ModelUsageTotal, UsageHistoryStore, UsagePeriod, UsageSummary,
+    estimate_cloud_savings_usd,
 };
 pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{

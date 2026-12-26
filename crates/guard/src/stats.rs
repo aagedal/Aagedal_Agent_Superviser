@@ -20,6 +20,21 @@ pub const MAX_RECENT_REQUESTS: usize = 50;
 /// Callback invoked whenever proxy connection stats change (request started, finished, or reset).
 pub type StatsHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Usage telemetry emitted once when an authenticated proxy request finishes.
+#[derive(Debug, Clone)]
+pub struct CompletedRequestUsage {
+    pub model: Option<String>,
+    pub is_model_request: bool,
+    pub succeeded: bool,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub tok_per_sec: Option<f64>,
+}
+
+/// Callback invoked once per completed authenticated proxy request (used for persistent history).
+pub type RequestCompletedHook = Arc<dyn Fn(CompletedRequestUsage) + Send + Sync>;
+
 /// High-level API protocol inferred from the request path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,10 +491,19 @@ pub struct ProxyStats {
     next_id: AtomicU64,
     inner: Mutex<StatsInner>,
     on_change: Option<StatsHook>,
+    on_request_completed: Option<RequestCompletedHook>,
 }
 
 impl ProxyStats {
     pub fn new(listen_addr: SocketAddr, on_change: Option<StatsHook>) -> Self {
+        Self::with_hooks(listen_addr, on_change, None)
+    }
+
+    pub fn with_hooks(
+        listen_addr: SocketAddr,
+        on_change: Option<StatsHook>,
+        on_request_completed: Option<RequestCompletedHook>,
+    ) -> Self {
         Self {
             next_id: AtomicU64::new(1),
             inner: Mutex::new(StatsInner {
@@ -512,6 +536,7 @@ impl ProxyStats {
                 recent: VecDeque::new(),
             }),
             on_change,
+            on_request_completed,
         }
     }
 
@@ -1082,6 +1107,20 @@ impl RequestTracker {
                 error: self.error.as_deref().map(|e| truncate_label(e, 512)),
             });
             inner.recent.truncate(MAX_RECENT_REQUESTS);
+        }
+
+        if !self.is_unauthorized
+            && let Some(hook) = &self.stats.on_request_completed
+        {
+            hook(CompletedRequestUsage {
+                model: self.model.clone(),
+                is_model_request: self.is_model_request,
+                succeeded: is_success,
+                prompt_tokens: self.usage.prompt_tokens.unwrap_or(0),
+                completion_tokens: self.usage.completion_tokens.unwrap_or(0),
+                cached_tokens: self.usage.cached_tokens.unwrap_or(0),
+                tok_per_sec,
+            });
         }
 
         self.stats.notify();

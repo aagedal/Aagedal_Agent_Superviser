@@ -27,8 +27,8 @@ pub use proxy::{
     BeforeCallHook, GuardServer, LoadModelHook, McpHook, PrMcpHook, ProxyOptions, UpstreamTarget,
 };
 pub use stats::{
-    ActiveRequestInfo, ApiProtocol, ClientStats, ModelStats, ProxyStatsSnapshot, RequestLogEntry,
-    StatsHook,
+    ActiveRequestInfo, ApiProtocol, ClientStats, CompletedRequestUsage, ModelStats,
+    ProxyStatsSnapshot, RequestCompletedHook, RequestLogEntry, StatsHook,
 };
 
 /// `value` as JSON without whitespace, non-ASCII kept as is.

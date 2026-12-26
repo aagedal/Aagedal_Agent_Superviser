@@ -139,6 +139,11 @@ impl Paths {
         self.data.join("model-stats.json")
     }
 
+    /// Persistent daily local usage history (tokens, requests, per-model totals, guard counts).
+    pub fn usage_history(&self) -> PathBuf {
+        self.data.join("usage-history.json")
+    }
+
     /// Root folder where per-thread Git worktrees are checked out. Kept outside `paths.data` and
     /// `paths.cache` (which macOS Seatbelt hides from the sandbox) so sandboxed agents can read,
     /// edit, and build inside their own worktree while the main checkout stays untouched.

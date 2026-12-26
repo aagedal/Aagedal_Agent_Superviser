@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         on_model_call: None,
         on_load_model: None,
         on_stats_change: None,
+        on_request_completed: None,
         on_mcp_request: None,
         on_pr_mcp_request: None,
         on_threads_mcp_request: None,
