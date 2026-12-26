@@ -459,11 +459,21 @@ impl WhisperServerClient {
     }
 }
 
+/// Hard cap on localhost `whisper-server` HTTP responses (16 MiB) to avoid unbounded reads.
+const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn read_http_response(stream: &mut impl Read) -> anyhow::Result<(u16, Vec<u8>)> {
     let mut raw = Vec::new();
     stream
+        .take(MAX_HTTP_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw)
         .context("reading HTTP response")?;
+    if raw.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+        bail!(
+            "whisper-server HTTP response exceeded {} MiB safety limit",
+            MAX_HTTP_RESPONSE_BYTES / (1024 * 1024)
+        );
+    }
     parse_http_response_bytes(&raw)
 }
 
@@ -534,11 +544,14 @@ fn decode_chunked_body(mut data: &[u8]) -> anyhow::Result<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if data.len() < chunk_len + 2 {
+        let Some(need) = chunk_len.checked_add(2) else {
+            bail!("chunked HTTP body size overflow");
+        };
+        if data.len() < need {
             bail!("truncated chunked HTTP body");
         }
         out.extend_from_slice(&data[..chunk_len]);
-        data = &data[chunk_len + 2..];
+        data = &data[need..];
     }
     Ok(out)
 }

@@ -203,6 +203,18 @@ pub fn resample_mono_f32(
         return Ok(resample_linear(input, from_rate, to_rate));
     }
 
+    let sanitized: Option<Vec<f32>> = if input.iter().any(|v| !v.is_finite()) {
+        Some(
+            input
+                .iter()
+                .map(|&v| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 })
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let input = sanitized.as_deref().unwrap_or(input);
+
     let chunk_size = 1024usize;
     let mut resampler = FftFixedIn::<f32>::new(
         from_rate as usize,
@@ -297,11 +309,13 @@ pub fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> 
     out
 }
 
-/// Lightweight stateful linear resampler for real-time audio capture callbacks.
+/// Lightweight stateful linear resampler with an integrated 2nd-order Butterworth anti-aliasing
+/// low-pass filter for real-time audio capture callbacks.
 ///
-/// Carries fractional source sample phase and the last boundary sample across callbacks so
-/// arbitrary callback sizes (e.g., 256 or 512 frames at 48 kHz → 16 kHz) incur zero cumulative
-/// sample-rate drift and zero boundary clicks, with minimal CPU/battery overhead.
+/// Carries filter state, fractional source sample phase, and the last boundary sample across
+/// callbacks so arbitrary callback sizes (e.g., 256 or 512 frames at 48 kHz → 16 kHz) incur zero
+/// cumulative sample-rate drift, zero boundary clicks, and suppress out-of-band aliasing above
+/// the target Nyquist frequency with minimal CPU overhead.
 #[derive(Debug, Clone)]
 pub struct StreamingLinearResampler {
     from_rate: u32,
@@ -309,6 +323,51 @@ pub struct StreamingLinearResampler {
     step: f64,
     phase: f64,
     prev_sample: f32,
+    lpf: Option<BiquadLowPass>,
+}
+
+/// Minimal Direct Form II Transposed 2nd-order Butterworth low-pass biquad (4 `f64` state vars,
+/// zero heap allocations) used before decimation when `from_rate > to_rate`.
+#[derive(Debug, Clone)]
+struct BiquadLowPass {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: f64,
+    z2: f64,
+}
+
+impl BiquadLowPass {
+    fn butterworth(sample_rate: u32, cutoff_hz: f64) -> Self {
+        let fs = sample_rate as f64;
+        let fc = cutoff_hz.clamp(100.0, fs * 0.49);
+        let omega = std::f64::consts::TAU * fc / fs;
+        let cos_w = omega.cos();
+        let sin_w = omega.sin();
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let alpha = sin_w / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { f64::from(x) } else { 0.0 };
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        (y as f32).clamp(-1.0, 1.0)
+    }
 }
 
 impl StreamingLinearResampler {
@@ -318,16 +377,19 @@ impl StreamingLinearResampler {
         } else {
             1.0
         };
+        let lpf = (from_rate > to_rate && to_rate > 0)
+            .then(|| BiquadLowPass::butterworth(from_rate, to_rate as f64 * 0.45));
         Self {
             from_rate,
             to_rate,
             step,
             phase: 0.0,
             prev_sample: 0.0,
+            lpf,
         }
     }
 
-    /// Resamples the next contiguous mono chunk, preserving fractional phase across calls.
+    /// Resamples the next contiguous mono chunk, preserving filter and fractional phase across calls.
     pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
         if input.is_empty() {
             return Vec::new();
@@ -337,7 +399,12 @@ impl StreamingLinearResampler {
             return input.to_vec();
         }
 
-        let len = input.len();
+        let filtered_buf: Option<Vec<f32>> = self.lpf.as_mut().map(|lpf| {
+            input.iter().map(|&s| lpf.tick(s)).collect()
+        });
+        let src: &[f32] = filtered_buf.as_deref().unwrap_or(input);
+
+        let len = src.len();
         let max_pos = (len - 1) as f64;
         let est_cap = ((len as f64 / self.step).ceil() as usize).saturating_add(2);
         let mut out = Vec::with_capacity(est_cap);
@@ -346,13 +413,13 @@ impl StreamingLinearResampler {
             let sample = if self.phase < 0.0 {
                 let frac = (self.phase + 1.0) as f32;
                 let a = self.prev_sample;
-                let b = input[0];
+                let b = src[0];
                 a + (b - a) * frac
             } else {
                 let idx = self.phase.floor() as usize;
                 let frac = (self.phase - idx as f64) as f32;
-                let a = input[idx];
-                let b = input.get(idx + 1).copied().unwrap_or(a);
+                let a = src[idx];
+                let b = src.get(idx + 1).copied().unwrap_or(a);
                 a + (b - a) * frac
             };
             out.push(sample);
@@ -360,7 +427,7 @@ impl StreamingLinearResampler {
         }
 
         self.phase -= len as f64;
-        self.prev_sample = input[len - 1];
+        self.prev_sample = src[len - 1];
         out
     }
 }
@@ -443,7 +510,12 @@ pub fn decode_wav_stereo_16k(path: &Path) -> anyhow::Result<Option<DecodedStereo
         (hound::SampleFormat::Float, 32) => {
             let mut is_left = true;
             for sample in reader.samples::<f32>() {
-                let s = sample.context("reading stereo f32 WAV sample")?;
+                let raw_s = sample.context("reading stereo f32 WAV sample")?;
+                let s = if raw_s.is_finite() {
+                    raw_s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
                 if is_left {
                     left_raw.push(s);
                     if left_raw.len() > max_channel_samples {
@@ -670,9 +742,17 @@ fn mix_planes(
     for i in 0..frames {
         let mut sum = 0.0f32;
         for ch in 0..channels {
-            sum += sample_at(ch, i);
+            let v = sample_at(ch, i);
+            if v.is_finite() {
+                sum += v;
+            }
         }
-        out.push((sum * inv).clamp(-1.0, 1.0));
+        let mixed = sum * inv;
+        out.push(if mixed.is_finite() {
+            mixed.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
     }
 }
 

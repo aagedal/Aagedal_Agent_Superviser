@@ -176,8 +176,8 @@ impl AudioPlayer {
                     if let Some(old) = guard.replace(track) {
                         old.playing.store(false, Ordering::Relaxed);
                     }
+                    let _ = self.cmd_tx.send(WorkerCmd::Stop);
                 }
-                let _ = self.cmd_tx.send(WorkerCmd::Stop);
                 parts
             }
         };
@@ -262,7 +262,8 @@ impl AudioPlayer {
 
     /// Pauses playback without losing the current position or decoded buffer.
     pub fn pause(&self) {
-        if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(track) = guard.as_ref() {
             track.playing.store(false, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
@@ -270,7 +271,8 @@ impl AudioPlayer {
 
     /// Stops playback and releases the decoded audio buffer.
     pub fn stop(&self) {
-        if let Some(track) = self.track.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let mut guard = self.track.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(track) = guard.take() {
             track.playing.store(false, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(WorkerCmd::Stop);

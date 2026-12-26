@@ -515,6 +515,7 @@ pub enum CanvasTextAlign {
 /// Movable, resizable freeform element layered onto a slide canvas (rendered in array z-order).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(into = "SlideCanvasElementWire")]
 pub enum SlideCanvasElement {
     Image {
         id: String,
@@ -533,6 +534,62 @@ pub enum SlideCanvasElement {
         font_scale: Option<f32>,
         rect: SlideRect,
     },
+}
+
+/// Serialization proxy for [`SlideCanvasElement`] that strips `DeckImage::rect` on `Image`
+/// elements so `#[serde(flatten)]` can never emit a duplicate `"rect"` JSON key.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SlideCanvasElementWire {
+    Image {
+        id: String,
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        alt: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+        fit: DeckImageFit,
+        rect: SlideRect,
+    },
+    Text {
+        id: String,
+        text: String,
+        role: CanvasTextRole,
+        align: CanvasTextAlign,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        font_scale: Option<f32>,
+        rect: SlideRect,
+    },
+}
+
+impl From<SlideCanvasElement> for SlideCanvasElementWire {
+    fn from(el: SlideCanvasElement) -> Self {
+        match el {
+            SlideCanvasElement::Image { id, image, rect } => Self::Image {
+                id,
+                path: image.path,
+                alt: image.alt,
+                caption: image.caption,
+                fit: image.fit,
+                rect,
+            },
+            SlideCanvasElement::Text {
+                id,
+                text,
+                role,
+                align,
+                font_scale,
+                rect,
+            } => Self::Text {
+                id,
+                text,
+                role,
+                align,
+                font_scale,
+                rect,
+            },
+        }
+    }
 }
 
 impl SlideCanvasElement {
@@ -1072,6 +1129,10 @@ pub fn save_deck(path: &Path, deck: &PresentationDeck) -> anyhow::Result<()> {
     let tmp = parent.join(format!(".deck-save-{}-{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, &json)
         .with_context(|| format!("writing temp presentation deck {}", tmp.display()))?;
+    #[cfg(target_os = "windows")]
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err)
