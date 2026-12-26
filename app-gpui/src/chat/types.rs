@@ -558,7 +558,7 @@ pub(super) fn format_snooze_until(wake_at: u64, now_unix: u64) -> String {
         return "<1m".to_string();
     }
     if remaining < 3600 {
-        return format!("{}m", (remaining + 59) / 60);
+        return format!("{}m", remaining.div_ceil(60));
     }
     if remaining < 12 * 3600 {
         let hrs = remaining / 3600;

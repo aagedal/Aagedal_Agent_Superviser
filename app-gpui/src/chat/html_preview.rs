@@ -732,6 +732,7 @@ mod wry_host {
         /// Synchronizes bounds and source for an existing WebView, or defers one-time WebView
         /// creation outside GPUI's `paint` callback so Windows WebView2's message pump cannot
         /// re-enter `RefCell::borrow_mut()` or GPUI painting.
+        #[allow(clippy::too_many_arguments)]
         pub(in super::super) fn sync_or_defer(
             host: &Rc<RefCell<Self>>,
             window: &mut Window,
@@ -840,6 +841,7 @@ mod fallback {
 
         pub(in super::super) fn notify_app_state_changed(&self, _slug: &str) {}
 
+        #[allow(clippy::too_many_arguments)]
         pub(in super::super) fn sync_or_defer(
             _host: &Rc<RefCell<Self>>,
             _window: &mut Window,

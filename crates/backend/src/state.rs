@@ -7887,7 +7887,8 @@ impl App {
         let mut chats = self.snoozed_chats.lock().unwrap_or_else(|e| e.into_inner());
         let expired: Vec<String> = chats
             .iter()
-            .filter_map(|(k, &ts)| (ts <= now_unix).then(|| k.clone()))
+            .filter(|&(_, &ts)| ts <= now_unix)
+            .map(|(k, _)| k.clone())
             .collect();
         if expired.is_empty() {
             return Vec::new();

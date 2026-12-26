@@ -637,7 +637,7 @@ impl ProxyStats {
                 completion_tokens: acc.completion_tokens,
                 cached_tokens: acc.cached_tokens,
                 last_tok_per_sec: acc.last_tok_per_sec,
-                avg_tok_per_sec: (acc.tps_count > 0).then(|| acc.tps_sum / acc.tps_count as f64),
+                avg_tok_per_sec: (acc.tps_count > 0).then_some(acc.tps_sum / acc.tps_count as f64),
                 last_seen_unix_secs: acc.last_seen_unix_secs,
             })
             .collect();
@@ -678,7 +678,7 @@ impl ProxyStats {
             bytes_out: inner.bytes_out,
             live_tok_per_sec,
             last_tok_per_sec: inner.last_tok_per_sec,
-            avg_tok_per_sec: (inner.tps_count > 0).then(|| inner.tps_sum / inner.tps_count as f64),
+            avg_tok_per_sec: (inner.tps_count > 0).then_some(inner.tps_sum / inner.tps_count as f64),
             max_tok_per_sec: inner.max_tok_per_sec,
             avg_ttft_ms: (inner.ttft_count > 0).then(|| inner.ttft_sum_ms / inner.ttft_count),
             avg_latency_ms: (inner.latency_count > 0)
@@ -869,7 +869,7 @@ impl RequestTracker {
             .and_then(|&(oldest_t, oldest_n)| {
                 let dt = now.saturating_duration_since(oldest_t).as_secs_f64();
                 let dn = total.saturating_sub(oldest_n);
-                (dt >= 0.05 && dn >= 2).then(|| dn as f64 / dt)
+                (dt >= 0.05 && dn >= 2).then_some(dn as f64 / dt)
             })
             .filter(|v| v.is_finite() && *v > 0.0)
         else {
@@ -938,7 +938,7 @@ impl RequestTracker {
                     _ => duration,
                 };
                 let secs = gen_dur.as_secs_f64();
-                (secs >= 0.02).then(|| comp as f64 / secs)
+                (secs >= 0.02).then_some(comp as f64 / secs)
             })
             .filter(|v| v.is_finite() && *v > 0.0);
 
