@@ -44,7 +44,8 @@ use superviser_backend::{
     PrSuccessAction, PrWatchEvent, PrWatchHarness, PrWatchPolicy, PrWatchRecord, PrWatchStatus,
     PrWatcher, PromptContextBreakdown, RawCloudModel, ReasoningLevel, ReferencedThread,
     ResolvedCloudModel, StalePinWarning, StartWatchRequest, TaskItem, TaskStatus, ThreadEvent,
-    TurnMetrics, TurnOptions, WebSearchConfig, WebSearchProviderKind, WorktreeMode,
+    ToolId, ToolPreset, ToolSet, TurnMetrics, TurnOptions, WebSearchConfig, WebSearchProviderKind,
+    WorktreeMode,
     format_referenced_threads_prompt, group_cloud_models, is_model_unavailable_error,
     resolve_cloud_model,
 };
@@ -280,6 +281,9 @@ pub struct ChatWindow {
     minimal_context_overrides: HashMap<String, bool>,
     draft_minimal_context_override: Option<bool>,
     cached_minimal_context_configured: bool,
+    toolset_overrides: HashMap<String, ToolSet>,
+    draft_toolset_override: Option<ToolSet>,
+    cached_toolset_configured: ToolSet,
     edit_mode_overrides: HashMap<String, EditMode>,
     draft_edit_mode_override: Option<EditMode>,
     cached_edit_mode_configured: EditMode,
@@ -1543,6 +1547,9 @@ impl ChatWindow {
             minimal_context_overrides: HashMap::new(),
             draft_minimal_context_override: None,
             cached_minimal_context_configured: false,
+            toolset_overrides: HashMap::new(),
+            draft_toolset_override: None,
+            cached_toolset_configured: ToolSet::default(),
             edit_mode_overrides: HashMap::new(),
             draft_edit_mode_override: None,
             cached_edit_mode_configured: EditMode::Replace,
@@ -4864,7 +4871,7 @@ impl ChatWindow {
                 cx.stop_propagation();
                 this.attach_referenced_thread(dragged.clone(), cx);
             }))
-            // Active minimal context (bash-only) indicator inside top of card
+            // Active minimal context or custom Entropy v0.19.0 ToolSet indicator inside top of card
             .when(
                 is_builtin
                     && !self.chat_mode.is_plan()
@@ -4898,6 +4905,48 @@ impl ChatWindow {
                                     .label("Off")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_minimal_context(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                (is_builtin && !self.minimal_context_enabled())
+                    .then(|| self.non_default_active_toolset())
+                    .flatten(),
+                |card, ts| {
+                    let badge = format!("Tools · {} ({})", ts.preset_label(), ts.enabled_count());
+                    let summary = ts
+                        .matching_preset()
+                        .map(ToolPreset::description)
+                        .unwrap_or("Custom Entropy toolset override (`/tools status` to inspect)");
+                    card.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_3p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .bg(p.chip.opacity(0.6))
+                            .border_b_1()
+                            .border_color(p.line.opacity(0.7))
+                            .child(Tag::secondary().small().child(badge))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(summary),
+                            )
+                            .child(
+                                Button::new("reset-toolset-override")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.handle_tools_command("reset", cx);
                                     })),
                             ),
                     )

@@ -1197,9 +1197,15 @@ impl ChatWindow {
                                     format_tokens(pb.tools_tokens)
                                 ));
                                 let mode_tag = if pb.minimal_context {
-                                    " · bash-only minimal"
+                                    " · bash-only minimal".to_string()
+                                } else if pb.chat_only {
+                                    " · Chat Only".to_string()
+                                } else if !pb.toolset_label.is_empty()
+                                    && pb.toolset_label != "Default"
+                                {
+                                    format!(" · {}", pb.toolset_label)
                                 } else {
-                                    ""
+                                    String::new()
                                 };
                                 col.child(
                                     v_flex()

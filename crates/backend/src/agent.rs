@@ -16,25 +16,28 @@ use superviser_core::sandbox::container::{self, ShellVm};
 use superviser_core::sandbox::{Isolation, Network, seatbelt};
 use superviser_core::secrets;
 use entropy::{
-    ApprovalPolicy, Chat, ChatSearchHit, ChatStore, CommandOutput, CommandRunner, CustomAgent,
-    CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS, EditMode, EntropyConfig, EventSink,
-    ExportFormat, HandoffResult, HarnessEvent, HookConfig, HookEvent, HookRunner, HostFileSystem,
-    ImportSource, LearnMemoryResult, LoadedConfig,
-    LspManager, LspServerConfig, MAX_STEPS, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome,
-    McpManager, McpServerConfig, McpServerStatus, ModelEndpoint, OutputCallback, PathMapper,
-    PendingMcpProvider, PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport,
-    RequestOverrides, RuntimeProfile, SandboxMode, SecretMasker, SessionManager, SubagentBudget,
+    ApprovalPolicy, BoardToolProvider, Chat, ChatSearchHit, ChatStore, CommandOutput,
+    CommandRunner, CustomAgent, CustomToolRegistry, DEFAULT_WEB_SEARCH_MAX_CHARS,
+    DefaultSubagentHandler, EditMode, EntropyConfig, EventSink, ExportFormat, GitReadProvider,
+    HandoffResult, HarnessEvent, HookConfig, HookEvent, HookRunner, HostFileSystem, ImportSource,
+    LearnMemoryResult, LoadedConfig, LspManager, LspServerConfig, MAX_STEPS,
+    MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager, McpServerConfig, McpServerStatus,
+    MemoryToolProvider, ModelEndpoint, OutputCallback, PathMapper, PendingMcpProvider,
+    PersistentShellRunner, PromptConfig, ReasoningEffort, ReconcileReport, RequestOverrides,
+    RuntimeProfile, SandboxMode, SecretMasker, SessionManager, SubagentBudget,
     SubagentCapabilities, SubagentEvent, SubagentHandler, SubagentMode, SubagentObserver,
-    SubagentPersistence, SubagentRequest, ToolCall, ToolProvider, TurnConfig, WebFetchProvider,
-    WebSearchConfig, WebSearchProvider, WebSearchProviderKind, Workspace, WorkspaceFolder,
-    WorkspaceTrustStatus, WorkspaceTrustStore, apply_imports_to_config, authorize_mcp_oauth,
+    SubagentPersistence, SubagentRequest, SwarmBoard, TextVerbosity, ToolCall, ToolPreset,
+    ToolProvider, ToolSet, TurnConfig, WebFetchProvider, WebSearchConfig, WebSearchProvider,
+    WebSearchProviderKind, Workspace, WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore,
+    apply_imports_to_config, ask_user_tool_definition, authorize_mcp_oauth,
     collect_config_direct_secrets, collect_config_secret_env_vars,
     collect_endpoint_direct_secrets, compact_chat_with_config, config_sha256_hex,
     detect_post_edit_check, discover_agents, discover_imports,
-    distill_project_memory_with_masker, execute_skill_import, handoff_chat, is_lsp_post_edit_mode,
+    distill_project_memory_with_masker, execute_skill_import,
+    expand_special_at_mentions_with_rules_and_masker, handoff_chat, is_lsp_post_edit_mode,
     parse_skill_import_args, probe_host_memory, register_process_stripped_env_vars,
-    resolve_post_edit_check, resolve_real_path, run_process, run_process_streaming,
-    run_subagent_loop_with_capabilities, run_turn,
+    repair_tool_arguments, resolve_post_edit_check, resolve_real_path, run_process,
+    run_process_streaming, run_subagent_loop_with_capabilities, run_turn,
 };
 use tokio::sync::watch;
 
@@ -196,9 +199,14 @@ pub struct TurnOptions {
     /// Optional per-chat provider override for `web_search` (switched via `/web-search <provider>`).
     pub web_search_provider: Option<WebSearchProviderKind>,
     /// Optional per-chat override for Entropy's opt-in minimal context (bash-only) mode.
-    /// When `None`, falls back to `minimal_context` in global or trusted `.entropy/config.toml`.
-    /// Never overrides Superviser's project sandbox, guard, Plan/Desk mode, or approval policy.
+    /// When `None`, falls back to `minimal_context` / `[toolset]` in global or trusted
+    /// `.entropy/config.toml`. Never overrides Superviser's project sandbox, guard, Plan/Desk
+    /// mode, or approval policy.
     pub minimal_context: Option<bool>,
+    /// Optional per-chat composable [`ToolSet`] override (Entropy v0.19.0 `/tools` presets and
+    /// granular tool toggles). When `Some`, supersedes `minimal_context` while still respecting
+    /// Superviser's authoritative project sandbox, Plan/Desk mode, network, and capability rules.
+    pub toolset: Option<ToolSet>,
     /// Optional per-chat override for Entropy's edit strategy (`Replace` vs opt-in `Hashline`).
     /// When `None`, falls back to `edit_mode` in global or project `.entropy/config.toml`.
     pub edit_mode: Option<EditMode>,
@@ -259,6 +267,8 @@ pub struct PromptContextBreakdown {
     pub tools_tokens: u64,
     pub tool_count: usize,
     pub minimal_context: bool,
+    pub chat_only: bool,
+    pub toolset_label: String,
 }
 
 impl PromptContextBreakdown {
@@ -333,12 +343,144 @@ pub fn configured_persistent_shell(project_root: &Path) -> bool {
         == Some(true)
 }
 
-/// Returns `true` when `minimal_context = true` is enabled in global or trusted project config.
-pub fn configured_minimal_context(project_root: &Path) -> bool {
+/// Returns the configured Entropy [`ToolSet`] for `project_root` and optional `model_alias`
+/// (honoring `[model_tools."<model>"]`, `[toolset]`, and legacy `minimal_context` / `ask_user` /
+/// `web_fetch` / `web_search` settings with workspace trust enforcement).
+pub fn configured_toolset(project_root: &Path, model_alias: Option<&str>) -> ToolSet {
     load_project_entropy_config(project_root)
         .config
-        .minimal_context
-        == Some(true)
+        .effective_toolset(None, model_alias)
+}
+
+/// Returns `true` when minimal bash-only mode is active in global or trusted project config
+/// (via either `minimal_context = true` or `[toolset] preset = "minimal"`).
+pub fn configured_minimal_context(project_root: &Path) -> bool {
+    configured_toolset(project_root, None).is_bash_only()
+}
+
+/// Resolves the effective [`ToolSet`] for a turn by layering per-chat `TurnOptions` over Entropy
+/// config (`[model_tools]`, `[toolset]`, legacy flags) and enforcing Superviser's authoritative
+/// project capability, network, and Plan/Desk mode boundaries.
+///
+/// Returns `(effective_toolset, skipped_minimal)` where `skipped_minimal` is `true` when the user
+/// explicitly requested bash-only minimal mode but Plan/Desk mode or disabled commands prevented it.
+fn resolve_effective_toolset(
+    entropy_cfg: &EntropyConfig,
+    model_alias: Option<&str>,
+    options: &TurnOptions,
+    project: &Project,
+    commands: bool,
+    edits: bool,
+    allow_subagents: bool,
+) -> (ToolSet, bool) {
+    let mut base = entropy_cfg.effective_toolset(None, model_alias);
+    let has_explicit_config_toolset =
+        !entropy_cfg.toolset.is_empty() || !entropy_cfg.model_tools.is_empty();
+    // Preserve Superviser's out-of-the-box `web_fetch` enablement whenever internet + `web` tools
+    // are allowed on the project and no explicit `[toolset]` / `web_fetch = false` opted out.
+    if options.toolset.is_none()
+        && !has_explicit_config_toolset
+        && entropy_cfg.web_fetch != Some(false)
+        && !base.is_bash_only()
+        && !base.is_empty()
+        && project.network == Network::Internet
+        && project.allows("web")
+    {
+        base.web_fetch = true;
+    }
+
+    let mut set = if let Some(explicit) = options.toolset {
+        explicit
+    } else if options.minimal_context == Some(true) {
+        ToolSet::from_preset(ToolPreset::Minimal)
+    } else if options.minimal_context == Some(false) && base.is_bash_only() {
+        let mut restored = ToolSet::default();
+        if entropy_cfg.ask_user == Some(false) {
+            restored.ask_user = false;
+        }
+        if project.network == Network::Internet
+            && project.allows("web")
+            && entropy_cfg.web_fetch != Some(false)
+        {
+            restored.web_fetch = true;
+        }
+        if entropy_cfg.web_search.is_enabled() {
+            restored.web_search = true;
+        }
+        restored
+    } else {
+        base
+    };
+
+    if options.toolset.is_none() && !set.is_bash_only() && !set.is_empty() {
+        match options.web_search {
+            Some(true) => set.web_search = true,
+            Some(false) => set.web_search = false,
+            None => {}
+        }
+    }
+
+    let explicitly_requested_minimal = options.minimal_context == Some(true)
+        || options.toolset.is_some_and(|t| t.is_bash_only());
+    let mut skipped_minimal = false;
+    if set.is_bash_only()
+        && !effective_minimal_context(true, commands, options.plan_mode, options.desk_mode)
+    {
+        skipped_minimal = explicitly_requested_minimal;
+        set = ToolSet::default();
+        if entropy_cfg.ask_user == Some(false) {
+            set.ask_user = false;
+        }
+        if project.network == Network::Internet
+            && project.allows("web")
+            && entropy_cfg.web_fetch != Some(false)
+        {
+            set.web_fetch = true;
+        }
+    }
+
+    // Superviser's project capability, isolation, network, and mode rules are authoritative and
+    // can only narrow the resolved toolset (never widen it).
+    if !commands {
+        set.bash = false;
+        set.custom = false;
+    }
+    if !edits {
+        set.write = false;
+        set.edit = false;
+        set.apply_patch = false;
+    }
+    if !allow_subagents {
+        set.subagent = false;
+        set.swarm = false;
+    }
+    if options.plan_mode {
+        set.mcp = false;
+        set.swarm = false;
+        set.board = false;
+    }
+    if project.network != Network::Internet || !project.allows("web") {
+        set.web_fetch = false;
+        set.web_search = false;
+    }
+
+    (set, skipped_minimal)
+}
+
+/// Whether Superviser's own host tool suites (Knowledge, Docs, Speech, PR Watch, Threads,
+/// Automations, Workspace Apps) should be attached alongside the resolved Entropy [`ToolSet`].
+///
+/// Suppressed in `Minimal` (bash-only), `ChatOnly`, `Lean` (4-primitive core), and `ReadOnly`
+/// coding presets so low-token presets stay genuinely lean, while always staying active in Desk
+/// mode (unless `ChatOnly`) and `Default`/`All` presets.
+fn should_attach_superviser_host_tools(toolset: &ToolSet, desk_mode: bool) -> bool {
+    if toolset.is_bash_only() || toolset.is_empty() {
+        return false;
+    }
+    if desk_mode {
+        return true;
+    }
+    toolset.mcp || toolset.custom || toolset.tasks || toolset.ask_user
 }
 
 /// Returns the configured Entropy edit mode (`Replace` by default, or opt-in `Hashline`).
@@ -381,188 +523,17 @@ pub fn format_custom_agent_prompt(agent: &CustomAgent, task: &str) -> String {
     out
 }
 
-const MAX_AT_MENTION_BLOCK_CHARS: usize = 10_000;
-const MAX_AT_MENTION_TOTAL_CHARS: usize = 16_000;
-const MAX_AT_MENTION_GIT_STDOUT_BYTES: u64 = 512 * 1024;
-const AT_MENTION_GIT_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn is_safe_git_ref(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 128
-        && !raw.starts_with('-')
-        && !raw.contains("..")
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'~' | b'^' | b'@' | b'-'))
-}
-
-fn run_bounded_git_mention_cmd_raw(workspace_root: &Path, args: &[&str]) -> Option<String> {
-    use std::io::Read as _;
-    if let Err(e) = crate::git::check_repo_git_config_safe(workspace_root) {
-        tracing::warn!(
-            "skipping host git @-mention in {} due to unsafe git config: {e:#}",
-            workspace_root.display()
-        );
-        return None;
-    }
-    let mut cmd = std::process::Command::new("git");
-    crate::git::apply_hardened_git_env_sync(&mut cmd, workspace_root, true);
-    cmd.args(args);
-    if args.first().copied() == Some("diff") || args.first().copied() == Some("show") {
-        cmd.args(["--no-ext-diff", "--no-textconv"]);
-    }
-    cmd.current_dir(workspace_root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    // Keep draining stdout past the capture cap so `git` never dies from SIGPIPE on large diffs.
-    let reader = std::thread::spawn(move || -> Vec<u8> {
-        let cap = MAX_AT_MENTION_GIT_STDOUT_BYTES as usize;
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 8192];
-        while let Ok(n) = stdout.read(&mut chunk) {
-            if n == 0 {
-                break;
-            }
-            if buf.len() < cap {
-                let take = (cap - buf.len()).min(n);
-                buf.extend_from_slice(&chunk[..take]);
-            }
-        }
-        buf
-    });
-    let deadline = Instant::now() + AT_MENTION_GIT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(
-                    Duration::from_millis(15).min(deadline.saturating_duration_since(now)),
-                );
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let bytes = reader.join().ok()?;
-    if !status.is_some_and(|st| st.success()) {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn git_repo_prefix(workspace_root: &Path) -> String {
-    let raw = run_bounded_git_mention_cmd_raw(workspace_root, &["rev-parse", "--show-prefix"])
-        .unwrap_or_default();
-    raw.trim().trim_start_matches('/').to_string()
-}
-
-fn format_filtered_git_diff_mention(raw: &str, hidden_paths: &[String], repo_prefix: &str) -> String {
-    let filtered = filter_diff_excluding_hidden_with_prefix(raw, hidden_paths, repo_prefix);
-    let trimmed = filtered.trim();
-    if trimmed.is_empty() {
-        "(empty)".to_string()
-    } else {
-        entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS)
-    }
-}
-
-fn run_filtered_git_show_mention(
-    workspace_root: &Path,
-    git_ref: &str,
-    hidden_paths: &[String],
-    repo_prefix: &str,
-) -> Option<String> {
-    // Peel annotated tags (`<ref>^{}`) and require a commit so neither raw blob/tree OIDs
-    // nor annotated tags targeting a hidden file's blob can dump raw contents bypassing diff
-    // path filtering.
-    let peeled_ref = format!("{git_ref}^{{}}");
-    let obj_type = run_bounded_git_mention_cmd_raw(workspace_root, &["cat-file", "-t", &peeled_ref])?;
-    if obj_type.trim() != "commit" {
-        return None;
-    }
-    if hidden_paths.is_empty() {
-        let raw = run_bounded_git_mention_cmd_raw(
-            workspace_root,
-            &["show", "--no-color", "--stat", "--patch", git_ref],
-        )?;
-        let trimmed = raw.trim();
-        return Some(if trimmed.is_empty() {
-            "(empty)".to_string()
-        } else {
-            entropy::clip(trimmed, MAX_AT_MENTION_BLOCK_CHARS)
-        });
-    }
-    let header = run_bounded_git_mention_cmd_raw(
-        workspace_root,
-        &["show", "--no-patch", "--no-color", "--format=medium", git_ref],
-    )?;
-    let patch_raw = run_bounded_git_mention_cmd_raw(
-        workspace_root,
-        &[
-            "show",
-            "-m",
-            "--first-parent",
-            "--no-color",
-            "--patch",
-            "--format=",
-            git_ref,
-        ],
-    )?;
-    let filtered_patch = filter_diff_excluding_hidden_with_prefix(&patch_raw, hidden_paths, repo_prefix);
-    let mut combined = header.trim().to_string();
-    if !filtered_patch.trim().is_empty() {
-        if !combined.is_empty() {
-            combined.push_str("\n\n");
-        }
-        combined.push_str(filtered_patch.trim());
-    }
-    if combined.trim().is_empty() {
-        Some("(empty)".to_string())
-    } else {
-        Some(entropy::clip(&combined, MAX_AT_MENTION_BLOCK_CHARS))
-    }
-}
-
 /// Fast zero-subprocess check for Entropy special `@` context mentions
-/// (`@diff`, `@staged`, `@problems`, `@git:<ref>`).
+/// (`@diff`, `@staged`, `@problems`, `@git:<ref>`, and inline `@path/to/file#start-end` pins).
 pub fn has_special_at_mentions(text: &str) -> bool {
-    if !text.contains('@') {
-        return false;
-    }
-    for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
-        let Some(rest) = tok.strip_prefix('@') else {
-            continue;
-        };
-        let lower = rest.to_ascii_lowercase();
-        if matches!(lower.as_str(), "diff" | "staged" | "problems") {
-            return true;
-        }
-        if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:"))
-            && is_safe_git_ref(git_ref)
-        {
-            return true;
-        }
-    }
-    false
+    entropy::has_special_at_mentions(text)
 }
 
-/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`) into
-/// bounded `<context source="...">` blocks using hardened Git invocations, merged workspace
-/// `hidden_paths` filtering, and cached LSP diagnostics. Returns `text` unchanged with zero
-/// subprocesses when none are present.
+/// Expands special `@` context mentions (`@diff`, `@staged`, `@problems`, `@git:<ref>`, and
+/// inline `@path/to/file#start-end` / `@path/to/file#line` range pins) into bounded
+/// `<context source="...">` blocks using Entropy v0.19.0's hardened Git invocations, merged
+/// workspace `hidden_paths` filtering, secret masking, and cached LSP diagnostics. Returns `text`
+/// unchanged with zero subprocesses when none are present.
 pub fn expand_special_at_mentions(
     app: &App,
     project_id: &str,
@@ -581,7 +552,7 @@ pub fn expand_special_at_mentions(
     };
     let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
     let loaded_cfg = load_project_entropy_config(&canon_root);
-    let mut hidden_paths = loaded_cfg.config.permissions.hidden_paths;
+    let mut hidden_paths = loaded_cfg.config.permissions.hidden_paths.clone();
     if let Some(proj) = project.as_ref() {
         for rule in &proj.hidden_paths {
             if !hidden_paths.contains(rule) {
@@ -589,97 +560,34 @@ pub fn expand_special_at_mentions(
             }
         }
     }
-    let path_rules = entropy::PathBoundaryRules::new(hidden_paths.clone(), Vec::new());
+    let path_rules = entropy::PathBoundaryRules::new(hidden_paths, Vec::new());
     let lsp = app.chats.cached_lsp_manager(project_id, &canon_root);
-    let mut cached_repo_prefix: Option<String> = None;
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut blocks: Vec<(String, String)> = Vec::new();
-    let mut total_chars = 0usize;
-
-    for raw_tok in text.split_whitespace() {
-        let tok = raw_tok.trim_end_matches(['.', ',', ';', ':', ')', ']', '?', '!']);
-        let Some(rest) = tok.strip_prefix('@') else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let lower = rest.to_ascii_lowercase();
-        let entry: Option<(String, String)> = if lower == "diff" {
-            if !seen.insert("diff".into()) {
-                continue;
-            }
-            let prefix = cached_repo_prefix
-                .get_or_insert_with(|| git_repo_prefix(&canon_root))
-                .as_str();
-            let body = run_bounded_git_mention_cmd_raw(&canon_root, &["diff", "--no-color"])
-                .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths, prefix))
-                .unwrap_or_else(|| "(git diff unavailable)".into());
-            Some(("@diff (git diff)".into(), body))
-        } else if lower == "staged" {
-            if !seen.insert("staged".into()) {
-                continue;
-            }
-            let prefix = cached_repo_prefix
-                .get_or_insert_with(|| git_repo_prefix(&canon_root))
-                .as_str();
-            let body = run_bounded_git_mention_cmd_raw(
-                &canon_root,
-                &["diff", "--cached", "--no-color"],
-            )
-            .map(|raw| format_filtered_git_diff_mention(&raw, &hidden_paths, prefix))
-            .unwrap_or_else(|| "(git diff --cached unavailable)".into());
-            Some(("@staged (git diff --cached)".into(), body))
-        } else if lower == "problems" {
-            if !seen.insert("problems".into()) {
-                continue;
-            }
-            let body = lsp
-                .as_deref()
-                .and_then(|mgr| mgr.cached_diagnostics_summary_with_rules(&path_rules))
-                .unwrap_or_else(|| "(no cached LSP errors/warnings)".into());
-            Some((
-                "@problems (LSP diagnostics)".into(),
-                entropy::clip(&body, MAX_AT_MENTION_BLOCK_CHARS),
-            ))
-        } else if let Some(git_ref) = rest.strip_prefix("git:").or_else(|| rest.strip_prefix("GIT:")) {
-            if !is_safe_git_ref(git_ref) {
-                continue;
-            }
-            let key = format!("git:{git_ref}");
-            if !seen.insert(key) {
-                continue;
-            }
-            let prefix = cached_repo_prefix
-                .get_or_insert_with(|| git_repo_prefix(&canon_root))
-                .as_str();
-            let body = run_filtered_git_show_mention(&canon_root, git_ref, &hidden_paths, prefix)
-                .unwrap_or_else(|| format!("(git show {git_ref} unavailable)"));
-            Some((format!("@git:{git_ref}"), body))
-        } else {
-            None
-        };
-
-        if let Some((label, body)) = entry {
-            let rem = MAX_AT_MENTION_TOTAL_CHARS.saturating_sub(total_chars);
-            if rem < 128 {
-                break;
-            }
-            let clipped = entropy::clip(&body, rem);
-            total_chars = total_chars.saturating_add(clipped.len());
-            blocks.push((label, clipped));
-        }
+    let extra_secret_vars = collect_config_secret_env_vars(&loaded_cfg.config);
+    let mut direct_pairs: Vec<(String, String)> =
+        collect_config_direct_secrets(&loaded_cfg.config)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("CONFIG_SECRET_{}", i + 1), v))
+            .collect();
+    if let Ok(local_key) = secrets::local_api_key(&app.paths)
+        && local_key.len() >= entropy::MIN_MASKABLE_SECRET_LEN
+    {
+        direct_pairs.push(("SUPERVISER_API_KEY".into(), local_key));
     }
+    let direct_refs: Vec<(&str, &str)> = direct_pairs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let masker = SecretMasker::from_provider_env(&extra_secret_vars, &direct_refs);
 
-    if blocks.is_empty() {
-        return text.to_string();
-    }
-    let mut out = text.to_string();
-    for (label, body) in blocks {
-        out.push_str(&format!("\n\n<context source=\"{label}\">\n{body}\n</context>"));
-    }
-    out
+    expand_special_at_mentions_with_rules_and_masker(
+        text,
+        &canon_root,
+        lsp.as_deref(),
+        &path_rules,
+        Some(&masker),
+    )
 }
 
 /// Updates or clears the persisted autonomous `/goal` objective for an idle built-in chat.
@@ -818,11 +726,22 @@ pub fn estimate_prompt_context_breakdown(
         !options.plan_mode && project.allows("edits"),
         project.allows("subagents"),
     );
-    let want_minimal = options
-        .minimal_context
-        .unwrap_or(entropy_cfg.minimal_context == Some(true));
-    let minimal_context =
-        effective_minimal_context(want_minimal, commands, options.plan_mode, options.desk_mode);
+    let (effective_toolset, _) = resolve_effective_toolset(
+        &entropy_cfg,
+        model_alias,
+        options,
+        &project,
+        commands,
+        edits,
+        allow_subagents,
+    );
+    let minimal_context = effective_toolset.is_bash_only();
+    let chat_only = effective_toolset.is_empty();
+    let extra_tools_active = !minimal_context && !chat_only;
+    let attach_host_tools = should_attach_superviser_host_tools(&effective_toolset, options.desk_mode);
+    let effective_read_only = options.plan_mode || effective_toolset.is_read_only();
+    let effective_edits = edits && effective_toolset.allows_edits();
+    let effective_commands = commands && effective_toolset.bash;
 
     let ws_folders: Vec<WorkspaceFolder> = std::iter::once(WorkspaceFolder {
         path: main.clone(),
@@ -866,12 +785,12 @@ pub fn estimate_prompt_context_breakdown(
             prompt_cfg.shell_label = "bash in Linux VM".into();
         }
     }
-    prompt_cfg.commands = commands;
-    prompt_cfg.edits = edits;
-    prompt_cfg.subagents = allow_subagents && !minimal_context;
+    prompt_cfg.commands = effective_commands;
+    prompt_cfg.edits = effective_edits;
+    prompt_cfg.subagents = allow_subagents && extra_tools_active && effective_toolset.subagent;
     prompt_cfg.internet = project.network == Network::Internet;
     prompt_cfg.trust_project_prompts = project_trusted;
-    prompt_cfg.skills = if minimal_context {
+    prompt_cfg.skills = if !extra_tools_active {
         Vec::new()
     } else {
         crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted)
@@ -896,6 +815,7 @@ pub fn estimate_prompt_context_breakdown(
         }
     }
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.toolset = Some(effective_toolset);
     prompt_cfg.idle_background_secs = entropy_cfg
         .effective_idle_background_timeout()
         .map(|d| d.as_secs());
@@ -917,15 +837,16 @@ pub fn estimate_prompt_context_breakdown(
         }
     };
     let mut system_prompt = pb.system_prompt;
-    let dummy_runner: Option<Arc<dyn CommandRunner>> = commands
+    let dummy_runner: Option<Arc<dyn CommandRunner>> = effective_commands
         .then(|| Arc::new(entropy::LocalShellRunner::new(&main)) as Arc<dyn CommandRunner>);
-    let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), edits)
+    let mut ws = Workspace::new(&ws_folders, dummy_runner.clone(), effective_edits)
         .ok()?
-        .with_bash_only(minimal_context)
+        .with_toolset(effective_toolset)
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode);
-    if !minimal_context
+    if extra_tools_active
+        && effective_toolset.lsp
         && project.isolation == Isolation::MacosSandbox
         && let Some(lsp_mgr) = app.chats.cached_lsp_manager(&project.id, &main)
     {
@@ -934,8 +855,9 @@ pub fn estimate_prompt_context_breakdown(
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     let mut has_speech_provider = false;
-    if !minimal_context {
+    if extra_tools_active {
         if !options.plan_mode
+            && effective_toolset.custom
             && !entropy_cfg.tools.is_empty()
             && let Some(r) = dummy_runner
         {
@@ -944,29 +866,51 @@ pub fn estimate_prompt_context_breakdown(
                 r,
             )));
         }
-        system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
+        if effective_toolset.git_read {
+            extra_tools.push(Arc::new(GitReadProvider::new(
+                main.clone(),
+                approval_rules.path_boundary_rules(),
+            )));
+        }
+        if effective_toolset.memory {
+            extra_tools.push(Arc::new(MemoryToolProvider::new(
+                main.clone(),
+                approval_rules.path_boundary_rules(),
+                effective_edits && !options.plan_mode,
+            )));
+        }
+        if effective_toolset.board && !options.plan_mode {
+            extra_tools.push(Arc::new(BoardToolProvider::new(
+                Arc::new(SwarmBoard::new()),
+                chat_id.unwrap_or_default(),
+                "coordinator",
+            )));
+        }
+        if attach_host_tools {
+            system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
+        }
         if project.network == Network::Internet && project.allows("web") {
-            if entropy_cfg.web_fetch != Some(false) {
+            if effective_toolset.web_fetch {
                 extra_tools.push(Arc::new(WebFetchProvider::default()));
             }
-            let web_search_cfg = effective_web_search_config(
-                &entropy_cfg.web_search,
-                options.web_search,
-                options.web_search_provider,
-            );
-            if web_search_cfg.is_enabled() {
+            if effective_toolset.web_search {
+                let web_search_cfg = effective_web_search_config(
+                    &entropy_cfg.web_search,
+                    Some(true),
+                    options.web_search_provider,
+                );
                 extra_tools.push(Arc::new(WebSearchProvider::from_config(
                     &web_search_cfg,
                     DEFAULT_WEB_SEARCH_MAX_CHARS,
                 )));
             }
-            if app.feeds.has_any_enabled_tool() {
+            if attach_host_tools && app.feeds.has_any_enabled_tool() {
                 let provider = Arc::new(crate::feeds::FeedsToolProvider::new(app.feeds.clone()));
                 system_prompt.push_str(&provider.prompt_guidance());
                 extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
         }
-        if !options.plan_mode {
+        if !options.plan_mode && effective_toolset.mcp {
             let mcp_servers = effective_mcp_servers(&project, &entropy_cfg);
             if !mcp_servers.is_empty() {
                 if let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main) {
@@ -978,119 +922,124 @@ pub fn estimate_prompt_context_breakdown(
                 }
             }
         }
-        let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
-        if project.allows("knowledge") && app.knowledge.has_active_libraries() {
-            let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new_with_counter(
-                app.knowledge.clone(),
-                citation_counter.clone(),
-            ));
-            system_prompt.push_str(&provider.prompt_guidance());
-            extra_tools.push(provider as Arc<dyn ToolProvider>);
-        }
-        if project.allows("documents") {
-            let mut docs_project = project.clone();
-            if !docs_project.folders.is_empty() {
-                docs_project.folders[0].path = main.clone();
+        if attach_host_tools {
+            let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
+            if project.allows("knowledge") && app.knowledge.has_active_libraries() {
+                let provider = Arc::new(crate::knowledge::KnowledgeToolProvider::new_with_counter(
+                    app.knowledge.clone(),
+                    citation_counter.clone(),
+                ));
+                system_prompt.push_str(&provider.prompt_guidance());
+                extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
-            let provider = Arc::new(crate::docs::DocsToolProvider::new(
-                docs_project,
-                app.bus.clone(),
-                !edits,
-                citation_counter,
-            ));
-            system_prompt.push_str(&provider.prompt_guidance());
-            extra_tools.push(provider as Arc<dyn ToolProvider>);
-        }
-        if project.allows("audio")
-            && (app.speech.has_installed_model()
-                || app.speech.is_recording()
-                || crate::speech::has_project_meetings(&main))
-        {
-            let mut speech_project = project.clone();
-            if !speech_project.folders.is_empty() {
-                speech_project.folders[0].path = main.clone();
+            if project.allows("documents") {
+                let mut docs_project = project.clone();
+                if !docs_project.folders.is_empty() {
+                    docs_project.folders[0].path = main.clone();
+                }
+                let provider = Arc::new(crate::docs::DocsToolProvider::new(
+                    docs_project,
+                    app.bus.clone(),
+                    !effective_edits,
+                    citation_counter,
+                ));
+                system_prompt.push_str(&provider.prompt_guidance());
+                extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
-            let provider = Arc::new(crate::speech::SpeechToolProvider::new(
-                app.speech.clone(),
-                speech_project,
-                !edits,
-            ));
-            system_prompt.push_str(&provider.prompt_guidance());
-            extra_tools.push(provider as Arc<dyn ToolProvider>);
-            has_speech_provider = true;
-        }
-        if !options.plan_mode
-            && !options.desk_mode
-            && project.allows("pr")
-            && crate::git::gh_available()
-            && main.ancestors().any(|p| p.join(".git").exists())
-        {
-            let sid = chat_id.unwrap_or_default().to_string();
-            let wt_path = chat_id.and_then(|cid| app.chat_worktree(&project.id, cid).map(|w| w.path));
-            let provider = Arc::new(crate::pr_watch::PrWatchToolProvider::new(
+            if project.allows("audio")
+                && (app.speech.has_installed_model()
+                    || app.speech.is_recording()
+                    || crate::speech::has_project_meetings(&main))
+            {
+                let mut speech_project = project.clone();
+                if !speech_project.folders.is_empty() {
+                    speech_project.folders[0].path = main.clone();
+                }
+                let provider = Arc::new(crate::speech::SpeechToolProvider::new(
+                    app.speech.clone(),
+                    speech_project,
+                    !effective_edits,
+                ));
+                system_prompt.push_str(&provider.prompt_guidance());
+                extra_tools.push(provider as Arc<dyn ToolProvider>);
+                has_speech_provider = true;
+            }
+            if !effective_read_only
+                && !options.desk_mode
+                && project.allows("pr")
+                && crate::git::gh_available()
+                && main.ancestors().any(|p| p.join(".git").exists())
+            {
+                let sid = chat_id.unwrap_or_default().to_string();
+                let wt_path =
+                    chat_id.and_then(|cid| app.chat_worktree(&project.id, cid).map(|w| w.path));
+                let provider = Arc::new(crate::pr_watch::PrWatchToolProvider::new(
+                    app,
+                    crate::pr_watch::PrToolContext {
+                        project_id: project.id.clone(),
+                        session_id: sid.clone(),
+                        harness: crate::pr_watch::PrWatchHarness::Builtin,
+                        model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
+                        root: main.clone(),
+                        worktree_path: wt_path,
+                        from_mcp: false,
+                        trusted_host_client: true,
+                    },
+                ));
+                system_prompt.push_str(&provider.prompt_guidance());
+                extra_tools.push(provider as Arc<dyn ToolProvider>);
+            }
+            let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
                 app,
-                crate::pr_watch::PrToolContext {
+                crate::threads::ThreadToolContext {
                     project_id: project.id.clone(),
-                    session_id: sid.clone(),
-                    harness: crate::pr_watch::PrWatchHarness::Builtin,
+                    session_id: chat_id.unwrap_or_default().to_string(),
+                    harness: "builtin".into(),
                     model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
-                    root: main.clone(),
-                    worktree_path: wt_path,
                     from_mcp: false,
                     trusted_host_client: true,
+                    read_only: effective_read_only,
                 },
             ));
-            system_prompt.push_str(&provider.prompt_guidance());
-            extra_tools.push(provider as Arc<dyn ToolProvider>);
+            system_prompt.push_str(&thread_provider.prompt_guidance());
+            extra_tools.push(thread_provider as Arc<dyn ToolProvider>);
+
+            let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
+                app,
+                crate::automations::AutomationToolContext {
+                    project_id: project.id.clone(),
+                    session_id: chat_id.unwrap_or_default().to_string(),
+                    harness: "builtin".into(),
+                    model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
+                    from_mcp: false,
+                    trusted_host_client: true,
+                    read_only: effective_read_only,
+                },
+            ));
+            system_prompt.push_str(&automation_provider.prompt_guidance());
+            extra_tools.push(automation_provider as Arc<dyn ToolProvider>);
+
+            let mut app_project = project.clone();
+            if !app_project.folders.is_empty() {
+                app_project.folders[0].path = main.clone();
+            }
+            let project_app_provider = Arc::new(crate::project_apps::ProjectAppToolProvider::new(
+                app_project,
+                app.bus.clone(),
+                !effective_edits,
+            ));
+            system_prompt.push_str(&project_app_provider.prompt_guidance());
+            extra_tools.push(project_app_provider as Arc<dyn ToolProvider>);
         }
-        let thread_provider = Arc::new(crate::threads::ThreadToolProvider::new(
-            app,
-            crate::threads::ThreadToolContext {
-                project_id: project.id.clone(),
-                session_id: chat_id.unwrap_or_default().to_string(),
-                harness: "builtin".into(),
-                model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
-                from_mcp: false,
-                trusted_host_client: true,
-                read_only: options.plan_mode,
-            },
-        ));
-        system_prompt.push_str(&thread_provider.prompt_guidance());
-        extra_tools.push(thread_provider as Arc<dyn ToolProvider>);
 
-        let automation_provider = Arc::new(crate::automations::AutomationToolProvider::new(
-            app,
-            crate::automations::AutomationToolContext {
-                project_id: project.id.clone(),
-                session_id: chat_id.unwrap_or_default().to_string(),
-                harness: "builtin".into(),
-                model_id: chat_id.and_then(|cid| app.chat_model(&project.id, cid)),
-                from_mcp: false,
-                trusted_host_client: true,
-                read_only: options.plan_mode,
-            },
-        ));
-        system_prompt.push_str(&automation_provider.prompt_guidance());
-        extra_tools.push(automation_provider as Arc<dyn ToolProvider>);
-
-        let mut app_project = project.clone();
-        if !app_project.folders.is_empty() {
-            app_project.folders[0].path = main.clone();
+        if effective_toolset.ask_user {
+            let ask_user_provider = Arc::new(AskUserToolProvider {
+                chat_id: chat_id.unwrap_or_default().to_string(),
+                bus: app.bus.clone(),
+                pending_questions: app.chats.pending_questions.clone(),
+            });
+            extra_tools.push(ask_user_provider as Arc<dyn ToolProvider>);
         }
-        let project_app_provider = Arc::new(crate::project_apps::ProjectAppToolProvider::new(
-            app_project,
-            app.bus.clone(),
-            !edits,
-        ));
-        system_prompt.push_str(&project_app_provider.prompt_guidance());
-        extra_tools.push(project_app_provider as Arc<dyn ToolProvider>);
-
-        let ask_user_provider = Arc::new(AskUserToolProvider {
-            chat_id: chat_id.unwrap_or_default().to_string(),
-            bus: app.bus.clone(),
-            pending_questions: app.chats.pending_questions.clone(),
-        });
-        extra_tools.push(ask_user_provider as Arc<dyn ToolProvider>);
     }
 
     let global_custom_prompt = app.custom_system_prompt();
@@ -1099,7 +1048,7 @@ pub fn estimate_prompt_context_breakdown(
         &global_custom_prompt,
         &project.custom_system_prompt,
     );
-    let global_memory = if project.include_global_memory && !minimal_context {
+    let global_memory = if project.include_global_memory && extra_tools_active {
         crate::memory::load_global_memory(&app.paths.data)
     } else {
         None
@@ -1115,7 +1064,7 @@ pub fn estimate_prompt_context_breakdown(
     append_mode_system_prompt(
         &mut system_prompt,
         options,
-        minimal_context,
+        minimal_context || chat_only,
         &project,
         &main,
         has_speech_provider,
@@ -1129,30 +1078,35 @@ pub fn estimate_prompt_context_breakdown(
     let skills_tokens = est_str(&pb.skills);
     let goal_tokens = est_str(&pb.goal);
 
-    let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
-        Arc::new(BackendSubagentHandler {
-            app: Arc::clone(app),
-            project: project.clone(),
-            parent_model_alias: model_alias.unwrap_or_default().to_string(),
-            folders: ws_folders.clone(),
-            subagent_cfg: entropy_cfg.subagent.clone(),
-            parent_first_step_effort: entropy_cfg.first_step_effort,
-            parent_reasoning_summary: entropy_cfg.reasoning_summary,
-            parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
-            parent_request_overrides: entropy_cfg.top_level_request_overrides(),
-            capabilities: SubagentCapabilities {
-                runner: None,
-                sandbox: SandboxMode::Off,
-                sandbox_writable_paths: Vec::new(),
-                allow_worktree: false,
-                rules: approval_rules.clone(),
-                secret_env_vars: Vec::new(),
-                direct_secrets: Vec::new(),
-                max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
-            },
-            lsp: None,
-        }) as Arc<dyn SubagentHandler>
-    });
+    let subagents: Option<Arc<dyn SubagentHandler>> =
+        (allow_subagents && extra_tools_active && effective_toolset.subagent).then(|| {
+            Arc::new(BackendSubagentHandler {
+                app: Arc::clone(app),
+                project: project.clone(),
+                parent_model_alias: model_alias.unwrap_or_default().to_string(),
+                folders: ws_folders.clone(),
+                subagent_cfg: entropy_cfg.subagent.clone(),
+                parent_first_step_effort: entropy_cfg.first_step_effort,
+                parent_reasoning_summary: entropy_cfg.reasoning_summary,
+                parent_verbosity: entropy_cfg.verbosity,
+                parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+                parent_request_overrides: entropy_cfg.top_level_request_overrides(),
+                capabilities: SubagentCapabilities {
+                    runner: None,
+                    sandbox: SandboxMode::Off,
+                    sandbox_writable_paths: Vec::new(),
+                    allow_worktree: false,
+                    rules: approval_rules.clone(),
+                    secret_env_vars: Vec::new(),
+                    direct_secrets: Vec::new(),
+                    max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
+                },
+                lsp: None,
+                session: None,
+                swarm_enabled: effective_toolset.swarm && !options.plan_mode,
+                board: None,
+            }) as Arc<dyn SubagentHandler>
+        });
 
     let resource_meter = entropy_cfg.resource_meter_enabled();
     let turn_cfg = TurnConfig {
@@ -1169,6 +1123,8 @@ pub fn estimate_prompt_context_breakdown(
         compaction: entropy_cfg.compaction,
         minimal_context,
         resource_meter,
+        tasks_enabled: extra_tools_active && effective_toolset.tasks,
+        ask_user: false,
         max_steps: MAX_STEPS,
     };
     let tool_defs = turn_cfg.tool_definitions();
@@ -1187,6 +1143,8 @@ pub fn estimate_prompt_context_breakdown(
         tools_tokens,
         tool_count,
         minimal_context,
+        chat_only,
+        toolset_label: effective_toolset.preset_label().to_string(),
     })
 }
 
@@ -1239,6 +1197,9 @@ fn apply_entropy_endpoint_config(
     }
     if let Some(summary) = cfg.reasoning_summary {
         endpoint = endpoint.with_reasoning_summary(summary);
+    }
+    if let Some(verbosity) = cfg.verbosity {
+        endpoint = endpoint.with_text_verbosity(verbosity);
     }
     if let Some(timeout_secs) = cfg.stream_idle_timeout_secs {
         endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
@@ -2544,6 +2505,18 @@ impl Chats {
             session.clear_session_approvals();
         }
     }
+
+    /// Cancels a single running sync or background swarm sub-agent inside `chat`'s `SessionManager`.
+    pub fn cancel_subagent(&self, chat: &str, subagent_id: &str) -> bool {
+        self.existing_session(chat)
+            .is_some_and(|s| s.cancel_subagent_for_chat(chat, subagent_id))
+    }
+
+    /// Cancels all running sync and background swarm sub-agents inside `chat`'s `SessionManager`.
+    pub fn cancel_all_subagents(&self, chat: &str) -> usize {
+        self.existing_session(chat)
+            .map_or(0, |s| s.cancel_all_subagents_for_chat(chat))
+    }
 }
 
 fn extract_builtin_approval_target(
@@ -3255,7 +3228,8 @@ pub(crate) fn effective_mcp_servers(
         .collect()
 }
 
-/// Connects (or reuses cached) Entropy MCP servers for `project_id` and returns their statuses.
+/// Connects (or reuses cached) Entropy MCP servers for `project_id` and returns their live statuses
+/// (reflecting recovered HTTP servers and live `disabled_tools` filtering).
 pub async fn mcp_statuses(
     app: &App,
     project_id: &str,
@@ -3277,7 +3251,112 @@ pub async fn mcp_statuses(
     else {
         return Ok(Vec::new());
     };
-    Ok(mgr.statuses().to_vec())
+    Ok(mgr.live_statuses())
+}
+
+/// Summary of one MCP server tool alongside its current enabled/disabled status (Entropy v0.19.0).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerToolItem {
+    pub remote_name: String,
+    pub qualified_name: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+/// Lists all discovered tools for `server_name` on `project_id` (including tools currently hidden
+/// by per-server `disabled_tools`), so `/mcp tools <server>` can inspect and toggle them.
+pub async fn mcp_server_tools(
+    app: &App,
+    project_id: &str,
+    server_name: &str,
+) -> anyhow::Result<Vec<McpServerToolItem>> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let loaded = load_project_entropy_config(&main);
+    let servers = effective_mcp_servers(&project, &loaded.config);
+    if !servers.contains_key(server_name) {
+        anyhow::bail!("MCP server `{server_name}` is not active for this project.");
+    }
+    let Some(mgr) = app
+        .chats
+        .mcp_manager_for(&project.id, &main, &servers, false)
+        .await
+    else {
+        return Ok(Vec::new());
+    };
+    let mut items: Vec<McpServerToolItem> = mgr
+        .all_live_tools()
+        .into_iter()
+        .filter(|t| t.server == server_name)
+        .map(|t| {
+            let enabled = mgr.is_tool_enabled(&t);
+            McpServerToolItem {
+                remote_name: t.remote_name,
+                qualified_name: t.qualified_name,
+                description: t.description,
+                enabled,
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.remote_name.cmp(&b.remote_name));
+    Ok(items)
+}
+
+/// Toggles a single tool on a connected MCP server live without reconnecting (`disabled_tools`),
+/// matching Entropy v0.19.0's per-server `/mcp` tool manager.
+pub async fn set_mcp_tool_enabled(
+    app: &App,
+    project_id: &str,
+    server_name: &str,
+    tool_name: &str,
+    enabled: bool,
+) -> anyhow::Result<bool> {
+    let project = app.project(project_id).context("that project no longer exists")?;
+    let main = std::fs::canonicalize(project.main())
+        .with_context(|| format!("{} is gone", project.main().display()))?;
+    let loaded = load_project_entropy_config(&main);
+    let servers = effective_mcp_servers(&project, &loaded.config);
+    if !servers.contains_key(server_name) {
+        anyhow::bail!("MCP server `{server_name}` is not active for this project.");
+    }
+    let Some(mgr) = app
+        .chats
+        .mcp_manager_for(&project.id, &main, &servers, false)
+        .await
+    else {
+        anyhow::bail!("MCP server `{server_name}` could not be connected.");
+    };
+    let live_tools = mgr.all_live_tools();
+    let matched_remote = live_tools
+        .iter()
+        .find(|t| {
+            t.server == server_name
+                && (t.remote_name == tool_name || t.qualified_name == tool_name)
+        })
+        .map(|t| t.remote_name.clone())
+        .with_context(|| {
+            format!("Tool `{tool_name}` was not found on MCP server `{server_name}`.")
+        })?;
+
+    let mut next_disabled: HashMap<String, HashSet<String>> = HashMap::new();
+    for t in &live_tools {
+        if !mgr.is_tool_enabled(t) {
+            next_disabled
+                .entry(t.server.clone())
+                .or_default()
+                .insert(t.remote_name.clone());
+        }
+    }
+    let entry = next_disabled.entry(server_name.to_string()).or_default();
+    let changed = if enabled {
+        entry.remove(&matched_remote)
+    } else {
+        entry.insert(matched_remote)
+    };
+    next_disabled.retain(|_, set| !set.is_empty());
+    mgr.set_disabled_tools(next_disabled);
+    Ok(changed)
 }
 
 /// Runs Entropy's MCP 2025-03-26 OAuth 2.0 interactive PKCE + Dynamic Client Registration login
@@ -4116,12 +4195,23 @@ async fn run_project_turn(
         }
     };
 
-    let want_minimal = options
-        .minimal_context
-        .unwrap_or(entropy_cfg.minimal_context == Some(true));
-    let minimal_context =
-        effective_minimal_context(want_minimal, commands, options.plan_mode, options.desk_mode);
-    if options.minimal_context == Some(true) && !minimal_context {
+    let (effective_toolset, skipped_minimal) = resolve_effective_toolset(
+        &entropy_cfg,
+        Some(model_alias),
+        &options,
+        project,
+        commands,
+        edits,
+        allow_subagents,
+    );
+    let minimal_context = effective_toolset.is_bash_only();
+    let chat_only = effective_toolset.is_empty();
+    let extra_tools_active = !minimal_context && !chat_only;
+    let attach_host_tools = should_attach_superviser_host_tools(&effective_toolset, options.desk_mode);
+    let effective_read_only = options.plan_mode || effective_toolset.is_read_only();
+    let effective_edits = edits && effective_toolset.allows_edits();
+    let effective_commands = commands && effective_toolset.bash;
+    if skipped_minimal {
         let why = if options.plan_mode {
             "Plan mode is read-only"
         } else if options.desk_mode {
@@ -4137,12 +4227,12 @@ async fn run_project_turn(
         }));
     }
 
-    prompt_cfg.commands = commands;
-    prompt_cfg.edits = edits;
-    prompt_cfg.subagents = allow_subagents && !minimal_context;
+    prompt_cfg.commands = effective_commands;
+    prompt_cfg.edits = effective_edits;
+    prompt_cfg.subagents = allow_subagents && extra_tools_active && effective_toolset.subagent;
     prompt_cfg.internet = project.network == Network::Internet;
     prompt_cfg.trust_project_prompts = project_trusted;
-    prompt_cfg.skills = if minimal_context {
+    prompt_cfg.skills = if !extra_tools_active {
         Vec::new()
     } else {
         crate::skills::discover_with_trust(Some(&main), &app.paths.data, project_trusted)
@@ -4150,6 +4240,7 @@ async fn run_project_turn(
     prompt_cfg.goal = chat.goal.clone();
     prompt_cfg.model = Some(model_alias.to_string());
     prompt_cfg.minimal_context = minimal_context;
+    prompt_cfg.toolset = Some(effective_toolset);
     prompt_cfg.idle_background_secs = entropy_cfg
         .effective_idle_background_timeout()
         .map(|d| d.as_secs());
@@ -4199,11 +4290,12 @@ async fn run_project_turn(
         .edit_mode
         .or(entropy_cfg.edit_mode)
         .unwrap_or(EditMode::Replace);
-    let runner_for_extras = stateless_runner.clone();
-    let runner_for_subagents = stateless_runner;
+    let runner_for_extras = effective_commands.then_some(stateless_runner.clone()).flatten();
+    let runner_for_subagents = effective_commands.then_some(stateless_runner).flatten();
+    let ws_runner = effective_commands.then_some(runner).flatten();
 
-    let mut workspace = Workspace::new(&ws_folders, runner, edits)?
-        .with_bash_only(minimal_context)
+    let mut workspace = Workspace::new(&ws_folders, ws_runner, effective_edits)?
+        .with_toolset(effective_toolset)
         .with_max_bash_timeout(entropy_cfg.effective_max_bash_timeout_secs())
         .with_path_rules(approval_rules.path_boundary_rules())
         .with_edit_mode(edit_mode)
@@ -4233,8 +4325,11 @@ async fn run_project_turn(
         .post_edit_check
         .as_deref()
         .or(entropy_cfg.post_edit_check.as_deref());
-    let lsp_mode = !minimal_context && is_lsp_post_edit_mode(configured_check);
-    let lsp = if !minimal_context && project.isolation == Isolation::MacosSandbox {
+    let lsp_mode = extra_tools_active && effective_toolset.lsp && is_lsp_post_edit_mode(configured_check);
+    let lsp = if extra_tools_active
+        && effective_toolset.lsp
+        && project.isolation == Isolation::MacosSandbox
+    {
         app.chats
             .lsp_manager_for(&project.id, &main, &entropy_cfg.lsp, lsp_mode)
     } else if project.isolation != Isolation::MacosSandbox {
@@ -4250,8 +4345,8 @@ async fn run_project_turn(
     if let Some(lsp_mgr) = lsp.clone() {
         workspace = workspace.with_lsp(lsp_mgr);
     }
-    if edits
-        && !minimal_context
+    if effective_edits
+        && extra_tools_active
         && !options.desk_mode
         && !lsp_mode
         && runner_for_extras.is_some()
@@ -4272,28 +4367,39 @@ async fn run_project_turn(
         runner: runner_for_subagents,
         sandbox: SandboxMode::Off,
         sandbox_writable_paths: Vec::new(),
-        allow_worktree: edits && !options.plan_mode && project.isolation == Isolation::MacosSandbox,
+        allow_worktree: effective_edits
+            && !options.plan_mode
+            && project.isolation == Isolation::MacosSandbox,
         rules: approval_rules.clone(),
         secret_env_vars: extra_secret_vars,
         direct_secrets: extra_direct_secrets,
         max_depth: entropy_cfg.subagent.max_depth.unwrap_or(1),
     };
 
-    let subagents: Option<Arc<dyn SubagentHandler>> = (allow_subagents && !minimal_context).then(|| {
-        Arc::new(BackendSubagentHandler {
-            app: app.clone(),
-            project: project.clone(),
-            parent_model_alias: model_alias.to_string(),
-            folders: ws_folders.clone(),
-            subagent_cfg: entropy_cfg.subagent.clone(),
-            parent_first_step_effort: entropy_cfg.first_step_effort,
-            parent_reasoning_summary: entropy_cfg.reasoning_summary,
-            parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
-            parent_request_overrides: entropy_cfg.top_level_request_overrides(),
-            capabilities: subagent_caps,
-            lsp: lsp.clone(),
-        }) as Arc<dyn SubagentHandler>
-    });
+    let swarm_board: Option<Arc<SwarmBoard>> =
+        (extra_tools_active && effective_toolset.board && !options.plan_mode)
+            .then(|| session.swarm_board());
+
+    let subagents: Option<Arc<dyn SubagentHandler>> =
+        (allow_subagents && extra_tools_active && effective_toolset.subagent).then(|| {
+            Arc::new(BackendSubagentHandler {
+                app: app.clone(),
+                project: project.clone(),
+                parent_model_alias: model_alias.to_string(),
+                folders: ws_folders.clone(),
+                subagent_cfg: entropy_cfg.subagent.clone(),
+                parent_first_step_effort: entropy_cfg.first_step_effort,
+                parent_reasoning_summary: entropy_cfg.reasoning_summary,
+                parent_verbosity: entropy_cfg.verbosity,
+                parent_stream_idle_timeout_secs: entropy_cfg.stream_idle_timeout_secs,
+                parent_request_overrides: entropy_cfg.top_level_request_overrides(),
+                capabilities: subagent_caps,
+                lsp: lsp.clone(),
+                session: Some(Arc::clone(&session)),
+                swarm_enabled: effective_toolset.swarm && !options.plan_mode,
+                board: swarm_board.clone(),
+            }) as Arc<dyn SubagentHandler>
+        });
 
     // Superviser's own project approval policy remains authoritative even in minimal_context mode.
     let approvals = match project.approvals {
@@ -4304,10 +4410,10 @@ async fn run_project_turn(
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     let mut hooks: Option<HookRunner> = None;
-    if !options.plan_mode
+    if !effective_read_only
         && let Some(extra_runner) = runner_for_extras
     {
-        if !minimal_context && !entropy_cfg.tools.is_empty() {
+        if extra_tools_active && effective_toolset.custom && !entropy_cfg.tools.is_empty() {
             extra_tools.push(Arc::new(CustomToolRegistry::new(
                 entropy_cfg.tools.clone(),
                 extra_runner.clone(),
@@ -4328,30 +4434,52 @@ async fn run_project_turn(
         }
     }
 
+    // Entropy v0.19.0 opt-in built-in tool providers (`git_read`, `memory`, `board`).
+    if extra_tools_active && effective_toolset.git_read {
+        extra_tools.push(Arc::new(GitReadProvider::new(
+            main.clone(),
+            approval_rules.path_boundary_rules(),
+        )));
+    }
+    if extra_tools_active && effective_toolset.memory {
+        extra_tools.push(Arc::new(MemoryToolProvider::new(
+            main.clone(),
+            approval_rules.path_boundary_rules(),
+            effective_edits && !options.plan_mode,
+        )));
+    }
+    if let Some(board) = swarm_board {
+        extra_tools.push(Arc::new(BoardToolProvider::new(
+            board,
+            &chat.id,
+            "coordinator",
+        )));
+    }
+
     // Opt-in zero-idle-cost `web_fetch`, `web_search`, and live RSS/Weather tools: exposed only
     // when internet access and the `web` tool group are enabled for this project (0 schema tokens
     // when offline/off).
     let mut feeds_provider: Option<Arc<crate::feeds::FeedsToolProvider>> = None;
-    if !minimal_context && project.network == Network::Internet && project.allows("web") {
-        if entropy_cfg.web_fetch != Some(false) {
+    if extra_tools_active && project.network == Network::Internet && project.allows("web") {
+        if effective_toolset.web_fetch {
             let mut fetch = WebFetchProvider::default();
             if let Some((fc_url, fc_key)) = entropy_cfg.web_search.firecrawl_scrape_target() {
                 fetch = fetch.with_firecrawl(fc_url, fc_key);
             }
             extra_tools.push(Arc::new(fetch));
         }
-        let web_search_cfg = effective_web_search_config(
-            &entropy_cfg.web_search,
-            options.web_search,
-            options.web_search_provider,
-        );
-        if web_search_cfg.is_enabled() {
+        if effective_toolset.web_search {
+            let web_search_cfg = effective_web_search_config(
+                &entropy_cfg.web_search,
+                Some(true),
+                options.web_search_provider,
+            );
             extra_tools.push(Arc::new(WebSearchProvider::from_config(
                 &web_search_cfg,
                 DEFAULT_WEB_SEARCH_MAX_CHARS,
             )));
         }
-        if app.feeds.has_any_enabled_tool() {
+        if attach_host_tools && app.feeds.has_any_enabled_tool() {
             let provider = Arc::new(crate::feeds::FeedsToolProvider::new(app.feeds.clone()));
             extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
             feeds_provider = Some(provider);
@@ -4359,10 +4487,10 @@ async fn run_project_turn(
     }
 
     // Configured Entropy MCP servers (global or SHA-256-trusted project `.entropy/config.toml`),
-    // gated by Plan mode, minimal context mode, project `mcp_off`, network policy, and isolation.
+    // gated by Plan mode, toolset `mcp`, project `mcp_off`, network policy, and isolation.
     // Uses `PendingMcpProvider` when cold so turns start streaming immediately without waiting on
     // slow MCP server handshakes.
-    if !options.plan_mode && !minimal_context {
+    if !options.plan_mode && extra_tools_active && effective_toolset.mcp {
         let mcp_servers = effective_mcp_servers(project, &entropy_cfg);
         if let Some(mcp_provider) =
             app.chats
@@ -4375,7 +4503,7 @@ async fn run_project_turn(
     let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
 
     // Offline Kiwix knowledge tools are strictly read-only, so keep them available even in Plan mode.
-    let knowledge_provider = if !minimal_context
+    let knowledge_provider = if attach_host_tools
         && project.allows("knowledge")
         && app.knowledge.has_active_libraries()
     {
@@ -4393,7 +4521,7 @@ async fn run_project_turn(
     // interactive GPUI presentations, and DOCX export (read-only when Plan mode or `edits` is off).
     // Root at `main` (the chat's linked Git worktree when active) so worktree documents & decks
     // stay isolated from the main checkout.
-    let docs_provider = if !minimal_context && project.allows("documents") {
+    let docs_provider = if attach_host_tools && project.allows("documents") {
         let mut docs_project = project.clone();
         if !docs_project.folders.is_empty() {
             docs_project.folders[0].path = main.clone();
@@ -4401,7 +4529,7 @@ async fn run_project_turn(
         let provider = Arc::new(crate::docs::DocsToolProvider::new(
             docs_project,
             app.bus.clone(),
-            !edits,
+            !effective_edits,
             citation_counter.clone(),
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
@@ -4413,7 +4541,7 @@ async fn run_project_turn(
     // Local speech transcription & meeting transcript tools: registered with zero idle cost only
     // when the project allows `"audio"` and a Whisper/Parakeet model is installed (or meetings exist).
     // Root at `main` (the chat's linked Git worktree when active) so worktree transcripts stay isolated.
-    let speech_provider = if !minimal_context
+    let speech_provider = if attach_host_tools
         && project.allows("audio")
         && (app.speech.has_installed_model()
             || app.speech.is_recording()
@@ -4426,7 +4554,7 @@ async fn run_project_turn(
         let provider = Arc::new(crate::speech::SpeechToolProvider::new(
             app.speech.clone(),
             speech_project,
-            !edits,
+            !effective_edits,
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
         Some(provider)
@@ -4436,9 +4564,9 @@ async fn run_project_turn(
 
     // Host-side GitHub PR watching, CI log inspection, and gated push/merge tools:
     // exposed with zero idle cost only when the project allows `"pr"`, `gh` is installed,
-    // and the working directory belongs to a Git repository (omitted in Plan, Desk, and Minimal modes).
-    let pr_provider = if !minimal_context
-        && !options.plan_mode
+    // and the working directory belongs to a Git repository (omitted in Plan, Desk, and non-host toolsets).
+    let pr_provider = if attach_host_tools
+        && !effective_read_only
         && !options.desk_mode
         && project.allows("pr")
         && crate::git::gh_available()
@@ -4464,8 +4592,8 @@ async fn run_project_turn(
         None
     };
 
-    // Host-side inter-thread reading, messaging, and creation tools (read-only in Plan mode).
-    let thread_provider = (!minimal_context).then(|| {
+    // Host-side inter-thread reading, messaging, and creation tools (read-only in Plan/ReadOnly mode).
+    let thread_provider = attach_host_tools.then(|| {
         let provider = Arc::new(crate::threads::ThreadToolProvider::new(
             app,
             crate::threads::ThreadToolContext {
@@ -4475,15 +4603,15 @@ async fn run_project_turn(
                 model_id: app.chat_model(&project.id, &chat.id),
                 from_mcp: false,
                 trusted_host_client: true,
-                read_only: options.plan_mode,
+                read_only: effective_read_only,
             },
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
         provider
     });
 
-    // Host-side scheduled automations management tools (read-only in Plan mode).
-    let automation_provider = (!minimal_context).then(|| {
+    // Host-side scheduled automations management tools (read-only in Plan/ReadOnly mode).
+    let automation_provider = attach_host_tools.then(|| {
         let provider = Arc::new(crate::automations::AutomationToolProvider::new(
             app,
             crate::automations::AutomationToolContext {
@@ -4493,7 +4621,7 @@ async fn run_project_turn(
                 model_id: app.chat_model(&project.id, &chat.id),
                 from_mcp: false,
                 trusted_host_client: true,
-                read_only: options.plan_mode,
+                read_only: effective_read_only,
             },
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
@@ -4501,8 +4629,8 @@ async fn run_project_turn(
     });
 
     // Sandboxed interactive workspace apps (`.superviser/apps/<slug>/`) with shared JSON state
-    // (read-only in Plan mode or when project `edits` are disabled).
-    let project_app_provider = (!minimal_context).then(|| {
+    // (read-only in Plan mode or when edits are disabled).
+    let project_app_provider = attach_host_tools.then(|| {
         let mut app_project = project.clone();
         if !app_project.folders.is_empty() {
             app_project.folders[0].path = main.clone();
@@ -4510,7 +4638,7 @@ async fn run_project_turn(
         let provider = Arc::new(crate::project_apps::ProjectAppToolProvider::new(
             app_project,
             app.bus.clone(),
-            !edits,
+            !effective_edits,
         ));
         extra_tools.push(provider.clone() as Arc<dyn ToolProvider>);
         provider
@@ -4518,7 +4646,7 @@ async fn run_project_turn(
 
     // Interactive structured clarification questions (`ask_user`) rendered as a tactile card above
     // the composer so the user can answer multi-choice decisions without typing prose.
-    if !minimal_context {
+    if extra_tools_active && effective_toolset.ask_user {
         let ask_provider = Arc::new(AskUserToolProvider {
             chat_id: chat.id.clone(),
             bus: app.bus.clone(),
@@ -4528,7 +4656,7 @@ async fn run_project_turn(
     }
 
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
-    if !minimal_context {
+    if attach_host_tools {
         system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
     }
     if let Some(kp) = &knowledge_provider {
@@ -4561,14 +4689,14 @@ async fn run_project_turn(
         &global_custom_prompt,
         &project.custom_system_prompt,
     );
-    if project.include_global_memory && !minimal_context {
+    if project.include_global_memory && extra_tools_active {
         let global_mem = crate::memory::load_global_memory(&app.paths.data);
         append_global_memory_prompt(&mut system_prompt, global_mem.as_deref());
     }
     append_mode_system_prompt(
         &mut system_prompt,
         &options,
-        minimal_context,
+        minimal_context || chat_only,
         project,
         &main,
         speech_provider.is_some(),
@@ -4592,6 +4720,8 @@ async fn run_project_turn(
         compaction: entropy_cfg.compaction.clone(),
         minimal_context,
         resource_meter: entropy_cfg.resource_meter_enabled(),
+        tasks_enabled: extra_tools_active && effective_toolset.tasks,
+        ask_user: false,
         max_steps: MAX_STEPS,
     };
     let turn_start_len = chat.messages.len();
@@ -4700,38 +4830,7 @@ impl Drop for PendingQuestionGuard {
 
 impl ToolProvider for AskUserToolProvider {
     fn definitions(&self) -> Vec<Value> {
-        vec![json!({
-            "type": "function",
-            "function": {
-                "name": "ask_user",
-                "description": "Ask the user 1–4 crisp multiple-choice clarifying questions when a missing product or architecture decision would materially change the implementation. Put the recommended option first prefixed with '(Recommended) '.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "questions": {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 4,
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "question": { "type": "string" },
-                                    "options": {
-                                        "type": "array",
-                                        "minItems": 2,
-                                        "maxItems": 6,
-                                        "items": { "type": "string" }
-                                    },
-                                    "multi_select": { "type": "boolean" }
-                                },
-                                "required": ["question", "options"]
-                            }
-                        }
-                    },
-                    "required": ["questions"]
-                }
-            }
-        })]
+        vec![ask_user_tool_definition()]
     }
 
     fn handles(&self, name: &str) -> bool {
@@ -4751,7 +4850,8 @@ impl ToolProvider for AskUserToolProvider {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> {
         let args = arguments.to_string();
         Box::pin(async move {
-            let parsed: Value = match serde_json::from_str(&args) {
+            let repaired = repair_tool_arguments(&args);
+            let parsed: Value = match serde_json::from_str(&repaired) {
                 Ok(v) => v,
                 Err(e) => return format!("Invalid ask_user JSON: {e}"),
             };
@@ -4838,6 +4938,25 @@ impl EventSink for BusEventSink {
                     },
                 );
                 ChatEvent::Approval { chat, call, name, arguments }
+            }
+            HarnessEvent::UserQuestion {
+                chat,
+                request_id,
+                questions,
+            } => ChatEvent::UserQuestion {
+                chat,
+                request_id,
+                questions: questions
+                    .into_iter()
+                    .map(|q| crate::events::UserQuestionItem {
+                        question: q.question,
+                        options: q.options,
+                        multi_select: q.multi_select,
+                    })
+                    .collect(),
+            },
+            HarnessEvent::UserQuestionResolved { chat, request_id } => {
+                ChatEvent::UserQuestionResolved { chat, request_id }
             }
             HarnessEvent::Usage {
                 chat,
@@ -5019,13 +5138,39 @@ struct BackendSubagentHandler {
     subagent_cfg: entropy::SubagentConfig,
     parent_first_step_effort: Option<ReasoningEffort>,
     parent_reasoning_summary: Option<entropy::ReasoningSummary>,
+    parent_verbosity: Option<TextVerbosity>,
     parent_stream_idle_timeout_secs: Option<u64>,
     parent_request_overrides: RequestOverrides,
     capabilities: SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
+    session: Option<Arc<SessionManager>>,
+    swarm_enabled: bool,
+    board: Option<Arc<SwarmBoard>>,
 }
 
 impl SubagentHandler for BackendSubagentHandler {
+    fn tool_definition(&self) -> Value {
+        DefaultSubagentHandler {
+            project_name: self.project.name.clone(),
+            folders: self.folders.clone(),
+            endpoint: ModelEndpoint::new(String::new(), String::new(), String::new(), 32_768),
+            observer: None,
+            persistence: Some(SubagentPersistence {
+                store: ChatStore::in_data_dir(&self.app.paths.data),
+                project_id: self.project.id.clone(),
+            }),
+            sessions: self.session.clone(),
+            max_steps: self.subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS)),
+            max_tokens: self.subagent_cfg.max_tokens,
+            max_duration_secs: self.subagent_cfg.max_duration_secs,
+            lsp: self.lsp.clone(),
+            capabilities: self.capabilities.clone(),
+            swarm_enabled: self.swarm_enabled,
+            board: self.board.clone(),
+        }
+        .tool_definition()
+    }
+
     fn prefers_sequential(&self) -> bool {
         true
     }
@@ -5037,7 +5182,7 @@ impl SubagentHandler for BackendSubagentHandler {
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         Box::pin(run_subagent(
-            &self.app,
+            Arc::clone(&self.app),
             &self.project,
             chat_id,
             &self.parent_model_alias,
@@ -5045,10 +5190,14 @@ impl SubagentHandler for BackendSubagentHandler {
             &self.subagent_cfg,
             self.parent_first_step_effort,
             self.parent_reasoning_summary,
+            self.parent_verbosity,
             self.parent_stream_idle_timeout_secs,
             &self.parent_request_overrides,
             &self.capabilities,
             self.lsp.clone(),
+            self.session.clone(),
+            self.swarm_enabled,
+            self.board.clone(),
             call,
             cancel,
         ))
@@ -5088,8 +5237,8 @@ fn pick_subagent_model(
     (id, parent_alias.to_string(), name, ctx)
 }
 
-struct BackendSubagentObserver<'a> {
-    app: &'a App,
+struct BackendSubagentObserver {
+    app: Arc<App>,
     project_id: String,
     parent_session: String,
     mode: SubagentMode,
@@ -5120,7 +5269,7 @@ fn cap_subagent_live_text(text: String) -> String {
     text[start..].to_string()
 }
 
-impl SubagentObserver for BackendSubagentObserver<'_> {
+impl SubagentObserver for BackendSubagentObserver {
     fn on_event(&self, event: SubagentEvent) {
         match event {
             SubagentEvent::Started {
@@ -5624,7 +5773,7 @@ pub fn followup_subagent(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_subagent(
-    app: &App,
+    app: Arc<App>,
     project: &Project,
     parent_chat_id: String,
     parent_model_alias: &str,
@@ -5632,13 +5781,43 @@ async fn run_subagent(
     subagent_cfg: &entropy::SubagentConfig,
     parent_first_step_effort: Option<ReasoningEffort>,
     parent_reasoning_summary: Option<entropy::ReasoningSummary>,
+    parent_verbosity: Option<TextVerbosity>,
     parent_stream_idle_timeout_secs: Option<u64>,
     parent_request_overrides: &RequestOverrides,
     capabilities: &SubagentCapabilities,
     lsp: Option<Arc<LspManager>>,
+    session: Option<Arc<SessionManager>>,
+    swarm_enabled: bool,
+    board: Option<Arc<SwarmBoard>>,
     call: ToolCall,
     parent_stopped: watch::Receiver<bool>,
 ) -> String {
+    // Handle swarm lifecycle actions (`status`, `wait`, `steer`, `cancel`) directly without
+    // requiring a model endpoint lookup or worktree check.
+    let parsed_obj = entropy::wire::parse_tool_args_object(&call.arguments);
+    let has_swarm_action = parsed_obj
+        .as_ref()
+        .and_then(|v| v.get("action").and_then(Value::as_str))
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_swarm_action {
+        let handler = DefaultSubagentHandler {
+            project_name: project.name.clone(),
+            folders: folders.to_vec(),
+            endpoint: ModelEndpoint::new(String::new(), String::new(), String::new(), 32_768),
+            observer: None,
+            persistence: None,
+            sessions: session,
+            max_steps: subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS)),
+            max_tokens: subagent_cfg.max_tokens,
+            max_duration_secs: subagent_cfg.max_duration_secs,
+            lsp: None,
+            capabilities: capabilities.clone(),
+            swarm_enabled,
+            board,
+        };
+        return handler.run(parent_chat_id, call, parent_stopped).await;
+    }
+
     let req = match SubagentRequest::from_call(&call) {
         Ok(req) => req,
         Err(msg) => return msg,
@@ -5657,8 +5836,8 @@ async fn run_subagent(
         }
     }
 
-    let (model_id, model_alias, model_name, context_window) =
-        pick_subagent_model(app, parent_model_alias, subagent_cfg.model.as_deref());
+    let (model_id, model_alias, _model_name, context_window) =
+        pick_subagent_model(&app, parent_model_alias, subagent_cfg.model.as_deref());
     let guard = match app.guard_url() {
         Some(g) => g,
         None => return "Sub-agent error: the guard is not running.".into(),
@@ -5689,75 +5868,43 @@ async fn run_subagent(
     if let Some(summary) = parent_reasoning_summary {
         endpoint = endpoint.with_reasoning_summary(summary);
     }
+    if let Some(verbosity) = parent_verbosity {
+        endpoint = endpoint.with_text_verbosity(verbosity);
+    }
     if let Some(timeout_secs) = parent_stream_idle_timeout_secs {
         endpoint = endpoint.with_stream_idle_timeout_secs(timeout_secs);
     }
     if !parent_request_overrides.is_empty() {
         endpoint = endpoint.with_request_overrides(parent_request_overrides.clone());
     }
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
 
-    let (cancel_tx, cancel_rx) = watch::channel(false);
-    app.subagents
-        .register_cancel(&project.id, &parent_chat_id, &req.id, cancel_tx);
-    struct CancelRegGuard<'a> {
-        subagents: &'a crate::subagents::SubagentTracker,
-        project_id: String,
-        parent_chat_id: String,
-        req_id: String,
-    }
-    impl Drop for CancelRegGuard<'_> {
-        fn drop(&mut self) {
-            self.subagents
-                .unregister_cancel(&self.project_id, &self.parent_chat_id, &self.req_id);
-        }
-    }
-    let _cancel_guard = CancelRegGuard {
-        subagents: &app.subagents,
-        project_id: project.id.clone(),
-        parent_chat_id: parent_chat_id.clone(),
-        req_id: req.id.clone(),
-    };
-
-    let observer = BackendSubagentObserver {
-        app,
+    let observer: Arc<dyn SubagentObserver> = Arc::new(BackendSubagentObserver {
+        app: Arc::clone(&app),
         project_id: project.id.clone(),
         parent_session: parent_chat_id.clone(),
         mode: req.mode,
-    };
+    });
     let persistence = SubagentPersistence {
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
-    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
-    let sub_profile = RuntimeProfile::detect(&endpoint);
-    let max_steps = subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS));
-    let mut budget = SubagentBudget::for_profile(&sub_profile, req.mode).with_overrides(
-        max_steps,
-        subagent_cfg.max_tokens,
-        subagent_cfg.max_duration_secs,
-    );
-    if let Some(req_steps) = req.max_steps {
-        let ceiling = max_steps
-            .unwrap_or(sub_profile.subagent_max_steps_ceiling)
-            .max(1);
-        budget.max_steps = req_steps.clamp(1, ceiling);
-    }
-    run_subagent_loop_with_capabilities(
-        &project.name,
-        &parent_chat_id,
-        folders,
-        &endpoint,
-        &model_name,
-        &req,
-        parent_stopped,
-        cancel_rx,
-        Some(&observer),
-        Some(&persistence),
-        budget,
+    let handler = DefaultSubagentHandler {
+        project_name: project.name.clone(),
+        folders: folders.to_vec(),
+        endpoint,
+        observer: Some(observer),
+        persistence: Some(persistence),
+        sessions: session,
+        max_steps: subagent_cfg.max_steps.map(|s| s.clamp(1, MAX_STEPS)),
+        max_tokens: subagent_cfg.max_tokens,
+        max_duration_secs: subagent_cfg.max_duration_secs,
         lsp,
-        capabilities.clone(),
-    )
-    .await
+        capabilities: capabilities.clone(),
+        swarm_enabled,
+        board,
+    };
+    handler.run(parent_chat_id, call, parent_stopped).await
 }
 
 /// Appends optional global personal memory (`<data_dir>/MEMORY.md`) to the built-in harness
@@ -6477,7 +6624,7 @@ pub async fn run_fresh_review(
     };
 
     let observer = BackendSubagentObserver {
-        app,
+        app: Arc::clone(app),
         project_id: project.id.clone(),
         parent_session: parent_session.clone(),
         mode: SubagentMode::ReadOnly,
@@ -7538,7 +7685,7 @@ background = false
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = superviser_core::paths::Paths::at(dir.join("data"));
-        let app = App::new_with_paths(paths, false).unwrap();
+        let app = Arc::new(App::new_with_paths(paths, false).unwrap());
 
         // Create a valid temp-dir worktree patch file and a spoofed prose path.
         let real_patch = std::env::temp_dir().join(format!(
@@ -7553,7 +7700,7 @@ background = false
         }
 
         let observer = BackendSubagentObserver {
-            app: &app,
+            app: Arc::clone(&app),
             project_id: "proj-1".into(),
             parent_session: "chat-1".into(),
             mode: SubagentMode::Worktree,
@@ -7836,15 +7983,17 @@ background = false
         assert!(has_special_at_mentions("Fix @problems!"));
         assert!(has_special_at_mentions("Inspect @git:HEAD~1"));
         assert!(has_special_at_mentions("Compare @GIT:main"));
+        assert!(has_special_at_mentions("Inspect @src/main.rs#10-25"));
+        assert!(has_special_at_mentions("Check @src/lib.rs#L42"));
         assert!(!has_special_at_mentions("Just a normal @src/main.rs mention"));
         assert!(!has_special_at_mentions("Ignore @git:--exec=id"));
         assert!(!has_special_at_mentions("Ignore @git:a..b"));
         assert!(!has_special_at_mentions("email@example.com"));
-        assert!(is_safe_git_ref("HEAD"));
-        assert!(is_safe_git_ref("origin/main~2"));
-        assert!(!is_safe_git_ref("-flag"));
-        assert!(!is_safe_git_ref("foo..bar"));
-        assert!(!is_safe_git_ref("bad ref"));
+        assert!(entropy::is_safe_git_ref("HEAD"));
+        assert!(entropy::is_safe_git_ref("origin/main~2"));
+        assert!(!entropy::is_safe_git_ref("-flag"));
+        assert!(!entropy::is_safe_git_ref("foo..bar"));
+        assert!(!entropy::is_safe_git_ref("bad ref"));
     }
 
     #[test]
@@ -8371,5 +8520,182 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
         assert!(!app.pinned_chats(&proj_a.id).contains(&cid));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_effective_toolset_honors_presets_and_enforces_project_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-toolset-resolve-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut proj = Project::new(dir.clone()).normalized().unwrap();
+        proj.network = Network::LocalOnly;
+        let cfg = EntropyConfig::default();
+
+        // All preset still cannot enable web tools on an offline project.
+        let opts_all = TurnOptions {
+            toolset: Some(ToolSet::from_preset(ToolPreset::All)),
+            ..Default::default()
+        };
+        let (ts_all, skipped) =
+            resolve_effective_toolset(&cfg, None, &opts_all, &proj, true, true, true);
+        assert!(!skipped);
+        assert!(ts_all.apply_patch && ts_all.git_read && ts_all.memory && ts_all.board && ts_all.swarm);
+        assert!(!ts_all.web_fetch && !ts_all.web_search);
+
+        // Plan mode strips mutating, shell, MCP, swarm, and board tools even when All is requested.
+        let opts_plan = TurnOptions {
+            plan_mode: true,
+            toolset: Some(ToolSet::from_preset(ToolPreset::All)),
+            ..Default::default()
+        };
+        let (ts_plan, _) =
+            resolve_effective_toolset(&cfg, None, &opts_plan, &proj, false, false, true);
+        assert!(ts_plan.is_read_only());
+        assert!(!ts_plan.write && !ts_plan.edit && !ts_plan.apply_patch && !ts_plan.bash);
+        assert!(!ts_plan.mcp && !ts_plan.swarm && !ts_plan.board);
+        assert!(ts_plan.read && ts_plan.git_read);
+
+        // Minimal requested in Desk mode falls back cleanly and reports `skipped_minimal = true`.
+        let opts_desk_min = TurnOptions {
+            desk_mode: true,
+            toolset: Some(ToolSet::from_preset(ToolPreset::Minimal)),
+            ..Default::default()
+        };
+        let (ts_desk, skipped_min) =
+            resolve_effective_toolset(&cfg, None, &opts_desk_min, &proj, true, true, true);
+        assert!(skipped_min);
+        assert!(!ts_desk.is_bash_only());
+
+        // ChatOnly yields zero enabled tools and skips Superviser host tools.
+        let opts_chat = TurnOptions {
+            toolset: Some(ToolSet::from_preset(ToolPreset::ChatOnly)),
+            ..Default::default()
+        };
+        let (ts_chat, _) =
+            resolve_effective_toolset(&cfg, None, &opts_chat, &proj, true, true, true);
+        assert!(ts_chat.is_empty());
+        assert!(!should_attach_superviser_host_tools(&ts_chat, false));
+
+        // Lean keeps only 4 core primitives and omits Superviser host tools.
+        let ts_lean = ToolSet::from_preset(ToolPreset::Lean);
+        assert!(!should_attach_superviser_host_tools(&ts_lean, false));
+        assert!(should_attach_superviser_host_tools(&ToolSet::default(), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_breakdown_reflects_v0_19_toolset_presets() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-toolset-bd-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let proj_dir = dir.join("repo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+                .unwrap(),
+        );
+        let proj = Project::new(proj_dir).normalized().unwrap();
+        app.settings.lock().unwrap().projects.push(proj.clone());
+
+        let chat_only = estimate_prompt_context_breakdown(
+            &app,
+            &proj.id,
+            None,
+            None,
+            &TurnOptions {
+                toolset: Some(ToolSet::from_preset(ToolPreset::ChatOnly)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(chat_only.chat_only);
+        assert_eq!(chat_only.tool_count, 0);
+        assert_eq!(chat_only.tools_tokens, 0);
+        assert_eq!(chat_only.toolset_label, "Chat Only");
+
+        let lean = estimate_prompt_context_breakdown(
+            &app,
+            &proj.id,
+            None,
+            None,
+            &TurnOptions {
+                toolset: Some(ToolSet::from_preset(ToolPreset::Lean)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!lean.chat_only && !lean.minimal_context);
+        assert_eq!(lean.tool_count, 4);
+        assert_eq!(lean.toolset_label, "Lean");
+
+        let all = estimate_prompt_context_breakdown(
+            &app,
+            &proj.id,
+            None,
+            None,
+            &TurnOptions {
+                toolset: Some(ToolSet::from_preset(ToolPreset::All)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(all.tool_count > lean.tool_count);
+        assert!(all.tools_tokens > lean.tools_tokens);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_special_at_mentions_supports_inline_file_ranges_and_blocks_hidden_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-at-range-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(
+            repo_dir.join("main.rs"),
+            "line 1\nline 2\nline 3 target\nline 4\nline 5\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join(".env"), "TOP_SECRET=should_never_leak\n").unwrap();
+
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+            .unwrap();
+        let mut proj = Project::new(repo_dir).normalized().unwrap();
+        proj.hidden_paths = vec![".env".into()];
+        app.settings.lock().unwrap().projects.push(proj.clone());
+
+        let expanded = expand_special_at_mentions(
+            &app,
+            &proj.id,
+            None,
+            "Explain @main.rs#2-4 and ignore @.env#1",
+        );
+        assert!(expanded.contains("2: line 2"), "{expanded}");
+        assert!(expanded.contains("3: line 3 target"), "{expanded}");
+        assert!(expanded.contains("4: line 4"), "{expanded}");
+        assert!(!expanded.contains("should_never_leak"), "{expanded}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_entropy_endpoint_config_wires_text_verbosity() {
+        let mut cfg = EntropyConfig::default();
+        cfg.verbosity = Some(TextVerbosity::Low);
+        let base = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "k", "m", 32_768);
+        let wired = apply_entropy_endpoint_config(base, &cfg);
+        assert_eq!(wired.text_verbosity, TextVerbosity::Low);
     }
 }

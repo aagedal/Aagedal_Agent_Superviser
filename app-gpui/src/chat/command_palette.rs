@@ -46,6 +46,8 @@ pub(super) enum PaletteAction {
     FreshReview,
     RunDoctor,
     ToggleEditMode,
+    ShowToolsStatus,
+    SetToolPreset(ToolPreset),
     OpenTranscriptFind,
     PreviousTurn,
     NextTurn,
@@ -600,6 +602,35 @@ impl ChatWindow {
                 PaletteAction::ToggleEditMode,
                 822,
             );
+            let active_ts = self.effective_toolset();
+            push_action(
+                &format!("Inspect active toolset ({})", active_ts.preset_label()),
+                Some("Show enabled Entropy v0.19.0 tools and schema budget (/tools)"),
+                None,
+                IconName::Wrench,
+                "tools toolset preset apply_patch git_read memory board swarm",
+                PaletteAction::ShowToolsStatus,
+                821,
+            );
+            for (preset, idx) in [
+                (ToolPreset::Default, 820),
+                (ToolPreset::Lean, 819),
+                (ToolPreset::ReadOnly, 818),
+                (ToolPreset::ChatOnly, 817),
+                (ToolPreset::All, 816),
+            ] {
+                if active_ts.matching_preset() != Some(preset) {
+                    push_action(
+                        &format!("Toolset → {}", preset.label()),
+                        Some(preset.description()),
+                        None,
+                        IconName::Wrench,
+                        &format!("tools toolset preset {}", preset.config_value()),
+                        PaletteAction::SetToolPreset(preset),
+                        idx,
+                    );
+                }
+            }
         }
         if !self.blocks.is_empty() {
             push_action(
@@ -1116,6 +1147,14 @@ impl ChatWindow {
             }
             PaletteAction::ToggleEditMode => {
                 self.toggle_edit_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ShowToolsStatus => {
+                self.handle_tools_command("status", cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::SetToolPreset(preset) => {
+                self.handle_tools_command(preset.config_value(), cx);
                 self.focus_composer(window, cx);
             }
             PaletteAction::OpenTranscriptFind => self.toggle_transcript_find(window, cx),

@@ -824,7 +824,7 @@ impl ChatWindow {
                 {
                     for tc in tcs {
                         let name = tc["function"]["name"].as_str().unwrap_or("");
-                        if matches!(name, "write" | "edit")
+                        if matches!(name, "write" | "edit" | "apply_patch")
                             && let Some(cid) = tc["id"].as_str()
                         {
                             let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
@@ -924,7 +924,7 @@ impl ChatWindow {
                     return;
                 }
                 self.reapply_pending_approvals(&chat);
-                if matches!(name.as_str(), "write" | "edit") {
+                if matches!(name.as_str(), "write" | "edit" | "apply_patch") {
                     let raw_input = serde_json::from_str::<Value>(&arguments)
                         .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
                     let synth = serde_json::json!({
@@ -1778,7 +1778,18 @@ impl ChatWindow {
                     let raw_input: Value =
                         serde_json::from_str(args_str).unwrap_or_else(|_| Value::Object(Default::default()));
                     let kind = match name {
-                        "read" | "knowledge_read" => "read",
+                        "read" | "knowledge_read" | "git_read" => "read",
+                        "memory" => {
+                            let op = raw_input["action"]
+                                .as_str()
+                                .or_else(|| raw_input["op"].as_str())
+                                .unwrap_or("read");
+                            if op.eq_ignore_ascii_case("read") || op.eq_ignore_ascii_case("list") {
+                                "read"
+                            } else {
+                                "edit"
+                            }
+                        }
                         "lsp" => {
                             if entropy::is_lsp_mutating_args(args_str) {
                                 "edit"
@@ -1789,7 +1800,7 @@ impl ChatWindow {
                         "glob" | "grep" | "knowledge_search" | "web_search"
                         | "news_headlines" | "mcp_discover" | "mcp_resource" | "mcp_prompt" => "search",
                         "web_fetch" | "get_weather" => "fetch",
-                        "write" | "edit" => "edit",
+                        "write" | "edit" | "apply_patch" => "edit",
                         "bash" => "execute",
                         _ => "other",
                     };

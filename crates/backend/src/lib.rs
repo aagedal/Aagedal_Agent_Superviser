@@ -105,6 +105,7 @@ pub use usage_history::{
 pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{
     AgentScope, Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, CustomAgent, EditMode,
-    GOAL_MAX_STEPS, HandoffResult, PromptBreakdown, ReconcileReport, RuntimeProfile, RuntimeTier,
-    TaskItem, TaskStatus, TurnMetrics, WebSearchConfig, WebSearchProviderKind,
+    GOAL_MAX_STEPS, HandoffResult, PromptBreakdown, RateLimitSnapshot, ReconcileReport,
+    RuntimeProfile, RuntimeTier, TaskItem, TaskStatus, TextVerbosity, ToolCategory, ToolId,
+    ToolPreset, ToolSet, ToolSetConfig, TurnMetrics, WebSearchConfig, WebSearchProviderKind,
 };

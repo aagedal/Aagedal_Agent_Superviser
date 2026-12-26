@@ -983,6 +983,7 @@ pub(super) enum SlashMenuItem {
     Plan,
     Desk,
     Goal,
+    Tools,
     Minimal,
     Context,
     Check,

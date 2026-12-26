@@ -499,6 +499,46 @@ impl ChatWindow {
                             )
                             .into_any_element()
                     }
+                    SlashMenuItem::Tools => {
+                        let ts = self.effective_toolset();
+                        let label = ts.preset_label();
+                        let count = ts.enabled_count();
+                        let desc = format!(
+                            "Active: {label} ({count} tools) · `/tools lean|all|read-only|chat-only|+apply_patch,+git_read`"
+                        );
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(crate::design::radius::SM)
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Tools, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if ts != ToolSet::default() { p.accent } else { p.text })
+                                    .child("/tools"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .truncate()
+                                    .child(desc),
+                            )
+                            .into_any_element()
+                    }
                     SlashMenuItem::Minimal => {
                         let min_on = self.minimal_context_enabled();
                         let desc = if min_on {
@@ -1188,7 +1228,7 @@ impl ChatWindow {
                             div()
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child("Inspect MCP servers, run OAuth login (`/mcp auth <server>`), or `/mcp reconnect`"),
+                                .child("Inspect MCP servers, toggle tools (`/mcp tools <server>`), OAuth (`/mcp auth`), or `/mcp reconnect`"),
                         )
                         .into_any_element(),
                     SlashMenuItem::Import => h_flex()
@@ -2720,10 +2760,152 @@ impl ChatWindow {
             return;
         }
 
+        if sub == "tools" {
+            if rest.is_empty() {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: "Usage: `/mcp tools <server>` (lists all tools and enabled/disabled state for an MCP server).".into(),
+                    is_error: false,
+                });
+                cx.notify();
+                return;
+            }
+            self.mcp_busy = true;
+            cx.notify();
+            let origin_gen = self.chat_gen;
+            let app = self.backend.app.clone();
+            let server_name = rest.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                let res = superviser_backend::agent::mcp_server_tools(&app, &pid, &server_name)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            cx.spawn(async move |this, cx| {
+                let result = rx.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy = false;
+                    if this.chat_gen == origin_gen {
+                        match result {
+                            Ok(Ok(items)) if items.is_empty() => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("MCP server `{rest}` exposes no tools."),
+                                    is_error: false,
+                                });
+                            }
+                            Ok(Ok(items)) => {
+                                let enabled_n = items.iter().filter(|t| t.enabled).count();
+                                let mut lines = vec![format!(
+                                    "MCP tools on `{rest}` ({enabled_n}/{} enabled) — toggle with `/mcp disable {rest} <tool>` or `/mcp enable {rest} <tool>`:",
+                                    items.len()
+                                )];
+                                for item in items {
+                                    let state = if item.enabled { "on" } else { "off" };
+                                    let desc = item.description.trim();
+                                    if desc.is_empty() {
+                                        lines.push(format!("• [{state}] `{}`", item.remote_name));
+                                    } else {
+                                        lines.push(format!("• [{state}] `{}` — {desc}", item.remote_name));
+                                    }
+                                }
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: lines.join("\n"),
+                                    is_error: false,
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("Could not list tools for `{rest}`: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                            Err(_) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: "MCP tool inspection task failed unexpectedly.".into(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        this.scroll_if_following();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if matches!(sub.as_str(), "enable" | "disable") {
+            let enable = sub == "enable";
+            let mut parts = rest.split_whitespace();
+            let (Some(server_name), Some(tool_name)) = (parts.next(), parts.next()) else {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Usage: `/mcp {sub} <server> <tool>`"),
+                    is_error: false,
+                });
+                cx.notify();
+                return;
+            };
+            self.mcp_busy = true;
+            cx.notify();
+            let origin_gen = self.chat_gen;
+            let app = self.backend.app.clone();
+            let server_owned = server_name.to_string();
+            let tool_owned = tool_name.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.backend.tokio.spawn(async move {
+                let res = superviser_backend::agent::set_mcp_tool_enabled(
+                    &app,
+                    &pid,
+                    &server_owned,
+                    &tool_owned,
+                    enable,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            let server_label = server_name.to_string();
+            let tool_label = tool_name.to_string();
+            cx.spawn(async move |this, cx| {
+                let result = rx.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.mcp_busy = false;
+                    if this.chat_gen == origin_gen {
+                        match result {
+                            Ok(Ok(_)) => {
+                                let verb = if enable { "Enabled" } else { "Disabled" };
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("{verb} MCP tool `{tool_label}` on `{server_label}` (applied live)."),
+                                    is_error: false,
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: format!("Could not update MCP tool `{tool_label}` on `{server_label}`: {err}"),
+                                    is_error: true,
+                                });
+                            }
+                            Err(_) => {
+                                this.blocks.push(ChatBlock::StatusNote {
+                                    text: "MCP tool update task failed unexpectedly.".into(),
+                                    is_error: true,
+                                });
+                            }
+                        }
+                        this.scroll_if_following();
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let reconnect = matches!(sub.as_str(), "reconnect" | "reload" | "refresh");
         if !matches!(sub.as_str(), "" | "status" | "list" | "reconnect" | "reload" | "refresh") {
             self.blocks.push(ChatBlock::StatusNote {
-                text: "Usage: `/mcp [status | reconnect | auth <server>]`".into(),
+                text: "Usage: `/mcp [status | reconnect | tools <server> | enable|disable <server> <tool> | auth <server>]`".into(),
                 is_error: false,
             });
             cx.notify();

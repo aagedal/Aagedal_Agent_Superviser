@@ -336,6 +336,7 @@ impl ChatWindow {
         };
         let app = self.backend.app.clone();
         app.subagents.cancel_scoped(&pid, &parent_session, &id, &app.bus);
+        app.chats.cancel_subagent(&parent_session, &id);
         cx.notify();
     }
 
@@ -346,9 +347,11 @@ impl ChatWindow {
             return;
         };
         let app = self.backend.app.clone();
-        let cancelled = app
+        let cancelled_tracker = app
             .subagents
             .cancel_all_scoped(&pid, &parent_session, &app.bus);
+        let cancelled_session = app.chats.cancel_all_subagents(&parent_session);
+        let cancelled = cancelled_tracker.max(cancelled_session);
         if cancelled > 0 {
             self.show_toast(
                 format!(

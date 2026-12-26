@@ -603,7 +603,7 @@ pub fn audit_project_inputs(inputs: AuditInputs<'_>) -> DoctorReport {
         });
     }
 
-    // 9. `.entropy/config.toml` & global config schema/typo warnings (Entropy v0.17.1+)
+    // 9. `.entropy/config.toml` & global config schema/typo warnings (Entropy v0.17.1+ / v0.19.0)
     for warning in inputs.config_warnings {
         let trimmed = warning.trim();
         if !trimmed.is_empty() {
