@@ -985,6 +985,9 @@ impl ChatWindow {
             self.save_current_thread_ui_state(cx);
         }
         self.renaming_session = None;
+        self.file_modal = None;
+        self.file_modal_loading = None;
+        self.file_modal_gen = self.file_modal_gen.wrapping_add(1);
 
         self.stash_busy_acp_blocks();
         self.chat_gen += 1;
@@ -2504,9 +2507,18 @@ impl ChatWindow {
             &prompt_text,
             &self.pending_secrets,
         );
-        if !self.pending_secrets.is_empty() && self.engine.is_subscription() {
+        if !self.pending_secrets.is_empty() && self.engine != ChatEngine::Builtin {
             self.show_toast(
                 "Composer secrets are only injected into built-in local Entropy turns. Remove them or switch to Built-in."
+                    .into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        if is_steer && !self.pending_secrets.is_empty() {
+            self.show_toast(
+                "Turn-scoped secrets take effect on a fresh turn — press ⌥↵ to queue for the next turn."
                     .into(),
                 None,
                 cx,
