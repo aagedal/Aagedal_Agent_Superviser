@@ -851,6 +851,7 @@ impl ChatWindow {
             || !self.pending_referenced_threads.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some()
             || !self.queued_followups.is_empty()
             || !self.auto_scroll;
@@ -863,6 +864,7 @@ impl ChatWindow {
                     pending_referenced_threads: std::mem::take(&mut self.pending_referenced_threads),
                     pending_pasted_texts: std::mem::take(&mut self.pending_pasted_texts),
                     pending_quotes: std::mem::take(&mut self.pending_quotes),
+                    pending_secrets: std::mem::take(&mut self.pending_secrets),
                     active_skill: self.active_skill.take(),
                     queued_followups: std::mem::take(&mut self.queued_followups),
                     queue_paused: self.queue_paused,
@@ -878,6 +880,100 @@ impl ChatWindow {
         self.show_chat_after_save(session_id, true, window, cx);
     }
 
+    /// Relocates the currently open built-in Entropy thread to `target_project_id`, preserving
+    /// its history, composer draft, pinned/archived status, and sidebar group membership.
+    pub(super) fn move_active_thread_to_project(
+        &mut self,
+        target_project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.engine != ChatEngine::Builtin {
+            self.show_toast(
+                "Only built-in Entropy threads can be relocated between projects.".into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        let (Some(from_pid), Some(sid)) =
+            (self.selected_project.clone(), self.active_session.clone())
+        else {
+            return;
+        };
+        if from_pid == target_project_id {
+            return;
+        }
+        let target_name = self
+            .backend
+            .app
+            .project(&target_project_id)
+            .map(|p| p.name)
+            .unwrap_or_else(|| target_project_id.clone());
+
+        self.save_current_thread_ui_state(cx);
+        let app = self.backend.app.clone();
+        let from_bg = from_pid.clone();
+        let to_bg = target_project_id.clone();
+        let sid_bg = sid.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                superviser_backend::agent::move_chat_to_project(&app, &from_bg, &sid_bg, &to_bg)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| format!("{e}"))
+            .and_then(|r| r);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(()) => {
+                    // Migrate UI-side state: draft, pinned/archived, and sidebar thread groups.
+                    if let Some(ui) = this
+                        .thread_ui_states
+                        .remove(&(Some(from_pid.clone()), Some(sid.clone())))
+                    {
+                        this.thread_ui_states
+                            .insert((Some(target_project_id.clone()), Some(sid.clone())), ui);
+                    }
+                    if this.pinned.remove(&(from_pid.clone(), sid.clone())) {
+                        this.pinned
+                            .insert((target_project_id.clone(), sid.clone()));
+                    }
+                    if this.archived.remove(&(from_pid.clone(), sid.clone())) {
+                        this.archived
+                            .insert((target_project_id.clone(), sid.clone()));
+                    }
+                    let mut groups_changed = false;
+                    for g in &mut this.thread_groups {
+                        for entry in &mut g.threads {
+                            if entry.0 == from_pid && entry.1 == sid {
+                                entry.0 = target_project_id.clone();
+                                groups_changed = true;
+                            }
+                        }
+                    }
+                    if groups_changed {
+                        this.persist_thread_groups();
+                    }
+                    this.invalidate_session_snapshot(&sid);
+                    this.selected_project = Some(target_project_id.clone());
+                    this.refresh_sessions(cx);
+                    this.show_chat_after_save(Some(sid), false, window, cx);
+                    this.show_toast(format!("Moved thread to `{target_name}`."), None, cx);
+                }
+                Err(err) => {
+                    this.show_toast(err, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn show_chat_after_save(
         &mut self,
         session_id: Option<String>,
@@ -889,6 +985,9 @@ impl ChatWindow {
             self.save_current_thread_ui_state(cx);
         }
         self.renaming_session = None;
+        self.file_modal = None;
+        self.file_modal_loading = None;
+        self.file_modal_gen = self.file_modal_gen.wrapping_add(1);
 
         self.stash_busy_acp_blocks();
         self.chat_gen += 1;
@@ -945,6 +1044,7 @@ impl ChatWindow {
         self.pending_referenced_threads = restored.pending_referenced_threads;
         self.pending_pasted_texts = restored.pending_pasted_texts;
         self.pending_quotes = restored.pending_quotes;
+        self.pending_secrets = restored.pending_secrets;
         self.side_chat_gen = self.side_chat_gen.wrapping_add(1);
         self.side_chat_messages.clear();
         self.side_chat_focus = None;
@@ -1985,6 +2085,34 @@ impl ChatWindow {
             }
         }
 
+        // 2b. Paste-time secret detection (API keys, tokens, 1Password `op://` refs) so plaintext
+        // credentials are converted into masked composer chips instead of entering chat history.
+        if !attached_any
+            && let Some(pasted) = item.text()
+            && let Some((default_name, value, kind_label, is_onepassword_ref)) =
+                composer_ux::detect_pasted_secret(&pasted)
+        {
+            let name = composer_ux::unique_secret_name(&default_name, &self.pending_secrets);
+            let id = self.alloc_image_id();
+            self.pending_secrets.push(composer_ux::ComposerSecret {
+                id,
+                name: name.clone(),
+                value,
+                kind_label,
+                is_onepassword_ref,
+            });
+            self.show_toast(
+                format!(
+                    "Masked {kind_label} as ${name} (turn-scoped env var, never saved to chat)."
+                ),
+                None,
+                cx,
+            );
+            self.focus_composer(window, cx);
+            cx.notify();
+            return true;
+        }
+
         // 3. Large plain-text paste guard (>= 32 KiB becomes a compact attachment chip).
         if !attached_any
             && let Some(pasted) = item.text()
@@ -2191,6 +2319,65 @@ impl ChatWindow {
                 LocalSlashCommand::EditMode { arg } => self.handle_edit_mode_command(&arg, cx),
                 LocalSlashCommand::Agent { arg } => self.handle_agent_command(&arg, window, cx),
                 LocalSlashCommand::Fork => self.fork_at(usize::MAX, window, cx),
+                LocalSlashCommand::Secret { arg } => {
+                    match composer_ux::parse_secret_slash_arg(&arg) {
+                        Ok(composer_ux::ParsedSecretSlash::Clear) => {
+                            let n = self.pending_secrets.len();
+                            self.pending_secrets.clear();
+                            self.show_toast(
+                                if n == 0 {
+                                    "No attached secrets to clear.".into()
+                                } else {
+                                    format!(
+                                        "Cleared {n} attached secret{}.",
+                                        if n == 1 { "" } else { "s" }
+                                    )
+                                },
+                                None,
+                                cx,
+                            );
+                        }
+                        Ok(composer_ux::ParsedSecretSlash::Attach {
+                            name,
+                            value,
+                            kind_label,
+                            is_onepassword_ref,
+                        }) => {
+                            let existing_idx =
+                                self.pending_secrets.iter().position(|s| s.name == name);
+                            let id = self.alloc_image_id();
+                            let entry = composer_ux::ComposerSecret {
+                                id,
+                                name: name.clone(),
+                                value,
+                                kind_label,
+                                is_onepassword_ref,
+                            };
+                            if let Some(idx) = existing_idx {
+                                self.pending_secrets[idx] = entry;
+                                self.show_toast(
+                                    format!("Updated masked secret ${name}."),
+                                    None,
+                                    cx,
+                                );
+                            } else {
+                                self.pending_secrets.push(entry);
+                                self.show_toast(
+                                    format!(
+                                        "Attached masked {kind_label} as ${name} (never saved to chat)."
+                                    ),
+                                    None,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(msg) => {
+                            self.show_toast(msg, None, cx);
+                        }
+                    }
+                    self.focus_composer(window, cx);
+                    cx.notify();
+                }
                 LocalSlashCommand::SideChat { question } => {
                     self.open_side_chat(None, (!question.is_empty()).then_some(question), window, cx);
                 }
@@ -2315,6 +2502,29 @@ impl ChatWindow {
             &prompt_text,
             &self.pending_pasted_texts,
         );
+        let (display_text, prompt_text) = composer_ux::append_secret_markers(
+            &display_text,
+            &prompt_text,
+            &self.pending_secrets,
+        );
+        if !self.pending_secrets.is_empty() && self.engine != ChatEngine::Builtin {
+            self.show_toast(
+                "Composer secrets are only injected into built-in local Entropy turns. Remove them or switch to Built-in."
+                    .into(),
+                None,
+                cx,
+            );
+            return;
+        }
+        if is_steer && !self.pending_secrets.is_empty() {
+            self.show_toast(
+                "Turn-scoped secrets take effect on a fresh turn — press ⌥↵ to queue for the next turn."
+                    .into(),
+                None,
+                cx,
+            );
+            return;
+        }
         if display_text.trim().is_empty() && self.pending_images.is_empty() {
             return;
         }
@@ -2460,6 +2670,11 @@ impl ChatWindow {
                         if let Some(prev) = self.pending_send.take() {
                             self.restore_pending_send_if_queued(prev);
                         }
+                        let secrets = if from_composer {
+                            self.pending_secrets.clone()
+                        } else {
+                            self.queued_dispatch_secrets.take().unwrap_or_default()
+                        };
                         self.pending_send = Some(PendingSend {
                             raw_text,
                             display_text,
@@ -2468,6 +2683,7 @@ impl ChatWindow {
                             referenced_threads,
                             pasted_texts,
                             quotes,
+                            secrets,
                             active_skill,
                             model_id,
                             model_name,
@@ -2491,7 +2707,7 @@ impl ChatWindow {
             }
         }
 
-        let (images, referenced_threads, pasted_texts, quotes) = if from_composer {
+        let (images, referenced_threads, pasted_texts, quotes, secrets) = if from_composer {
             self.active_skill = None;
             self.show_slash_menu = false;
             self.attach_notice = None;
@@ -2502,10 +2718,18 @@ impl ChatWindow {
                 std::mem::take(&mut self.pending_referenced_threads),
                 std::mem::take(&mut self.pending_pasted_texts),
                 std::mem::take(&mut self.pending_quotes),
+                std::mem::take(&mut self.pending_secrets),
             )
         } else {
-            (images, referenced_threads, pasted_texts, quotes)
+            (
+                images,
+                referenced_threads,
+                pasted_texts,
+                quotes,
+                self.queued_dispatch_secrets.take().unwrap_or_default(),
+            )
         };
+        self.active_dispatch_secrets = secrets;
         self.dispatch_send(
             raw_text,
             display_text,
@@ -2534,6 +2758,7 @@ impl ChatWindow {
                     referenced_threads: pending.referenced_threads,
                     pasted_texts: pending.pasted_texts,
                     quotes: pending.quotes,
+                    secrets: pending.secrets,
                     active_skill: pending.active_skill,
                     model_id: pending.model_id,
                 },
@@ -2633,6 +2858,10 @@ impl ChatWindow {
         let engine = self.engine;
         let pid_task = pid.clone();
         let mut turn_options = self.current_turn_options();
+        turn_options.turn_secrets = std::mem::take(&mut self.active_dispatch_secrets)
+            .iter()
+            .map(composer_ux::ComposerSecret::to_turn_secret)
+            .collect();
         // Capture draft-level overrides before spawning so `⌘↵` background starts (which switch
         // away and clear `self.draft_*_override`) still transfer them to `target_session`.
         let draft_shell_ov = start_session
@@ -5159,6 +5388,7 @@ impl ChatWindow {
             edit_mode: self.current_edit_mode_override(),
             goal: self.active_goal.clone(),
             worktree: None,
+            turn_secrets: Vec::new(),
         }
     }
 
@@ -6002,6 +6232,7 @@ pub(super) enum LocalSlashCommand {
     EditMode { arg: String },
     Agent { arg: String },
     Fork,
+    Secret { arg: String },
     SideChat { question: String },
     Clear,
     NewSkill { name_hint: String, goal_hint: String },
@@ -6078,6 +6309,9 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
             arg: rest.to_string(),
         }),
         "fork" | "branch" => Some(LocalSlashCommand::Fork),
+        "secret" => Some(LocalSlashCommand::Secret {
+            arg: rest.to_string(),
+        }),
         "btw" | "side" => Some(LocalSlashCommand::SideChat {
             question: rest.to_string(),
         }),

@@ -139,6 +139,11 @@ impl Paths {
         self.data.join("model-stats.json")
     }
 
+    /// Persistent daily local usage history (tokens, requests, per-model totals, guard counts).
+    pub fn usage_history(&self) -> PathBuf {
+        self.data.join("usage-history.json")
+    }
+
     /// Root folder where per-thread Git worktrees are checked out. Kept outside `paths.data` and
     /// `paths.cache` (which macOS Seatbelt hides from the sandbox) so sandboxed agents can read,
     /// edit, and build inside their own worktree while the main checkout stays untouched.
@@ -153,6 +158,11 @@ impl Paths {
     /// Each model's last conversation, saved by llama-server so it needn't be read again.
     pub fn saved_conversations(&self) -> PathBuf {
         self.cache.join("conversations")
+    }
+
+    /// Cached MCP tool schemas keyed by config fingerprint so turns start on-demand with zero idle RAM.
+    pub fn mcp_schema_cache(&self) -> PathBuf {
+        self.cache.join("mcp-tool-schemas.json")
     }
 
     /// Persisted sub-agent timelines and transcripts, by project and parent chat.

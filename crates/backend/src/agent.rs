@@ -51,6 +51,127 @@ pub use entropy::{
     clear_project_memory, load_project_memory, project_memory_path,
 };
 
+/// A user-provided secret passed out-of-band into a built-in turn so the raw credential is
+/// never saved to chat history or shown to the model.
+///
+/// Resolved values are injected strictly as turn-scoped environment variables on the sandboxed
+/// command runner and registered into Entropy's `SecretMasker` so tool output and transcripts
+/// redact any accidental echo.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnSecret {
+    pub name: String,
+    /// Either a literal secret value or a 1Password reference (`op://vault/item/field`).
+    pub value: String,
+    pub is_onepassword_ref: bool,
+}
+
+impl std::fmt::Debug for TurnSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnSecret")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("is_onepassword_ref", &self.is_onepassword_ref)
+            .finish()
+    }
+}
+
+/// Validates that `name` is a safe, non-loader POSIX environment variable identifier.
+pub fn validate_secret_env_name(name: &str) -> anyhow::Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        anyhow::bail!("Secret variable name must be 1..64 ASCII identifier characters.");
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap();
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        anyhow::bail!(
+            "Secret variable name `{trimmed}` must match `[A-Za-z_][A-Za-z0-9_]*`."
+        );
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    const FORBIDDEN_EXACT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "NODE_OPTIONS",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "PERL5OPT",
+        "GIT_SSH_COMMAND",
+        "GIT_EDITOR",
+        "GIT_EXEC_PATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+    ];
+    if FORBIDDEN_EXACT.contains(&upper.as_str())
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("SUPERVISER_")
+    {
+        anyhow::bail!(
+            "Secret variable name `{trimmed}` is reserved and cannot be overridden."
+        );
+    }
+    Ok(())
+}
+
+/// Resolves turn-scoped secrets (expanding `op://` references via the host 1Password CLI when
+/// requested) and validates every variable name before injection.
+pub fn resolve_turn_secrets(secrets: &[TurnSecret]) -> anyhow::Result<Vec<(String, String)>> {
+    let mut resolved = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        let name = secret.name.trim().to_string();
+        validate_secret_env_name(&name)?;
+        let value = if secret.is_onepassword_ref || secret.value.trim().starts_with("op://") {
+            let reference = secret.value.trim();
+            if !reference.starts_with("op://") || reference.contains('\n') || reference.contains('\r')
+            {
+                anyhow::bail!("Invalid 1Password reference for `{name}`.");
+            }
+            let out = std::process::Command::new("op")
+                .args(["read", "--no-newline", reference])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .with_context(|| {
+                    format!(
+                        "Failed to run 1Password CLI (`op`) to resolve `{name}` ({reference}). Install `op` and sign in first."
+                    )
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr.trim();
+                anyhow::bail!(
+                    "1Password CLI failed to resolve `{name}`: {}",
+                    if detail.is_empty() { "unknown error" } else { detail }
+                );
+            }
+            String::from_utf8(out.stdout)
+                .with_context(|| format!("1Password value for `{name}` is not valid UTF-8"))?
+        } else {
+            secret.value.clone()
+        };
+        if value.is_empty() {
+            anyhow::bail!("Secret `{name}` resolved to an empty value.");
+        }
+        resolved.push((name, value));
+    }
+    Ok(resolved)
+}
+
 /// Optional per-turn harness behavior flags supplied by the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnOptions {
@@ -85,6 +206,8 @@ pub struct TurnOptions {
     pub goal: Option<String>,
     /// Optional pre-created linked Git worktree to attach when creating a brand-new chat.
     pub worktree: Option<crate::ChatWorktree>,
+    /// Out-of-band secrets attached via composer `/secret` or paste detection for this turn only.
+    pub turn_secrets: Vec<TurnSecret>,
 }
 
 /// Scope for an interactive approval grant in the built-in Entropy harness.
@@ -605,6 +728,62 @@ pub fn set_chat_goal(
     Ok(normalized)
 }
 
+/// Relocates an idle built-in Entropy chat thread (without a linked Git worktree) from
+/// `from_project_id` to `to_project_id`, migrating its session file and per-chat metadata
+/// (model selection, custom title, pinned/archived flags).
+pub fn move_chat_to_project(
+    app: &App,
+    from_project_id: &str,
+    chat_id: &str,
+    to_project_id: &str,
+) -> anyhow::Result<()> {
+    if from_project_id == to_project_id {
+        anyhow::bail!("Thread is already in that project.");
+    }
+    if app.project(from_project_id).is_none() {
+        anyhow::bail!("Source project no longer exists.");
+    }
+    if app.project(to_project_id).is_none() {
+        anyhow::bail!("Target project no longer exists.");
+    }
+    if app.chats.busy(chat_id) {
+        anyhow::bail!("Wait for the active turn to finish before moving this thread.");
+    }
+    if app.chat_worktree(from_project_id, chat_id).is_some() {
+        anyhow::bail!(
+            "Cannot move a thread with a linked Git worktree because the worktree belongs to its source repository."
+        );
+    }
+
+    let store = ChatStore::in_data_dir(&app.paths.data);
+    let mut chat = store.load(from_project_id, chat_id)?;
+    chat.project = to_project_id.to_string();
+    store.save(&mut chat)?;
+    Chat::delete_in(&app.paths.data, from_project_id, chat_id)?;
+
+    // Drop any idle cached SessionManager so the next turn opens cleanly under the new project root.
+    app.chats.stop_and_delete(chat_id);
+
+    // Migrate per-chat metadata (best-effort cleanup of old keys after writing new ones).
+    if let Some(model) = app.chat_model(from_project_id, chat_id) {
+        let _ = app.set_chat_model(to_project_id, chat_id, Some(model));
+        let _ = app.set_chat_model(from_project_id, chat_id, None);
+    }
+    if let Some(title) = app.chat_title(from_project_id, chat_id) {
+        let _ = app.set_chat_title(to_project_id, chat_id, Some(title));
+        let _ = app.set_chat_title(from_project_id, chat_id, None);
+    }
+    if app.archived_chats(from_project_id).iter().any(|id| id == chat_id) {
+        let _ = app.set_chat_archived(to_project_id, chat_id, true);
+        let _ = app.set_chat_archived(from_project_id, chat_id, false);
+    }
+    if app.pinned_chats(from_project_id).iter().any(|id| id == chat_id) {
+        let _ = app.set_chat_pinned(to_project_id, chat_id, true);
+        let _ = app.set_chat_pinned(from_project_id, chat_id, false);
+    }
+    Ok(())
+}
+
 /// Estimates component-level prompt and tool-schema token overhead for the built-in Entropy
 /// harness using `entropy::prompt::build_breakdown` without spawning any sandbox or MCP subprocesses.
 pub fn estimate_prompt_context_breakdown(
@@ -791,11 +970,17 @@ pub fn estimate_prompt_context_breakdown(
                 extra_tools.push(provider as Arc<dyn ToolProvider>);
             }
         }
-        if !options.plan_mode
-            && !effective_mcp_servers(&project, &entropy_cfg).is_empty()
-            && let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main)
-        {
-            extra_tools.push(mgr as Arc<dyn ToolProvider>);
+        if !options.plan_mode {
+            let mcp_servers = effective_mcp_servers(&project, &entropy_cfg);
+            if !mcp_servers.is_empty() {
+                if let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main) {
+                    extra_tools.push(mgr as Arc<dyn ToolProvider>);
+                } else if let Some(defs) =
+                    app.chats.cached_mcp_schema_defs(&main, &mcp_servers)
+                {
+                    extra_tools.push(Arc::new(StaticDefsToolProvider { defs }));
+                }
+            }
         }
         let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
         if project.allows("knowledge") && app.knowledge.has_active_libraries() {
@@ -1335,15 +1520,42 @@ type WorkspaceKey = (String, PathBuf);
 type LspManagerMap = HashMap<WorkspaceKey, (String, Arc<LspManager>)>;
 type McpConnectLockMap = HashMap<WorkspaceKey, Arc<tokio::sync::Mutex<()>>>;
 
+/// Default idle timeout before warm MCP child processes are reaped to free RAM for local models.
+pub const DEFAULT_MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+const MAX_CACHED_MCP_SCHEMAS: usize = 64;
+
+struct WarmMcpEntry {
+    fingerprint: String,
+    manager: Arc<McpManager>,
+    last_used: Instant,
+}
+
 #[derive(Default)]
 struct McpManagersState {
-    managers: HashMap<WorkspaceKey, (String, Arc<McpManager>)>,
+    managers: HashMap<WorkspaceKey, WarmMcpEntry>,
+    /// Cached tool definitions keyed by config fingerprint so subsequent turns after idle reap or
+    /// app restart advertise MCP tools without spawning child processes until a tool is invoked.
+    schema_cache: HashMap<String, Vec<Value>>,
+    schema_cache_path: Option<PathBuf>,
     project_gen: HashMap<String, u64>,
     root_gen: HashMap<WorkspaceKey, u64>,
     global_gen: u64,
 }
 
 impl McpManagersState {
+    fn with_schema_cache(path: PathBuf) -> Self {
+        let schema_cache = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, Vec<Value>>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            schema_cache,
+            schema_cache_path: Some(path),
+            ..Self::default()
+        }
+    }
+
     fn generation(&self, project_id: &str, root: &Path) -> (u64, u64, u64) {
         (
             self.global_gen,
@@ -1371,6 +1583,204 @@ impl McpManagersState {
     fn bump_all(&mut self) {
         self.global_gen = self.global_gen.wrapping_add(1);
         self.managers.clear();
+    }
+
+    fn record_schemas(&mut self, fingerprint: String, defs: Vec<Value>) -> Option<(PathBuf, String)> {
+        if defs.is_empty() {
+            return None;
+        }
+        if self.schema_cache.get(&fingerprint) == Some(&defs) {
+            return None;
+        }
+        if self.schema_cache.len() >= MAX_CACHED_MCP_SCHEMAS
+            && !self.schema_cache.contains_key(&fingerprint)
+            && let Some(evict) = self.schema_cache.keys().next().cloned()
+        {
+            self.schema_cache.remove(&evict);
+        }
+        self.schema_cache.insert(fingerprint, defs);
+        let path = self.schema_cache_path.clone()?;
+        let payload = serde_json::to_string_pretty(&self.schema_cache).ok()?;
+        Some((path, payload))
+    }
+
+    fn touch(&mut self, key: &WorkspaceKey, now: Instant) {
+        if let Some(entry) = self.managers.get_mut(key) {
+            entry.last_used = now;
+        }
+    }
+
+    fn reap_idle(
+        &mut self,
+        busy_projects: &HashSet<String>,
+        now: Instant,
+        idle_timeout: Duration,
+    ) -> usize {
+        let before = self.managers.len();
+        self.managers.retain(|(pid, _), entry| {
+            busy_projects.contains(pid)
+                || now.saturating_duration_since(entry.last_used) < idle_timeout
+        });
+        before.saturating_sub(self.managers.len())
+    }
+}
+
+fn mcp_config_fingerprint(root: &Path, servers: &BTreeMap<String, McpServerConfig>) -> String {
+    let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
+    format!("{}|{}", root.display(), config_sha256_hex(&raw_sig))
+}
+
+/// Read-only `ToolProvider` exposing cached tool definitions for `/context` token accounting
+/// without spawning any MCP subprocesses.
+struct StaticDefsToolProvider {
+    defs: Vec<Value>,
+}
+
+impl ToolProvider for StaticDefsToolProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.defs.clone()
+    }
+
+    fn handles(&self, _name: &str) -> bool {
+        false
+    }
+
+    fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+        policy != ApprovalPolicy::Never
+    }
+
+    fn run(
+        &self,
+        _name: &str,
+        _args: &str,
+        _cancelled: watch::Receiver<bool>,
+        _output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        Box::pin(async { "MCP tool provider is not active in context preview.".into() })
+    }
+}
+
+/// Wraps a warm [`McpManager`] so every actual tool call refreshes its idle timestamp.
+struct TouchMcpProvider {
+    app: Arc<App>,
+    key: WorkspaceKey,
+    manager: Arc<McpManager>,
+}
+
+impl ToolProvider for TouchMcpProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.manager.definitions()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        self.manager.handles(name)
+    }
+
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        self.manager.needs_approval(name, policy)
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        args: &str,
+        cancelled: watch::Receiver<bool>,
+        output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        self.app.chats.touch_mcp_workspace(&self.key);
+        let mgr = Arc::clone(&self.manager);
+        let name = name.to_string();
+        let args = args.to_string();
+        Box::pin(async move { mgr.run(&name, &args, cancelled, output).await })
+    }
+}
+
+/// On-demand [`ToolProvider`] that advertises cached MCP tool schemas with zero child processes
+/// spawned, connecting the underlying [`McpManager`] only when the model actually invokes a tool.
+struct LazyMcpProvider {
+    app: Arc<App>,
+    project_id: String,
+    root: PathBuf,
+    servers: BTreeMap<String, McpServerConfig>,
+    cached_defs: Vec<Value>,
+    tool_names: HashSet<String>,
+    server_prefixes: Vec<String>,
+}
+
+impl LazyMcpProvider {
+    fn new(
+        app: Arc<App>,
+        project_id: String,
+        root: PathBuf,
+        servers: BTreeMap<String, McpServerConfig>,
+        cached_defs: Vec<Value>,
+    ) -> Self {
+        let tool_names: HashSet<String> = cached_defs
+            .iter()
+            .filter_map(|def| def.pointer("/function/name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let server_prefixes: Vec<String> = servers
+            .keys()
+            .map(|name| format!("mcp__{name}__"))
+            .collect();
+        Self {
+            app,
+            project_id,
+            root,
+            servers,
+            cached_defs,
+            tool_names,
+            server_prefixes,
+        }
+    }
+}
+
+impl ToolProvider for LazyMcpProvider {
+    fn definitions(&self) -> Vec<Value> {
+        self.cached_defs.clone()
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        self.tool_names.contains(name)
+            || self
+                .server_prefixes
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+    }
+
+    fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+        policy != ApprovalPolicy::Never
+    }
+
+    fn run(
+        &self,
+        name: &str,
+        args: &str,
+        cancelled: watch::Receiver<bool>,
+        output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send>> {
+        let app = Arc::clone(&self.app);
+        let project_id = self.project_id.clone();
+        let root = self.root.clone();
+        let servers = self.servers.clone();
+        let name = name.to_string();
+        let args = args.to_string();
+        Box::pin(async move {
+            if *cancelled.borrow() {
+                return "Cancelled.".into();
+            }
+            let Some(mgr) = app
+                .chats
+                .mcp_manager_for(&project_id, &root, &servers, false)
+                .await
+            else {
+                return format!("MCP server unavailable for tool `{name}`.");
+            };
+            app.chats
+                .touch_mcp_workspace(&(project_id, root));
+            mgr.run(&name, &args, cancelled, output).await
+        })
     }
 }
 
@@ -1427,8 +1837,10 @@ impl Chats {
     pub(crate) fn with_approval_hooks(
         mcp_caps: Arc<crate::state::McpCapabilities>,
         automations: Arc<crate::automations::AutomationManager>,
+        mcp_schema_cache_path: PathBuf,
     ) -> Self {
         Self {
+            mcp_managers: Mutex::new(McpManagersState::with_schema_cache(mcp_schema_cache_path)),
             mcp_caps: Some(mcp_caps),
             automations: Some(automations),
             ..Self::default()
@@ -1772,14 +2184,14 @@ impl Chats {
                 .bump_root(project_id, root);
             return None;
         }
-        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
-        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        let fingerprint = mcp_config_fingerprint(root, servers);
         if !force_reconnect {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone());
+                existing.last_used = Instant::now();
+                return Some(existing.manager.clone());
             }
         }
         // Serialize connection per (project, root) so concurrent turns coalesce onto one warm `McpManager`.
@@ -1792,21 +2204,36 @@ impl Chats {
         };
         let _connect_guard = connect_lock.lock().await;
         let start_gen = {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
             if !force_reconnect
-                && let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+                && let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone());
+                existing.last_used = Instant::now();
+                return Some(existing.manager.clone());
             }
             state.generation(project_id, root)
         };
         let mgr = Arc::new(McpManager::connect_all(servers, root).await);
-        let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation(project_id, root) != start_gen {
-            return None;
+        let discovered_defs = mgr.definitions();
+        let to_persist = {
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation(project_id, root) != start_gen {
+                return None;
+            }
+            state.managers.insert(
+                key,
+                WarmMcpEntry {
+                    fingerprint: fingerprint.clone(),
+                    manager: mgr.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+            state.record_schemas(fingerprint, discovered_defs)
+        };
+        if let Some((path, payload)) = to_persist {
+            let _ = superviser_core::paths::write_private(&path, payload.as_bytes());
         }
-        state.managers.insert(key, (fingerprint, mgr.clone()));
         Some(mgr)
     }
 
@@ -1822,14 +2249,63 @@ impl Chats {
             .unwrap_or_else(|e| e.into_inner())
             .managers
             .get(&key)
-            .map(|(_, mgr)| mgr.clone())
+            .map(|entry| entry.manager.clone())
+    }
+
+    /// Returns cached MCP tool definitions for `(root, servers)` without spawning servers.
+    pub(crate) fn cached_mcp_schema_defs(
+        &self,
+        root: &Path,
+        servers: &BTreeMap<String, McpServerConfig>,
+    ) -> Option<Vec<Value>> {
+        if servers.is_empty() {
+            return None;
+        }
+        let fingerprint = mcp_config_fingerprint(root, servers);
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .schema_cache
+            .get(&fingerprint)
+            .cloned()
+    }
+
+    pub(crate) fn touch_mcp_workspace(&self, key: &WorkspaceKey) {
+        self.mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(key, Instant::now());
+    }
+
+    /// Drops warm MCP managers that have been idle for at least `idle_timeout` and belong to
+    /// projects with no active built-in turns, freeing child-process RAM for local models.
+    pub fn reap_idle_mcp_managers(&self, idle_timeout: Duration) -> usize {
+        let busy_projects: HashSet<String> = {
+            let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+            let chat_projects = self.chat_projects.lock().unwrap_or_else(|e| e.into_inner());
+            active
+                .keys()
+                .filter_map(|chat_id| chat_projects.get(chat_id).cloned())
+                .collect()
+        };
+        let reaped = self
+            .mcp_managers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reap_idle(&busy_projects, Instant::now(), idle_timeout);
+        if reaped > 0 {
+            tracing::info!("reaped {reaped} idle MCP workspace(s) to free memory");
+        }
+        reaped
     }
 
     /// Returns a [`ToolProvider`] for configured MCP servers without blocking turn startup:
     /// - Reuses a warm cached [`McpManager`] immediately when its config fingerprint matches.
-    /// - Otherwise returns a [`PendingMcpProvider`] immediately and connects in the background so
-    ///   the first LLM request starts with zero startup latency while any early MCP tool call waits
-    ///   cleanly until servers connect.
+    /// - When tool schemas are already cached for this config fingerprint (e.g. after an idle reap
+    ///   or app restart), returns a [`LazyMcpProvider`] that starts MCP child processes strictly on
+    ///   first tool use (zero idle RAM).
+    /// - Otherwise returns a [`PendingMcpProvider`] immediately and discovers tools in the
+    ///   background so the first LLM request starts with zero startup latency.
     pub(crate) fn mcp_provider_or_pending(
         &self,
         app: &Arc<App>,
@@ -1845,14 +2321,29 @@ impl Chats {
                 .bump_root(project_id, root);
             return None;
         }
-        let raw_sig = serde_json::to_vec(servers).unwrap_or_default();
-        let fingerprint = format!("{}|{}", root.display(), config_sha256_hex(&raw_sig));
+        let fingerprint = mcp_config_fingerprint(root, servers);
         {
-            let state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((fp, existing)) = state.managers.get(&key)
-                && fp == &fingerprint
+            let mut state = self.mcp_managers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = state.managers.get_mut(&key)
+                && existing.fingerprint == fingerprint
             {
-                return Some(existing.clone() as Arc<dyn ToolProvider>);
+                existing.last_used = Instant::now();
+                return Some(Arc::new(TouchMcpProvider {
+                    app: Arc::clone(app),
+                    key,
+                    manager: existing.manager.clone(),
+                }) as Arc<dyn ToolProvider>);
+            }
+            if let Some(cached_defs) = state.schema_cache.get(&fingerprint).cloned()
+                && !cached_defs.is_empty()
+            {
+                return Some(Arc::new(LazyMcpProvider::new(
+                    Arc::clone(app),
+                    project_id.to_string(),
+                    root.to_path_buf(),
+                    servers.clone(),
+                    cached_defs,
+                )) as Arc<dyn ToolProvider>);
             }
         }
         let server_names: Vec<String> = servers.keys().cloned().collect();
@@ -3462,6 +3953,17 @@ async fn run_project_turn(
         }
     }
 
+    // Resolve any composer-attached secrets once up front so their values are injected only into
+    // this turn's sandboxed command environment and masked in every tool output/transcript.
+    let resolved_turn_secrets = if options.turn_secrets.is_empty() {
+        Vec::new()
+    } else {
+        let raw_secrets = options.turn_secrets.clone();
+        tokio::task::spawn_blocking(move || resolve_turn_secrets(&raw_secrets))
+            .await
+            .context("resolving turn secrets")??
+    };
+
     let IsolationRuntime {
         runner,
         stateless_runner,
@@ -3493,8 +3995,10 @@ async fn run_project_turn(
                 let base_runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
                     profile: profile.clone(),
                     main: main.clone(),
+                    extra_env: resolved_turn_secrets.clone(),
                 });
-                if want_persistent_shell {
+                // Never persist turn-scoped secrets across later turns via `PersistentShellRunner`.
+                if want_persistent_shell && resolved_turn_secrets.is_empty() {
                     let profile_bytes = std::fs::read(&profile).unwrap_or_default();
                     let fp = format!("{}|{}", main.display(), config_sha256_hex(&profile_bytes));
                     let persistent = app.chats.persistent_shell_for(
@@ -3663,6 +4167,11 @@ async fn run_project_turn(
     register_process_stripped_env_vars(&extra_secret_vars);
     let mut extra_direct_secrets = collect_config_direct_secrets(&entropy_cfg);
     extra_direct_secrets.extend(collect_endpoint_direct_secrets(&endpoint));
+    for (_, secret_val) in &resolved_turn_secrets {
+        if !secret_val.is_empty() {
+            extra_direct_secrets.push(secret_val.clone());
+        }
+    }
     let edit_mode = options
         .edit_mode
         .or(entropy_cfg.edit_mode)
@@ -4367,6 +4876,17 @@ impl EventSink for BusEventSink {
 struct SeatbeltRunner {
     profile: PathBuf,
     main: PathBuf,
+    extra_env: Vec<(String, String)>,
+}
+
+impl SeatbeltRunner {
+    fn build_shell_command(&self, command: &str) -> std::process::Command {
+        let mut cmd = seatbelt::shell(&self.profile, &self.main, command);
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        cmd
+    }
 }
 
 impl CommandRunner for SeatbeltRunner {
@@ -4380,7 +4900,7 @@ impl CommandRunner for SeatbeltRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = seatbelt::shell(&self.profile, &self.main, command);
+        let cmd = self.build_shell_command(command);
         Box::pin(run_process(cmd, timeout, cancel))
     }
 
@@ -4391,12 +4911,12 @@ impl CommandRunner for SeatbeltRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let cmd = seatbelt::shell(&self.profile, &self.main, command);
+        let cmd = self.build_shell_command(command);
         Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
     }
 
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
-        Ok(seatbelt::shell(&self.profile, &self.main, command))
+        Ok(self.build_shell_command(command))
     }
 }
 
@@ -6026,7 +6546,11 @@ mod tests {
             "test",
         )
         .unwrap();
-        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner { profile, main: main.clone() });
+        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
+            profile,
+            main: main.clone(),
+            extra_env: Vec::new(),
+        });
         let ws = Workspace::new(
             &[WorkspaceFolder { path: main, writable: true }],
             Some(runner),
@@ -6117,7 +6641,11 @@ mod tests {
             "test-stream",
         )
         .unwrap();
-        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner { profile, main: main.clone() });
+        let runner: Arc<dyn CommandRunner> = Arc::new(SeatbeltRunner {
+            profile,
+            main: main.clone(),
+            extra_env: Vec::new(),
+        });
         let ws = Workspace::new(
             &[WorkspaceFolder { path: main, writable: true }],
             Some(runner),
@@ -7101,9 +7629,40 @@ background = false
         let runner = SeatbeltRunner {
             profile: PathBuf::from("/tmp/test-profile.sb"),
             main: PathBuf::from("/tmp"),
+            extra_env: vec![("MY_API_TOKEN".into(), "secret-val".into())],
         };
         let cmd = runner.build_command("echo hello").expect("build_command should succeed");
         assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/sandbox-exec"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new("MY_API_TOKEN")
+                && *v == Some(std::ffi::OsStr::new("secret-val"))
+        }));
+    }
+
+    #[test]
+    fn turn_secret_validation_redacts_debug_and_blocks_reserved_env_vars() {
+        assert!(validate_secret_env_name("OPENAI_API_KEY").is_ok());
+        assert!(validate_secret_env_name("_CUSTOM_TOKEN_2").is_ok());
+        assert!(validate_secret_env_name("").is_err());
+        assert!(validate_secret_env_name("1INVALID").is_err());
+        assert!(validate_secret_env_name("BAD-NAME").is_err());
+        assert!(validate_secret_env_name("PATH").is_err());
+        assert!(validate_secret_env_name("DYLD_INSERT_LIBRARIES").is_err());
+        assert!(validate_secret_env_name("LD_PRELOAD").is_err());
+        assert!(validate_secret_env_name("SUPERVISER_API_KEY").is_err());
+
+        let s = TurnSecret {
+            name: "MY_KEY".into(),
+            value: "super-sensitive-raw-value".into(),
+            is_onepassword_ref: false,
+        };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("super-sensitive-raw-value"));
+        assert!(dbg.contains("<redacted>"));
+
+        let resolved = resolve_turn_secrets(&[s]).unwrap();
+        assert_eq!(resolved, vec![("MY_KEY".into(), "super-sensitive-raw-value".into())]);
     }
 
     #[test]
@@ -7571,6 +8130,159 @@ diff --git a/apps/web/src/app.ts b/apps/web/src/app.ts
         assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some("../escape.md")).is_err());
         assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some(".env")).is_err());
         assert!(export_chat(&app, &saved.id, &chat.id, ExportFormat::Markdown, Some("locked/out.md")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_mcp_schema_cache_persists_and_advertises_tools_without_spawning() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-lazy-mcp-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("mcp-tool-schemas.json");
+
+        let defs = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__demo__ping",
+                "description": "Ping demo MCP server",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        })];
+
+        let mut servers = BTreeMap::new();
+        let demo_cfg: McpServerConfig =
+            serde_json::from_value(json!({ "command": "false" })).unwrap();
+        servers.insert("demo".to_string(), demo_cfg);
+        let fp = mcp_config_fingerprint(&dir, &servers);
+
+        {
+            let mut state = McpManagersState::with_schema_cache(cache_path.clone());
+            let (path, payload) = state.record_schemas(fp.clone(), defs.clone()).unwrap();
+            superviser_core::paths::write_private(&path, payload.as_bytes()).unwrap();
+        }
+
+        // Reloading cache restores the schema without connecting any MCP server.
+        let reloaded = McpManagersState::with_schema_cache(cache_path);
+        assert_eq!(reloaded.schema_cache.get(&fp), Some(&defs));
+
+        let app = Arc::new(
+            App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+                .unwrap(),
+        );
+        let lazy = LazyMcpProvider::new(
+            app,
+            "proj-1".into(),
+            dir.clone(),
+            servers,
+            defs.clone(),
+        );
+        assert_eq!(lazy.definitions(), defs);
+        assert!(lazy.handles("mcp__demo__ping"));
+        assert!(lazy.handles("mcp__demo__other"));
+        assert!(!lazy.handles("mcp__other__ping"));
+        assert!(lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Commands));
+        assert!(lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Everything));
+        assert!(!lazy.needs_approval("mcp__demo__ping", ApprovalPolicy::Never));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lazy_mcp_reap_idle_skips_busy_projects_and_drops_stale_entries() {
+        let mut state = McpManagersState::default();
+        let now = Instant::now();
+        let stale = now.checked_sub(Duration::from_secs(700)).unwrap_or(now);
+        let fresh = now;
+
+        // `McpManager::connect_all` with an empty server map returns immediately with zero children.
+        let mgr_stale = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+        let mgr_busy = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+        let mgr_fresh = Arc::new(McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await);
+
+        state.managers.insert(
+            ("idle-proj".into(), PathBuf::from("/tmp/a")),
+            WarmMcpEntry {
+                fingerprint: "fp-a".into(),
+                manager: mgr_stale,
+                last_used: stale,
+            },
+        );
+        state.managers.insert(
+            ("busy-proj".into(), PathBuf::from("/tmp/b")),
+            WarmMcpEntry {
+                fingerprint: "fp-b".into(),
+                manager: mgr_busy,
+                last_used: stale,
+            },
+        );
+        state.managers.insert(
+            ("fresh-proj".into(), PathBuf::from("/tmp/c")),
+            WarmMcpEntry {
+                fingerprint: "fp-c".into(),
+                manager: mgr_fresh,
+                last_used: fresh,
+            },
+        );
+
+        let busy: HashSet<String> = ["busy-proj".to_string()].into_iter().collect();
+        let reaped = state.reap_idle(&busy, now, DEFAULT_MCP_IDLE_TIMEOUT);
+        assert_eq!(reaped, 1);
+        assert!(!state.managers.contains_key(&("idle-proj".into(), PathBuf::from("/tmp/a"))));
+        assert!(state.managers.contains_key(&("busy-proj".into(), PathBuf::from("/tmp/b"))));
+        assert!(state.managers.contains_key(&("fresh-proj".into(), PathBuf::from("/tmp/c"))));
+    }
+
+    #[test]
+    fn move_chat_to_project_migrates_session_and_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-move-chat-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let proj_a_dir = dir.join("proj-a");
+        let proj_b_dir = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(dir.join("data")), false)
+            .unwrap();
+        let proj_a = Project::new(proj_a_dir).normalized().unwrap();
+        let proj_b = Project::new(proj_b_dir).normalized().unwrap();
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.projects.push(proj_a.clone());
+            s.projects.push(proj_b.clone());
+        }
+
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let mut chat = Chat::new(&proj_a.id);
+        chat.title = "Scratch work".into();
+        chat.messages.push(json!({"role": "user", "content": "Hello"}));
+        store.save(&mut chat).unwrap();
+        let cid = chat.id.clone();
+
+        app.set_chat_model(&proj_a.id, &cid, Some("qwen4".into())).unwrap();
+        app.set_chat_title(&proj_a.id, &cid, Some("Custom title".into())).unwrap();
+        app.set_chat_pinned(&proj_a.id, &cid, true).unwrap();
+
+        // Moving to the same project is rejected.
+        assert!(move_chat_to_project(&app, &proj_a.id, &cid, &proj_a.id).is_err());
+
+        move_chat_to_project(&app, &proj_a.id, &cid, &proj_b.id).unwrap();
+
+        assert!(store.load(&proj_a.id, &cid).is_err());
+        let moved = store.load(&proj_b.id, &cid).unwrap();
+        assert_eq!(moved.project, proj_b.id);
+        assert_eq!(moved.messages.len(), 1);
+        assert_eq!(app.chat_model(&proj_b.id, &cid).as_deref(), Some("qwen4"));
+        assert!(app.chat_model(&proj_a.id, &cid).is_none());
+        assert_eq!(app.chat_title(&proj_b.id, &cid).as_deref(), Some("Custom title"));
+        assert!(app.chat_title(&proj_a.id, &cid).is_none());
+        assert!(app.pinned_chats(&proj_b.id).contains(&cid));
+        assert!(!app.pinned_chats(&proj_a.id).contains(&cid));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -340,6 +340,114 @@ pub(super) fn extract_local_urls(text: &str) -> Vec<String> {
     urls
 }
 
+/// A clickable link detected inside a terminal output line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TerminalLink {
+    LocalUrl { url: String },
+    FileRef { path: String, line: usize, label: String },
+}
+
+/// Extracts clickable loopback URLs and `path:line` / `path:line:col` references (including
+/// shell-escaped spaces like `my\ folder/app.rs:42`) from a plain-text terminal output line.
+pub(super) fn extract_terminal_links(line: &str) -> Vec<TerminalLink> {
+    let mut out = Vec::new();
+    let mut seen_urls = std::collections::HashSet::new();
+    for url in extract_local_urls(line) {
+        if seen_urls.insert(url.clone()) {
+            out.push(TerminalLink::LocalUrl { url });
+        }
+    }
+
+    // Tokenize while keeping `\ ` (shell-escaped spaces) intact inside a single path token.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == ' ' {
+            cur.push(' ');
+            i += 2;
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';')
+        {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let mut seen_files = std::collections::HashSet::new();
+    for raw_tok in tokens {
+        let tok = raw_tok
+            .trim_start_matches("-->")
+            .trim_matches(|c: char| matches!(c, '`' | ':'));
+        if tok.is_empty() || tok.contains("://") || tok.len() > 260 || !tok.contains(':') {
+            continue;
+        }
+        let (path_part, parsed_line) = files::parse_file_line_ref(tok);
+        let Some(line_no) = parsed_line else {
+            continue;
+        };
+        let path_clean = path_part.trim_start_matches("./");
+        if path_clean.is_empty() || path_clean.starts_with('-') {
+            continue;
+        }
+        // Require either a directory separator or a plausible file extension (avoids timestamps like `12:34:56`).
+        let has_sep = path_clean.contains('/');
+        let has_ext = std::path::Path::new(path_clean)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+        if !has_sep && !has_ext {
+            continue;
+        }
+        if path_clean
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ':' || c == '.')
+        {
+            continue;
+        }
+        let key = (path_clean.to_string(), line_no);
+        if seen_files.insert(key) {
+            let label = format!("{path_clean}:{line_no}");
+            out.push(TerminalLink::FileRef {
+                path: path_clean.to_string(),
+                line: line_no,
+                label,
+            });
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Returns 0-based line indices inside `tab` whose plain text matches `query` (case-insensitive).
+pub(super) fn matching_terminal_line_indices(tab: &TerminalTab, query: &str) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    tab.lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            line.raw.to_ascii_lowercase().contains(&q).then_some(idx)
+        })
+        .collect()
+}
+
 /// Extracts an HTML `<title>...</title>` string if present.
 pub(super) fn extract_html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
@@ -1445,6 +1553,63 @@ impl ChatWindow {
     }
 
     /// Renders the integrated resizable bottom Terminal drawer inside the chat column.
+    /// Opens (or focuses) the inline terminal search bar (`⌘F` inside the terminal drawer).
+    pub(super) fn open_terminal_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_terminal_drawer = true;
+        self.show_terminal_search = true;
+        self.terminal_search_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_terminal_search(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_terminal_search = false;
+        self.terminal_search_idx = 0;
+        self.terminal_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.terminal_cmd_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn step_terminal_search(
+        &mut self,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.terminal_search_input.read(cx).value().to_string();
+        let active_id = self
+            .active_terminal_tab
+            .or_else(|| self.terminal_tabs.first().map(|t| t.id));
+        let Some(tab) = active_id.and_then(|id| self.terminal_tabs.iter().find(|t| t.id == id))
+        else {
+            return;
+        };
+        let matches = matching_terminal_line_indices(tab, &query);
+        if matches.is_empty() {
+            self.terminal_search_idx = 0;
+            cx.notify();
+            return;
+        }
+        let len = matches.len() as isize;
+        let cur = (self.terminal_search_idx.min(matches.len().saturating_sub(1))) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.terminal_search_idx = next;
+        let line_idx = matches[next];
+        let target_y = (line_idx as f32 * 17.0 - 48.0).max(0.0);
+        self.terminal_output_scroll
+            .set_offset(gpui_kit::point(px(0.0), px(-target_y)));
+        cx.notify();
+    }
+
     pub(super) fn render_terminal_drawer(
         &self,
         p: crate::theme::Palette,
@@ -1459,6 +1624,33 @@ impl ChatWindow {
         let mono_font = crate::design::font::mono();
         let is_resizing = self.terminal_resizing.is_some();
         let detected_url = self.detected_preview_urls.first().cloned();
+        let search_query = if self.show_terminal_search {
+            self.terminal_search_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let search_matches: Vec<usize> = active_tab
+            .map(|tab| matching_terminal_line_indices(tab, &search_query))
+            .unwrap_or_default();
+        let search_match_set: std::collections::HashSet<usize> =
+            search_matches.iter().copied().collect();
+        let active_search_line: Option<usize> = if search_matches.is_empty() {
+            None
+        } else {
+            let idx = self.terminal_search_idx.min(search_matches.len() - 1);
+            Some(search_matches[idx])
+        };
+        let search_counter = if search_query.trim().is_empty() {
+            String::new()
+        } else if search_matches.is_empty() {
+            "0 matches".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                self.terminal_search_idx.min(search_matches.len() - 1) + 1,
+                search_matches.len()
+            )
+        };
 
         v_flex()
             .w_full()
@@ -1655,6 +1847,20 @@ impl ChatWindow {
                                         })),
                                 )
                                 .child(
+                                    Button::new("term-find-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Search)
+                                        .tooltip("Search terminal output (⌘F)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.show_terminal_search {
+                                                this.close_terminal_search(window, cx);
+                                            } else {
+                                                this.open_terminal_search(window, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
                                     Button::new("term-copy-output")
                                         .ghost()
                                         .xsmall()
@@ -1700,10 +1906,82 @@ impl ChatWindow {
                             ),
                     ),
             )
+            // Inline terminal search bar (`⌘F`)
+            .when(self.show_terminal_search, |drawer| {
+                drawer.child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .bg(p.panel)
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.6))
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(px(12.0))
+                                .text_color(p.muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.terminal_search_input).small()),
+                        )
+                        .when(!search_counter.is_empty(), |bar| {
+                            bar.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.5))
+                                    .text_color(if search_matches.is_empty() {
+                                        p.bad
+                                    } else {
+                                        p.muted
+                                    })
+                                    .child(search_counter.clone()),
+                            )
+                        })
+                        .child(
+                            Button::new("term-search-prev")
+                                .ghost()
+                                .xsmall()
+                                .disabled(search_matches.is_empty())
+                                .label("↑")
+                                .tooltip("Previous match (Shift+Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_terminal_search(-1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-search-next")
+                                .ghost()
+                                .xsmall()
+                                .disabled(search_matches.is_empty())
+                                .label("↓")
+                                .tooltip("Next match (Enter)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_terminal_search(1, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-search-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Close search (Esc)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_terminal_search(window, cx);
+                                })),
+                        ),
+                )
+            })
             // Scrollable ANSI output area
             .child(
                 div()
                     .id("terminal-output-scroll")
+                    .track_scroll(&self.terminal_output_scroll)
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1712,14 +1990,31 @@ impl ChatWindow {
                     .py_1p5()
                     .child(v_flex().w_full().gap(px(1.0)).when_some(active_tab, |col, tab| {
                         col.children(tab.lines.iter().enumerate().map(|(li, line)| {
+                            let is_active_match = active_search_line == Some(li);
+                            let is_match = search_match_set.contains(&li);
+                            let links = if line.is_cmd {
+                                Vec::new()
+                            } else {
+                                extract_terminal_links(&line.raw)
+                            };
                             let mut row = h_flex()
                                 .id(("term-line", li))
                                 .w_full()
                                 .min_w_0()
                                 .flex_wrap()
+                                .items_center()
+                                .gap_x_1()
+                                .px_1()
+                                .rounded(px(3.0))
                                 .font_family(mono_font)
                                 .text_size(px(11.0))
-                                .line_height(px(16.0));
+                                .line_height(px(16.0))
+                                .when(is_active_match, |r| {
+                                    r.bg(p.accent.opacity(if is_dark { 0.28 } else { 0.20 }))
+                                })
+                                .when(!is_active_match && is_match, |r| {
+                                    r.bg(p.warn.opacity(if is_dark { 0.16 } else { 0.14 }))
+                                });
                             if line.is_cmd {
                                 row = row
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1746,6 +2041,74 @@ impl ChatWindow {
                                                 span.text.clone()
                                             }),
                                     );
+                                }
+                                for (link_i, link) in links.into_iter().enumerate() {
+                                    match link {
+                                        TerminalLink::LocalUrl { url } => {
+                                            let url_open = url.clone();
+                                            let url_tip = url.clone();
+                                            row = row.child(
+                                                div()
+                                                    .id(("term-url-link", li * 8 + link_i))
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .rounded(px(4.0))
+                                                    .bg(p.accent.opacity(0.14))
+                                                    .text_size(px(10.0))
+                                                    .text_color(p.accent)
+                                                    .hover(move |d| d.bg(p.accent.opacity(0.24)))
+                                                    .tooltip(move |w, cx| {
+                                                        Tooltip::new(format!(
+                                                            "Open {url_tip} in Preview tab"
+                                                        ))
+                                                        .build(w, cx)
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.select_right_dock_tab(
+                                                            file_viewer::RightDockTab::Preview,
+                                                            cx,
+                                                        );
+                                                        this.open_preview_url(
+                                                            url_open.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(format!("↗ {url}")),
+                                            );
+                                        }
+                                        TerminalLink::FileRef { path, line: lno, label } => {
+                                            let p_open = path.clone();
+                                            let tip_lbl = label.clone();
+                                            row = row.child(
+                                                div()
+                                                    .id(("term-file-link", li * 8 + link_i))
+                                                    .cursor_pointer()
+                                                    .px_1p5()
+                                                    .rounded(px(4.0))
+                                                    .bg(p.chip)
+                                                    .text_size(px(10.0))
+                                                    .text_color(p.accent)
+                                                    .hover(move |d| d.bg(p.hover))
+                                                    .tooltip(move |w, cx| {
+                                                        Tooltip::new(format!(
+                                                            "Open {tip_lbl} in File Dialog"
+                                                        ))
+                                                        .build(w, cx)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_file_in_modal(
+                                                                p_open.clone(),
+                                                                Some(lno),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(label),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             row
@@ -2839,5 +3202,35 @@ mod tests {
             find_default_preview_index(&files, &["public/".into()]),
             Some("docs/nested/index.html".into())
         );
+    }
+
+    #[test]
+    fn extracts_terminal_links_with_localhost_urls_and_escaped_spaces() {
+        let links = extract_terminal_links(
+            "  --> my\\ folder/app.rs:42:9 and server at http://localhost:5173/demo",
+        );
+        assert!(links.contains(&TerminalLink::LocalUrl {
+            url: "http://localhost:5173/demo".into(),
+        }));
+        assert!(links.contains(&TerminalLink::FileRef {
+            path: "my folder/app.rs".into(),
+            line: 42,
+            label: "my folder/app.rs:42".into(),
+        }));
+
+        // Timestamps should never be misdetected as file:line links.
+        let ts = extract_terminal_links("12:34:56 INFO server ready");
+        assert!(ts.is_empty());
+    }
+
+    #[test]
+    fn matching_terminal_lines_finds_case_insensitive_hits() {
+        let mut tab = TerminalTab::new(1, "Shell 1".into(), PathBuf::from("/tmp"));
+        tab.push_line("Compiling superviser v1.0.3", false, false);
+        tab.push_line("error[E0308]: mismatched types", true, false);
+        tab.push_line("All ERROR checks complete", false, false);
+
+        assert_eq!(matching_terminal_line_indices(&tab, "error"), vec![1, 2]);
+        assert!(matching_terminal_line_indices(&tab, "   ").is_empty());
     }
 }

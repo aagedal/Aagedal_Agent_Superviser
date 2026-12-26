@@ -26,11 +26,12 @@ pub mod speech;
 pub mod state;
 pub mod subagents;
 pub mod threads;
+pub mod usage_history;
 
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{
     ApprovalScope, FreshReviewResult, PendingUserQuestionRequest, PromptContextBreakdown,
-    TurnOptions,
+    TurnOptions, TurnSecret, validate_secret_env_name,
 };
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport};
 pub use attachments::ImageAttachment;
@@ -94,6 +95,10 @@ pub use threads::{
     AgentRole, AgentRoleEngine, AgentRoleTarget, AgentRolesConfig, ReferencedThread,
     ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,
     format_referenced_threads_prompt,
+};
+pub use usage_history::{
+    DailyModelUsage, DailyUsage, ModelUsageTotal, UsageHistoryStore, UsagePeriod, UsageSummary,
+    estimate_cloud_savings_usd,
 };
 pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{

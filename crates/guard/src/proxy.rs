@@ -23,7 +23,9 @@ use crate::guard::{Config, Guard};
 use crate::judge::Judge;
 use crate::project::{ProjectRules, split_path};
 use crate::rewrite::{SseRewriter, guard_response};
-use crate::stats::{ProxyStats, ProxyStatsSnapshot, RequestTracker, StatsHook, UsageSample};
+use crate::stats::{
+    ProxyStats, ProxyStatsSnapshot, RequestCompletedHook, RequestTracker, StatsHook, UsageSample,
+};
 
 /// Request headers not forwarded upstream; `accept-encoding` becomes `identity` so
 /// responses come back uncompressed and can be inspected. Client keys are replaced.
@@ -78,6 +80,8 @@ pub struct ProxyOptions {
     pub on_load_model: Option<LoadModelHook>,
     /// Optional callback invoked when connection statistics change (request start/finish/reset).
     pub on_stats_change: Option<StatsHook>,
+    /// Optional callback invoked once per completed authenticated request for persistent history.
+    pub on_request_completed: Option<RequestCompletedHook>,
     /// Optional stateless Streamable HTTP MCP handler mounted at `/knowledge/mcp` and
     /// `/projects/<id>/knowledge/mcp` (authenticated by `api_key`, never forwarded upstream).
     pub on_mcp_request: Option<McpHook>,
@@ -269,7 +273,11 @@ impl GuardServer {
             .map_err(std::io::Error::other)?;
         let api_key = RwLock::new(options.api_key.clone());
         let judge = RwLock::new((options.judge.clone(), options.judge.is_some()));
-        let stats = Arc::new(ProxyStats::new(addr, options.on_stats_change.clone()));
+        let stats = Arc::new(ProxyStats::with_hooks(
+            addr,
+            options.on_stats_change.clone(),
+            options.on_request_completed.clone(),
+        ));
         let state = Arc::new(AppState {
             config: Arc::new(config),
             options,
@@ -1472,6 +1480,7 @@ mod tests {
             before_model_call: None,
             on_load_model: None,
             on_stats_change: None,
+            on_request_completed: None,
             on_mcp_request: None,
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
@@ -1801,6 +1810,7 @@ mod tests {
                 })
             })),
             on_stats_change: None,
+            on_request_completed: None,
             on_mcp_request: None,
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
@@ -2555,6 +2565,7 @@ mod tests {
             })),
             on_load_model: None,
             on_stats_change: None,
+            on_request_completed: None,
             on_mcp_request: None,
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,

@@ -1211,6 +1211,8 @@ pub struct App {
     active_downloads: Mutex<HashMap<String, DownloadEvent>>,
     pub events: Mutex<VecDeque<CallEvent>>,
     guard_totals: Mutex<GuardTotals>,
+    /// Persistent daily local usage history (tokens, requests, per-model totals, guard counts).
+    pub usage_history: Arc<crate::usage_history::UsageHistoryStore>,
     /// Models other apps downloaded, from the last scan.
     pub discovery: Mutex<Discovery>,
     /// Cached result of [`App::installed`] so UI `render()` calls never walk `paths.models()` per frame.
@@ -1640,7 +1642,11 @@ impl App {
             .build()
             .context("building internal localhost HTTP client")?;
         let mcp_caps = Arc::new(McpCapabilities::new());
-        let chats = crate::agent::Chats::with_approval_hooks(mcp_caps.clone(), automations.clone());
+        let chats = crate::agent::Chats::with_approval_hooks(
+            mcp_caps.clone(),
+            automations.clone(),
+            paths.mcp_schema_cache(),
+        );
         let initial_thermal_mode = settings.thermal_mode;
         let initial_app_update_state = AppUpdateState::load(&paths);
         let archived_chats_initial = {
@@ -1715,6 +1721,9 @@ impl App {
             active_downloads: Mutex::new(HashMap::new()),
             events: Mutex::new(VecDeque::new()),
             guard_totals: Mutex::new(GuardTotals::default()),
+            usage_history: Arc::new(crate::usage_history::UsageHistoryStore::load(
+                paths.usage_history(),
+            )),
             discovery: Mutex::new(Discovery::default()),
             installed_cache: Mutex::new(None),
             judge_installed_cache: Mutex::new(None),
@@ -3110,6 +3119,7 @@ impl App {
         let pace_app = Arc::downgrade(self);
         let load_app = Arc::downgrade(self);
         let stats_app = Arc::downgrade(self);
+        let history_app = Arc::downgrade(self);
         let mcp_app = Arc::downgrade(self);
         let pr_mcp_app = Arc::downgrade(self);
         let threads_mcp_app = Arc::downgrade(self);
@@ -3155,6 +3165,11 @@ impl App {
             on_stats_change: Some(Arc::new(move || {
                 if let Some(app) = stats_app.upgrade() {
                     app.bus.emit(AppEvent::ProxyStats);
+                }
+            })),
+            on_request_completed: Some(Arc::new(move |usage| {
+                if let Some(app) = history_app.upgrade() {
+                    app.usage_history.record_request(usage);
                 }
             })),
             // Stateless Streamable HTTP MCP server exposing offline knowledge & agent guide packs
@@ -3269,6 +3284,7 @@ impl App {
         if let Some(mut guard) = self.guard.lock().unwrap().take() {
             guard.stop();
         }
+        self.usage_history.flush();
         // Let the Axum listener task finish dropping the TCP socket so an immediate restart
         // rebinds the configured port cleanly.
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3483,6 +3499,14 @@ impl App {
         *self.guard_totals.lock().unwrap()
     }
 
+    /// Persistent daily local usage summary over `period`.
+    pub fn usage_summary(
+        &self,
+        period: crate::usage_history::UsagePeriod,
+    ) -> crate::usage_history::UsageSummary {
+        self.usage_history.summary(period)
+    }
+
     /// Returns `(active_calls, idle_secs)` for a running model id.
     pub fn model_runtime_activity(&self, id: &str) -> (usize, Option<u64>) {
         let active = self.active_calls.lock().unwrap().get(id).copied().unwrap_or(0);
@@ -3556,6 +3580,7 @@ impl App {
                 Verdict::Blocked => totals.blocked = totals.blocked.saturating_add(1),
             }
         }
+        self.usage_history.record_guard_verdict(event.verdict);
         let mut events = self.events.lock().unwrap();
         events.push_front(event.clone());
         events.truncate(MAX_EVENTS);
@@ -4900,6 +4925,11 @@ impl App {
             };
             self.bus.emit(AppEvent::Judge);
         }
+
+        // 2b. Reap idle warm MCP child processes whose projects have no active turn so RAM stays
+        // available for local model weights and KV caches.
+        self.chats
+            .reap_idle_mcp_managers(crate::agent::DEFAULT_MCP_IDLE_TIMEOUT);
 
         // 3. Idle auto-unload (only when no active guard call or chat turn is running).
         let Some(mins) = self.idle_unload_minutes().filter(|&m| m > 0) else {
@@ -8243,6 +8273,7 @@ impl App {
 
     /// Async shutdown: saves conversations, stops speech capture/playback, model servers, judge, engines, chats, and guard.
     pub async fn shutdown_async(&self) {
+        self.usage_history.flush();
         self.pr_watcher.stop();
         self.automations.stop();
         self.speech.cancel_dictation();

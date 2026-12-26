@@ -35,6 +35,42 @@ impl AssistantQuote {
             excerpt: clean,
         }
     }
+
+    /// Creates a quote chip from a selected line range inside the Files viewer or File Link Modal.
+    pub(super) fn from_file_lines(
+        id: usize,
+        path: &str,
+        start_line: usize,
+        end_line: usize,
+        lines: &[String],
+    ) -> Self {
+        let (lo, hi) = if start_line <= end_line {
+            (start_line, end_line)
+        } else {
+            (end_line, start_line)
+        };
+        let label = if lo == hi {
+            format!("{path}:{lo}")
+        } else {
+            format!("{path}:{lo}-{hi}")
+        };
+        let slice_start = lo.saturating_sub(1).min(lines.len());
+        let slice_end = hi.min(lines.len());
+        let mut snippet = lines[slice_start..slice_end].join("\n");
+        if snippet.chars().count() > 2400 {
+            let cut: String = snippet.chars().take(2400).collect();
+            snippet = format!("{cut}\n… (truncated)");
+        }
+        let excerpt = format!("`@{label}`\n```\n{snippet}\n```");
+        Self {
+            id,
+            source_block_idx: usize::MAX,
+            source_project_id: None,
+            source_session_id: None,
+            label,
+            excerpt,
+        }
+    }
 }
 
 /// Prepends quoted assistant passages cleanly to both display and wire prompt text.

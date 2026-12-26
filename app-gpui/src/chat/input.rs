@@ -51,6 +51,7 @@ impl ChatWindow {
                     || !st.pending_referenced_threads.is_empty()
                     || !st.pending_pasted_texts.is_empty()
                     || !st.pending_quotes.is_empty()
+                    || !st.pending_secrets.is_empty()
             })
     }
 
@@ -650,6 +651,13 @@ impl ChatWindow {
                 if q.is_empty() || "fork".contains(&q) || "branch".contains(&q) {
                     items.push(SlashMenuItem::Fork);
                 }
+                if q.is_empty()
+                    || "secret".contains(&q)
+                    || "1password".contains(&q)
+                    || "token".contains(&q)
+                {
+                    items.push(SlashMenuItem::Secret);
+                }
             }
             if q.is_empty() || "btw".contains(&q) || "side".contains(&q) {
                 items.push(SlashMenuItem::SideChat);
@@ -828,6 +836,11 @@ impl ChatWindow {
             }
             SlashMenuItem::Fork => {
                 self.fork_at(usize::MAX, window, cx);
+            }
+            SlashMenuItem::Secret => {
+                self.composer
+                    .update(cx, |state, cx| state.set_value("/secret ", window, cx));
+                self.focus_composer(window, cx);
             }
             SlashMenuItem::SideChat => {
                 self.open_side_chat(None, None, window, cx);
@@ -1628,6 +1641,36 @@ impl ChatWindow {
             return false;
         }
 
+        // -2.75. File link quick-view / inline-edit modal handles Esc and ⌘S cleanly.
+        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
+            let is_editing = self.file_modal.as_ref().is_some_and(|m| m.editing);
+            if key == "escape" && !mods.platform && !mods.control && !mods.alt {
+                if let Some(modal) = self.file_modal.as_mut()
+                    && modal.editing
+                {
+                    modal.editing = false;
+                    modal.error = None;
+                    cx.notify();
+                    return true;
+                }
+                self.file_modal = None;
+                self.file_modal_loading = None;
+                self.focus_composer(window, cx);
+                cx.notify();
+                return true;
+            }
+            if is_editing
+                && (mods.platform || mods.control)
+                && !mods.alt
+                && !mods.shift
+                && key == "s"
+            {
+                self.save_file_modal(window, cx);
+                return true;
+            }
+            return !is_editing && !mods.platform && !mods.control;
+        }
+
         // -2.7. Shortcuts help modal traps non-dismiss keys.
         if self.show_shortcuts_help {
             if key == "escape" && !mods.platform && !mods.control && !mods.alt {
@@ -2148,6 +2191,7 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         if composer_focused
             && self.busy
@@ -2161,8 +2205,31 @@ impl ChatWindow {
             return true;
         }
 
-        // Prompt Stash (`⌘S` / `Ctrl+S` in composer), `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
         let primary_mod = mods.platform || mods.control;
+        // Terminal search (`⌘F` / `Ctrl+F` when terminal drawer is open and focused).
+        if primary_mod
+            && !mods.alt
+            && !mods.shift
+            && key == "f"
+            && self.show_terminal_drawer
+            && (self.terminal_cmd_input.read(cx).focus_handle(cx).is_focused(window)
+                || self.terminal_search_input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            self.open_terminal_search(window, cx);
+            return true;
+        }
+
+        // Prompt Stash (`⌘S` / `Ctrl+S` in composer), inline file modal save (`⌘S` while editing),
+        // `⌥↑` pop queued follow-up, and `⌘↵` / `Ctrl+↵` Background Start / Send & Next.
+        if primary_mod
+            && !mods.alt
+            && !mods.shift
+            && key == "s"
+            && self.file_modal.as_ref().is_some_and(|m| m.editing)
+        {
+            self.save_file_modal(window, cx);
+            return true;
+        }
         if composer_focused && primary_mod && !mods.alt && !mods.shift && key == "s" {
             self.handle_prompt_stash_shortcut(window, cx);
             return true;
@@ -2338,11 +2405,13 @@ impl ChatWindow {
                     self.pending_referenced_threads.clear();
                     self.pending_pasted_texts.clear();
                     self.pending_quotes.clear();
+                    self.pending_secrets.clear();
                     self.clear_voice_drafts_on_send();
                     self.pre_enhance_draft = None;
                     self.active_skill = None;
                     self.attach_notice = None;
                 }
+                self.active_dispatch_secrets = pending.secrets;
                 self.dispatch_send(
                     pending.raw_text,
                     pending.display_text,
@@ -2404,6 +2473,21 @@ impl ChatWindow {
         }
         if self.show_command_palette {
             self.close_command_palette(window, cx);
+            return;
+        }
+        if self.file_modal.is_some() || self.file_modal_loading.is_some() {
+            if let Some(modal) = self.file_modal.as_mut()
+                && modal.editing
+            {
+                modal.editing = false;
+                modal.error = None;
+                cx.notify();
+                return;
+            }
+            self.file_modal = None;
+            self.file_modal_loading = None;
+            self.focus_composer(window, cx);
+            cx.notify();
             return;
         }
         if self.show_shortcuts_help {
@@ -2558,6 +2642,8 @@ impl ChatWindow {
             cx.notify();
         } else if self.is_right_dock_visible() {
             self.close_right_dock(window, cx);
+        } else if self.show_terminal_search {
+            self.close_terminal_search(window, cx);
         } else if self.show_terminal_drawer {
             self.show_terminal_drawer = false;
             self.focus_composer(window, cx);

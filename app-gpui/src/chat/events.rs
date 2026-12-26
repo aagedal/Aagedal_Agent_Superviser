@@ -1472,6 +1472,7 @@ impl ChatWindow {
         if !cancelled && !had_error && !self.queue_paused && !self.queued_followups.is_empty() {
             let next = self.queued_followups.remove(0);
             let backup = next.clone();
+            self.queued_dispatch_secrets = Some(next.secrets);
             if !self.send_or_prompt_room(
                 next.raw_text,
                 next.display_text,

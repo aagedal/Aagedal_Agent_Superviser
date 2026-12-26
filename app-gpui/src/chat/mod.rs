@@ -302,6 +302,11 @@ pub struct ChatWindow {
     pending_images: Vec<AttachedImage>,
     pending_referenced_threads: Vec<ReferencedThread>,
     pending_pasted_texts: Vec<composer_ux::PastedTextAttachment>,
+    /// Masked turn-scoped secrets attached via `/secret` or paste-time API-key detection.
+    pending_secrets: Vec<composer_ux::ComposerSecret>,
+    /// Transient handoff slots for secrets travelling from queued follow-ups / PendingSend into `dispatch_send`.
+    queued_dispatch_secrets: Option<Vec<composer_ux::ComposerSecret>>,
+    active_dispatch_secrets: Vec<composer_ux::ComposerSecret>,
     pending_quotes: Vec<side_chat::AssistantQuote>,
     pending_voice_drafts: Vec<ux_enhancements::VoiceDraft>,
     thread_groups: Vec<ux_enhancements::ThreadGroup>,
@@ -487,6 +492,10 @@ pub struct ChatWindow {
     file_viewer_error: Option<String>,
     file_viewer_gen: u64,
     file_viewer_untruncated: bool,
+    file_modal: Option<file_viewer::FileModalState>,
+    file_modal_loading: Option<String>,
+    file_modal_gen: u64,
+    file_modal_editor: Entity<TextareaState>,
     pending_user_questions_by_session:
         HashMap<String, std::collections::VecDeque<ask_user_card::PendingUserQuestion>>,
     ask_user_other_input: Entity<InputState>,
@@ -503,6 +512,11 @@ pub struct ChatWindow {
     terminal_next_tab_id: usize,
     terminal_cmd_input: Entity<InputState>,
     _terminal_cmd_sub: Subscription,
+    show_terminal_search: bool,
+    terminal_search_input: Entity<InputState>,
+    _terminal_search_sub: Subscription,
+    terminal_search_idx: usize,
+    terminal_output_scroll: ScrollHandle,
     preview_url_input: Entity<InputState>,
     _preview_url_sub: Subscription,
     detected_preview_urls: Vec<String>,
@@ -968,6 +982,12 @@ impl ChatWindow {
         let files_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter workspace files…")
         });
+        let file_modal_editor = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Edit file content…")
+                .rows(20)
+                .auto_grow(16, 40)
+        });
         let diff_comment_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Write an inline review comment… (Enter to add)")
         });
@@ -991,6 +1011,23 @@ impl ChatWindow {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_terminal_command(window, cx);
                 }
+            },
+        );
+        let terminal_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in terminal output… (Enter / Shift+Enter)")
+        });
+        let terminal_search_sub = cx.subscribe_in(
+            &terminal_search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.terminal_search_idx = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_terminal_search(if *shift { -1 } else { 1 }, cx);
+                }
+                _ => {}
             },
         );
         let preview_url_input = cx.new(|cx| {
@@ -1518,6 +1555,9 @@ impl ChatWindow {
             pending_images: Vec::new(),
             pending_referenced_threads: Vec::new(),
             pending_pasted_texts: Vec::new(),
+            pending_secrets: Vec::new(),
+            queued_dispatch_secrets: None,
+            active_dispatch_secrets: Vec::new(),
             pending_quotes: Vec::new(),
             pending_voice_drafts: Vec::new(),
             thread_groups,
@@ -1686,6 +1726,10 @@ impl ChatWindow {
             file_viewer_error: None,
             file_viewer_gen: 0,
             file_viewer_untruncated: false,
+            file_modal: None,
+            file_modal_loading: None,
+            file_modal_gen: 0,
+            file_modal_editor,
             pending_user_questions_by_session: HashMap::new(),
             ask_user_other_input,
             _ask_user_other_sub: ask_user_other_sub,
@@ -1699,6 +1743,11 @@ impl ChatWindow {
             terminal_next_tab_id: 0,
             terminal_cmd_input,
             _terminal_cmd_sub: terminal_cmd_sub,
+            show_terminal_search: false,
+            terminal_search_input,
+            _terminal_search_sub: terminal_search_sub,
+            terminal_search_idx: 0,
+            terminal_output_scroll: ScrollHandle::new(),
             preview_url_input,
             _preview_url_sub: preview_url_sub,
             detected_preview_urls: Vec::new(),
@@ -4520,6 +4569,7 @@ impl ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         let can_steer = steer_supported && has_draft;
         let has_pending_approval = self
@@ -5045,6 +5095,75 @@ impl ChatWindow {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.pending_quotes.retain(|x| x.id != rm_id);
+                                            cx.notify();
+                                        })),
+                                )
+                        })),
+                )
+            })
+            // Masked composer secret chips (turn-scoped env vars / 1Password refs; never saved in chat)
+            .when(!self.pending_secrets.is_empty(), |card| {
+                card.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .w_full()
+                        .flex_wrap()
+                        .px_3p5()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.line.opacity(0.7))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.warn)
+                                .child("SECRETS"),
+                        )
+                        .children(self.pending_secrets.iter().map(|sec| {
+                            let rm_id = sec.id;
+                            let preview = sec.masked_preview();
+                            let name = sec.name.clone();
+                            let tip = format!(
+                                "{} (${name}) — injected into sandboxed commands for this turn only, masked in outputs, and never saved to chat history.",
+                                sec.kind_label
+                            );
+                            h_flex()
+                                .id(("composer-secret-chip", rm_id))
+                                .px_2()
+                                .py(px(2.5))
+                                .gap_1()
+                                .items_center()
+                                .max_w(px(300.0))
+                                .rounded(px(6.0))
+                                .bg(p.warn.opacity(0.12))
+                                .border_1()
+                                .border_color(p.warn.opacity(0.45))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::ShieldCheck)
+                                        .size(px(11.0))
+                                        .flex_shrink_0()
+                                        .text_color(p.warn),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.0))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(format!("${name} · {preview}")),
+                                )
+                                .child(
+                                    Button::new(("composer-secret-rm", rm_id))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pending_secrets.retain(|x| x.id != rm_id);
                                             cx.notify();
                                         })),
                                 )
@@ -7219,6 +7338,7 @@ impl Render for ChatWindow {
             || !self.pending_images.is_empty()
             || !self.pending_pasted_texts.is_empty()
             || !self.pending_quotes.is_empty()
+            || !self.pending_secrets.is_empty()
             || self.active_skill.is_some();
         let can_send = !self.busy
             && !self.compacting
@@ -10808,11 +10928,13 @@ impl Render for ChatWindow {
                                                 this.pending_referenced_threads.clear();
                                                 this.pending_pasted_texts.clear();
                                                 this.pending_quotes.clear();
+                                                this.pending_secrets.clear();
                                                 this.clear_voice_drafts_on_send();
                                                 this.pre_enhance_draft = None;
                                                 this.active_skill = None;
                                                 this.attach_notice = None;
                                             }
+                                            this.active_dispatch_secrets = pending.secrets;
                                             this.dispatch_send(
                                                 pending.raw_text,
                                                 pending.display_text,
@@ -11446,6 +11568,9 @@ impl Render for ChatWindow {
             })
             .when(self.show_recent_switcher, |root| {
                 root.child(self.render_recent_switcher(p, is_dark, cx))
+            })
+            .when(self.file_modal.is_some() || self.file_modal_loading.is_some(), |root| {
+                root.child(self.render_file_modal(p, is_dark, window, cx))
             })
             .when_some(self.inspected_image.as_ref(), |root, attached| {
                 root.child(self.render_image_lightbox(attached, p, window, cx))

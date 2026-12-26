@@ -407,6 +407,8 @@ impl SettingsWindow {
                 p,
                 cx,
             ))
+            // Persistent Local Impact & Usage History ("Wrapped"-style summary)
+            .child(self.render_usage_history_card(p, cx))
             // Startup & Mac restart automation (auto-launch + optional startup model loading)
             .child(self.render_server_startup_card(&connect_models, p, cx))
             .child(
@@ -424,6 +426,256 @@ impl SettingsWindow {
                         }),
                 ),
             )
+    }
+
+    fn render_usage_history_card(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use superviser_backend::UsagePeriod;
+
+        let period = self.usage_period;
+        let summary = self.backend.app.usage_summary(period);
+        let total_toks = summary.total_tokens();
+
+        let token_detail = if total_toks == 0 {
+            "No persisted local tokens yet".to_string()
+        } else {
+            let mut s = format!(
+                "{} in · {} out",
+                format_compact_tokens(summary.prompt_tokens),
+                format_compact_tokens(summary.completion_tokens)
+            );
+            if let Some(pct) = summary.cache_hit_pct() {
+                s.push_str(&format!(" · {pct}% cached"));
+            }
+            s
+        };
+
+        let savings_value = if summary.estimated_cloud_savings_usd >= 0.01 {
+            format!("${:.2}", summary.estimated_cloud_savings_usd)
+        } else {
+            "$0.00".to_string()
+        };
+        let savings_detail = "Est. at $3/$15 per 1M frontier API tokens".to_string();
+
+        let activity_value = format!(
+            "{} day{}",
+            summary.active_days,
+            if summary.active_days == 1 { "" } else { "s" }
+        );
+        let activity_detail = {
+            let reqs = summary.model_requests.max(summary.total_requests);
+            match summary.avg_tok_per_sec {
+                Some(tps) => format!("{reqs} reqs · avg {tps:.1} t/s"),
+                None => format!("{reqs} local reqs"),
+            }
+        };
+
+        let guard_detail = if summary.guard_checked == 0 {
+            "Tool calls inspected locally".to_string()
+        } else {
+            format!(
+                "{} warn · {} block",
+                summary.guard_warned, summary.guard_blocked
+            )
+        };
+
+        let max_model_toks = summary
+            .top_models
+            .iter()
+            .map(|m| m.total_tokens())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+
+        let share_text = summary.format_shareable_summary(period);
+
+        v_flex()
+            .p_3()
+            .gap_3()
+            .rounded(px(10.0))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.line)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("Local usage & impact"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Persisted across restarts — tokens processed locally and guard checks run on this Mac."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .flex_wrap()
+                            .children(UsagePeriod::ALL.iter().copied().enumerate().map(|(idx, opt)| {
+                                let active = opt == period;
+                                Button::new(("usage-period", idx))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(opt.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.usage_period = opt;
+                                        cx.notify();
+                                    }))
+                            }))
+                            .child(
+                                Button::new("usage-copy-summary")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(summary.is_empty())
+                                    .icon(IconName::Copy)
+                                    .label("Copy summary")
+                                    .tooltip("Copy a shareable local usage summary to the clipboard")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            share_text.clone(),
+                                        ));
+                                        this.set_notice(
+                                            "Copied local usage summary to clipboard.",
+                                            false,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_stretch()
+                    .flex_wrap()
+                    .child(metric_tile(
+                        "LOCAL TOKENS",
+                        format_compact_tokens(total_toks),
+                        token_detail,
+                        p.text,
+                        p,
+                    ))
+                    .child(metric_tile(
+                        "EST. API SAVED",
+                        savings_value,
+                        savings_detail,
+                        if summary.estimated_cloud_savings_usd >= 0.01 {
+                            p.good
+                        } else {
+                            p.text
+                        },
+                        p,
+                    ))
+                    .child(metric_tile(
+                        "ACTIVE DAYS",
+                        activity_value,
+                        activity_detail,
+                        p.text,
+                        p,
+                    ))
+                    .child(metric_tile(
+                        "GUARD CHECKS",
+                        summary.guard_checked.to_string(),
+                        guard_detail,
+                        if summary.guard_blocked > 0 {
+                            p.bad
+                        } else if summary.guard_warned > 0 {
+                            p.warn
+                        } else {
+                            p.text
+                        },
+                        p,
+                    )),
+            )
+            .when(!summary.top_models.is_empty(), |card| {
+                card.child(
+                    v_flex()
+                        .gap_1p5()
+                        .pt_1()
+                        .border_t_1()
+                        .border_color(p.line.opacity(0.6))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child("TOP LOCAL MODELS"),
+                        )
+                        .children(summary.top_models.iter().take(5).map(|m| {
+                            let toks = m.total_tokens();
+                            let pct = ((toks as f32 / max_model_toks as f32) * 100.0)
+                                .clamp(4.0, 100.0);
+                            let meta = match m.avg_tok_per_sec {
+                                Some(tps) => format!(
+                                    "{} tok · {} req · {tps:.1} t/s",
+                                    format_compact_tokens(toks),
+                                    m.requests
+                                ),
+                                None => format!(
+                                    "{} tok · {} req",
+                                    format_compact_tokens(toks),
+                                    m.requests
+                                ),
+                            };
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .truncate()
+                                                .child(m.model.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(11.0))
+                                                .text_color(p.muted)
+                                                .child(meta),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.0))
+                                        .rounded(px(2.0))
+                                        .bg(p.chip)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui_kit::relative(pct / 100.0))
+                                                .rounded(px(2.0))
+                                                .bg(p.accent),
+                                        ),
+                                )
+                        })),
+                )
+            })
     }
 
     fn render_server_stats_card(

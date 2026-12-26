@@ -343,6 +343,152 @@ pub fn read_file_in_project(
     })
 }
 
+/// Safely saves inline edits to a workspace file from the in-app File Dialog / Viewer,
+/// enforcing project folder containment, writable folder status, `hidden_paths`, and
+/// `write_protected_paths`.
+pub fn save_project_file_for_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<FilePreview> {
+    let project = project_with_chat_root(app, project_id, chat_id)
+        .ok_or_else(|| anyhow::anyhow!("that project no longer exists"))?;
+    save_file_in_project(&project, path, content)
+}
+
+/// Pure helper writing `content` to an existing writable file inside `project`.
+pub fn save_file_in_project(
+    project: &superviser_core::project::Project,
+    path: &str,
+    content: &str,
+) -> anyhow::Result<FilePreview> {
+    if content.len() > MAX_FILE_PREVIEW_BYTES {
+        anyhow::bail!(
+            "Refusing to save inline edit larger than {} KiB.",
+            MAX_FILE_PREVIEW_BYTES / 1024
+        );
+    }
+    let clean = strip_line_suffix(path.trim());
+    let file = project
+        .find(clean)
+        .ok_or_else(|| anyhow::anyhow!("{clean} isn't in this project's folders"))?;
+    if file.is_dir() {
+        anyhow::bail!("{clean} is a directory");
+    }
+    let roots: Vec<PathBuf> = project.folders.iter().map(|f| f.path.clone()).collect();
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        &file,
+        &roots,
+        &project.hidden_paths,
+    ) {
+        anyhow::bail!(
+            "Blocked by project {}: `{clean}` matches hidden path rule `{rule}`.",
+            project.name
+        );
+    }
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        &file,
+        &roots,
+        &project.write_protected_paths,
+    ) {
+        anyhow::bail!(
+            "Read-only in project {}: `{clean}` matches write-protected rule `{rule}`.",
+            project.name
+        );
+    }
+    let writable_roots: Vec<PathBuf> = project
+        .folders
+        .iter()
+        .enumerate()
+        .filter(|(idx, f)| *idx == 0 || f.writable)
+        .filter_map(|(_, f)| std::fs::canonicalize(&f.path).ok())
+        .collect();
+    let canon_file = std::fs::canonicalize(&file)?;
+    if !writable_roots.iter().any(|r| canon_file.starts_with(r)) {
+        anyhow::bail!(
+            "`{clean}` is in a read-only related folder in project {}.",
+            project.name
+        );
+    }
+
+    let parent = canon_file
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid target path"))?;
+    let tmp_name = format!(
+        ".as-edit-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let tmp_path = parent.join(tmp_name);
+    let existing_perms = std::fs::metadata(&canon_file).ok().map(|m| m.permissions());
+    std::fs::write(&tmp_path, content.as_bytes())?;
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&tmp_path, perms);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &canon_file) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    read_file_in_project(project, clean)
+}
+
+/// Copies a workspace file reference onto the OS clipboard so the user can paste the actual file
+/// directly into Finder, Slack, or Mail (respecting project containment and `hidden_paths`).
+pub fn copy_project_file_to_clipboard_for_chat(
+    app: &App,
+    project_id: &str,
+    chat_id: Option<&str>,
+    path: &str,
+) -> anyhow::Result<PathBuf> {
+    let project = project_with_chat_root(app, project_id, chat_id)
+        .ok_or_else(|| anyhow::anyhow!("that project no longer exists"))?;
+    let clean = strip_line_suffix(path.trim());
+    let file = project
+        .find(clean)
+        .ok_or_else(|| anyhow::anyhow!("{clean} isn't in this project's folders"))?;
+    let roots: Vec<PathBuf> = project.folders.iter().map(|f| f.path.clone()).collect();
+    if let Some(rule) = superviser_core::project::matching_path_rule_for_roots(
+        &file,
+        &roots,
+        &project.hidden_paths,
+    ) {
+        anyhow::bail!(
+            "Blocked by project {}: `{clean}` matches hidden path rule `{rule}`.",
+            project.name
+        );
+    }
+    let canon = std::fs::canonicalize(&file)?;
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to (POSIX file (item 1 of argv))",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&canon)
+            .output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("Failed to copy file to clipboard: {}", stderr.trim());
+        }
+        Ok(canon)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = canon;
+        anyhow::bail!("Copying file objects to the OS clipboard is currently supported on macOS.")
+    }
+}
+
 /// Parses an optional `:line` or `#L<line>` suffix from a file reference (e.g. `src/main.rs:42`).
 pub fn parse_file_line_ref(raw: &str) -> (String, Option<usize>) {
     let trimmed = raw.trim();
@@ -668,6 +814,48 @@ mod tests {
         assert!(hidden_err.to_string().contains("hidden path"));
 
         assert!(read_file_in_project(&proj, "../outside.txt").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_file_in_project_saves_writable_and_blocks_protected_or_hidden() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-files-save-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ro_dir = dir.join("readonly_ref");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("locked")).unwrap();
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::write(dir.join("src/app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.join("locked/policy.toml"), "strict = true\n").unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(ro_dir.join("doc.md"), "ref\n").unwrap();
+
+        let mut proj = superviser_core::project::Project::new(dir.clone());
+        proj.hidden_paths = vec![".env".into()];
+        proj.write_protected_paths = vec!["locked/".into()];
+        proj.folders.push(superviser_core::project::Folder {
+            path: ro_dir.clone(),
+            writable: false,
+        });
+
+        let saved = save_file_in_project(&proj, "src/app.rs", "fn main() { println!(\"ok\"); }\n")
+            .unwrap();
+        assert_eq!(saved.line_count, 1);
+        assert!(saved.content.contains("println!"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/app.rs")).unwrap(),
+            "fn main() { println!(\"ok\"); }\n"
+        );
+
+        assert!(save_file_in_project(&proj, ".env", "SECRET=2").is_err());
+        assert!(save_file_in_project(&proj, "locked/policy.toml", "strict = false").is_err());
+        assert!(save_file_in_project(&proj, "../outside.rs", "bad").is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

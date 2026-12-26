@@ -429,10 +429,13 @@ impl ChatWindow {
         let referenced_threads = std::mem::take(&mut self.pending_referenced_threads);
         let pasted_texts = std::mem::take(&mut self.pending_pasted_texts);
         let quotes = std::mem::take(&mut self.pending_quotes);
+        let secrets = std::mem::take(&mut self.pending_secrets);
         let (display_text, prompt_text) =
             side_chat::prepend_assistant_quotes(&display_text, &prompt_text, &quotes);
         let (display_text, prompt_text) =
             composer_ux::append_pasted_attachments(&display_text, &prompt_text, &pasted_texts);
+        let (display_text, prompt_text) =
+            composer_ux::append_secret_markers(&display_text, &prompt_text, &secrets);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.attach_notice = None;
@@ -445,6 +448,7 @@ impl ChatWindow {
             referenced_threads,
             pasted_texts,
             quotes,
+            secrets,
             active_skill,
             model_id,
         });
@@ -498,6 +502,7 @@ impl ChatWindow {
                                             if !this.queued_followups.is_empty() {
                                                 let next = this.queued_followups.remove(0);
                                                 let backup = next.clone();
+                                                this.queued_dispatch_secrets = Some(next.secrets);
                                                 if !this.send_or_prompt_room(
                                                     next.raw_text,
                                                     next.display_text,
@@ -870,6 +875,7 @@ impl ChatWindow {
                                         is_error: false,
                                     });
                                     if let Some(draft) = initial_draft {
+                                        this.stash_current_composer_if_non_empty(cx);
                                         this.prompt_history_idx = None;
                                         this.prompt_history_draft = None;
                                         this.composer.update(cx, |s, cx| {
@@ -877,7 +883,7 @@ impl ChatWindow {
                                             s.focus(window, cx);
                                         });
                                         this.show_toast(
-                                            "Branched from here & loaded prompt into composer.".into(),
+                                            "Rewound & loaded prompt into composer.".into(),
                                             None,
                                             cx,
                                         );
@@ -921,6 +927,7 @@ impl ChatWindow {
                     is_error: false,
                 });
                 if let Some(draft) = initial_draft {
+                    self.stash_current_composer_if_non_empty(cx);
                     self.prompt_history_idx = None;
                     self.prompt_history_draft = None;
                     self.composer.update(cx, |s, cx| {

@@ -2493,11 +2493,105 @@ pub async fn commit_selected(
     commit(root, message, false).await
 }
 
+/// Validates a GitHub username suitable for `gh auth token --user <account>`.
+pub fn validate_gh_account(account: &str) -> anyhow::Result<String> {
+    let trimmed = account.trim().trim_start_matches('@');
+    if trimmed.is_empty()
+        || trimmed.len() > 39
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+        || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        bail!("Invalid GitHub username `{trimmed}`.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses logged-in GitHub account usernames from `gh auth status` output.
+pub fn parse_gh_auth_accounts(status_output: &str) -> Vec<String> {
+    let mut accounts = Vec::new();
+    for line in status_output.lines() {
+        if let Some(idx) = line.find("account ") {
+            let after = &line[idx + "account ".len()..];
+            let user = after
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if !user.is_empty()
+                && validate_gh_account(user).is_ok()
+                && !accounts.iter().any(|u: &String| u.eq_ignore_ascii_case(user))
+            {
+                accounts.push(user.to_string());
+            }
+        }
+    }
+    accounts
+}
+
+async fn resolve_gh_token_for_account(account: &str, cwd: &Path) -> anyhow::Result<String> {
+    let user = validate_gh_account(account)?;
+    let out = run_output("gh", &["auth", "token", "--user", &user], cwd, GH_TIMEOUT).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "GitHub CLI could not fetch token for account `{user}`: {}",
+            if stderr.is_empty() {
+                "run `gh auth login` for this account"
+            } else {
+                &stderr
+            }
+        );
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        bail!("GitHub CLI returned an empty token for account `{user}`.");
+    }
+    Ok(token)
+}
+
+async fn run_gh_output(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    gh_account: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
+    let account = gh_account.map(str::trim).filter(|a| !a.is_empty());
+    let Some(acct) = account else {
+        return run_output("gh", args, cwd, timeout).await;
+    };
+    let token = resolve_gh_token_for_account(acct, cwd).await?;
+    check_repo_git_config_safe(cwd)?;
+    let child = host_command("gh", cwd)
+        .args(args)
+        .env("GH_TOKEN", &token)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting `gh`")?;
+    let res = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("`gh` timed out after {}s", timeout.as_secs()))?;
+    Ok(res?)
+}
+
 /// Publishes a local Git repository (with no remote yet) to GitHub via `gh repo create`.
 pub async fn publish_to_github(
     root: &Path,
     repo_name: &str,
     private: bool,
+) -> anyhow::Result<String> {
+    publish_to_github_with_account(root, repo_name, private, None).await
+}
+
+/// Like [`publish_to_github`], optionally scoping the `gh` command to `gh_account`.
+pub async fn publish_to_github_with_account(
+    root: &Path,
+    repo_name: &str,
+    private: bool,
+    gh_account: Option<&str>,
 ) -> anyhow::Result<String> {
     if !find_program("gh") {
         bail!("GitHub CLI (`gh`) was not found on your PATH. Install it with `brew install gh` and run `gh auth login`.");
@@ -2512,11 +2606,11 @@ pub async fn publish_to_github(
         bail!("Invalid GitHub repository name `{name}`.");
     }
     let visibility = if private { "--private" } else { "--public" };
-    let out = run_output(
-        "gh",
+    let out = run_gh_output(
         &["repo", "create", name, visibility, "--source=.", "--remote=origin", "--push"],
         root,
         GIT_TIMEOUT,
+        gh_account,
     )
     .await?;
     if !out.status.success() {
@@ -3243,6 +3337,15 @@ pub fn parse_pr_snapshot(v: &Value) -> anyhow::Result<PrSnapshot> {
 
 /// Fetches a rich PR snapshot (CI checks, review status, mergeability, head SHA) via host `gh`.
 pub async fn pr_snapshot(root: &Path, pr_ref: Option<&str>) -> anyhow::Result<PrSnapshot> {
+    pr_snapshot_with_account(root, pr_ref, None).await
+}
+
+/// Like [`pr_snapshot`], optionally scoping the `gh` command to `gh_account`.
+pub async fn pr_snapshot_with_account(
+    root: &Path,
+    pr_ref: Option<&str>,
+    gh_account: Option<&str>,
+) -> anyhow::Result<PrSnapshot> {
     if !find_program("gh") {
         bail!(
             "GitHub CLI (`gh`) was not found on your PATH. Install it and run `gh auth login`."
@@ -3263,7 +3366,7 @@ pub async fn pr_snapshot(root: &Path, pr_ref: Option<&str>) -> anyhow::Result<Pr
     args.push("--json");
     args.push(fields);
 
-    let out = run_output("gh", &args, root, GH_TIMEOUT).await?;
+    let out = run_gh_output(&args, root, GH_TIMEOUT, gh_account).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
@@ -3387,6 +3490,17 @@ pub async fn merge_pr(
     method: PrMergeMethod,
     delete_branch: bool,
 ) -> anyhow::Result<String> {
+    merge_pr_with_account(root, pr_ref, method, delete_branch, None).await
+}
+
+/// Like [`merge_pr`], optionally scoping the `gh` command to `gh_account`.
+pub async fn merge_pr_with_account(
+    root: &Path,
+    pr_ref: Option<&str>,
+    method: PrMergeMethod,
+    delete_branch: bool,
+    gh_account: Option<&str>,
+) -> anyhow::Result<String> {
     if !find_program("gh") {
         bail!("GitHub CLI (`gh`) was not found on your PATH.");
     }
@@ -3405,7 +3519,7 @@ pub async fn merge_pr(
     if delete_branch {
         args.push("--delete-branch");
     }
-    let out = run_output("gh", &args, root, GH_TIMEOUT).await?;
+    let out = run_gh_output(&args, root, GH_TIMEOUT, gh_account).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -3581,6 +3695,17 @@ pub async fn create_pr(
     body: &str,
     draft: bool,
 ) -> anyhow::Result<PullRequestInfo> {
+    create_pr_with_account(root, title, body, draft, None).await
+}
+
+/// Like [`create_pr`], optionally scoping the `gh` command to `gh_account`.
+pub async fn create_pr_with_account(
+    root: &Path,
+    title: &str,
+    body: &str,
+    draft: bool,
+    gh_account: Option<&str>,
+) -> anyhow::Result<PullRequestInfo> {
     let title = title.trim();
     if title.is_empty() {
         bail!("Enter a pull request title first.");
@@ -3603,7 +3728,7 @@ pub async fn create_pr(
     if draft {
         args.push("--draft");
     }
-    let out = run_output("gh", &args, root, GH_TIMEOUT).await?;
+    let out = run_gh_output(&args, root, GH_TIMEOUT, gh_account).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("gh pr create failed: {stderr}");
@@ -4977,5 +5102,27 @@ enterprise.example.com:
         assert!(touched.iter().any(|p| p == "public.txt"), "patch missing rename dest: {touched:?}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_and_parses_gh_auth_accounts() {
+        assert_eq!(validate_gh_account("octocat").unwrap(), "octocat");
+        assert_eq!(validate_gh_account("@work-bot-1").unwrap(), "work-bot-1");
+        assert!(validate_gh_account("").is_err());
+        assert!(validate_gh_account("-flag").is_err());
+        assert!(validate_gh_account("bad user").is_err());
+        assert!(validate_gh_account("evil;rm").is_err());
+
+        let status = "\
+github.com
+  ✓ Logged in to github.com account truls-personal (keyring)
+  - Active account: true
+  ✓ Logged in to github.com account truls-work (keyring)
+  - Active account: false
+";
+        assert_eq!(
+            parse_gh_auth_accounts(status),
+            vec!["truls-personal".to_string(), "truls-work".to_string()]
+        );
     }
 }

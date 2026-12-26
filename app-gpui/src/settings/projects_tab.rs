@@ -2919,6 +2919,23 @@ impl SettingsWindow {
                             .child("Runs automatically in the integrated Terminal whenever a new thread creates an isolated Git worktree (e.g. copying `.env` or installing dependencies)."),
                     )
                     .child(Input::new(&editor.worktree_setup_input))
+                    .child(
+                        div()
+                            .mt_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(p.line.opacity(0.6))
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("GitHub account (optional)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Override which `gh` CLI account is used when creating PRs or publishing this repo (resolved via `gh auth token --user`). Leave blank for your active default account."),
+                    )
+                    .child(Input::new(&editor.gh_account_input))
             })
             // Manual per-project Run commands card
             .child({
