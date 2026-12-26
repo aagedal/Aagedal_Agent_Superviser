@@ -534,20 +534,22 @@ fn estimate_frame_pitch_hz(frame: &[f32]) -> Option<f32> {
     let mut best_corr = 0.0f32;
 
     if all_finite {
-        // Precompute prefix sums of squared samples so `e1` and `e2` are O(1) per lag and
-        // the inner dot-product loop is branchless and SIMD-friendly.
-        let mut prefix_sq = [0.0f32; FRAME_LEN + 1];
+        // Precompute `f64` prefix sums of squared samples so `e1` and `e2` are O(1) per lag
+        // without `f32` cancellation loss or `s * s` overflow, while the inner dot-product loop
+        // stays branchless and SIMD-friendly.
+        let mut prefix_sq = [0.0f64; FRAME_LEN + 1];
         let use_stack = n <= FRAME_LEN;
         let mut heap_prefix;
-        let prefix: &mut [f32] = if use_stack {
+        let prefix: &mut [f64] = if use_stack {
             &mut prefix_sq[..=n]
         } else {
-            heap_prefix = vec![0.0f32; n + 1];
+            heap_prefix = vec![0.0f64; n + 1];
             &mut heap_prefix
         };
-        let mut acc = 0.0f32;
+        let mut acc = 0.0f64;
         for (i, &s) in frame.iter().enumerate() {
-            acc += s * s;
+            let sf = s as f64;
+            acc += sf * sf;
             prefix[i + 1] = acc;
         }
         let total_sq = prefix[n];
@@ -561,7 +563,7 @@ fn estimate_frame_pitch_hz(frame: &[f32]) -> Option<f32> {
             }
             let e1 = prefix[len];
             let e2 = (total_sq - prefix[lag]).max(0.0);
-            let denom = (e1 * e2).sqrt();
+            let denom = (e1 * e2).sqrt() as f32;
             if denom > 1e-8 {
                 let norm = num / denom;
                 if norm > best_corr {
