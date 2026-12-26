@@ -36,18 +36,31 @@ const APP_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
   const match = location.pathname.match(/^\/\.superviser\/apps\/([a-z0-9][a-z0-9_-]*)\//);
   if (!match) return;
   const slug = match[1];
+  let lastRev = 0;
   window.superviserApp = Object.freeze({
     slug,
-    async getState() {
+    getRev() { return lastRev; },
+    async getStateWithMeta() {
       const res = await fetch('/__superviser_app_state__', { cache: 'no-store' });
       if (!res.ok) throw new Error('Failed to load workspace app state (' + res.status + ')');
-      return res.json();
+      const revHdr = Number(res.headers.get('X-Superviser-State-Rev') || '0');
+      if (Number.isFinite(revHdr)) lastRev = revHdr;
+      const state = await res.json();
+      return { rev: lastRev, state };
     },
-    async setState(state) {
+    async getState() {
+      const { state } = await this.getStateWithMeta();
+      return state;
+    },
+    async setState(state, opts) {
       if (!window.ipc || typeof window.ipc.postMessage !== 'function') {
         throw new Error('Workspace app state bridge is unavailable.');
       }
-      window.ipc.postMessage(JSON.stringify({ type: 'set_state', slug, state }));
+      const msg = { type: 'set_state', slug, state };
+      if (opts && Number.isInteger(opts.expectedRev)) {
+        msg.expectedRev = opts.expectedRev;
+      }
+      window.ipc.postMessage(JSON.stringify(msg));
       return state;
     }
   });
@@ -339,22 +352,24 @@ pub(super) fn read_preview_asset(
 }
 
 /// Pure scoped state-read handler for `GET /__superviser_app_state__`.
-/// Rejects non-app previews with `403 Forbidden`.
+/// Returns `(json_bytes, state_rev)`. Rejects non-app previews with `403 Forbidden`.
 pub(super) fn read_scoped_app_state_bytes(
     root: &Path,
     hidden_paths: &[String],
     app_slug: Option<&str>,
-) -> Result<Vec<u8>, u16> {
+) -> Result<(Vec<u8>, u64), u16> {
     let Some(slug) = app_slug else {
         return Err(403);
     };
-    let val = superviser_backend::read_project_app_state(root, hidden_paths, slug)
+    let snap = superviser_backend::read_project_app_state_with_rev(root, hidden_paths, slug)
         .map_err(|_| 403u16)?;
-    serde_json::to_vec(&val).map_err(|_| 500u16)
+    let bytes = serde_json::to_vec(&snap.state).map_err(|_| 500u16)?;
+    Ok((bytes, snap.rev))
 }
 
-/// Pure scoped state-write handler for `window.ipc.postMessage({ type: 'set_state', slug, state })`.
-/// Rejects non-app previews, mismatched slugs, invalid JSON, or write-protected/symlinked paths.
+/// Pure scoped state-write handler for `window.ipc.postMessage({ type: 'set_state', slug, state, expectedRev? })`.
+/// Rejects non-app previews, mismatched slugs, invalid JSON, revision conflicts, schema failures,
+/// or write-protected/symlinked paths.
 pub(super) fn handle_scoped_app_state_ipc(
     root: &Path,
     hidden_paths: &[String],
@@ -381,12 +396,17 @@ pub(super) fn handle_scoped_app_state_ipc(
     let state = payload
         .get("state")
         .ok_or_else(|| anyhow::anyhow!("Missing `state` field in IPC message."))?;
-    superviser_backend::write_project_app_state(
+    let expected_rev = payload
+        .get("expectedRev")
+        .or_else(|| payload.get("expected_rev"))
+        .and_then(|v| v.as_u64());
+    superviser_backend::write_project_app_state_checked(
         root,
         hidden_paths,
         write_protected_paths,
         expected_slug,
         state,
+        expected_rev,
     )?;
     Ok(expected_slug.to_string())
 }
@@ -559,13 +579,14 @@ mod wry_host {
                         tokio_handle.spawn_blocking(move || {
                             let resp = if uri_path == APP_STATE_ROUTE {
                                 match read_scoped_app_state_bytes(&root, &hidden, app_slug.as_deref()) {
-                                    Ok(bytes) => Response::builder()
+                                    Ok((bytes, rev)) => Response::builder()
                                         .status(200)
                                         .header(
                                             header::CONTENT_TYPE,
                                             "application/json; charset=utf-8",
                                         )
                                         .header(header::CACHE_CONTROL, "no-store")
+                                        .header("X-Superviser-State-Rev", rev.to_string())
                                         .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
                                         .body(Cow::Owned(bytes))
                                         .unwrap(),
@@ -951,6 +972,7 @@ mod tests {
                 entry: None,
                 html: "<h1>Checklist</h1>".into(),
                 initial_state: Some(serde_json::json!({"done": false})),
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -981,22 +1003,36 @@ mod tests {
             .is_err()
         );
 
-        // Matching slug reads and writes cleanly.
-        let initial = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        // Matching slug reads and writes cleanly, bumping rev and honoring expectedRev.
+        let (initial, rev1) = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        assert_eq!(rev1, 1);
         let initial_val: serde_json::Value = serde_json::from_slice(&initial).unwrap();
         assert_eq!(initial_val["done"], serde_json::json!(false));
+
+        // Stale expectedRev is rejected.
+        assert!(
+            handle_scoped_app_state_ipc(
+                &dir,
+                &[],
+                &[],
+                Some("checklist"),
+                r#"{"type":"set_state","slug":"checklist","state":{"done":true},"expectedRev":0}"#,
+            )
+            .is_err()
+        );
 
         let saved_slug = handle_scoped_app_state_ipc(
             &dir,
             &[],
             &[],
             Some("checklist"),
-            r#"{"type":"set_state","slug":"checklist","state":{"done":true}}"#,
+            r#"{"type":"set_state","slug":"checklist","state":{"done":true},"expectedRev":1}"#,
         )
         .unwrap();
         assert_eq!(saved_slug, "checklist");
 
-        let updated = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        let (updated, rev2) = read_scoped_app_state_bytes(&dir, &[], Some("checklist")).unwrap();
+        assert_eq!(rev2, 2);
         let updated_val: serde_json::Value = serde_json::from_slice(&updated).unwrap();
         assert_eq!(updated_val["done"], serde_json::json!(true));
 

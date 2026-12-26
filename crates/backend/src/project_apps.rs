@@ -96,6 +96,22 @@ pub struct ProjectAppManifest {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// Monotonic revision bumped on every `state.json` write for optimistic concurrency control.
+    #[serde(default)]
+    pub state_rev: u64,
+    /// Optional JSON Schema object validating `state.json` writes so agents or UI scripts cannot
+    /// accidentally corrupt the app's structured state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_schema: Option<Value>,
+}
+
+/// Snapshot of an app's shared `state.json` together with its optimistic revision and schema flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAppStateSnapshot {
+    pub rev: u64,
+    pub state: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_schema: Option<Value>,
 }
 
 /// Discovered interactive workspace app under `<project_root>/.superviser/apps/<slug>/`.
@@ -110,6 +126,12 @@ pub struct ProjectApp {
     pub rel_entry_path: String,
     /// Whether `state.json` currently exists for this app.
     pub has_state: bool,
+    /// Current optimistic revision counter for `state.json`.
+    #[serde(default)]
+    pub state_rev: u64,
+    /// Whether `app.json` defines a `state_schema` validating `state.json` writes.
+    #[serde(default)]
+    pub has_schema: bool,
     pub updated_at: u64,
 }
 
@@ -122,6 +144,7 @@ pub struct CreateProjectAppRequest {
     pub entry: Option<String>,
     pub html: String,
     pub initial_state: Option<Value>,
+    pub state_schema: Option<Value>,
     pub overwrite_state: bool,
 }
 
@@ -363,16 +386,22 @@ fn load_app_from_dir(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let (name, description, updated_at) = match manifest {
+    let (name, description, updated_at, state_rev, has_schema) = match manifest {
         Some(m) => {
             let name = if m.name.trim().is_empty() {
                 humanize_slug(slug)
             } else {
                 m.name.trim().to_string()
             };
-            (name, m.description.trim().to_string(), m.updated_at.max(fs_mtime))
+            (
+                name,
+                m.description.trim().to_string(),
+                m.updated_at.max(fs_mtime),
+                m.state_rev,
+                m.state_schema.is_some(),
+            )
         }
-        None => (humanize_slug(slug), String::new(), fs_mtime),
+        None => (humanize_slug(slug), String::new(), fs_mtime, 0, false),
     };
 
     Some(ProjectApp {
@@ -382,6 +411,8 @@ fn load_app_from_dir(
         entry,
         rel_entry_path,
         has_state,
+        state_rev,
+        has_schema,
         updated_at,
     })
 }
@@ -475,6 +506,230 @@ fn resolve_existing_app_dir(
     Ok((canonical_root, canon_dir, rel_dir))
 }
 
+const MAX_SCHEMA_DEPTH: usize = 32;
+const MAX_SCHEMA_ERRORS: usize = 16;
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                "integer"
+            } else {
+                "number"
+            }
+        }
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn value_matches_schema_type(v: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => v.is_null(),
+        "boolean" => v.is_boolean(),
+        "integer" => v.as_i64().is_some() || v.as_u64().is_some(),
+        "number" => v.is_number(),
+        "string" => v.is_string(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => true,
+    }
+}
+
+fn validate_schema_node(
+    value: &Value,
+    schema: &Value,
+    path: &str,
+    depth: usize,
+    errors: &mut Vec<String>,
+) {
+    if errors.len() >= MAX_SCHEMA_ERRORS {
+        return;
+    }
+    if depth > MAX_SCHEMA_DEPTH {
+        errors.push(format!("{path}: schema recursion depth exceeded"));
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+
+    if let Some(ty) = obj.get("type") {
+        let matched = match ty {
+            Value::String(s) => value_matches_schema_type(value, s),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|s| value_matches_schema_type(value, s)),
+            _ => true,
+        };
+        if !matched {
+            errors.push(format!(
+                "{path}: expected type {ty}, got {}",
+                json_type_name(value)
+            ));
+            return;
+        }
+    }
+
+    if let Some(Value::Array(allowed)) = obj.get("enum")
+        && !allowed.iter().any(|candidate| candidate == value)
+    {
+        errors.push(format!("{path}: value is not one of the allowed enum values"));
+    }
+
+    if let Some(s) = value.as_str() {
+        let char_len = s.chars().count();
+        if let Some(min) = obj.get("minLength").and_then(Value::as_u64)
+            && (char_len as u64) < min
+        {
+            errors.push(format!("{path}: string length {char_len} is less than minLength {min}"));
+        }
+        if let Some(max) = obj.get("maxLength").and_then(Value::as_u64)
+            && (char_len as u64) > max
+        {
+            errors.push(format!("{path}: string length {char_len} exceeds maxLength {max}"));
+        }
+    }
+
+    if let Some(n) = value.as_f64() {
+        if let Some(min) = obj.get("minimum").and_then(Value::as_f64)
+            && n < min
+        {
+            errors.push(format!("{path}: value {n} is less than minimum {min}"));
+        }
+        if let Some(max) = obj.get("maximum").and_then(Value::as_f64)
+            && n > max
+        {
+            errors.push(format!("{path}: value {n} exceeds maximum {max}"));
+        }
+    }
+
+    if let Some(arr) = value.as_array() {
+        if let Some(min) = obj.get("minItems").and_then(Value::as_u64)
+            && (arr.len() as u64) < min
+        {
+            errors.push(format!("{path}: array length {} is less than minItems {min}", arr.len()));
+        }
+        if let Some(max) = obj.get("maxItems").and_then(Value::as_u64)
+            && (arr.len() as u64) > max
+        {
+            errors.push(format!("{path}: array length {} exceeds maxItems {max}", arr.len()));
+        }
+        if let Some(item_schema) = obj.get("items") {
+            for (idx, elem) in arr.iter().enumerate() {
+                if errors.len() >= MAX_SCHEMA_ERRORS {
+                    break;
+                }
+                validate_schema_node(
+                    elem,
+                    item_schema,
+                    &format!("{path}[{idx}]"),
+                    depth + 1,
+                    errors,
+                );
+            }
+        }
+    }
+
+    if let Some(map) = value.as_object() {
+        if let Some(Value::Array(required)) = obj.get("required") {
+            for req_key in required.iter().filter_map(Value::as_str) {
+                if !map.contains_key(req_key) {
+                    errors.push(format!("{path}: missing required property `{req_key}`"));
+                }
+            }
+        }
+        let props = obj.get("properties").and_then(Value::as_object);
+        let additional = obj.get("additionalProperties");
+        for (k, v) in map {
+            if errors.len() >= MAX_SCHEMA_ERRORS {
+                break;
+            }
+            let child_path = format!("{path}.{k}");
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_schema_node(v, prop_schema, &child_path, depth + 1, errors);
+            } else if let Some(add) = additional {
+                match add {
+                    Value::Bool(false) => {
+                        errors.push(format!("{child_path}: additional property is not allowed"));
+                    }
+                    Value::Object(_) => {
+                        validate_schema_node(v, add, &child_path, depth + 1, errors);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Validates a JSON value against a lightweight JSON Schema subset (`type`, `required`,
+/// `properties`, `additionalProperties`, `items`, `enum`, `minimum`/`maximum`,
+/// `minLength`/`maxLength`, `minItems`/`maxItems`).
+pub fn validate_json_against_schema(value: &Value, schema: &Value) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    validate_schema_node(value, schema, "$", 0, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+fn load_manifest_if_present(
+    canonical_root: &Path,
+    canon_dir: &Path,
+    rel_dir: &str,
+    hidden_paths: &[String],
+) -> Option<ProjectAppManifest> {
+    let manifest_rel = format!("{rel_dir}/{APP_MANIFEST_FILE}");
+    if check_rel_not_hidden(hidden_paths, &manifest_rel).is_err()
+        || reject_symlinks_under_root(canonical_root, &manifest_rel).is_err()
+    {
+        return None;
+    }
+    read_capped_string(&canon_dir.join(APP_MANIFEST_FILE), 64 * 1024)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<ProjectAppManifest>(&raw).ok())
+}
+
+/// Reads the shared JSON state for `.superviser/apps/<slug>/state.json` along with its current
+/// optimistic revision (`rev`) and optional `state_schema`.
+pub fn read_project_app_state_with_rev(
+    root: &Path,
+    hidden_paths: &[String],
+    slug: &str,
+) -> anyhow::Result<ProjectAppStateSnapshot> {
+    let (canonical_root, canon_dir, rel_dir) =
+        resolve_existing_app_dir(root, hidden_paths, slug)?;
+    let state_rel = format!("{rel_dir}/{APP_STATE_FILE}");
+    check_rel_not_hidden(hidden_paths, &state_rel)?;
+    reject_symlinks_under_root(&canonical_root, &state_rel)?;
+    let manifest = load_manifest_if_present(&canonical_root, &canon_dir, &rel_dir, hidden_paths);
+    let rev = manifest.as_ref().map(|m| m.state_rev).unwrap_or(0);
+    let state_schema = manifest.and_then(|m| m.state_schema);
+    let state_path = canon_dir.join(APP_STATE_FILE);
+    let state = if !state_path.exists() {
+        json!({})
+    } else {
+        let canon_state = std::fs::canonicalize(&state_path)?;
+        if !canon_state.starts_with(&canon_dir) || !canon_state.is_file() {
+            bail!("App state path escapes app directory.");
+        }
+        let raw = read_capped_string(&canon_state, MAX_APP_STATE_BYTES)?;
+        serde_json::from_str(&raw).with_context(|| format!("parsing {state_rel} as JSON"))?
+    };
+    Ok(ProjectAppStateSnapshot {
+        rev,
+        state,
+        state_schema,
+    })
+}
+
 /// Reads the shared JSON state for `.superviser/apps/<slug>/state.json`.
 /// Returns an empty JSON object (`{}`) if `state.json` does not exist yet.
 pub fn read_project_app_state(
@@ -482,36 +737,47 @@ pub fn read_project_app_state(
     hidden_paths: &[String],
     slug: &str,
 ) -> anyhow::Result<Value> {
-    let (canonical_root, canon_dir, rel_dir) =
-        resolve_existing_app_dir(root, hidden_paths, slug)?;
-    let state_rel = format!("{rel_dir}/{APP_STATE_FILE}");
-    check_rel_not_hidden(hidden_paths, &state_rel)?;
-    reject_symlinks_under_root(&canonical_root, &state_rel)?;
-    let state_path = canon_dir.join(APP_STATE_FILE);
-    if !state_path.exists() {
-        return Ok(json!({}));
-    }
-    let canon_state = std::fs::canonicalize(&state_path)?;
-    if !canon_state.starts_with(&canon_dir) || !canon_state.is_file() {
-        bail!("App state path escapes app directory.");
-    }
-    let raw = read_capped_string(&canon_state, MAX_APP_STATE_BYTES)?;
-    serde_json::from_str(&raw).with_context(|| format!("parsing {state_rel} as JSON"))
+    Ok(read_project_app_state_with_rev(root, hidden_paths, slug)?.state)
 }
 
-/// Atomically writes shared JSON state for `.superviser/apps/<slug>/state.json`.
-pub fn write_project_app_state(
+/// Atomically writes shared JSON state for `.superviser/apps/<slug>/state.json`, validating against
+/// any `state_schema` defined in `app.json` and enforcing optimistic concurrency when
+/// `expected_rev` is provided. Returns the new monotonic revision number.
+pub fn write_project_app_state_checked(
     root: &Path,
     hidden_paths: &[String],
     write_protected_paths: &[String],
     slug: &str,
     value: &Value,
-) -> anyhow::Result<()> {
+    expected_rev: Option<u64>,
+) -> anyhow::Result<u64> {
     let (canonical_root, canon_dir, rel_dir) =
         resolve_existing_app_dir(root, hidden_paths, slug)?;
     let state_rel = format!("{rel_dir}/{APP_STATE_FILE}");
     check_rel_writable(hidden_paths, write_protected_paths, &state_rel)?;
     reject_symlinks_under_root(&canonical_root, &state_rel)?;
+
+    let manifest_rel = format!("{rel_dir}/{APP_MANIFEST_FILE}");
+    let existing_manifest =
+        load_manifest_if_present(&canonical_root, &canon_dir, &rel_dir, hidden_paths);
+    let current_rev = existing_manifest.as_ref().map(|m| m.state_rev).unwrap_or(0);
+    if let Some(exp) = expected_rev
+        && exp != current_rev
+    {
+        bail!(
+            "State revision conflict for workspace app `{slug}`: expected rev {exp}, current rev is {current_rev}. Re-read state before writing."
+        );
+    }
+    if let Some(schema) = existing_manifest
+        .as_ref()
+        .and_then(|m| m.state_schema.as_ref())
+        && let Err(errs) = validate_json_against_schema(value, schema)
+    {
+        bail!(
+            "State for workspace app `{slug}` failed schema validation: {}",
+            errs.join("; ")
+        );
+    }
 
     let serialized =
         serde_json::to_vec_pretty(value).context("serializing project app state JSON")?;
@@ -524,6 +790,37 @@ pub fn write_project_app_state(
     }
     let state_path = canon_dir.join(APP_STATE_FILE);
     atomic_write_bytes(&state_path, &serialized)?;
+
+    let new_rev = current_rev.saturating_add(1);
+    if let Some(mut manifest) = existing_manifest
+        && check_rel_writable(hidden_paths, write_protected_paths, &manifest_rel).is_ok()
+        && reject_symlinks_under_root(&canonical_root, &manifest_rel).is_ok()
+    {
+        manifest.state_rev = new_rev;
+        manifest.updated_at = now_unix_secs();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+            let _ = atomic_write_bytes(&canon_dir.join(APP_MANIFEST_FILE), &bytes);
+        }
+    }
+    Ok(new_rev)
+}
+
+/// Atomically writes shared JSON state for `.superviser/apps/<slug>/state.json`.
+pub fn write_project_app_state(
+    root: &Path,
+    hidden_paths: &[String],
+    write_protected_paths: &[String],
+    slug: &str,
+    value: &Value,
+) -> anyhow::Result<()> {
+    write_project_app_state_checked(
+        root,
+        hidden_paths,
+        write_protected_paths,
+        slug,
+        value,
+        None,
+    )?;
     Ok(())
 }
 
@@ -581,33 +878,65 @@ pub fn create_project_app(
     }
 
     let now = now_unix_secs();
-    let existing_created = read_capped_string(&canon_dir.join(APP_MANIFEST_FILE), 64 * 1024)
+    let existing_manifest = read_capped_string(&canon_dir.join(APP_MANIFEST_FILE), 64 * 1024)
         .ok()
-        .and_then(|s| serde_json::from_str::<ProjectAppManifest>(&s).ok())
+        .and_then(|s| serde_json::from_str::<ProjectAppManifest>(&s).ok());
+    let existing_created = existing_manifest
+        .as_ref()
         .map(|m| m.created_at)
         .filter(|&ts| ts > 0);
+    let existing_rev = existing_manifest.as_ref().map(|m| m.state_rev).unwrap_or(0);
+    let effective_schema = match req.state_schema {
+        Some(schema) => {
+            if !schema.is_object() {
+                bail!("`state_schema` must be a JSON Schema object.");
+            }
+            Some(schema)
+        }
+        None => existing_manifest.and_then(|m| m.state_schema),
+    };
+
+    let state_path = canon_dir.join(APP_STATE_FILE);
+    let will_write_state = req
+        .initial_state
+        .as_ref()
+        .is_some_and(|_| req.overwrite_state || !state_path.exists());
+    if will_write_state
+        && let (Some(state_val), Some(schema)) =
+            (req.initial_state.as_ref(), effective_schema.as_ref())
+        && let Err(errs) = validate_json_against_schema(state_val, schema)
+    {
+        bail!(
+            "Initial state for workspace app `{slug}` failed schema validation: {}",
+            errs.join("; ")
+        );
+    }
+    let next_rev = if will_write_state {
+        existing_rev.saturating_add(1)
+    } else {
+        existing_rev
+    };
     let manifest = ProjectAppManifest {
         name,
         description,
         entry: entry.clone(),
         created_at: existing_created.unwrap_or(now),
         updated_at: now,
+        state_rev: next_rev,
+        state_schema: effective_schema,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     atomic_write_bytes(&canon_dir.join(APP_MANIFEST_FILE), &manifest_bytes)?;
     atomic_write_bytes(&canon_dir.join(&entry), req.html.as_bytes())?;
 
-    if let Some(ref state_val) = req.initial_state {
-        let state_path = canon_dir.join(APP_STATE_FILE);
-        if req.overwrite_state || !state_path.exists() {
-            check_rel_writable(hidden_paths, write_protected_paths, &rel_state)?;
-            reject_symlinks_under_root(&canonical_root, &rel_state)?;
-            let state_bytes = serde_json::to_vec_pretty(state_val)?;
-            if state_bytes.len() > MAX_APP_STATE_BYTES {
-                bail!("Initial app state exceeds maximum allowed size of {MAX_APP_STATE_BYTES} bytes.");
-            }
-            atomic_write_bytes(&state_path, &state_bytes)?;
+    if will_write_state && let Some(ref state_val) = req.initial_state {
+        check_rel_writable(hidden_paths, write_protected_paths, &rel_state)?;
+        reject_symlinks_under_root(&canonical_root, &rel_state)?;
+        let state_bytes = serde_json::to_vec_pretty(state_val)?;
+        if state_bytes.len() > MAX_APP_STATE_BYTES {
+            bail!("Initial app state exceeds maximum allowed size of {MAX_APP_STATE_BYTES} bytes.");
         }
+        atomic_write_bytes(&state_path, &state_bytes)?;
     }
 
     get_project_app(&canonical_root, hidden_paths, &slug)
@@ -726,6 +1055,10 @@ impl ToolProvider for ProjectAppToolProvider {
                                 "type": "object",
                                 "description": "Optional initial JSON object written to `state.json` (by default only written if `state.json` does not already exist)."
                             },
+                            "state_schema": {
+                                "type": "object",
+                                "description": "Optional JSON Schema object (`type`, `required`, `properties`, `items`, `enum`, etc.) enforced on every `state.json` write so neither the UI nor an agent can corrupt app state."
+                            },
                             "overwrite_state": {
                                 "type": "boolean",
                                 "description": "When true, replaces any existing `state.json` with `initial_state` (default false)."
@@ -759,6 +1092,10 @@ impl ToolProvider for ProjectAppToolProvider {
                             "merge": {
                                 "type": "boolean",
                                 "description": "When true (default), merges top-level keys into existing `state.json`; when false, replaces the entire state."
+                            },
+                            "expected_rev": {
+                                "type": "integer",
+                                "description": "Optional optimistic revision from `project_app_state_read`. When provided, the write fails with a conflict error if the user modified state in the Preview panel in the meantime."
                             }
                         },
                         "required": ["slug", "state"]
@@ -854,9 +1191,17 @@ fn exec_state_read(project: &Project, args: &Value) -> anyhow::Result<String> {
         .get("slug")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("`slug` is required."))?;
-    let val = read_project_app_state(project.main(), &project.hidden_paths, slug)?;
-    let pretty = serde_json::to_string_pretty(&val)?;
-    Ok(format!("State for workspace app `{slug}`:\n```json\n{pretty}\n```"))
+    let snap = read_project_app_state_with_rev(project.main(), &project.hidden_paths, slug)?;
+    let pretty = serde_json::to_string_pretty(&snap.state)?;
+    let schema_note = if snap.state_schema.is_some() {
+        " [schema-validated]"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "State for workspace app `{slug}` (rev {}){schema_note}:\n```json\n{pretty}\n```",
+        snap.rev
+    ))
 }
 
 fn exec_create(project: &Project, bus: &EventBus, args: &Value) -> anyhow::Result<String> {
@@ -888,6 +1233,7 @@ fn exec_create(project: &Project, bus: &EventBus, args: &Value) -> anyhow::Resul
         .ok_or_else(|| anyhow::anyhow!("`html` is required."))?
         .to_string();
     let initial_state = args.get("initial_state").cloned().filter(|v| !v.is_null());
+    let state_schema = args.get("state_schema").cloned().filter(|v| !v.is_null());
     let overwrite_state = args
         .get("overwrite_state")
         .and_then(|v| v.as_bool())
@@ -905,6 +1251,7 @@ fn exec_create(project: &Project, bus: &EventBus, args: &Value) -> anyhow::Resul
             entry: None,
             html,
             initial_state,
+            state_schema,
             overwrite_state,
         },
     )?;
@@ -938,6 +1285,7 @@ fn exec_state_write(project: &Project, bus: &EventBus, args: &Value) -> anyhow::
         .get("state")
         .ok_or_else(|| anyhow::anyhow!("`state` is required."))?;
     let merge = args.get("merge").and_then(|v| v.as_bool()).unwrap_or(true);
+    let expected_rev = args.get("expected_rev").and_then(|v| v.as_u64());
 
     let next = if merge {
         let mut current = read_project_app_state(project.main(), &project.hidden_paths, &slug)?;
@@ -954,12 +1302,13 @@ fn exec_state_write(project: &Project, bus: &EventBus, args: &Value) -> anyhow::
         incoming.clone()
     };
 
-    write_project_app_state(
+    let new_rev = write_project_app_state_checked(
         project.main(),
         &project.hidden_paths,
         &project.write_protected_paths,
         &slug,
         &next,
+        expected_rev,
     )?;
 
     bus.emit(AppEvent::ProjectApp(ProjectAppEvent::StateUpdated {
@@ -969,7 +1318,7 @@ fn exec_state_write(project: &Project, bus: &EventBus, args: &Value) -> anyhow::
     }));
 
     Ok(format!(
-        "Updated shared state for workspace app `{slug}` and notified the Preview panel."
+        "Updated shared state for workspace app `{slug}` (rev {new_rev}) and notified the Preview panel."
     ))
 }
 
@@ -1029,6 +1378,7 @@ mod tests {
                 entry: None,
                 html: "<!doctype html><h1>Checklist</h1>".into(),
                 initial_state: Some(json!({"items": [{"title": "Tag release", "done": false}]})),
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -1057,6 +1407,7 @@ mod tests {
                 entry: None,
                 html: "<!doctype html><h1>Checklist v2</h1>".into(),
                 initial_state: Some(json!({"items": []})),
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -1097,6 +1448,7 @@ mod tests {
                 entry: None,
                 html: "<h1>Hi</h1>".into(),
                 initial_state: None,
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -1114,6 +1466,7 @@ mod tests {
                 entry: None,
                 html: "<h1>Hi</h1>".into(),
                 initial_state: None,
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -1147,6 +1500,7 @@ mod tests {
                 entry: None,
                 html: "<h1>Notes</h1>".into(),
                 initial_state: None,
+                state_schema: None,
                 overwrite_state: false,
             },
         )
@@ -1163,5 +1517,110 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn enforces_optimistic_revisions_and_json_schema_validation() {
+        let dir = temp_project_dir("schema-rev");
+        let schema = json!({
+            "type": "object",
+            "required": ["items"],
+            "additionalProperties": false,
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["title", "done"],
+                        "properties": {
+                            "title": { "type": "string", "minLength": 1 },
+                            "done": { "type": "boolean" },
+                            "priority": { "type": "string", "enum": ["low", "high"] }
+                        }
+                    }
+                }
+            }
+        });
+
+        // Initial state violating schema is rejected before creating broken state.
+        let bad_init = create_project_app(
+            &dir,
+            &[],
+            &[],
+            CreateProjectAppRequest {
+                slug: "tasks".into(),
+                name: "Tasks".into(),
+                description: String::new(),
+                entry: None,
+                html: "<h1>Tasks</h1>".into(),
+                initial_state: Some(json!({"wrong": 1})),
+                state_schema: Some(schema.clone()),
+                overwrite_state: false,
+            },
+        );
+        assert!(bad_init.is_err());
+
+        // Valid initial state creates rev 1.
+        let created = create_project_app(
+            &dir,
+            &[],
+            &[],
+            CreateProjectAppRequest {
+                slug: "tasks".into(),
+                name: "Tasks".into(),
+                description: String::new(),
+                entry: None,
+                html: "<h1>Tasks</h1>".into(),
+                initial_state: Some(json!({"items": [{"title": "Ship", "done": false, "priority": "high"}]})),
+                state_schema: Some(schema),
+                overwrite_state: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.state_rev, 1);
+        assert!(created.has_schema);
+
+        let snap = read_project_app_state_with_rev(&dir, &[], "tasks").unwrap();
+        assert_eq!(snap.rev, 1);
+
+        // Stale expected_rev fails with a clear conflict error.
+        let conflict = write_project_app_state_checked(
+            &dir,
+            &[],
+            &[],
+            "tasks",
+            &json!({"items": []}),
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(conflict.to_string().contains("revision conflict"), "{conflict:#}");
+
+        // Schema violation fails and leaves rev at 1.
+        let bad_write = write_project_app_state_checked(
+            &dir,
+            &[],
+            &[],
+            "tasks",
+            &json!({"items": [{"title": "", "done": "nope", "priority": "urgent"}]}),
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(bad_write.to_string().contains("schema validation"), "{bad_write:#}");
+        assert_eq!(read_project_app_state_with_rev(&dir, &[], "tasks").unwrap().rev, 1);
+
+        // Matching expected_rev + valid payload advances rev to 2.
+        let rev2 = write_project_app_state_checked(
+            &dir,
+            &[],
+            &[],
+            "tasks",
+            &json!({"items": [{"title": "Ship", "done": true, "priority": "low"}]}),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(rev2, 2);
+        assert_eq!(read_project_app_state_with_rev(&dir, &[], "tasks").unwrap().rev, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
