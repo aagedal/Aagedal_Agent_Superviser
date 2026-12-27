@@ -1930,7 +1930,7 @@ impl ChatWindow {
             project_apps: Vec::new(),
             project_apps_gen: 0,
             html_preview_host: std::rc::Rc::new(std::cell::RefCell::new(
-                html_preview::NativeHtmlPreview::default(),
+                html_preview::NativeHtmlPreview::new(),
             )),
             cached_discovered_scripts: HashMap::new(),
             scripts_discover_gen: 0,

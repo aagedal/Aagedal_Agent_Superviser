@@ -13,7 +13,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_TOOLCHAIN: "1.100.1"
+  # Pinned to 1.99.1 until `transcribe-rs` updates past `ort 2.0.0-rc.12`
+  # (`ort-sys 2.0.0-rc.12`'s `copy-dylibs` build script panics on Windows under
+  # Cargo 1.100's new nested `build/<pkg>/<hash>/out` layout).
+  RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
   version-check:

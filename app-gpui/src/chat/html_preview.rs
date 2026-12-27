@@ -15,6 +15,8 @@
 //! - Navigation is strictly restricted to the custom `aspreview` origin, `about:blank`, and
 //!   loopback dev-server URLs (`localhost`, `127.0.0.1`, `[::1]`).
 
+#![cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{Bounds, Pixels, Window};
@@ -469,6 +471,10 @@ mod wry_host {
     }
 
     impl NativeHtmlPreview {
+        pub(in super::super) fn new() -> Self {
+            Self::default()
+        }
+
         pub(in super::super) fn is_supported() -> bool {
             true
         }
@@ -829,10 +835,13 @@ mod fallback {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    #[derive(Default)]
     pub(in super::super) struct NativeHtmlPreview;
 
     impl NativeHtmlPreview {
+        pub(in super::super) fn new() -> Self {
+            Self
+        }
+
         pub(in super::super) fn is_supported() -> bool {
             false
         }
