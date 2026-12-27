@@ -757,6 +757,8 @@ fn is_case_insensitive_fs(host_root: &Path) -> bool {
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = host_root;
     cfg!(target_os = "macos")
 }
 

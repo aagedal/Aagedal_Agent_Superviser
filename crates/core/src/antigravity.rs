@@ -150,8 +150,6 @@ pub fn launch_login(paths: &Paths) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     #[test]
@@ -221,6 +219,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_command_timeout_kills_process_group_without_hanging() {
+        use std::time::Instant;
+
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "sleep 30 & wait"]);
         let start = Instant::now();

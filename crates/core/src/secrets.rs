@@ -35,6 +35,8 @@ pub fn key_file(path: &Path, prefix: &str) -> anyhow::Result<String> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
         }
+        #[cfg(not(unix))]
+        let _ = p;
     };
     if let Ok(existing) = std::fs::read_to_string(path) {
         let existing = existing.trim();

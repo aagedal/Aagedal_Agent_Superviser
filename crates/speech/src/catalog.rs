@@ -630,6 +630,7 @@ impl SpeechModelSpec {
 /// Whisper, Parakeet, SenseVoice, Canary, Moonshine, and Cohere models. Used read-only in place.
 pub fn external_speech_model_dirs() -> Vec<(&'static str, PathBuf)> {
     let mut dirs: Vec<(&'static str, PathBuf)> = Vec::new();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
