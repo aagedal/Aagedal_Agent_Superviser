@@ -168,7 +168,9 @@ impl LinuxSystemCapture {
 
                 let ml_loop = mainloop.loop_();
                 while !worker_stop.load(Ordering::Relaxed) {
-                    ml_loop.iterate(std::time::Duration::from_millis(50));
+                    ml_loop.iterate(pw::loop_::Timeout::Finite(std::time::Duration::from_millis(
+                        50,
+                    )));
                 }
                 let _ = stream.disconnect();
                 drop(_listener);

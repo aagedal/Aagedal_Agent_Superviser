@@ -135,6 +135,7 @@ impl Journal {
             Some(id) => id,
             None => {
                 if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    #[cfg(unix)]
                     let existed = parent.exists();
                     std::fs::create_dir_all(parent)?;
                     #[cfg(unix)]
