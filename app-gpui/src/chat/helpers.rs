@@ -1263,8 +1263,18 @@ pub(super) fn filter_and_rank_pr_suggestions(
         .trim()
         .to_ascii_lowercase();
 
-    let mut scored: Vec<((u8, u8, u8, u8, u8, String, std::cmp::Reverse<u64>), git::PrListItem)> =
-        Vec::new();
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct PrSuggestionRank {
+        primary_tier: u8,
+        open_group: u8,
+        open_state_tier: u8,
+        match_tier: u8,
+        context_boost: u8,
+        recency_desc: String,
+        number_desc: std::cmp::Reverse<u64>,
+    }
+
+    let mut scored: Vec<(PrSuggestionRank, git::PrListItem)> = Vec::new();
 
     for pr in prs {
         let num_str = pr.number.to_string();
@@ -1281,12 +1291,12 @@ pub(super) fn filter_and_rank_pr_suggestions(
         } else {
             3
         };
-        let is_open_group: u8 = if pr.is_open() { 0 } else { 1 };
+        let open_group: u8 = if pr.is_open() { 0 } else { 1 };
         let current_boost: u8 = if is_current { 0 } else { 1 };
         let watched_boost: u8 = if is_watched { 0 } else { 1 };
 
         // Invert updated_at lexicographically for descending sort on open PRs only.
-        let recency_key = if pr.is_open() {
+        let recency_desc = if pr.is_open() {
             pr.updated_at
                 .bytes()
                 .map(|b| (255u8.saturating_sub(b)) as char)
@@ -1297,21 +1307,21 @@ pub(super) fn filter_and_rank_pr_suggestions(
 
         if q.is_empty() {
             // Empty `#`: current open PR first, then open ready, open draft, merged, closed.
-            let top_tier = if pr.is_open() && is_current {
+            let primary_tier = if pr.is_open() && is_current {
                 0
             } else {
                 open_state_tier + 1
             };
             scored.push((
-                (
-                    top_tier,
-                    watched_boost,
-                    0,
-                    0,
-                    0,
-                    recency_key,
-                    std::cmp::Reverse(pr.number),
-                ),
+                PrSuggestionRank {
+                    primary_tier,
+                    open_group: watched_boost,
+                    open_state_tier: 0,
+                    match_tier: 0,
+                    context_boost: 0,
+                    recency_desc,
+                    number_desc: std::cmp::Reverse(pr.number),
+                },
                 pr.clone(),
             ));
             continue;
@@ -1335,7 +1345,7 @@ pub(super) fn filter_and_rank_pr_suggestions(
 
         // Exact `#162` match floats straight to the top even if merged; for partial/keyword
         // queries, open PRs are always prioritized above merged/closed PRs.
-        let exact_tier: u8 = if exact_num { 0 } else { 1 };
+        let primary_tier: u8 = if exact_num { 0 } else { 1 };
         let match_tier: u8 = if exact_num {
             0
         } else if prefix_num {
@@ -1349,15 +1359,15 @@ pub(super) fn filter_and_rank_pr_suggestions(
         };
 
         scored.push((
-            (
-                exact_tier,
-                is_open_group,
+            PrSuggestionRank {
+                primary_tier,
+                open_group,
                 open_state_tier,
                 match_tier,
-                current_boost.min(watched_boost),
-                recency_key,
-                std::cmp::Reverse(pr.number),
-            ),
+                context_boost: current_boost.min(watched_boost),
+                recency_desc,
+                number_desc: std::cmp::Reverse(pr.number),
+            },
             pr.clone(),
         ));
     }
