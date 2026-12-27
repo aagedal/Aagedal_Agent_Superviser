@@ -2328,6 +2328,43 @@ impl ChatWindow {
             }
         }
 
+        // 1b-bis. #PR contextual autocomplete while composer is focused.
+        if composer_focused && let Some((start_byte, token)) = self.active_hash_query(cx) {
+            let matches = self.hash_pr_matches(&token);
+            if !mods.platform && !mods.control && !mods.alt {
+                match key {
+                    "down" if !matches.is_empty() => {
+                        self.hash_pr_selected = (self.hash_pr_selected + 1) % matches.len();
+                        self.hash_pr_scroll.scroll_to_item(self.hash_pr_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "up" if !matches.is_empty() => {
+                        self.hash_pr_selected = if self.hash_pr_selected == 0 {
+                            matches.len() - 1
+                        } else {
+                            self.hash_pr_selected - 1
+                        };
+                        self.hash_pr_scroll.scroll_to_item(self.hash_pr_selected);
+                        cx.notify();
+                        return true;
+                    }
+                    "tab" | "enter" if !mods.shift && !matches.is_empty() => {
+                        let idx = self.hash_pr_selected.min(matches.len() - 1);
+                        let chosen = matches[idx].clone();
+                        self.apply_hash_pr(start_byte, chosen, window, cx);
+                        return true;
+                    }
+                    "escape" => {
+                        self.hash_pr_dismissed_token = Some(token);
+                        cx.notify();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // 1b-ter. Prompt Stash drawer navigation (runs before prompt history cycling so ↑/↓/Enter
         // navigate and restore stashed prompts even on non-empty threads).
         let allow_stash_nav =
@@ -2775,6 +2812,11 @@ impl ChatWindow {
             }
             if let Some((_, token)) = self.active_at_query(cx) {
                 self.at_file_dismissed_token = Some(token);
+                cx.notify();
+                return;
+            }
+            if let Some((_, token)) = self.active_hash_query(cx) {
+                self.hash_pr_dismissed_token = Some(token);
                 cx.notify();
                 return;
             }

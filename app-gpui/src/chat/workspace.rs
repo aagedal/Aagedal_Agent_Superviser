@@ -390,6 +390,412 @@ impl ChatWindow {
         )
     }
 
+    // --- #PR contextual pull-request autocomplete (T3 Code-inspired) ---
+
+    pub(super) fn refresh_repo_prs_if_needed(&mut self, cx: &mut Context<Self>) {
+        const REPO_PRS_TTL: Duration = Duration::from_secs(60);
+        let Some(pid) = self.selected_project.as_deref() else {
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let same_target = self.repo_prs_project.as_deref() == Some(pid)
+            && self.repo_prs_root.as_deref() == Some(root.as_path());
+        if same_target {
+            if self.repo_prs_loading {
+                return;
+            }
+            if self
+                .repo_prs_loaded_at
+                .is_some_and(|t| t.elapsed() < REPO_PRS_TTL)
+            {
+                return;
+            }
+        }
+        self.refresh_repo_prs(cx);
+    }
+
+    pub(super) fn refresh_repo_prs(&mut self, cx: &mut Context<Self>) {
+        self.repo_prs_gen = self.repo_prs_gen.wrapping_add(1);
+        let mine = self.repo_prs_gen;
+        let Some(pid) = self.selected_project.clone() else {
+            self.repo_prs.clear();
+            self.repo_prs_project = None;
+            self.repo_prs_root = None;
+            self.repo_prs_loaded_at = None;
+            self.repo_prs_loading = false;
+            self.repo_prs_error = None;
+            self.known_pr_mentions.clear();
+            return;
+        };
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        if self.repo_prs_project.as_deref() != Some(pid.as_str()) {
+            self.known_pr_mentions.clear();
+        }
+        if self.repo_prs_project.as_deref() != Some(pid.as_str())
+            || self.repo_prs_root.as_deref() != Some(root.as_path())
+        {
+            self.repo_prs.clear();
+            self.repo_prs_loaded_at = None;
+        }
+        self.repo_prs_project = Some(pid.clone());
+        self.repo_prs_root = Some(root.clone());
+        self.repo_prs_loading = true;
+        self.repo_prs_error = None;
+
+        let expected_root = root.clone();
+        let gh_account = self
+            .backend
+            .app
+            .project(&pid)
+            .map(|p| p.gh_account)
+            .filter(|a| !a.trim().is_empty());
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = git::list_prs_with_account(&root, 30, 30, gh_account.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.repo_prs_gen != mine
+                    || this.repo_prs_project.as_deref() != Some(pid.as_str())
+                    || this.repo_prs_root.as_deref() != Some(expected_root.as_path())
+                {
+                    return;
+                }
+                this.repo_prs_loading = false;
+                this.repo_prs_loaded_at = Some(Instant::now());
+                match res {
+                    Ok(prs) => {
+                        for pr in &prs {
+                            this.known_pr_mentions.insert(pr.number, pr.clone());
+                        }
+                        this.repo_prs = prs;
+                        this.repo_prs_error = None;
+                    }
+                    Err(err) => {
+                        this.repo_prs_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn active_hash_query(&self, cx: &App) -> Option<(usize, String)> {
+        if self.skill_editor.is_some()
+            || self.show_skills_panel
+            || self.selected_project.is_none()
+            || self.active_slash_query(cx).is_some()
+            || self.active_at_query(cx).is_some()
+        {
+            return None;
+        }
+        if self.git_status.as_ref().is_some_and(|g| !g.is_repo) {
+            return None;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        let (start, token) = extract_hash_token(&text)?;
+        if self.hash_pr_dismissed_token.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        Some((start, token))
+    }
+
+    fn combined_repo_prs(&self) -> Vec<git::PrListItem> {
+        let mut by_num: HashMap<u64, git::PrListItem> = HashMap::new();
+        let pid_matches = self.repo_prs_project == self.selected_project
+            && self.repo_prs_root == self.project_root();
+        if pid_matches {
+            for pr in &self.repo_prs {
+                by_num.insert(pr.number, pr.clone());
+            }
+        }
+        // Supplement immediately with active branch PR and project PR watches so open PRs
+        // show up right away even before `gh pr list` completes.
+        if let Some(pid) = self.selected_project.as_deref() {
+            for w in self.backend.app.pr_watcher.list_for_project(pid) {
+                by_num.entry(w.pr_number).or_insert_with(|| {
+                    let state = match w.status {
+                        PrWatchStatus::Merged => "MERGED",
+                        PrWatchStatus::Closed => "CLOSED",
+                        _ => "OPEN",
+                    };
+                    let is_draft = w.last_snapshot.as_ref().is_some_and(|s| s.is_draft);
+                    git::PrListItem {
+                        number: w.pr_number,
+                        title: w.pr_title,
+                        url: w.pr_url,
+                        state: state.to_string(),
+                        is_draft,
+                        head_ref: w.head_ref,
+                        base_ref: w.base_ref,
+                        author: String::new(),
+                        updated_at: String::new(),
+                    }
+                });
+            }
+        }
+        if let Some(open_pr) = self.git_status.as_ref().and_then(|g| g.open_pr.as_ref()) {
+            by_num
+                .entry(open_pr.number)
+                .or_insert_with(|| git::PrListItem::from_pull_request_info(open_pr));
+        }
+        by_num.into_values().collect()
+    }
+
+    pub(super) fn hash_pr_matches(&self, token: &str) -> Vec<git::PrListItem> {
+        let current_branch_pr = self
+            .git_status
+            .as_ref()
+            .and_then(|g| g.open_pr.as_ref())
+            .map(|p| p.number);
+        let watched: HashSet<u64> = self
+            .selected_project
+            .as_deref()
+            .map(|pid| {
+                self.backend
+                    .app
+                    .pr_watcher
+                    .list_for_project(pid)
+                    .into_iter()
+                    .filter(|w| w.status.is_active())
+                    .map(|w| w.pr_number)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let all = self.combined_repo_prs();
+        filter_and_rank_pr_suggestions(&all, token, current_branch_pr, &watched, 20)
+    }
+
+    pub(super) fn apply_hash_pr(
+        &mut self,
+        start_byte: usize,
+        pr: git::PrListItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.composer.read(cx).value().to_string();
+        if start_byte <= current.len() && current.is_char_boundary(start_byte) {
+            let replaced = format!("{}#{} ", &current[..start_byte], pr.number);
+            self.composer
+                .update(cx, |s, cx| s.set_value(replaced, window, cx));
+        }
+        self.known_pr_mentions.insert(pr.number, pr);
+        self.hash_pr_selected = 0;
+        self.hash_pr_dismissed_token = None;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn augment_prompt_with_referenced_prs(&self, prompt_text: &str) -> String {
+        let nums = extract_pr_reference_numbers(prompt_text);
+        if nums.is_empty() {
+            return prompt_text.to_string();
+        }
+        let combined = self.combined_repo_prs();
+        let mut by_num: HashMap<u64, git::PrListItem> = self.known_pr_mentions.clone();
+        for pr in combined {
+            by_num.insert(pr.number, pr);
+        }
+        let referenced: Vec<git::PrListItem> = nums
+            .into_iter()
+            .filter_map(|n| by_num.get(&n).cloned())
+            .collect();
+        format_referenced_prs_prompt(&referenced, prompt_text)
+    }
+
+    pub(super) fn render_hash_pr_menu(
+        &self,
+        start_byte: usize,
+        token: &str,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let matches = self.hash_pr_matches(token);
+        let is_dark = cx.theme().mode == ThemeMode::Dark;
+        if matches.is_empty() {
+            if !self.repo_prs_loading {
+                return None;
+            }
+            return Some(
+                v_flex()
+                    .id("hash-pr-menu-scroll")
+                    .flex_shrink_0()
+                    .mx_4()
+                    .mb_1()
+                    .p_1p5()
+                    .rounded(crate::design::radius::LG)
+                    .border_1()
+                    .border_color(p.line)
+                    .bg(p.panel)
+                    .shadow(crate::design::shadow::popover(is_dark))
+                    .child(
+                        h_flex()
+                            .px_2p5()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::GitPullRequest)
+                                    .size(px(13.0))
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("Loading pull requests…"),
+                            ),
+                    ),
+            );
+        }
+
+        let current_branch_pr = self
+            .git_status
+            .as_ref()
+            .and_then(|g| g.open_pr.as_ref())
+            .map(|pr| pr.number);
+        let selected = self.hash_pr_selected.min(matches.len().saturating_sub(1));
+        let merged_color: Hsla = if is_dark {
+            rgb(0xa78bfa).into()
+        } else {
+            rgb(0x7c3aed).into()
+        };
+
+        Some(
+            v_flex()
+                .id("hash-pr-menu-scroll")
+                .track_scroll(&self.hash_pr_scroll)
+                .flex_shrink_0()
+                .mx_4()
+                .mb_1()
+                .p_1p5()
+                .gap_0p5()
+                .max_h(px(300.0))
+                .overflow_y_scroll()
+                .rounded(crate::design::radius::LG)
+                .border_1()
+                .border_color(p.line)
+                .bg(p.panel)
+                .shadow(crate::design::shadow::popover(is_dark))
+                .children(matches.into_iter().enumerate().map(|(i, pr)| {
+                    let is_sel = i == selected;
+                    let is_current = current_branch_pr == Some(pr.number);
+                    let chosen = pr.clone();
+
+                    let (icon_name, icon_color) = if pr.is_open() && pr.is_draft {
+                        (IconName::GitPullRequestDraft, p.muted)
+                    } else if pr.is_open() {
+                        (IconName::GitPullRequest, p.good)
+                    } else if pr.is_merged() {
+                        (IconName::GitMerge, merged_color)
+                    } else {
+                        (IconName::GitPullRequestClosed, p.bad)
+                    };
+
+                    let status_pill: Option<(&'static str, Hsla)> = if pr.is_open() && pr.is_draft {
+                        Some(("draft", p.muted))
+                    } else if pr.is_open() && is_current {
+                        Some(("current", p.good))
+                    } else if pr.is_open() {
+                        Some(("open", p.good))
+                    } else if pr.is_closed() {
+                        Some(("closed", p.bad))
+                    } else {
+                        None
+                    };
+
+                    let mut tip = format!("#{} {}", pr.number, pr.title);
+                    if !pr.head_ref.is_empty() && !pr.base_ref.is_empty() {
+                        tip.push_str(&format!(" ({} -> {})", pr.head_ref, pr.base_ref));
+                    }
+                    if !pr.author.is_empty() {
+                        tip.push_str(&format!(" · @{}", pr.author));
+                    }
+
+                    h_flex()
+                        .id(("hash-pr-item", i))
+                        .cursor_pointer()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .rounded(crate::design::radius::MD)
+                        .bg(if is_sel { p.selected } else { p.panel })
+                        .hover(move |d| d.bg(p.hover))
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_hash_pr(start_byte, chosen.clone(), window, cx);
+                        }))
+                        .child(
+                            Icon::new(icon_name)
+                                .size(px(14.0))
+                                .text_color(icon_color),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_family(crate::design::font::MONO)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(format!("#{}", pr.number)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(if is_sel { p.text } else { p.text.opacity(0.76) })
+                                .truncate()
+                                .child(if pr.title.is_empty() {
+                                    format!("Pull request #{}", pr.number)
+                                } else {
+                                    pr.title
+                                }),
+                        )
+                        .when_some(status_pill, |row, (label, color)| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py(px(1.0))
+                                    .rounded(crate::design::radius::XS)
+                                    .bg(color.opacity(0.12))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(color)
+                                    .child(label),
+                            )
+                        })
+                }))
+                .when(self.repo_prs_loading, |el| {
+                    el.child(
+                        h_flex()
+                            .px_2p5()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
+                                    .child("Refreshing pull requests…"),
+                            ),
+                    )
+                }),
+        )
+    }
+
     // --- Follow-up queue (distinct from mid-turn steering) ---
 
     pub(super) fn queue_followup_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -436,6 +842,7 @@ impl ChatWindow {
             composer_ux::append_pasted_attachments(&display_text, &prompt_text, &pasted_texts);
         let (display_text, prompt_text) =
             composer_ux::append_secret_markers(&display_text, &prompt_text, &secrets);
+        let prompt_text = self.augment_prompt_with_referenced_prs(&prompt_text);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.attach_notice = None;

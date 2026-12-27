@@ -469,6 +469,18 @@ pub struct ChatWindow {
     workspace_files_gen: u64,
     at_file_selected: usize,
     at_file_dismissed_token: Option<String>,
+    // #PR contextual autocomplete
+    repo_prs: Vec<git::PrListItem>,
+    repo_prs_project: Option<String>,
+    repo_prs_root: Option<std::path::PathBuf>,
+    repo_prs_loaded_at: Option<Instant>,
+    repo_prs_loading: bool,
+    repo_prs_error: Option<String>,
+    repo_prs_gen: u64,
+    hash_pr_selected: usize,
+    hash_pr_dismissed_token: Option<String>,
+    hash_pr_scroll: ScrollHandle,
+    known_pr_mentions: HashMap<u64, git::PrListItem>,
     prompt_history_idx: Option<usize>,
     prompt_history_draft: Option<String>,
     prompt_history_applying: bool,
@@ -1234,6 +1246,15 @@ impl ChatWindow {
                             return;
                         }
                     }
+                    if let Some((start_byte, token)) = this.active_hash_query(cx) {
+                        let matches = this.hash_pr_matches(&token);
+                        if !matches.is_empty() {
+                            let idx = this.hash_pr_selected.min(matches.len() - 1);
+                            let chosen = matches[idx].clone();
+                            this.apply_hash_pr(start_byte, chosen, window, cx);
+                            return;
+                        }
+                    }
                     this.send_current(window, cx);
                 }
                 InputEvent::Change => {
@@ -1244,6 +1265,7 @@ impl ChatWindow {
                     this.show_slash_menu = false;
                     this.slash_selected = 0;
                     this.at_file_selected = 0;
+                    this.hash_pr_selected = 0;
                     if let Some(sid) = this.active_session.as_deref() {
                         this.done_sessions.remove(sid);
                     }
@@ -1251,12 +1273,23 @@ impl ChatWindow {
                     if this.slash_dismissed_query.as_deref() != Some(val.as_str()) {
                         this.slash_dismissed_query = None;
                     }
-                    if let Some((_, tok)) = extract_at_token(&this.composer.read(cx).value()) {
+                    let raw_val = this.composer.read(cx).value().to_string();
+                    if let Some((_, tok)) = extract_at_token(&raw_val) {
                         if this.at_file_dismissed_token.as_deref() != Some(tok.as_str()) {
                             this.at_file_dismissed_token = None;
                         }
                     } else {
                         this.at_file_dismissed_token = None;
+                    }
+                    if let Some((_, tok)) = extract_hash_token(&raw_val) {
+                        if this.hash_pr_dismissed_token.as_deref() != Some(tok.as_str()) {
+                            this.hash_pr_dismissed_token = None;
+                        }
+                        if this.active_hash_query(cx).is_some() {
+                            this.refresh_repo_prs_if_needed(cx);
+                        }
+                    } else {
+                        this.hash_pr_dismissed_token = None;
                     }
                     if this.composer.read(cx).value().is_empty() {
                         this.empty_chat_entered_at = Instant::now();
@@ -1789,6 +1822,17 @@ impl ChatWindow {
             workspace_files_gen: 0,
             at_file_selected: 0,
             at_file_dismissed_token: None,
+            repo_prs: Vec::new(),
+            repo_prs_project: None,
+            repo_prs_root: None,
+            repo_prs_loaded_at: None,
+            repo_prs_loading: false,
+            repo_prs_error: None,
+            repo_prs_gen: 0,
+            hash_pr_selected: 0,
+            hash_pr_dismissed_token: None,
+            hash_pr_scroll: ScrollHandle::new(),
+            known_pr_mentions: HashMap::new(),
             prompt_history_idx: None,
             prompt_history_draft: None,
             prompt_history_applying: false,
@@ -4898,6 +4942,12 @@ impl ChatWindow {
         if let Some(menu) = self
             .active_at_query(cx)
             .and_then(|(start, tok)| self.render_at_file_menu(start, &tok, p, cx))
+        {
+            dock = dock.child(menu);
+        }
+        if let Some(menu) = self
+            .active_hash_query(cx)
+            .and_then(|(start, tok)| self.render_hash_pr_menu(start, &tok, p, cx))
         {
             dock = dock.child(menu);
         }

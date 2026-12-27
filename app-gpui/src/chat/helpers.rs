@@ -1229,6 +1229,223 @@ pub(super) fn extract_at_token(input: &str) -> Option<(usize, String)> {
     }
 }
 
+/// Extracts a trailing `#query` token at the end of the composer input for contextual PR autocomplete.
+/// Returns `(start_byte_of_hash, "#query")` when `#` begins at start-of-input or after whitespace.
+/// Ignores Markdown headings (`##...`) and `# ` (space ends the token).
+pub(super) fn extract_hash_token(input: &str) -> Option<(usize, String)> {
+    let trimmed_end = input.trim_end_matches('\r');
+    if trimmed_end.is_empty() || trimmed_end.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let token_start = trimmed_end
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + trimmed_end[idx..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &trimmed_end[token_start..];
+    if token.starts_with('#') && !token.starts_with("##") {
+        Some((token_start, token.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Filters and ranks repository PRs for `#` composer autocomplete, prioritizing open PRs first.
+pub(super) fn filter_and_rank_pr_suggestions(
+    prs: &[git::PrListItem],
+    token: &str,
+    current_branch_pr: Option<u64>,
+    watched_prs: &HashSet<u64>,
+    limit: usize,
+) -> Vec<git::PrListItem> {
+    let q = token
+        .strip_prefix('#')
+        .unwrap_or(token)
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut scored: Vec<((u8, u8, u8, u8, u8, String, std::cmp::Reverse<u64>), git::PrListItem)> =
+        Vec::new();
+
+    for pr in prs {
+        let num_str = pr.number.to_string();
+        let is_current = current_branch_pr == Some(pr.number);
+        let is_watched = watched_prs.contains(&pr.number);
+
+        // Open PRs always take precedence: ready open (0), draft open (1), merged (2), closed (3).
+        let open_state_tier: u8 = if pr.is_open() && !pr.is_draft {
+            0
+        } else if pr.is_open() {
+            1
+        } else if pr.is_merged() {
+            2
+        } else {
+            3
+        };
+        let is_open_group: u8 = if pr.is_open() { 0 } else { 1 };
+        let current_boost: u8 = if is_current { 0 } else { 1 };
+        let watched_boost: u8 = if is_watched { 0 } else { 1 };
+
+        // Invert updated_at lexicographically for descending sort on open PRs only.
+        let recency_key = if pr.is_open() {
+            pr.updated_at
+                .bytes()
+                .map(|b| (255u8.saturating_sub(b)) as char)
+                .collect::<String>()
+        } else {
+            String::new()
+        };
+
+        if q.is_empty() {
+            // Empty `#`: current open PR first, then open ready, open draft, merged, closed.
+            let top_tier = if pr.is_open() && is_current {
+                0
+            } else {
+                open_state_tier + 1
+            };
+            scored.push((
+                (
+                    top_tier,
+                    watched_boost,
+                    0,
+                    0,
+                    0,
+                    recency_key,
+                    std::cmp::Reverse(pr.number),
+                ),
+                pr.clone(),
+            ));
+            continue;
+        }
+
+        let exact_num = num_str == q;
+        let prefix_num = !exact_num && num_str.starts_with(&q);
+        let contains_num = !exact_num && !prefix_num && num_str.contains(&q);
+        let title_lower = pr.title.to_ascii_lowercase();
+        let head_lower = pr.head_ref.to_ascii_lowercase();
+        let base_lower = pr.base_ref.to_ascii_lowercase();
+        let author_lower = pr.author.to_ascii_lowercase();
+        let text_match = title_lower.contains(&q)
+            || head_lower.contains(&q)
+            || base_lower.contains(&q)
+            || author_lower.contains(&q);
+
+        if !exact_num && !prefix_num && !contains_num && !text_match {
+            continue;
+        }
+
+        // Exact `#162` match floats straight to the top even if merged; for partial/keyword
+        // queries, open PRs are always prioritized above merged/closed PRs.
+        let exact_tier: u8 = if exact_num { 0 } else { 1 };
+        let match_tier: u8 = if exact_num {
+            0
+        } else if prefix_num {
+            1
+        } else if title_lower.contains(&q) {
+            2
+        } else if head_lower.contains(&q) || base_lower.contains(&q) || author_lower.contains(&q) {
+            3
+        } else {
+            4
+        };
+
+        scored.push((
+            (
+                exact_tier,
+                is_open_group,
+                open_state_tier,
+                match_tier,
+                current_boost.min(watched_boost),
+                recency_key,
+                std::cmp::Reverse(pr.number),
+            ),
+            pr.clone(),
+        ));
+    }
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, pr)| pr)
+        .collect()
+}
+
+/// Extracts distinct `#<number>` PR references appearing in a user message, preserving order.
+/// Only matches standalone `#<digits>` tokens (not mid-word anchors like `foo#12` or `@file#10-20`).
+pub(super) fn extract_pr_reference_numbers(text: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let valid_left = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'(' | b'[' | b',' | b'"' | b'\'');
+            if valid_left {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start && end - start <= 9 {
+                    let valid_right = end == bytes.len()
+                        || matches!(
+                            bytes[end],
+                            b' ' | b'\t' | b'\n' | b'\r' | b'.' | b',' | b':' | b';' | b')' | b']' | b'?' | b'!' | b'"' | b'\''
+                        );
+                    if valid_right
+                        && let Ok(num) = text[start..end].parse::<u64>()
+                        && num > 0
+                        && seen.insert(num)
+                    {
+                        out.push(num);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Prepends a compact structured `<referenced_pull_requests>` block when the user referenced
+/// known `#<number>` PRs so the agent immediately has their title, URL, state, and branches.
+pub(super) fn format_referenced_prs_prompt(prs: &[git::PrListItem], user_text: &str) -> String {
+    if prs.is_empty() {
+        return user_text.to_string();
+    }
+    let mut out = String::from("<referenced_pull_requests>\n");
+    out.push_str("The user referenced the following GitHub pull request(s) in this repository:\n");
+    for pr in prs {
+        let state = if pr.is_open() && pr.is_draft {
+            "OPEN (draft)"
+        } else if pr.state.is_empty() {
+            "OPEN"
+        } else {
+            pr.state.as_str()
+        };
+        let mut line = format!("- #{} [{}] \"{}\"", pr.number, state, pr.title);
+        if !pr.head_ref.is_empty() && !pr.base_ref.is_empty() {
+            line.push_str(&format!(" (`{}` -> `{}`)", pr.head_ref, pr.base_ref));
+        } else if !pr.head_ref.is_empty() {
+            line.push_str(&format!(" (branch `{}`)", pr.head_ref));
+        }
+        if !pr.author.is_empty() {
+            line.push_str(&format!(" by @{}", pr.author));
+        }
+        if !pr.url.is_empty() {
+            line.push_str(&format!(" — {}", pr.url));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str("</referenced_pull_requests>\n\n");
+    out.push_str(user_text);
+    out
+}
+
 pub(super) fn is_work_block(block: &ChatBlock) -> bool {
     matches!(block, ChatBlock::Thinking { .. } | ChatBlock::ToolCall(_))
 }
@@ -1661,6 +1878,88 @@ mod work_group_tests {
         assert_eq!(extract_at_token("email@example.com"), None);
         assert_eq!(extract_at_token("@src/main.rs "), None);
         assert_eq!(extract_at_token(""), None);
+    }
+
+    #[test]
+    fn extracts_hash_pr_tokens_and_ignores_markdown_headings_and_file_pins() {
+        assert_eq!(extract_hash_token("#"), Some((0, "#".into())));
+        assert_eq!(extract_hash_token("#16"), Some((0, "#16".into())));
+        assert_eq!(extract_hash_token("review #metal"), Some((7, "#metal".into())));
+        assert_eq!(extract_hash_token("line1\n#12"), Some((6, "#12".into())));
+        assert_eq!(extract_hash_token("## Heading"), None);
+        assert_eq!(extract_hash_token("###"), None);
+        assert_eq!(extract_hash_token("# Heading"), None);
+        assert_eq!(extract_hash_token("@src/main.rs#10-25"), None);
+        assert_eq!(extract_hash_token("https://example.com#frag"), None);
+        assert_eq!(extract_hash_token("#162 "), None);
+        assert_eq!(extract_hash_token(""), None);
+    }
+
+    #[test]
+    fn filters_and_ranks_pr_suggestions_prioritizing_open_prs() {
+        let mk = |num: u64, title: &str, state: &str, is_draft: bool, updated: &str| {
+            git::PrListItem {
+                number: num,
+                title: title.into(),
+                url: format!("https://github.com/o/r/pull/{num}"),
+                state: state.into(),
+                is_draft,
+                head_ref: format!("branch-{num}"),
+                base_ref: "main".into(),
+                author: "truls".into(),
+                updated_at: updated.into(),
+            }
+        };
+        let prs = vec![
+            mk(162, "Merged Metal fix", "MERGED", false, "2026-12-27T12:00:00Z"),
+            mk(160, "Closed Metal experiment", "CLOSED", false, "2026-12-27T11:30:00Z"),
+            mk(145, "Open Metal refactor", "OPEN", false, "2026-12-27T10:00:00Z"),
+            mk(140, "Draft Metal prototype", "OPEN", true, "2026-12-27T11:00:00Z"),
+            mk(150, "Current branch feature", "OPEN", false, "2026-12-27T09:00:00Z"),
+        ];
+        let watched = HashSet::new();
+
+        // Empty `#`: current open PR (#150), then open ready (#145), open draft (#140), merged (#162), closed (#160).
+        let empty = filter_and_rank_pr_suggestions(&prs, "#", Some(150), &watched, 10);
+        let empty_nums: Vec<u64> = empty.iter().map(|p| p.number).collect();
+        assert_eq!(empty_nums, vec![150, 145, 140, 162, 160]);
+
+        // Keyword `#metal`: open ready (#145), open draft (#140) come BEFORE merged (#162) & closed (#160).
+        let metal = filter_and_rank_pr_suggestions(&prs, "#metal", Some(150), &watched, 10);
+        let metal_nums: Vec<u64> = metal.iter().map(|p| p.number).collect();
+        assert_eq!(metal_nums, vec![145, 140, 162, 160]);
+
+        // Exact number `#162`: jumps straight to #162 even though it is merged.
+        let exact = filter_and_rank_pr_suggestions(&prs, "#162", Some(150), &watched, 10);
+        assert_eq!(exact.first().map(|p| p.number), Some(162));
+
+        // Prefix `#1`: open PRs (#150, #145, #140) rank above merged (#162) and closed (#160).
+        let pref = filter_and_rank_pr_suggestions(&prs, "#1", Some(150), &watched, 10);
+        let pref_nums: Vec<u64> = pref.iter().map(|p| p.number).collect();
+        assert_eq!(pref_nums, vec![150, 145, 140, 162, 160]);
+    }
+
+    #[test]
+    fn extracts_pr_reference_numbers_and_formats_context_block() {
+        assert_eq!(
+            extract_pr_reference_numbers("Compare #162 with (#145) and @src/main.rs#10-20, not foo#99 or #162."),
+            vec![162, 145]
+        );
+        let pr = git::PrListItem {
+            number: 162,
+            title: "Fix Metal".into(),
+            url: "https://github.com/o/r/pull/162".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "fix/metal".into(),
+            base_ref: "main".into(),
+            author: "truls".into(),
+            updated_at: String::new(),
+        };
+        let prompt = format_referenced_prs_prompt(&[pr], "Please review #162");
+        assert!(prompt.contains("<referenced_pull_requests>"));
+        assert!(prompt.contains("#162 [OPEN] \"Fix Metal\" (`fix/metal` -> `main`) by @truls — https://github.com/o/r/pull/162"));
+        assert!(prompt.ends_with("Please review #162"));
     }
 
     #[test]
