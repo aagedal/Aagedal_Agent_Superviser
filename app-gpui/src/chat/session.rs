@@ -2709,6 +2709,7 @@ impl ChatWindow {
             &prompt_text,
             &self.pending_secrets,
         );
+        let prompt_text = self.augment_prompt_with_referenced_prs(&prompt_text);
         if !self.pending_secrets.is_empty() && self.engine != ChatEngine::Builtin {
             self.show_toast(
                 "Composer secrets are only injected into built-in local Entropy turns. Remove them or switch to Built-in."

@@ -40,6 +40,61 @@ pub struct PullRequestInfo {
     pub state: String,
 }
 
+/// Compact GitHub pull request entry used for contextual `#` PR suggestions and prompt references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrListItem {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    /// Uppercase GitHub PR state (`"OPEN"`, `"MERGED"`, `"CLOSED"`).
+    pub state: String,
+    #[serde(default)]
+    pub is_draft: bool,
+    #[serde(default)]
+    pub head_ref: String,
+    #[serde(default)]
+    pub base_ref: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl PrListItem {
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("OPEN")
+    }
+
+    pub fn is_merged(&self) -> bool {
+        self.state.eq_ignore_ascii_case("MERGED")
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.eq_ignore_ascii_case("CLOSED")
+    }
+
+    pub fn from_pull_request_info(pr: &PullRequestInfo) -> Self {
+        let state = pr.state.trim().to_ascii_uppercase();
+        let is_draft = state == "DRAFT";
+        let normalized_state = if is_draft || state.is_empty() {
+            "OPEN".to_string()
+        } else {
+            state
+        };
+        Self {
+            number: pr.number,
+            title: pr.title.clone(),
+            url: pr.url.clone(),
+            state: normalized_state,
+            is_draft,
+            head_ref: String::new(),
+            base_ref: String::new(),
+            author: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
 /// Normalized status of one CI check run or commit status context on a pull request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3156,6 +3211,160 @@ pub async fn current_pr_with_account(
     })
 }
 
+/// Parses the JSON array emitted by `gh pr list --json number,title,url,state,isDraft,headRefName,baseRefName,author,updatedAt`.
+pub fn parse_pr_list(raw: &[u8]) -> anyhow::Result<Vec<PrListItem>> {
+    let arr: Vec<Value> =
+        serde_json::from_slice(raw).context("parsing `gh pr list` JSON output")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let Some(number) = v["number"].as_u64() else {
+            continue;
+        };
+        let title = v["title"].as_str().unwrap_or("").trim().to_string();
+        let url = v["url"].as_str().unwrap_or("").trim().to_string();
+        let state = v["state"]
+            .as_str()
+            .unwrap_or("OPEN")
+            .trim()
+            .to_ascii_uppercase();
+        let is_draft = v["isDraft"].as_bool().unwrap_or(false);
+        let head_ref = v["headRefName"].as_str().unwrap_or("").trim().to_string();
+        let base_ref = v["baseRefName"].as_str().unwrap_or("").trim().to_string();
+        let author = v["author"]["login"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let updated_at = v["updatedAt"].as_str().unwrap_or("").trim().to_string();
+        out.push(PrListItem {
+            number,
+            title,
+            url,
+            state,
+            is_draft,
+            head_ref,
+            base_ref,
+            author,
+            updated_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Merges open and recent PR lists, deduplicating by PR number and prioritizing open PRs first
+/// (ready open PRs -> draft open PRs -> merged PRs -> closed PRs).
+pub fn merge_and_rank_prs(open_prs: Vec<PrListItem>, all_prs: Vec<PrListItem>) -> Vec<PrListItem> {
+    let mut by_num: std::collections::HashMap<u64, PrListItem> =
+        std::collections::HashMap::with_capacity(open_prs.len() + all_prs.len());
+    for pr in all_prs {
+        by_num.insert(pr.number, pr);
+    }
+    // Entries from `--state open` take precedence if both queries returned the same PR.
+    for pr in open_prs {
+        by_num.insert(pr.number, pr);
+    }
+    let mut merged: Vec<PrListItem> = by_num.into_values().collect();
+    merged.sort_by(|a, b| {
+        let rank = |p: &PrListItem| -> u8 {
+            if p.is_open() && !p.is_draft {
+                0
+            } else if p.is_open() {
+                1
+            } else if p.is_merged() {
+                2
+            } else {
+                3
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| {
+                if a.is_open() && b.is_open() {
+                    b.updated_at.cmp(&a.updated_at)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| b.number.cmp(&a.number))
+    });
+    merged
+}
+
+/// Lists GitHub pull requests for the repository at `root`, prioritizing open PRs first.
+pub async fn list_prs(
+    root: &Path,
+    open_limit: usize,
+    all_limit: usize,
+) -> anyhow::Result<Vec<PrListItem>> {
+    list_prs_with_account(root, open_limit, all_limit, None).await
+}
+
+/// Account-scoped variant of [`list_prs`] honoring a project's `gh_account` preference.
+/// Queries open PRs and recent PRs in parallel so open PRs are never crowded out by recent merges.
+pub async fn list_prs_with_account(
+    root: &Path,
+    open_limit: usize,
+    all_limit: usize,
+    gh_account: Option<&str>,
+) -> anyhow::Result<Vec<PrListItem>> {
+    if !find_program("gh") {
+        bail!("GitHub CLI (`gh`) was not found on your PATH.");
+    }
+    let fields = "number,title,url,state,isDraft,headRefName,baseRefName,author,updatedAt";
+    let open_lim_str = open_limit.clamp(1, 100).to_string();
+    let all_lim_str = all_limit.clamp(1, 100).to_string();
+    let open_args = [
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        open_lim_str.as_str(),
+        "--json",
+        fields,
+    ];
+    let all_args = [
+        "pr",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        all_lim_str.as_str(),
+        "--json",
+        fields,
+    ];
+
+    let (open_res, all_res) = tokio::join!(
+        run_gh_output(&open_args, root, PR_CHECK_TIMEOUT, gh_account),
+        run_gh_output(&all_args, root, PR_CHECK_TIMEOUT, gh_account),
+    );
+
+    let parse_out = |res: anyhow::Result<std::process::Output>| -> anyhow::Result<Vec<PrListItem>> {
+        let out = res?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!(
+                "{}",
+                if stderr.is_empty() {
+                    "gh pr list failed"
+                } else {
+                    &stderr
+                }
+            );
+        }
+        parse_pr_list(&out.stdout)
+    };
+
+    let open_parsed = parse_out(open_res);
+    let all_parsed = parse_out(all_res);
+    match (open_parsed, all_parsed) {
+        (Ok(open_prs), Ok(all_prs)) => Ok(merge_and_rank_prs(open_prs, all_prs)),
+        (Ok(open_prs), Err(_)) => Ok(merge_and_rank_prs(open_prs, Vec::new())),
+        (Err(_), Ok(all_prs)) => Ok(merge_and_rank_prs(Vec::new(), all_prs)),
+        (Err(e), Err(_)) => Err(e),
+    }
+}
+
 /// Parses a validated `https://<host>/<owner>/<repo>/pull/<num>` URL into
 /// `(host_lower, owner_lower, repo_lower, pr_number)`.
 pub fn parse_pr_url_repo(raw: &str) -> Option<(String, String, String, u64)> {
@@ -5364,5 +5573,77 @@ github.com
             parse_gh_auth_accounts(status),
             vec!["truls-personal".to_string(), "truls-work".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_and_prioritizes_open_prs_over_merged_and_closed() {
+        let open_json = br#"[
+            {
+                "number": 102,
+                "title": "Draft WIP refactor",
+                "url": "https://github.com/o/r/pull/102",
+                "state": "OPEN",
+                "isDraft": true,
+                "headRefName": "wip/refactor",
+                "baseRefName": "main",
+                "author": { "login": "alice" },
+                "updatedAt": "2026-12-27T11:00:00Z"
+            },
+            {
+                "number": 95,
+                "title": "Fix parser edge case",
+                "url": "https://github.com/o/r/pull/95",
+                "state": "OPEN",
+                "isDraft": false,
+                "headRefName": "fix/parser",
+                "baseRefName": "main",
+                "author": { "login": "bob" },
+                "updatedAt": "2026-12-27T10:00:00Z"
+            }
+        ]"#;
+        let all_json = br#"[
+            {
+                "number": 162,
+                "title": "Recent merged PR",
+                "url": "https://github.com/o/r/pull/162",
+                "state": "MERGED",
+                "isDraft": false,
+                "headRefName": "feat/recent",
+                "baseRefName": "main",
+                "author": { "login": "alice" },
+                "updatedAt": "2026-12-27T12:00:00Z"
+            },
+            {
+                "number": 161,
+                "title": "Abandoned experiment",
+                "url": "https://github.com/o/r/pull/161",
+                "state": "CLOSED",
+                "isDraft": false,
+                "headRefName": "exp/old",
+                "baseRefName": "main",
+                "author": null,
+                "updatedAt": "2026-12-27T11:30:00Z"
+            },
+            {
+                "number": 95,
+                "title": "Fix parser edge case",
+                "url": "https://github.com/o/r/pull/95",
+                "state": "OPEN",
+                "isDraft": false,
+                "headRefName": "fix/parser",
+                "baseRefName": "main",
+                "author": { "login": "bob" },
+                "updatedAt": "2026-12-27T10:00:00Z"
+            }
+        ]"#;
+
+        let open_prs = parse_pr_list(open_json).unwrap();
+        let all_prs = parse_pr_list(all_json).unwrap();
+        let ranked = merge_and_rank_prs(open_prs, all_prs);
+        let nums: Vec<u64> = ranked.iter().map(|p| p.number).collect();
+        // Open ready (#95) -> Open draft (#102) -> Merged (#162) -> Closed (#161), deduplicated.
+        assert_eq!(nums, vec![95, 102, 162, 161]);
+        assert_eq!(ranked[0].author, "bob");
+        assert_eq!(ranked[3].author, "");
     }
 }

@@ -4948,7 +4948,7 @@ impl ChatWindow {
                     ("⌘S  (in composer)", "Stash draft prompt (or open stash when empty)"),
                     ("↑ / ↓  (empty composer)", "Cycle previous prompts in this thread"),
                     ("⇧Tab", "Cycle Build / Plan / Desk mode (Local harness)"),
-                    ("↑ / ↓ / Tab / ↵", "Navigate / commands & @diff / @problems / @thread / @file"),
+                    ("↑ / ↓ / Tab / ↵", "Navigate / commands, @context/@file/@thread & #PR"),
                     ("↵  (while busy)", "Steer mid-turn (Local) or queue follow-up (Cloud/ACP)"),
                     ("⌥↵ / ⌥↑  (while busy)", "Queue follow-up / pop last queued follow-up to composer"),
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
