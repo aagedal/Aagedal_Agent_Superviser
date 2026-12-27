@@ -4,6 +4,7 @@
 //! interpolated into AppleScript or shell commands) and dispatched on a detached background
 //! thread so UI and Tokio executors never block.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 
 const MAX_TITLE_CHARS: usize = 120;
