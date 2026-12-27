@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
   version-check:
     name: Version consistency
@@ -42,7 +45,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -80,7 +87,11 @@ jobs:
             libssl-dev
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -97,7 +108,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
