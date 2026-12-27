@@ -72,6 +72,7 @@ impl ChatWindow {
         self.git_notice = None;
         self.git_status = None;
         self.git_pr_snapshot = None;
+        self.clear_repo_prs_cache();
         self.git_branches.clear();
         self.confirm_git_merge = None;
         self.confirm_git_ship = false;
@@ -980,6 +981,7 @@ impl ChatWindow {
                     }
                     this.invalidate_session_snapshot(&sid);
                     this.selected_project = Some(target_project_id.clone());
+                    this.clear_repo_prs_cache();
                     this.refresh_sessions(cx);
                     this.show_chat_after_save(Some(sid), false, window, cx);
                     this.show_toast(format!("Moved thread to `{target_name}`."), None, cx);
@@ -2709,7 +2711,7 @@ impl ChatWindow {
             &prompt_text,
             &self.pending_secrets,
         );
-        let prompt_text = self.augment_prompt_with_referenced_prs(&prompt_text);
+        let prompt_text = self.augment_prompt_with_referenced_prs(&raw, &prompt_text);
         if !self.pending_secrets.is_empty() && self.engine != ChatEngine::Builtin {
             self.show_toast(
                 "Composer secrets are only injected into built-in local Entropy turns. Remove them or switch to Built-in."
