@@ -1356,7 +1356,7 @@ impl Backend for Seatbelt {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

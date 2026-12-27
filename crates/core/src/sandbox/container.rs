@@ -981,6 +981,7 @@ mod tests {
         assert_eq!(vm_paths(&related), ("/workspace".into(), vec!["/folders/docs".into(), "/folders/docs-2".into()]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_readonly_overlays_protect_config_hooks_modules_and_worktree_files() {
         let root = std::env::temp_dir().join(format!("superviser-git-overlay-{}", std::process::id()));
@@ -1035,6 +1036,7 @@ mod tests {
         assert_eq!(cfg["enabled_providers"], serde_json::json!([opencode::PROVIDER_ID]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_readonly_overlays_cover_case_variants_and_nested_repos() {
         let root = std::env::temp_dir().join(format!(

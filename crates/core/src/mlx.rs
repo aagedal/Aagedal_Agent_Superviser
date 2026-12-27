@@ -2497,15 +2497,16 @@ mod tests {
 
     #[test]
     fn finds_extracted_uv_in_flat_or_nested_archive_layout() {
+        let bin_name = if cfg!(windows) { "uv.exe" } else { "uv" };
         let root = std::env::temp_dir().join(format!("superviser-uv-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let nested = root.join("uv-aarch64-apple-darwin");
         std::fs::create_dir_all(&nested).unwrap();
-        let nested_uv = nested.join("uv");
+        let nested_uv = nested.join(bin_name);
         std::fs::write(&nested_uv, b"#!/bin/sh\n").unwrap();
         assert_eq!(find_extracted_uv(&root), Some(nested_uv));
 
-        let direct_uv = root.join("uv");
+        let direct_uv = root.join(bin_name);
         std::fs::write(&direct_uv, b"#!/bin/sh\n").unwrap();
         assert_eq!(find_extracted_uv(&root), Some(direct_uv));
 
