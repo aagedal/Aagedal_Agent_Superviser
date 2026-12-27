@@ -71,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
     guard.set_upstream(Some(server.base_url()));
     println!("ready: {} as {}", guard.addr, model.alias);
     // An optional Unix socket to serve too (what Linux VMs reach).
+    #[cfg(unix)]
     if let Some(socket) = args.get(3) {
         guard.listen_unix(socket.as_ref())?;
         println!("also serving {socket}");

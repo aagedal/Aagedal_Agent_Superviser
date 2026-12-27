@@ -5041,7 +5041,15 @@ mod tests {
 
     #[tokio::test]
     async fn engine_receive_routes_responses_quiet_updates_and_permissions() {
-        let mut child = tokio::process::Command::new("/bin/cat")
+        #[cfg(unix)]
+        let mut cmd = tokio::process::Command::new("/bin/cat");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "findstr", "^"]);
+            c
+        };
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
