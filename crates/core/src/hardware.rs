@@ -950,10 +950,13 @@ fn sample_gpu_percent() -> Option<f32> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+static NVIDIA_SMI_MISSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "linux")]
 fn sample_gpu_percent() -> Option<f32> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
 
     let mut max_pct: Option<f32> = None;
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
@@ -993,8 +996,7 @@ fn sample_gpu_percent() -> Option<f32> {
 #[cfg(target_os = "windows")]
 fn sample_gpu_percent() -> Option<f32> {
     use std::os::windows::process::CommandExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static NVIDIA_SMI_MISSING: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     if NVIDIA_SMI_MISSING.load(Ordering::Relaxed) {
