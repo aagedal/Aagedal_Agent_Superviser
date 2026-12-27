@@ -1168,7 +1168,6 @@ impl ChatWindow {
         self.backend.tokio.spawn(async move {
             #[cfg(windows)]
             let mut proc_cmd = {
-                use std::os::windows::process::CommandExt;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let mut c = tokio::process::Command::new("cmd");
                 c.arg("/C").raw_arg(&cmd_run).creation_flags(CREATE_NO_WINDOW);
@@ -3644,7 +3643,6 @@ async fn terminate_process_tree(pid: Option<u32>) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = tokio::process::Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
