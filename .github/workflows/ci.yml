@@ -13,10 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pinned to 1.99.1 until `transcribe-rs` updates past `ort 2.0.0-rc.12`
-  # (`ort-sys 2.0.0-rc.12`'s `copy-dylibs` build script panics on Windows under
-  # Cargo 1.100's new nested `build/<pkg>/<hash>/out` layout).
-  RUST_TOOLCHAIN: "1.99.1"
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   version-check:
@@ -116,6 +113,15 @@ jobs:
           rustup default "${{ env.RUST_TOOLCHAIN }}"
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      # Work around `ort-sys 2.0.0-rc.12` (required by `transcribe-rs 0.3.12`)
+      # walking `OUT_DIR.ancestors().nth(3)` under Cargo 1.100's nested
+      # `target/debug/build/<pkg>/<hash>/out` layout.
+      - name: Prepare ort-sys build directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/debug/build/examples, target/debug/build/deps | Out-Null
+          "$PWD\target\debug\build" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
