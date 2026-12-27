@@ -5318,13 +5318,23 @@ new file mode 100644
         // Discarding edits to a committed file reverts it to HEAD (never deletes it!).
         std::fs::write(repo.join("keep.txt"), "dirty\n").unwrap();
         discard_file(&repo, "keep.txt").await.unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "keep\n"
+        );
 
         // Discarding a staged deletion of a committed file restores it from HEAD.
         let _ = run_output("git", &["rm", "keep.txt"], &repo, GIT_TIMEOUT).await.unwrap();
         assert!(!repo.join("keep.txt").exists());
         discard_file(&repo, "keep.txt").await.unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "keep\n"
+        );
 
         // `checkout_branch` with a filename that isn't a branch errors instead of reverting local edits.
         std::fs::write(repo.join("keep.txt"), "unsaved\n").unwrap();
@@ -5472,10 +5482,14 @@ enterprise.example.com:
             .await
             .expect("create_worktree with origin");
         assert_eq!(created.base_branch, "origin/main");
-        let content = std::fs::read_to_string(created.path.join("f.txt")).unwrap();
+        let content = std::fs::read_to_string(created.path.join("f.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(content, "v2-fresh-from-origin\n");
         // Local `repo` main checkout remains untouched at v1.
-        let local_main = std::fs::read_to_string(repo.join("f.txt")).unwrap();
+        let local_main = std::fs::read_to_string(repo.join("f.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(local_main, "v1\n");
 
         let _ = remove_worktree(&repo, &worktrees, &created.path, true).await;
