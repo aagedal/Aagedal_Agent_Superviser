@@ -29,3 +29,8 @@ bytes = "1"
 base64 = "0.22"
 chrono = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
+
+# Keep backtraces intact while stripping full DWARF from third-party crates in dev builds;
+# speeds up incremental `cargo run` links and silences the macOS `ld` `__eh_frame` warning.
+[profile.dev.package."*"]
+debug = "line-tables-only"
