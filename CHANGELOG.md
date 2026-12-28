@@ -2,6 +2,13 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.1.1] - 2026-12-28
+
+### Smaller macOS Releases & In-App Updates
+- **Release binary & sidecar size reduction**: Enables symbol stripping, thin LTO, and `codegen-units = 1` in `[profile.release]`, and strips debug symbols (`strip -S -x`) from bundled `moeshift` and `whisper-server` binaries (#128).
+- **LZMA (`ULMO`) DMG packaging**: Switches macOS release DMG creation (`diskutil image create from` and `hdiutil create`) from `UDZO` (zlib) to `ULMO` (LZMA) for substantially smaller downloads and faster in-app updates (#128).
+- **On-demand MLX runtime**: Stops bundling the MLX Python runtime inside release DMGs by default (available via `--with-mlx` for offline bundles); MLX now installs automatically on first MLX model use or from Settings → Models, while keeping `llama.cpp`, `kiwix-serve`, `moeshift`, and `whisper-server` bundled out of the box (#128).
+
 ## [1.1.0] - 2026-12-28
 
 ### Built-in Entropy (`v0.20.1`), Local Runtimes & Model Catalog
