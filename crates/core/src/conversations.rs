@@ -284,7 +284,7 @@ impl Conversations {
         self.prepare()?;
         let temp_file_name = Self::temp_name(id);
         let temp = self.dir.join(&temp_file_name);
-        let saved = match server.save_slot(&temp_file_name).await {
+        let saved = match server.save_slot_id(slot.id, &temp_file_name).await {
             Ok(saved) => saved,
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);

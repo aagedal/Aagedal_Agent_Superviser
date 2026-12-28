@@ -3332,6 +3332,7 @@ impl ChatWindow {
         show_project_header: bool,
         search_empty: bool,
         any_subscription_session: bool,
+        shortcut_index: Option<u8>,
         active_subagents: &HashMap<(String, String), usize>,
         active_pr_watches: &HashMap<String, PrWatchRecord>,
         chat_titles: &HashMap<String, String>,
@@ -3372,6 +3373,8 @@ impl ChatWindow {
                 any_subscription_session,
                 is_hovered,
                 in_group: false,
+                shortcut_index,
+                cmd_held: self.cmd_held,
                 fixed_height: None,
                 active_subagents,
                 active_pr_watches,
@@ -3380,10 +3383,10 @@ impl ChatWindow {
                 p,
                 is_dark,
             },
+            self,
             &chat_ent,
             on_hover,
             window,
-            cx,
         )
     }
 

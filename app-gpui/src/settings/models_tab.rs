@@ -871,6 +871,8 @@ impl SettingsWindow {
                         let has_discrete_gpu = self.backend.app.model_hardware().has_discrete_gpu();
                         let mem_label = if f.ram_offload_bytes > 0 {
                             format!("~{} VRAM + {} RAM", gib(f.required), gib(f.ram_offload_bytes))
+                        } else if f.ssd_offload_bytes > 0 {
+                            format!("~{} RAM + {} SSD", gib(f.required), gib(f.ssd_offload_bytes))
                         } else if has_discrete_gpu {
                             format!("~{} VRAM", gib(f.required))
                         } else {
@@ -884,6 +886,9 @@ impl SettingsWindow {
                         .child(Tag::secondary().small().child(mem_label))
                         .when(f.ram_offload_bytes > 0, |r| {
                             r.child(Tag::warning().small().child("Hybrid VRAM+RAM · slower"))
+                        })
+                        .when(f.ssd_offload_bytes > 0, |r| {
+                            r.child(Tag::warning().small().child("SSD expert streaming"))
                         })
                     })
                     .when_some(
@@ -1972,6 +1977,67 @@ impl SettingsWindow {
                                     }))
                             })),
                     )
+                    .when(m.model.arch.eq_ignore_ascii_case("dory2"), |col| {
+                        let loop_opts: &[(Option<u8>, &str)] = &[
+                            (None, "Default"),
+                            (Some(1), "1 loop"),
+                            (Some(2), "2 loops"),
+                            (Some(3), "3 loops"),
+                            (Some(4), "4 loops"),
+                        ];
+                        let kv_mode_opts: &[(bool, &str)] = &[
+                            (false, "Default (per-loop)"),
+                            (true, "Last-loop (less RAM)"),
+                        ];
+                        col.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Dory loops"),
+                                )
+                                .children(loop_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                    let active = cfg_cur.dory2_num_loops == val;
+                                    let mid_c = mid_cfg.clone();
+                                    let mut next = cfg_cur.clone();
+                                    next.dory2_num_loops = val;
+                                    pill(SharedString::from(format!("mcfg-dory-loops-{i}")), label, active)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Loop KV cache"),
+                                )
+                                .children(kv_mode_opts.iter().enumerate().map(|(i, &(val, label))| {
+                                    let active = cfg_cur.dory2_last_loop_kv == val;
+                                    let mid_c = mid_cfg.clone();
+                                    let mut next = cfg_cur.clone();
+                                    next.dory2_last_loop_kv = val;
+                                    pill(SharedString::from(format!("mcfg-dory-kv-{i}")), label, active)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let _ = this.backend.app.set_model_run_config(&mid_c, next.clone());
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    })
             })
             // Compact technical specs
             .child(
@@ -3004,6 +3070,12 @@ impl SettingsWindow {
                                 gib(variant.fit.required),
                                 gib(variant.fit.ram_offload_bytes)
                             )
+                        } else if variant.fit.ssd_offload_bytes > 0 {
+                            format!(
+                                "~{} RAM + {} SSD streamed",
+                                gib(variant.fit.required),
+                                gib(variant.fit.ssd_offload_bytes)
+                            )
                         } else if hw.has_discrete_gpu() {
                             format!("~{} VRAM", gib(variant.fit.required))
                         } else {
@@ -3069,6 +3141,9 @@ impl SettingsWindow {
                                             })
                                             .when(variant.fit.ram_offload_bytes > 0, |r| {
                                                 r.child(Tag::warning().small().child("RAM offload · slower"))
+                                            })
+                                            .when(variant.fit.ssd_offload_bytes > 0, |r| {
+                                                r.child(Tag::warning().small().child("SSD streaming"))
                                             }),
                                     )
                                     .child(
@@ -3094,6 +3169,18 @@ impl SettingsWindow {
                                         .child(format!(
                                             "Runs with ~{} overflow MoE experts in host RAM — noticeably slower decode (tok/s) and prompt prefill than all-VRAM.",
                                             gib(variant.fit.ram_offload_bytes)
+                                        )),
+                                )
+                            })
+                            .when(variant.fit.ssd_offload_bytes > 0, |card| {
+                                card.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.warn)
+                                        .child(format!(
+                                            "Splash 1.9.3+ streams ~{} of overflow MoE experts from SSD while keeping hot experts in unified memory (~{}).",
+                                            gib(variant.fit.ssd_offload_bytes),
+                                            gib(variant.fit.required)
                                         )),
                                 )
                             })

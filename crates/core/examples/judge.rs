@@ -62,6 +62,9 @@ async fn main() -> anyhow::Result<()> {
         thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
         no_context_shift: false,
+        override_kv: Vec::new(),
+        parallel: 1,
+        kv_unified: false,
         slot_dir: None,
     })
     .await?;

@@ -1385,7 +1385,7 @@
       "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
       "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
       "name": "NemoChonk Nano 95B-A7B",
-      "description": "Splash-accelerated Mistral 5 Nano 95B-A7B with DFlash 2 speculative decoding, 1M context, and custom Metal kernels (M3+ / macOS 26.4+).",
+      "description": "Splash-accelerated Mistral 5 Nano 95B-A7B with DFlash 2 speculative decoding, 1M context, custom Metal kernels, and Splash 1.9.3+ SSD expert streaming on 36–64 GB Macs (full RAM on 96 GB+, M3+ / macOS 26.4+).",
       "format": "splash",
       "capability": 10,
       "active_params": 6.7,
@@ -1418,6 +1418,7 @@
         ],
         "size": 1119686978
       },
+      "splash_resident_bytes": 22000000000,
       "is_moe": true,
       "quant": {
         "label": "UD-Q4_K_XL",

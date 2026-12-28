@@ -771,6 +771,7 @@ fn install_moeshift_from_local_with_free_space(
             0
         },
         splash_draft: None,
+        splash_resident_bytes: 0,
         moeshift_resident_bytes,
         moeshift_experts_bytes: inspected.total_expert_bytes,
         basalt_vram_core_bytes: 0,

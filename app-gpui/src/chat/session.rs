@@ -1816,6 +1816,7 @@ impl ChatWindow {
     ) {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
+        self.hovered_sidebar_session = None;
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -1880,6 +1881,7 @@ impl ChatWindow {
             .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "chat".into());
         self.close_all_header_popovers();
+        self.hovered_sidebar_session = None;
         self.active_modal = Some(ActiveModal::SnoozePicker {
             project_id,
             session_id: chat_id,
@@ -1899,6 +1901,7 @@ impl ChatWindow {
     ) {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
+        self.hovered_sidebar_session = None;
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -2616,11 +2619,9 @@ impl ChatWindow {
             && !self.creating_session
             && !self.sending_pre_turn;
         if self.busy && !is_steer {
-            // On Cloud/ACP engines where mid-turn steering isn't available, pressing Enter while
-            // busy queues the follow-up (matching the primary "Queue" button).
-            if self.active_session.is_some() && !self.creating_session && !self.sending_pre_turn {
-                self.queue_followup_current(window, cx);
-            }
+            // Queue the follow-up whenever mid-turn steering isn't active (Cloud/ACP engines,
+            // or while a new turn/session is still starting up).
+            self.queue_followup_current(window, cx);
             return;
         }
 
@@ -3079,6 +3080,7 @@ impl ChatWindow {
         if start_session.is_none() {
             self.creating_session = true;
         }
+        self.focus_composer(window, cx);
         self.jump_to_bottom();
         cx.notify();
 

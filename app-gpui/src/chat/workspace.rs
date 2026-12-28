@@ -920,8 +920,10 @@ impl ChatWindow {
         let (display_text, prompt_text) =
             composer_ux::append_secret_markers(&display_text, &prompt_text, &secrets);
         let prompt_text = self.augment_prompt_with_referenced_prs(&raw, &prompt_text);
-        self.composer
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.attach_notice = None;
         self.queue_paused = false;
         self.queued_followups.push(QueuedFollowup {
