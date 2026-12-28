@@ -2619,11 +2619,9 @@ impl ChatWindow {
             && !self.creating_session
             && !self.sending_pre_turn;
         if self.busy && !is_steer {
-            // On Cloud/ACP engines where mid-turn steering isn't available, pressing Enter while
-            // busy queues the follow-up (matching the primary "Queue" button).
-            if self.active_session.is_some() && !self.creating_session && !self.sending_pre_turn {
-                self.queue_followup_current(window, cx);
-            }
+            // Queue the follow-up whenever mid-turn steering isn't active (Cloud/ACP engines,
+            // or while a new turn/session is still starting up).
+            self.queue_followup_current(window, cx);
             return;
         }
 
@@ -3082,6 +3080,7 @@ impl ChatWindow {
         if start_session.is_none() {
             self.creating_session = true;
         }
+        self.focus_composer(window, cx);
         self.jump_to_bottom();
         cx.notify();
 

@@ -5987,11 +5987,22 @@ impl ChatWindow {
                 let editor_pad_y = gpui_kit::component::Size::Medium.input_py();
 
                 div()
+                    .id("composer-input-area")
                     .w_full()
                     .min_w_0()
                     .px_3p5()
                     .pt_3()
                     .pb_1()
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            if !this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                                this.focus_composer(window, cx);
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .relative()
@@ -6028,6 +6039,7 @@ impl ChatWindow {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
                                                 this.focus_composer(window, cx);
                                             }),
                                         )
@@ -6051,6 +6063,14 @@ impl ChatWindow {
                                                 return row
                                                     .text_color(p.muted)
                                                     .child("Select or download a model to start chatting…");
+                                            }
+                                            if self.busy {
+                                                let busy_hint = if steer_supported {
+                                                    "Type to steer mid-turn (Enter) or queue a follow-up (⌥↵)…"
+                                                } else {
+                                                    "Type a follow-up to queue for after this turn (Enter)…"
+                                                };
+                                                return row.child(busy_hint);
                                             }
                                             let row = row.child("Ask anything… ");
                                             match idea_pair {
