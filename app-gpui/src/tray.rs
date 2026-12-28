@@ -40,13 +40,17 @@ impl TrayController {
     pub fn new(backend: &Arc<Backend>) -> Result<(Self, mpsc::UnboundedReceiver<TrayAction>)> {
         let icon = load_tray_icon()?;
         let menu = build_menu(&backend.app)?;
-        let tray = TrayIconBuilder::new()
-            .with_icon_templated(icon)
+        let builder = TrayIconBuilder::new();
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let builder = builder.with_icon(icon);
+        let tray = builder
             .with_tooltip("Agent Superviser")
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(true)
             .build()
-            .context("building macOS tray icon")?;
+            .context("building system tray icon")?;
 
         let (tx, rx) = mpsc::unbounded_channel();
         std::thread::Builder::new()

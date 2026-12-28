@@ -31,6 +31,7 @@ fn create_private_stage_dir(parent: &Path, prefix: &str) -> anyhow::Result<Stage
             ".{prefix}-{}-{ts}-{seq}-{attempt}",
             std::process::id()
         ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

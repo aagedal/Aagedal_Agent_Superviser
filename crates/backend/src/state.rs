@@ -8405,9 +8405,13 @@ impl App {
 
     fn save_project_locked(&self, project: Project) -> anyhow::Result<Project> {
         let project = project.normalized()?;
-        let backend = sandbox::backend(project.isolation);
-        if let Err(why) = backend.available().and_then(|()| backend.suits(project.main())) {
-            bail!("{why}");
+        // On non-macOS hosts, Seatbelt/Apple container are unavailable; allow saving projects
+        // with the default isolation mode while keeping sandboxed launch checks strict.
+        if cfg!(target_os = "macos") || project.isolation != Isolation::default() {
+            let backend = sandbox::backend(project.isolation);
+            if let Err(why) = backend.available().and_then(|()| backend.suits(project.main())) {
+                bail!("{why}");
+            }
         }
         let mut should_invalidate_managers = false;
         {
@@ -8741,7 +8745,9 @@ impl App {
         &self,
         defaults: superviser_core::project::ProjectDefaults,
     ) -> anyhow::Result<()> {
-        if let Err(why) = sandbox::backend(defaults.isolation).available() {
+        if (cfg!(target_os = "macos") || defaults.isolation != Isolation::default())
+            && let Err(why) = sandbox::backend(defaults.isolation).available()
+        {
             bail!("{why}");
         }
         let changed = {

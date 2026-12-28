@@ -2593,21 +2593,19 @@ async fn resolve_gh_token_for_account(account: &str, cwd: &Path) -> anyhow::Resu
     Ok(token)
 }
 
-async fn run_gh_output(
+async fn run_gh_output_with_token(
     args: &[&str],
     cwd: &Path,
     timeout: Duration,
-    gh_account: Option<&str>,
+    gh_token: Option<&str>,
 ) -> anyhow::Result<std::process::Output> {
-    let account = gh_account.map(str::trim).filter(|a| !a.is_empty());
-    let Some(acct) = account else {
+    let Some(token) = gh_token else {
         return run_output("gh", args, cwd, timeout).await;
     };
-    let token = resolve_gh_token_for_account(acct, cwd).await?;
     check_repo_git_config_safe(cwd)?;
     let child = host_command("gh", cwd)
         .args(args)
-        .env("GH_TOKEN", &token)
+        .env("GH_TOKEN", token)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2615,6 +2613,20 @@ async fn run_gh_output(
         .spawn()
         .context("starting `gh`")?;
     wait_output_bounded(child, "gh", args, timeout).await
+}
+
+async fn run_gh_output(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    gh_account: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
+    let account = gh_account.map(str::trim).filter(|a| !a.is_empty());
+    let token = match account {
+        Some(acct) => Some(resolve_gh_token_for_account(acct, cwd).await?),
+        None => None,
+    };
+    run_gh_output_with_token(args, cwd, timeout, token.as_deref()).await
 }
 
 /// Publishes a local Git repository (with no remote yet) to GitHub via `gh repo create`.
@@ -3334,9 +3346,15 @@ pub async fn list_prs_with_account(
         fields,
     ];
 
+    let account = gh_account.map(str::trim).filter(|a| !a.is_empty());
+    let token = match account {
+        Some(acct) => Some(resolve_gh_token_for_account(acct, root).await?),
+        None => None,
+    };
+
     let (open_res, all_res) = tokio::join!(
-        run_gh_output(&open_args, root, PR_CHECK_TIMEOUT, gh_account),
-        run_gh_output(&all_args, root, PR_CHECK_TIMEOUT, gh_account),
+        run_gh_output_with_token(&open_args, root, PR_CHECK_TIMEOUT, token.as_deref()),
+        run_gh_output_with_token(&all_args, root, PR_CHECK_TIMEOUT, token.as_deref()),
     );
 
     let parse_out = |res: anyhow::Result<std::process::Output>| -> anyhow::Result<Vec<PrListItem>> {
@@ -5300,13 +5318,23 @@ new file mode 100644
         // Discarding edits to a committed file reverts it to HEAD (never deletes it!).
         std::fs::write(repo.join("keep.txt"), "dirty\n").unwrap();
         discard_file(&repo, "keep.txt").await.unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "keep\n"
+        );
 
         // Discarding a staged deletion of a committed file restores it from HEAD.
         let _ = run_output("git", &["rm", "keep.txt"], &repo, GIT_TIMEOUT).await.unwrap();
         assert!(!repo.join("keep.txt").exists());
         discard_file(&repo, "keep.txt").await.unwrap();
-        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("keep.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "keep\n"
+        );
 
         // `checkout_branch` with a filename that isn't a branch errors instead of reverting local edits.
         std::fs::write(repo.join("keep.txt"), "unsaved\n").unwrap();
@@ -5454,10 +5482,14 @@ enterprise.example.com:
             .await
             .expect("create_worktree with origin");
         assert_eq!(created.base_branch, "origin/main");
-        let content = std::fs::read_to_string(created.path.join("f.txt")).unwrap();
+        let content = std::fs::read_to_string(created.path.join("f.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(content, "v2-fresh-from-origin\n");
         // Local `repo` main checkout remains untouched at v1.
-        let local_main = std::fs::read_to_string(repo.join("f.txt")).unwrap();
+        let local_main = std::fs::read_to_string(repo.join("f.txt"))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(local_main, "v1\n");
 
         let _ = remove_worktree(&repo, &worktrees, &created.path, true).await;

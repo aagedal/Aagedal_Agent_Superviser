@@ -1319,23 +1319,22 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 pub fn core_folder_warning_for(path: &Path, home: Option<&Path>) -> Option<String> {
     let norm = normalize_lexical(path);
     let norm_home = home.map(normalize_lexical);
+    let norm_slash = norm.to_string_lossy().replace('\\', "/");
 
     let is_system_root = matches!(
-        norm.to_str(),
-        Some(
-            "/"
-                | "/System"
-                | "/Library"
-                | "/Applications"
-                | "/Users"
-                | "/Volumes"
-                | "/private"
-                | "/etc"
-                | "/usr"
-                | "/var"
-                | "/bin"
-                | "/sbin"
-        )
+        norm_slash.as_str(),
+        "/"
+            | "/System"
+            | "/Library"
+            | "/Applications"
+            | "/Users"
+            | "/Volumes"
+            | "/private"
+            | "/etc"
+            | "/usr"
+            | "/var"
+            | "/bin"
+            | "/sbin"
     );
     if is_system_root {
         return Some(format!(

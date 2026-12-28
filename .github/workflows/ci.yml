@@ -12,6 +12,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
   version-check:
     name: Version consistency
@@ -42,7 +45,11 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -80,7 +87,11 @@ jobs:
             libssl-dev
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -97,7 +108,20 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup update stable
+        run: |
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      # Work around `ort-sys 2.0.0-rc.12` (required by `transcribe-rs 0.3.12`)
+      # walking `OUT_DIR.ancestors().nth(3)` under Cargo 1.100's nested
+      # `target/debug/build/<pkg>/<hash>/out` layout.
+      - name: Prepare ort-sys build directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/debug/build/examples, target/debug/build/deps | Out-Null
+          "$PWD\target\debug\build" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

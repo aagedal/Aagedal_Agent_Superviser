@@ -62,17 +62,17 @@ pub fn runs_code(path: &Path) -> bool {
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if RUNS_CODE.contains(&extension.as_str()) {
-        return true;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0) {
-            return true;
-        }
+        RUNS_CODE.contains(&extension.as_str())
+            || (path.is_file()
+                && std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0))
     }
-    false
+    #[cfg(not(unix))]
+    {
+        RUNS_CODE.contains(&extension.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -3508,13 +3508,28 @@ fn has_file_uri_prefix(s: &str) -> bool {
 fn parse_file_uri_path(s: &str) -> Option<String> {
     let rest = s.get(7..)?;
     let decoded = percent_decode(rest);
-    if decoded.starts_with('/') {
-        return Some(decoded);
+    let path = if decoded.starts_with('/') {
+        decoded
+    } else if decoded
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("localhost/"))
+    {
+        decoded[9..].to_string()
+    } else {
+        return None;
+    };
+    #[cfg(windows)]
+    {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return Some(path[1..].to_string());
+        }
     }
-    if decoded.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("localhost/")) {
-        return Some(decoded[9..].to_string());
-    }
-    None
+    Some(path)
 }
 
 /// Resolves `raw` relative to `base_dir` (expanding `~` / `$HOME` / `file://` and canonicalizing
@@ -5041,7 +5056,15 @@ mod tests {
 
     #[tokio::test]
     async fn engine_receive_routes_responses_quiet_updates_and_permissions() {
-        let mut child = tokio::process::Command::new("/bin/cat")
+        #[cfg(unix)]
+        let mut cmd = tokio::process::Command::new("/bin/cat");
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", "findstr", "^"]);
+            c
+        };
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -5585,7 +5608,20 @@ mod tests {
             "read",
             r#"{"uri":"file://evil.host/etc/passwd"}"#
         ));
-        let inside_uri = format!(r#"{{"uri":"file://localhost{}/ok.txt"}}"#, canonical.display());
+        let canonical_uri_path = {
+            let s = canonical.display().to_string();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let normalized = stripped.replace('\\', "/");
+            if normalized.starts_with('/') {
+                normalized
+            } else {
+                format!("/{normalized}")
+            }
+        };
+        let inside_uri = json!({
+            "uri": format!("file://localhost{canonical_uri_path}/ok.txt")
+        })
+        .to_string();
         assert!(!external_tool_call_escapes_project(&project, "read", &inside_uri));
 
         // Backtick substitution, env/wrapper-prefixed `cd`/`sh -c`, and `eval`/`source` fail closed.
@@ -5811,12 +5847,14 @@ mod tests {
         )
         .unwrap();
         let profile = std::fs::read_to_string(&profile_path).unwrap();
+        let wt_escaped = canonical_wt.display().to_string().replace('\\', "\\\\");
+        let main_escaped = canonical_main.display().to_string().replace('\\', "\\\\");
         assert!(
-            profile.contains(&canonical_wt.display().to_string()),
+            profile.contains(&wt_escaped),
             "expected worktree root writable in profile:\n{profile}"
         );
         assert!(
-            !profile.contains(&format!("(subpath \"{}\")", canonical_main.display())),
+            !profile.contains(&format!("(subpath \"{main_escaped}\")")),
             "main checkout must not be writable in per-worktree profile:\n{profile}"
         );
 

@@ -392,8 +392,23 @@ impl ChatWindow {
 
     // --- #PR contextual pull-request autocomplete (T3 Code-inspired) ---
 
+    pub(super) fn clear_repo_prs_cache(&mut self) {
+        self.repo_prs_gen = self.repo_prs_gen.wrapping_add(1);
+        self.repo_prs.clear();
+        self.repo_prs_project = None;
+        self.repo_prs_root = None;
+        self.repo_prs_loaded_at = None;
+        self.repo_prs_loading = false;
+        self.repo_prs_error = None;
+        self.hash_pr_selected = 0;
+        self.hash_pr_dismissed_token = None;
+        self.known_pr_mentions.clear();
+        self.known_pr_mentions_project = None;
+    }
+
     pub(super) fn refresh_repo_prs_if_needed(&mut self, cx: &mut Context<Self>) {
         const REPO_PRS_TTL: Duration = Duration::from_secs(60);
+        const REPO_PRS_ERR_TTL: Duration = Duration::from_secs(10);
         let Some(pid) = self.selected_project.as_deref() else {
             return;
         };
@@ -406,10 +421,12 @@ impl ChatWindow {
             if self.repo_prs_loading {
                 return;
             }
-            if self
-                .repo_prs_loaded_at
-                .is_some_and(|t| t.elapsed() < REPO_PRS_TTL)
-            {
+            let ttl = if self.repo_prs_error.is_some() {
+                REPO_PRS_ERR_TTL
+            } else {
+                REPO_PRS_TTL
+            };
+            if self.repo_prs_loaded_at.is_some_and(|t| t.elapsed() < ttl) {
                 return;
             }
         }
@@ -417,23 +434,18 @@ impl ChatWindow {
     }
 
     pub(super) fn refresh_repo_prs(&mut self, cx: &mut Context<Self>) {
-        self.repo_prs_gen = self.repo_prs_gen.wrapping_add(1);
-        let mine = self.repo_prs_gen;
         let Some(pid) = self.selected_project.clone() else {
-            self.repo_prs.clear();
-            self.repo_prs_project = None;
-            self.repo_prs_root = None;
-            self.repo_prs_loaded_at = None;
-            self.repo_prs_loading = false;
-            self.repo_prs_error = None;
-            self.known_pr_mentions.clear();
+            self.clear_repo_prs_cache();
             return;
         };
+        self.repo_prs_gen = self.repo_prs_gen.wrapping_add(1);
+        let mine = self.repo_prs_gen;
         let Some(root) = self.project_root() else {
             return;
         };
-        if self.repo_prs_project.as_deref() != Some(pid.as_str()) {
+        if self.known_pr_mentions_project.as_deref() != Some(pid.as_str()) {
             self.known_pr_mentions.clear();
+            self.known_pr_mentions_project = Some(pid.clone());
         }
         if self.repo_prs_project.as_deref() != Some(pid.as_str())
             || self.repo_prs_root.as_deref() != Some(root.as_path())
@@ -465,6 +477,7 @@ impl ChatWindow {
             let Ok(res) = rx.await else { return };
             let _ = this.update(cx, |this, cx| {
                 if this.repo_prs_gen != mine
+                    || this.selected_project.as_deref() != Some(pid.as_str())
                     || this.repo_prs_project.as_deref() != Some(pid.as_str())
                     || this.repo_prs_root.as_deref() != Some(expected_root.as_path())
                 {
@@ -474,6 +487,10 @@ impl ChatWindow {
                 this.repo_prs_loaded_at = Some(Instant::now());
                 match res {
                     Ok(prs) => {
+                        if this.known_pr_mentions_project.as_deref() != Some(pid.as_str()) {
+                            this.known_pr_mentions.clear();
+                            this.known_pr_mentions_project = Some(pid.clone());
+                        }
                         for pr in &prs {
                             this.known_pr_mentions.insert(pr.number, pr.clone());
                         }
@@ -589,6 +606,10 @@ impl ChatWindow {
             self.composer
                 .update(cx, |s, cx| s.set_value(replaced, window, cx));
         }
+        if self.known_pr_mentions_project != self.selected_project {
+            self.known_pr_mentions.clear();
+            self.known_pr_mentions_project = self.selected_project.clone();
+        }
         self.known_pr_mentions.insert(pr.number, pr);
         self.hash_pr_selected = 0;
         self.hash_pr_dismissed_token = None;
@@ -596,13 +617,23 @@ impl ChatWindow {
         cx.notify();
     }
 
-    pub(super) fn augment_prompt_with_referenced_prs(&self, prompt_text: &str) -> String {
-        let nums = extract_pr_reference_numbers(prompt_text);
+    pub(super) fn augment_prompt_with_referenced_prs(
+        &self,
+        user_source_text: &str,
+        prompt_text: &str,
+    ) -> String {
+        let nums = extract_pr_reference_numbers(user_source_text);
         if nums.is_empty() {
             return prompt_text.to_string();
         }
         let combined = self.combined_repo_prs();
-        let mut by_num: HashMap<u64, git::PrListItem> = self.known_pr_mentions.clone();
+        let mut by_num: HashMap<u64, git::PrListItem> = if self.selected_project.is_some()
+            && self.known_pr_mentions_project == self.selected_project
+        {
+            self.known_pr_mentions.clone()
+        } else {
+            HashMap::new()
+        };
         for pr in combined {
             by_num.insert(pr.number, pr);
         }
@@ -622,41 +653,87 @@ impl ChatWindow {
     ) -> Option<Stateful<Div>> {
         let matches = self.hash_pr_matches(token);
         let is_dark = cx.theme().mode == ThemeMode::Dark;
+        let pid_matches = self.repo_prs_project == self.selected_project
+            && self.repo_prs_root == self.project_root();
+        let is_loading = pid_matches && self.repo_prs_loading;
+        let load_error = pid_matches
+            .then_some(self.repo_prs_error.as_deref())
+            .flatten();
         if matches.is_empty() {
-            if !self.repo_prs_loading {
-                return None;
+            if is_loading {
+                return Some(
+                    v_flex()
+                        .id("hash-pr-menu-scroll")
+                        .flex_shrink_0()
+                        .mx_4()
+                        .mb_1()
+                        .p_1p5()
+                        .rounded(crate::design::radius::LG)
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.panel)
+                        .shadow(crate::design::shadow::popover(is_dark))
+                        .child(
+                            h_flex()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Icon::new(IconName::GitPullRequest)
+                                        .size(px(13.0))
+                                        .text_color(p.muted),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Loading pull requests…"),
+                                ),
+                        ),
+                );
             }
-            return Some(
-                v_flex()
-                    .id("hash-pr-menu-scroll")
-                    .flex_shrink_0()
-                    .mx_4()
-                    .mb_1()
-                    .p_1p5()
-                    .rounded(crate::design::radius::LG)
-                    .border_1()
-                    .border_color(p.line)
-                    .bg(p.panel)
-                    .shadow(crate::design::shadow::popover(is_dark))
-                    .child(
-                        h_flex()
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::GitPullRequest)
-                                    .size(px(13.0))
-                                    .text_color(p.muted),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.muted)
-                                    .child("Loading pull requests…"),
-                            ),
-                    ),
-            );
+            if let Some(err) = load_error {
+                let err_tip = err.to_string();
+                let first_line = err.lines().next().unwrap_or(err).trim().to_string();
+                return Some(
+                    v_flex()
+                        .id("hash-pr-menu-scroll")
+                        .flex_shrink_0()
+                        .mx_4()
+                        .mb_1()
+                        .p_1p5()
+                        .rounded(crate::design::radius::LG)
+                        .border_1()
+                        .border_color(p.line)
+                        .bg(p.panel)
+                        .shadow(crate::design::shadow::popover(is_dark))
+                        .child(
+                            h_flex()
+                                .id("hash-pr-load-error")
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_2()
+                                .items_center()
+                                .tooltip(move |w, cx| Tooltip::new(err_tip.clone()).build(w, cx))
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(13.0))
+                                        .text_color(p.warn),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .truncate()
+                                        .child(format!("Could not load pull requests: {first_line}")),
+                                ),
+                        ),
+                );
+            }
+            return None;
         }
 
         let current_branch_pr = self
@@ -778,7 +855,7 @@ impl ChatWindow {
                             )
                         })
                 }))
-                .when(self.repo_prs_loading, |el| {
+                .when(is_loading, |el| {
                     el.child(
                         h_flex()
                             .px_2p5()
@@ -842,7 +919,7 @@ impl ChatWindow {
             composer_ux::append_pasted_attachments(&display_text, &prompt_text, &pasted_texts);
         let (display_text, prompt_text) =
             composer_ux::append_secret_markers(&display_text, &prompt_text, &secrets);
-        let prompt_text = self.augment_prompt_with_referenced_prs(&prompt_text);
+        let prompt_text = self.augment_prompt_with_referenced_prs(&raw, &prompt_text);
         self.composer
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.attach_notice = None;
