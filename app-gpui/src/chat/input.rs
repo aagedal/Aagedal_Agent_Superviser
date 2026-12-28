@@ -83,7 +83,7 @@ impl ChatWindow {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(SHIFT_GUARD_MS))
     }
 
-    /// Opens the `n`-th visible non-archived sidebar thread (0-based, for `⌘1`–`⌘9`),
+    /// Opens the `n`-th visible non-archived, non-snoozed sidebar thread (0-based, for `⌘1`–`⌘9`),
     /// matching the exact top-to-bottom visual row order (Pinned → Active → expanded Working shelf).
     pub(super) fn jump_to_visible_thread_index(
         &mut self,
@@ -101,9 +101,37 @@ impl ChatWindow {
         else {
             return false;
         };
+        self.cmd_held = false;
+        self.close_all_header_popovers();
         self.mark_sidebar_user_action();
-        self.open_session(target.project_id, target.id, target.engine, window, cx);
+        self.sidebar_list_view
+            .read(cx)
+            .scroll_to_session(&target.project_id, &target.id);
+        let already_open = self.selected_project.as_deref() == Some(target.project_id.as_str())
+            && self.active_session.as_deref() == Some(target.id.as_str())
+            && self.engine == target.engine;
+        if !already_open {
+            self.open_session(target.project_id, target.id, target.engine, window, cx);
+        } else {
+            cx.notify();
+        }
         true
+    }
+
+    pub(super) fn handle_jump_to_thread_action(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_blocking_modal()
+            || self.git_panel.is_some()
+            || self.skill_editor.is_some()
+            || self.renaming_session.is_some()
+        {
+            return;
+        }
+        self.jump_to_visible_thread_index(idx, window, cx);
     }
 
     pub(super) fn toggle_pin_chat(

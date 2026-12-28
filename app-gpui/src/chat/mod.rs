@@ -26,9 +26,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, App, AppContext, Bounds, ClipboardEntry, ClipboardItem, Context, Div, Entity,
     ExternalPaths, FocusHandle, Focusable, Hsla, Image, ImageFormat, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, canvas, div, hsla, img, point, px, rgb,
+    IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton, ObjectFit, ParentElement,
+    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, canvas, div, hsla, img,
+    point, px, rgb,
 };
 use serde_json::Value;
 use superviser_backend::attachments::{self, ImageAttachment, MAX_IMAGES_PER_MESSAGE};
@@ -65,10 +66,12 @@ use crate::windows::{
 };
 use crate::{
     AddProject, ArchiveActiveChat, AttachImage, CopyLastReply, Dismiss, FocusChatSearch,
-    FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, NewChat,
-    NewChatInCurrentProject, NextChat, OpenCommandPalette, PrevChat, RenameActiveChat, StopGeneration,
-    ToggleDeskDrawer, ToggleDictation, ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel,
-    ToggleShortcutsHelp, ToggleSidebar, ToggleSplitThread, ToggleTerminal,
+    FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, JumpToThread1,
+    JumpToThread2, JumpToThread3, JumpToThread4, JumpToThread5, JumpToThread6, JumpToThread7,
+    JumpToThread8, JumpToThread9, NewChat, NewChatInCurrentProject, NextChat, OpenCommandPalette,
+    PrevChat, RenameActiveChat, StopGeneration, ToggleDeskDrawer, ToggleDictation,
+    ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel, ToggleShortcutsHelp, ToggleSidebar,
+    ToggleSplitThread, ToggleTerminal,
 };
 
 
@@ -369,6 +372,10 @@ pub struct ChatWindow {
     attach_notice: Option<String>,
     next_image_id: usize,
     confirm_delete_chat: Option<(String, String, String, ChatEngine)>, // (project_id, chat_id, title, engine)
+    /// True while this `ChatWindow` is the active view in `MainWindow` (or a standalone window).
+    is_visible_in_main: std::cell::Cell<bool>,
+    /// True while the user holds Command (`⌘`) in this window, revealing `⌘1`–`⌘9` jump badges.
+    cmd_held: bool,
     composer: Entity<TextareaState>,
     scroll_handle: ScrollHandle,
     auto_scroll: bool,
@@ -671,6 +678,10 @@ impl Focusable for ChatWindow {
 }
 
 impl ChatWindow {
+    pub fn set_visible_in_main(&self, visible: bool) {
+        self.is_visible_in_main.set(visible);
+    }
+
     pub fn new(
         backend: Arc<Backend>,
         initial_project: Option<String>,
@@ -1429,7 +1440,9 @@ impl ChatWindow {
             }
             let handled = weak_self
                 .update(cx, |this, cx| {
-                    if !this.focus_handle.contains_focused(window, cx) {
+                    if !this.focus_handle.contains_focused(window, cx)
+                        && !(this.is_visible_in_main.get() && window.focused(cx).is_none())
+                    {
                         return false;
                     }
                     this.handle_intercept_keystroke(&event.keystroke, window, cx)
@@ -1736,6 +1749,8 @@ impl ChatWindow {
             attach_notice: None,
             next_image_id: 1,
             confirm_delete_chat: None,
+            is_visible_in_main: std::cell::Cell::new(eager_init),
+            cmd_held: false,
             composer,
             scroll_handle: ScrollHandle::new(),
             auto_scroll: true,
@@ -7746,10 +7761,27 @@ impl Render for ChatWindow {
                 .as_deref()
                 .map(|id| self.model_name(id))
         };
+        // Clear `⌘` jump badges if the window is no longer active (e.g., after `⌘+Tab` away).
+        if self.cmd_held && !window.is_window_active() {
+            self.cmd_held = false;
+        }
+        // Assign `⌘1`–`⌘9` jump badges in the exact top-to-bottom order used by
+        // `jump_to_visible_thread_index` (Pinned → Active → expanded Working shelf).
+        let mut next_shortcut: u8 = 1;
+        let mut alloc_shortcut = || -> Option<u8> {
+            if next_shortcut <= 9 {
+                let n = next_shortcut;
+                next_shortcut += 1;
+                Some(n)
+            } else {
+                None
+            }
+        };
         let rendered_pinned_sessions: Vec<gpui_kit::AnyElement> = pinned_sessions
             .iter()
             .enumerate()
             .map(|(i, (s, depth))| {
+                let sc = alloc_shortcut();
                 self.render_session_row(
                     20_000 + i,
                     s,
@@ -7758,6 +7790,7 @@ impl Render for ChatWindow {
                     true,
                     search_empty,
                     any_subscription_session,
+                    sc,
                     &active_subagents,
                     &active_pr_watches,
                     &chat_titles,
@@ -7831,6 +7864,7 @@ impl Render for ChatWindow {
                             depth: *depth,
                             show_project_header: false,
                             in_group: true,
+                            shortcut_index: alloc_shortcut(),
                         });
                     }
                 }
@@ -7844,6 +7878,7 @@ impl Render for ChatWindow {
                     depth: *depth,
                     show_project_header: true,
                     in_group: false,
+                    shortcut_index: alloc_shortcut(),
                 })
                 .collect()
         };
@@ -7854,6 +7889,7 @@ impl Render for ChatWindow {
                 .iter()
                 .enumerate()
                 .map(|(i, (s, depth))| {
+                    let sc = alloc_shortcut();
                     self.render_session_row(
                         30_000 + i,
                         s,
@@ -7862,6 +7898,7 @@ impl Render for ChatWindow {
                         true,
                         search_empty,
                         any_subscription_session,
+                        sc,
                         &active_subagents,
                         &active_pr_watches,
                         &chat_titles,
@@ -7896,6 +7933,7 @@ impl Render for ChatWindow {
                                 true,
                                 search_empty,
                                 any_subscription_session,
+                                None,
                                 &active_subagents,
                                 &active_pr_watches,
                                 &chat_titles,
@@ -7937,6 +7975,7 @@ impl Render for ChatWindow {
                         true,
                         search_empty,
                         any_subscription_session,
+                        None,
                         &active_subagents,
                         &active_pr_watches,
                         &chat_titles,
@@ -7965,6 +8004,7 @@ impl Render for ChatWindow {
                 snap.chat_titles = std::sync::Arc::clone(&chat_titles);
                 snap.theme_cfg = std::rc::Rc::clone(&sidebar_theme_cfg);
                 snap.any_subscription_session = any_subscription_session;
+                snap.cmd_held = self.cmd_held;
                 snap.palette = Some(p);
                 snap.is_dark = is_dark;
             }
@@ -8546,6 +8586,43 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.switch_adjacent_chat(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread1, window, cx| {
+                this.handle_jump_to_thread_action(0, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread2, window, cx| {
+                this.handle_jump_to_thread_action(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread3, window, cx| {
+                this.handle_jump_to_thread_action(2, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread4, window, cx| {
+                this.handle_jump_to_thread_action(3, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread5, window, cx| {
+                this.handle_jump_to_thread_action(4, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread6, window, cx| {
+                this.handle_jump_to_thread_action(5, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread7, window, cx| {
+                this.handle_jump_to_thread_action(6, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread8, window, cx| {
+                this.handle_jump_to_thread_action(7, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToThread9, window, cx| {
+                this.handle_jump_to_thread_action(8, window, cx);
+            }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                let held = window.is_window_active()
+                    && ev.modifiers.platform
+                    && !ev.modifiers.shift
+                    && !ev.modifiers.alt;
+                if this.cmd_held != held {
+                    this.cmd_held = held;
+                    cx.notify();
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusProjectPicker, window, cx| {
                 if this.active_presentation.is_some() {

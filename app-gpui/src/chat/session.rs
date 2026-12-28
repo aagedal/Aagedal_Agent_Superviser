@@ -1816,6 +1816,7 @@ impl ChatWindow {
     ) {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
+        self.hovered_sidebar_session = None;
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -1880,6 +1881,7 @@ impl ChatWindow {
             .map(|s| self.display_session_title(s))
             .unwrap_or_else(|| "chat".into());
         self.close_all_header_popovers();
+        self.hovered_sidebar_session = None;
         self.active_modal = Some(ActiveModal::SnoozePicker {
             project_id,
             session_id: chat_id,
@@ -1899,6 +1901,7 @@ impl ChatWindow {
     ) {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
+        self.hovered_sidebar_session = None;
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen

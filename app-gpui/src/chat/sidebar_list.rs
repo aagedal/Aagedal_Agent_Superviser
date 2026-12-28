@@ -178,6 +178,7 @@ pub(super) enum SidebarVirtualItem {
         depth: usize,
         show_project_header: bool,
         in_group: bool,
+        shortcut_index: Option<u8>,
     },
 }
 
@@ -191,6 +192,7 @@ pub(super) struct SidebarListSnapshot {
     pub chat_titles: std::sync::Arc<HashMap<String, String>>,
     pub theme_cfg: Rc<crate::theme::ThemeConfig>,
     pub any_subscription_session: bool,
+    pub cmd_held: bool,
     pub palette: Option<crate::theme::Palette>,
     pub is_dark: bool,
 }
@@ -207,6 +209,8 @@ pub(super) struct SessionRowArgs<'a> {
     pub any_subscription_session: bool,
     pub is_hovered: bool,
     pub in_group: bool,
+    pub shortcut_index: Option<u8>,
+    pub cmd_held: bool,
     pub fixed_height: Option<Pixels>,
     pub active_subagents: &'a HashMap<(String, String), usize>,
     pub active_pr_watches: &'a HashMap<String, PrWatchRecord>,
@@ -236,6 +240,8 @@ pub(super) fn render_shared_session_row(
         any_subscription_session,
         is_hovered,
         in_group,
+        shortcut_index,
+        cmd_held,
         fixed_height,
         active_subagents,
         active_pr_watches,
@@ -377,7 +383,7 @@ pub(super) fn render_shared_session_row(
     let is_focused = existing_focus_handle
         .as_ref()
         .is_some_and(|fh| fh.is_focused(window));
-    let show_more_btn = !is_renaming && !confirming_del && (is_hovered || is_focused || is_menu_open);
+    let show_row_actions = !is_renaming && !confirming_del && (is_hovered || is_focused || is_menu_open);
 
     let drag_ref = ReferencedThread {
         project_id: s.project_id.clone(),
@@ -403,18 +409,95 @@ pub(super) fn render_shared_session_row(
         is_snoozed,
     };
 
-    let render_more_button = || {
+    let render_row_actions = || {
         let btn_params = menu_params.clone();
         let ce_menu = chat_ent.clone();
         let pid_menu = s.project_id.clone();
         let sid_menu = s.id.clone();
-        div()
+
+        let ce_snooze = chat_ent.clone();
+        let pid_snooze = s.project_id.clone();
+        let sid_snooze = s.id.clone();
+
+        let ce_arch = chat_ent.clone();
+        let pid_arch = s.project_id.clone();
+        let sid_arch = s.id.clone();
+
+        h_flex()
             .id(SharedString::from(format!(
-                "{id_prefix}-more-wrap-{}-{}",
+                "{id_prefix}-actions-wrap-{}-{}",
                 s.project_id, s.id
             )))
             .flex_shrink_0()
+            .items_center()
+            .gap(px(1.0))
             .on_click(|_, _, cx| cx.stop_propagation())
+            .when(!is_archived, |row| {
+                row.child(
+                    Button::new(SharedString::from(format!(
+                        "{id_prefix}-snooze-{}-{}",
+                        s.project_id, s.id
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Clock)
+                    .tooltip(if is_snoozed {
+                        "Wake thread (H)"
+                    } else {
+                        "Snooze… (H)"
+                    })
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        ce_snooze.update(cx, |this, cx| {
+                            if is_snoozed {
+                                this.snooze_chat(
+                                    pid_snooze.clone(),
+                                    sid_snooze.clone(),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.open_snooze_picker(
+                                    pid_snooze.clone(),
+                                    sid_snooze.clone(),
+                                    cx,
+                                );
+                            }
+                        });
+                    }),
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-archive-{}-{}",
+                    s.project_id, s.id
+                )))
+                .ghost()
+                .xsmall()
+                .icon(if is_archived {
+                    IconName::ArchiveRestore
+                } else {
+                    IconName::Archive
+                })
+                .tooltip(if is_archived {
+                    "Restore from archive (A)"
+                } else {
+                    "Archive (A)"
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    ce_arch.update(cx, |this, cx| {
+                        this.archive_chat(
+                            pid_arch.clone(),
+                            sid_arch.clone(),
+                            !is_archived,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            )
             .child(
                 Button::new(SharedString::from(format!(
                     "{id_prefix}-more-{}-{}",
@@ -423,7 +506,7 @@ pub(super) fn render_shared_session_row(
                 .ghost()
                 .xsmall()
                 .icon(IconName::Ellipsis)
-                .tooltip("Thread actions")
+                .tooltip("More actions")
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                     build_session_action_menu(menu, btn_params.clone())
                 })
@@ -477,11 +560,16 @@ pub(super) fn render_shared_session_row(
             points.push(("Snoozed".into(), format!("Wakes in / at {until}").into()));
         }
         let hint: SharedString = if is_archived {
-            "Archived · Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
+            "Archived · Click to open · Hover icons or right-click for actions · Drop files to attach".into()
         } else if is_snoozed {
-            "Snoozed · Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
+            "Snoozed · Click to open · Hover icons or right-click for actions · Drop files to attach".into()
+        } else if let Some(n) = shortcut_index {
+            format!(
+                "Click or ⌘{n} to open · Hover icons or right-click for actions · Drop files to attach"
+            )
+            .into()
         } else {
-            "Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
+            "Click to open · Hover icons or right-click for actions · Drop files to attach".into()
         };
         (title, body, points, hint)
     });
@@ -754,7 +842,28 @@ pub(super) fn render_shared_session_row(
                 .into_any_element()
         };
 
-        let compact_right = if show_more_btn {
+        let shortcut_badge = (cmd_held && !is_renaming && !confirming_del)
+            .then_some(shortcut_index)
+            .flatten()
+            .map(|n| {
+                div()
+                    .flex_shrink_0()
+                    .px_1()
+                    .py(px(0.5))
+                    .rounded(crate::design::radius::XS)
+                    .bg(p.accent.opacity(0.16))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.35))
+                    .font_family(crate::design::font::mono())
+                    .text_size(px(9.5))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.accent)
+                    .child(format!("⌘{n}"))
+            });
+
+        let compact_right = if let Some(badge) = shortcut_badge {
+            badge.into_any_element()
+        } else if show_row_actions {
             if awaiting_approval || working_elapsed.is_some() {
                 h_flex()
                     .flex_shrink_0()
@@ -778,10 +887,10 @@ pub(super) fn render_shared_session_row(
                             .child(working_elapsed.clone().unwrap_or_default())
                             .into_any_element()
                     })
-                    .child(render_more_button())
+                    .child(render_row_actions())
                     .into_any_element()
             } else {
-                render_more_button().into_any_element()
+                render_row_actions().into_any_element()
             }
         } else if awaiting_approval {
             div()
@@ -912,7 +1021,25 @@ pub(super) fn render_shared_session_row(
         );
     } else {
         // Comfortable multi-line layout (or inline rename / delete confirmation / search excerpt)
-        let status_right = if awaiting_approval {
+        let status_right = if let Some(n) = (cmd_held && !is_renaming && !confirming_del)
+            .then_some(shortcut_index)
+            .flatten()
+        {
+            div()
+                .flex_shrink_0()
+                .px_1()
+                .py(px(0.5))
+                .rounded(crate::design::radius::XS)
+                .bg(p.accent.opacity(0.16))
+                .border_1()
+                .border_color(p.accent.opacity(0.35))
+                .font_family(crate::design::font::mono())
+                .text_size(px(10.0))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(p.accent)
+                .child(format!("⌘{n}"))
+                .into_any_element()
+        } else if awaiting_approval {
             h_flex()
                 .flex_shrink_0()
                 .items_center()
@@ -1312,7 +1439,7 @@ pub(super) fn render_shared_session_row(
                             })
                         }),
                 )
-                .when(show_more_btn, |row| row.child(render_more_button()))
+                .when(show_row_actions, |row| row.child(render_row_actions()))
                 .into_any_element()
         });
     }
@@ -1629,6 +1756,7 @@ impl SidebarListView {
                 depth,
                 show_project_header,
                 in_group,
+                shortcut_index,
             } => {
                 let is_hovered = self
                     .hovered_session
@@ -1660,6 +1788,8 @@ impl SidebarListView {
                         any_subscription_session: snap.any_subscription_session,
                         is_hovered,
                         in_group: *in_group,
+                        shortcut_index: *shortcut_index,
+                        cmd_held: snap.cmd_held,
                         fixed_height,
                         active_subagents: &snap.active_subagents,
                         active_pr_watches: &snap.active_pr_watches,

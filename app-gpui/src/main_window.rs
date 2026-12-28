@@ -1472,6 +1472,9 @@ impl Render for MainWindow {
             None if mode == AppMode::Server => NavView::Server,
             None => NavView::Chat,
         };
+        self.chat
+            .read(cx)
+            .set_visible_in_main(active_nav == NavView::Chat);
         if active_nav != NavView::Chat {
             self.chat.read(cx).hide_native_preview();
         }
