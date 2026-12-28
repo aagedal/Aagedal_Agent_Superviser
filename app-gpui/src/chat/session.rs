@@ -1817,6 +1817,8 @@ impl ChatWindow {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
         self.hovered_sidebar_session = None;
+        self.open_sidebar_menu_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -1882,6 +1884,8 @@ impl ChatWindow {
             .unwrap_or_else(|| "chat".into());
         self.close_all_header_popovers();
         self.hovered_sidebar_session = None;
+        self.open_sidebar_menu_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         self.active_modal = Some(ActiveModal::SnoozePicker {
             project_id,
             session_id: chat_id,
@@ -1902,6 +1906,8 @@ impl ChatWindow {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
         self.hovered_sidebar_session = None;
+        self.open_sidebar_menu_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         let key = (project_id.clone(), chat_id.clone());
         let entry = self
             .builtin_refresh_gen
@@ -2099,6 +2105,8 @@ impl ChatWindow {
         {
             self.open_sidebar_menu_session = None;
         }
+        self.hovered_sidebar_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
         self.mark_sidebar_user_action();
         self.archived.remove(&acp_cleanup_key);

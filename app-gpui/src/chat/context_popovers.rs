@@ -734,7 +734,14 @@ impl ChatWindow {
             .iter()
             .any(|b| matches!(b, ChatBlock::Assistant { .. } | ChatBlock::ToolCall(_)));
         let runtime_profile_line = (self.show_context_popover && self.engine == ChatEngine::Builtin)
-            .then(|| superviser_backend::agent::detect_local_runtime_profile(bd.size).summary());
+            .then(|| {
+                let slots = self
+                    .backend
+                    .app
+                    .running_parallel_slots(self.selected_model.as_deref());
+                superviser_backend::agent::detect_local_runtime_profile_with_slots(bd.size, slots)
+                    .summary()
+            });
         let prompt_breakdown = (self.show_context_popover && self.engine == ChatEngine::Builtin)
             .then(|| self.prompt_context_breakdown.clone())
             .flatten();

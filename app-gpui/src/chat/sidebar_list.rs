@@ -379,8 +379,6 @@ pub(super) fn render_shared_session_row(
         .cloned();
     let row_opts = theme_cfg.sidebar_rows;
     let compact_row = theme_cfg.sidebar_density == crate::theme::SidebarDensity::Compact
-        && !is_renaming
-        && !confirming_del
         && search_hit.is_none();
 
     let is_focused = existing_focus_handle
@@ -452,6 +450,9 @@ pub(super) fn render_shared_session_row(
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         ce_snooze.update(cx, |this, cx| {
+                            if this.sidebar_click_guarded() {
+                                return;
+                            }
                             if is_snoozed {
                                 this.snooze_chat(
                                     pid_snooze.clone(),
@@ -491,6 +492,9 @@ pub(super) fn render_shared_session_row(
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     ce_arch.update(cx, |this, cx| {
+                        if this.sidebar_click_guarded() {
+                            return;
+                        }
                         this.archive_chat(
                             pid_arch.clone(),
                             sid_arch.clone(),
@@ -783,6 +787,90 @@ pub(super) fn render_shared_session_row(
     }
 
     if compact_row {
+        if confirming_del {
+            let pid_del_yes = s.project_id.clone();
+            let sid_del_yes = s.id.clone();
+            let eng_d = s.engine;
+            let ce_del_yes = chat_ent.clone();
+            let ce_del_no = chat_ent.clone();
+            card = card.child(
+                h_flex()
+                    .id(SharedString::from(format!("{id_prefix}-del-c-{idx}")))
+                    .w_full()
+                    .h(px(20.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.bad)
+                            .truncate()
+                            .child(if has_worktree {
+                                "Delete & worktree?"
+                            } else {
+                                "Delete chat?"
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{id_prefix}-confirm-del-c-{idx}"
+                                )))
+                                .danger()
+                                .xsmall()
+                                .label("Delete")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    ce_del_yes.update(cx, |this, cx| {
+                                        this.delete_chat(
+                                            pid_del_yes.clone(),
+                                            sid_del_yes.clone(),
+                                            eng_d,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{id_prefix}-cancel-del-c-{idx}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ce_del_no.update(cx, |this, cx| {
+                                        this.confirm_delete_chat = None;
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    ),
+            );
+        } else if let Some(input) = rename_input {
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-rename-c-{idx}")))
+                    .w_full()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_key_down(|_, _, cx| cx.stop_propagation())
+                    .child(div().w_full().child(Input::new(&input).xsmall())),
+            );
+        } else {
         let compact_status_dot = if awaiting_approval {
             div()
                 .flex_shrink_0()
@@ -845,7 +933,7 @@ pub(super) fn render_shared_session_row(
                 .into_any_element()
         };
 
-        let shortcut_badge = (cmd_held && !is_renaming && !confirming_del)
+        let shortcut_badge = (cmd_held && !is_renaming && !confirming_del && !is_menu_open)
             .then_some(shortcut_index)
             .flatten()
             .map(|n| {
@@ -1022,6 +1110,7 @@ pub(super) fn render_shared_session_row(
                 )
                 .child(compact_right),
         );
+        }
     } else {
         // Comfortable multi-line layout (or inline rename / delete confirmation / search excerpt)
         let status_right = if let Some(n) = (cmd_held && !is_renaming && !confirming_del)
@@ -1500,6 +1589,14 @@ impl SidebarListView {
             scroll_handle: UniformListScrollHandle::new(),
             hovered_session: None,
             _chat_obs: obs,
+        }
+    }
+
+    /// Clears any tracked hover row inside the virtualized sidebar list (for example when a row
+    /// moves shelves or opens a blocking modal without firing a synthetic mouse-leave event).
+    pub(super) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_session.take().is_some() {
+            cx.notify();
         }
     }
 
