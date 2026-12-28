@@ -150,7 +150,13 @@ impl LinuxSystemCapture {
                         return;
                     }
                 };
-                let mut params = [spa::pod::Pod::from_bytes(&values).unwrap()];
+                let Some(pod) = spa::pod::Pod::from_bytes(&values) else {
+                    let _ = ready_tx.send(Err(anyhow::anyhow!(
+                        "Serialized PipeWire format pod was invalid"
+                    )));
+                    return;
+                };
+                let mut params = [pod];
 
                 if let Err(e) = stream.connect(
                     spa::utils::Direction::Input,

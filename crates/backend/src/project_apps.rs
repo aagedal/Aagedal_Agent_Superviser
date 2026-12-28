@@ -911,6 +911,20 @@ pub fn create_project_app(
             errs.join("; ")
         );
     }
+    let pending_state_bytes = if will_write_state
+        && let Some(ref state_val) = req.initial_state
+    {
+        check_rel_writable(hidden_paths, write_protected_paths, &rel_state)?;
+        reject_symlinks_under_root(&canonical_root, &rel_state)?;
+        let state_bytes = serde_json::to_vec_pretty(state_val)?;
+        if state_bytes.len() > MAX_APP_STATE_BYTES {
+            bail!("Initial app state exceeds maximum allowed size of {MAX_APP_STATE_BYTES} bytes.");
+        }
+        Some(state_bytes)
+    } else {
+        None
+    };
+
     let next_rev = if will_write_state {
         existing_rev.saturating_add(1)
     } else {
@@ -929,13 +943,7 @@ pub fn create_project_app(
     atomic_write_bytes(&canon_dir.join(APP_MANIFEST_FILE), &manifest_bytes)?;
     atomic_write_bytes(&canon_dir.join(&entry), req.html.as_bytes())?;
 
-    if will_write_state && let Some(ref state_val) = req.initial_state {
-        check_rel_writable(hidden_paths, write_protected_paths, &rel_state)?;
-        reject_symlinks_under_root(&canonical_root, &rel_state)?;
-        let state_bytes = serde_json::to_vec_pretty(state_val)?;
-        if state_bytes.len() > MAX_APP_STATE_BYTES {
-            bail!("Initial app state exceeds maximum allowed size of {MAX_APP_STATE_BYTES} bytes.");
-        }
+    if let Some(state_bytes) = pending_state_bytes {
         atomic_write_bytes(&state_path, &state_bytes)?;
     }
 

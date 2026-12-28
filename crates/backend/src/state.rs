@@ -716,6 +716,8 @@ pub struct LoadedModel {
     /// Host RAM bytes occupied by offloaded MoE experts (hybrid VRAM + RAM offloading).
     #[serde(default)]
     pub ram_offload_bytes: u64,
+    /// Number of concurrent inference slots configured for this server (`--parallel N`).
+    pub parallel: u32,
     /// Of system memory, with the conversations it keeps.
     #[serde(skip)]
     ram: u64,
@@ -5307,6 +5309,7 @@ impl App {
                         kv_in_ram: p_fit.kv_in_ram,
                         kv_ram_bytes: p_fit.kv_ram_bytes,
                         ram_offload_bytes: p_fit.ram_offload_bytes,
+                        parallel: 1,
                         ram: p_ram,
                         load_id: 0,
                     });
@@ -5540,16 +5543,21 @@ impl App {
                 };
                 runtime::recommended_parallel_slots(&model.model, &fit, spare_for_slots)
             };
-            let model_memory = base_model_memory.saturating_add(parallel_reserve);
-            let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
+            let (parallel_gpu_reserve, parallel_ram_reserve) =
+                Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
+            let model_memory = base_model_memory.saturating_add(parallel_gpu_reserve);
+            let model_host_ram = hw.host_ram_for(
+                model_memory,
+                fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+            );
             let prompt_cache = if !is_gguf {
                 0
             } else {
                 let extra_ram = hw.host_ram_for(
                     active_mmproj_bytes
                         .saturating_add(draft_reserve)
-                        .saturating_add(parallel_reserve),
-                    engram_ram_reserve,
+                        .saturating_add(parallel_gpu_reserve),
+                    engram_ram_reserve.saturating_add(parallel_ram_reserve),
                 );
                 model.model.prompt_cache_for_hardware(
                     &fit,
@@ -5600,6 +5608,7 @@ impl App {
                     kv_in_ram: fit.kv_in_ram,
                     kv_ram_bytes: fit.kv_ram_bytes,
                     ram_offload_bytes: fit.ram_offload_bytes,
+                    parallel: initial_parallel,
                     ram: model_host_ram
                         .saturating_add(engram_ram_reserve)
                         .saturating_add(prompt_cache),
@@ -6739,33 +6748,38 @@ impl App {
                                     );
                                     config.parallel = 1;
                                     config.kv_unified = false;
-                                    if parallel_reserve > 0 {
-                                        parallel_reserve = 0;
+                                    {
                                         let (_, unloading_ram) = self.unloading_used(id);
                                         let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
-                                        let (_, ram_used) = Self::used(&models, id);
-                                        let ram_used = ram_used.saturating_add(unloading_ram);
-                                        let hw = self.model_hardware();
-                                        let base_mem = fit
-                                            .required
-                                            .saturating_add(mmproj_reserve)
-                                            .saturating_add(draft_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
-                                        let extra_ram = hw.host_ram_for(
-                                            mmproj_reserve.saturating_add(draft_reserve),
-                                            engram_ram_reserve,
-                                        );
-                                        prompt_cache = model.model.prompt_cache_for_hardware(
-                                            &fit,
-                                            &hw,
-                                            hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
-                                        );
-                                        config.prompt_cache = prompt_cache;
-                                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                            m.memory = base_mem;
-                                            m.ram = base_host_ram
-                                                .saturating_add(engram_ram_reserve)
-                                                .saturating_add(prompt_cache);
+                                        if parallel_reserve > 0 {
+                                            parallel_reserve = 0;
+                                            let (_, ram_used) = Self::used(&models, id);
+                                            let ram_used = ram_used.saturating_add(unloading_ram);
+                                            let hw = self.model_hardware();
+                                            let base_mem = fit
+                                                .required
+                                                .saturating_add(mmproj_reserve)
+                                                .saturating_add(draft_reserve);
+                                            let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                            let extra_ram = hw.host_ram_for(
+                                                mmproj_reserve.saturating_add(draft_reserve),
+                                                engram_ram_reserve,
+                                            );
+                                            prompt_cache = model.model.prompt_cache_for_hardware(
+                                                &fit,
+                                                &hw,
+                                                hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
+                                            );
+                                            config.prompt_cache = prompt_cache;
+                                            if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                                m.memory = base_mem;
+                                                m.ram = base_host_ram
+                                                    .saturating_add(engram_ram_reserve)
+                                                    .saturating_add(prompt_cache);
+                                                m.parallel = 1;
+                                            }
+                                        } else if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                            m.parallel = 1;
                                         }
                                     }
                                     config.port = runtime::free_port()?;
@@ -6872,27 +6886,28 @@ impl App {
                                         } else {
                                             spare_gpu_after_draft
                                         };
-                                        let (rec_slots, rec_reserve) = runtime::recommended_parallel_slots(
+                                        runtime::recommended_parallel_slots_capped(
                                             &model.model,
                                             &fit,
                                             spare_for_slots,
-                                        );
-                                        if rec_slots < config.parallel {
-                                            (rec_slots, rec_reserve)
-                                        } else {
-                                            (config.parallel, rec_reserve)
-                                        }
+                                            config.parallel,
+                                        )
                                     } else {
                                         (1, 0)
                                     };
                                     parallel_reserve = next_parallel_reserve;
-                                    let model_memory = base_model_memory.saturating_add(parallel_reserve);
-                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
+                                    let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                        Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
+                                    let model_memory = base_model_memory.saturating_add(parallel_gpu_reserve);
+                                    let model_host_ram = hw.host_ram_for(
+                                        model_memory,
+                                        fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                    );
                                     let extra_ram = hw.host_ram_for(
                                         mmproj_reserve
                                             .saturating_add(draft_reserve)
-                                            .saturating_add(parallel_reserve),
-                                        engram_ram_reserve,
+                                            .saturating_add(parallel_gpu_reserve),
+                                        engram_ram_reserve.saturating_add(parallel_ram_reserve),
                                     );
                                     prompt_cache = model.model.prompt_cache_for_hardware(
                                         &fit,
@@ -6900,7 +6915,7 @@ impl App {
                                         hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                     );
                                     if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram, m.speculative) = (
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram, m.speculative, m.parallel) = (
                                             model_memory,
                                             fit.kv_in_ram,
                                             fit.kv_ram_bytes,
@@ -6909,6 +6924,7 @@ impl App {
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache),
                                             speculative.label(),
+                                            next_parallel,
                                         );
                                     }
                                     drop(models);
@@ -6958,20 +6974,20 @@ impl App {
                                         model.alias,
                                         format_context(ram_fit.context)
                                     );
-                                    let (_, ram_used) = Self::used(&models, id);
-                                    let (_, unloading_ram) = self.unloading_used(id);
+                                    let (gpu_used, ram_used) = Self::used(&models, id);
+                                    let (unloading_gpu, unloading_ram) = self.unloading_used(id);
+                                    let gpu_used = gpu_used.saturating_add(unloading_gpu);
                                     let ram_used = ram_used.saturating_add(unloading_ram);
                                     let hw = self.model_hardware();
                                     fit = ram_fit;
-                                    let model_memory = fit
+                                    let base_model_memory = fit
                                         .required
                                         .saturating_add(mmproj_reserve)
-                                        .saturating_add(draft_reserve)
-                                        .saturating_add(parallel_reserve);
-                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
+                                        .saturating_add(draft_reserve);
+                                    let base_host_ram = hw.host_ram_for(base_model_memory, fit.ram_only_bytes());
                                     if engram_ram_reserve > 0
                                         && ram_used
-                                            .saturating_add(model_host_ram)
+                                            .saturating_add(base_host_ram)
                                             .saturating_add(engram_ram_reserve)
                                             > hw.ram_budget
                                     {
@@ -6982,11 +6998,38 @@ impl App {
                                         config.lazy_engram = LazyEngram::StreamFromDisk;
                                         engram_ram_reserve = 0;
                                     }
+                                    let (next_parallel, next_parallel_reserve) = if config.parallel > 1 {
+                                        let spare_gpu_after_draft = hw
+                                            .model_budget
+                                            .saturating_sub(gpu_used.saturating_add(base_model_memory));
+                                        let spare_ram_after_model = hw.ram_budget.saturating_sub(
+                                            ram_used
+                                                .saturating_add(base_host_ram)
+                                                .saturating_add(engram_ram_reserve),
+                                        );
+                                        let spare_for_slots = spare_gpu_after_draft.min(spare_ram_after_model);
+                                        runtime::recommended_parallel_slots_capped(
+                                            &model.model,
+                                            &fit,
+                                            spare_for_slots,
+                                            config.parallel,
+                                        )
+                                    } else {
+                                        (1, 0)
+                                    };
+                                    parallel_reserve = next_parallel_reserve;
+                                    let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                        Self::split_parallel_reserve(true, &hw, parallel_reserve);
+                                    let model_memory = base_model_memory.saturating_add(parallel_gpu_reserve);
+                                    let model_host_ram = hw.host_ram_for(
+                                        model_memory,
+                                        fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                    );
                                     let extra_ram = hw.host_ram_for(
                                         mmproj_reserve
                                             .saturating_add(draft_reserve)
-                                            .saturating_add(parallel_reserve),
-                                        engram_ram_reserve,
+                                            .saturating_add(parallel_gpu_reserve),
+                                        engram_ram_reserve.saturating_add(parallel_ram_reserve),
                                     );
                                     prompt_cache = model.model.prompt_cache_for_hardware(
                                         &fit,
@@ -6994,7 +7037,7 @@ impl App {
                                         hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
                                     );
                                     if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
-                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram) = (
+                                        (m.memory, m.kv_in_ram, m.kv_ram_bytes, m.ram_offload_bytes, m.ram, m.parallel) = (
                                             model_memory,
                                             true,
                                             fit.kv_ram_bytes,
@@ -7002,6 +7045,7 @@ impl App {
                                             model_host_ram
                                                 .saturating_add(engram_ram_reserve)
                                                 .saturating_add(prompt_cache),
+                                            next_parallel,
                                         );
                                     }
                                     drop(models);
@@ -7009,6 +7053,8 @@ impl App {
                                     config.moe_offload = runtime::MoeOffload::None;
                                     config.context = fit.context;
                                     config.prompt_cache = prompt_cache;
+                                    config.parallel = next_parallel;
+                                    config.kv_unified = next_parallel > 1;
                                     if config.ubatch_size.is_none() {
                                         config.ubatch_size = Some(256);
                                     }
@@ -7023,11 +7069,16 @@ impl App {
                                         mmproj_reserve = 0;
                                         let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
+                                        let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                            Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
                                         let base_mem = fit
                                             .required
                                             .saturating_add(draft_reserve)
-                                            .saturating_add(parallel_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                            .saturating_add(parallel_gpu_reserve);
+                                        let base_host_ram = hw.host_ram_for(
+                                            base_mem,
+                                            fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                        );
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
                                             m.ram = base_host_ram
@@ -7051,17 +7102,22 @@ impl App {
                                             let (_, ram_used) = Self::used(&models, id);
                                             let ram_used = ram_used.saturating_add(unloading_ram);
                                             let hw = self.model_hardware();
+                                            let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                                Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
                                             let base_mem = fit
                                                 .required
                                                 .saturating_add(mmproj_reserve)
                                                 .saturating_add(draft_reserve)
-                                                .saturating_add(parallel_reserve);
-                                            let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                                .saturating_add(parallel_gpu_reserve);
+                                            let base_host_ram = hw.host_ram_for(
+                                                base_mem,
+                                                fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                            );
                                             let extra_ram = hw.host_ram_for(
                                                 mmproj_reserve
                                                     .saturating_add(draft_reserve)
-                                                    .saturating_add(parallel_reserve),
-                                                0,
+                                                    .saturating_add(parallel_gpu_reserve),
+                                                parallel_ram_reserve,
                                             );
                                             prompt_cache = model.model.prompt_cache_for_hardware(
                                                 &fit,
@@ -7090,12 +7146,17 @@ impl App {
                                         engram_ram_reserve = 0;
                                         let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
+                                        let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                            Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
                                         let base_mem = fit
                                             .required
                                             .saturating_add(mmproj_reserve)
                                             .saturating_add(draft_reserve)
-                                            .saturating_add(parallel_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                            .saturating_add(parallel_gpu_reserve);
+                                        let base_host_ram = hw.host_ram_for(
+                                            base_mem,
+                                            fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                        );
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
                                             m.ram = base_host_ram.saturating_add(prompt_cache);
@@ -7124,14 +7185,19 @@ impl App {
                                         let (_, ram_used) = Self::used(&models, id);
                                         let ram_used = ram_used.saturating_add(unloading_ram);
                                         let hw = self.model_hardware();
+                                        let (parallel_gpu_reserve, parallel_ram_reserve) =
+                                            Self::split_parallel_reserve(fit.kv_in_ram, &hw, parallel_reserve);
                                         let base_mem = fit
                                             .required
                                             .saturating_add(mmproj_reserve)
-                                            .saturating_add(parallel_reserve);
-                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                            .saturating_add(parallel_gpu_reserve);
+                                        let base_host_ram = hw.host_ram_for(
+                                            base_mem,
+                                            fit.ram_only_bytes().saturating_add(parallel_ram_reserve),
+                                        );
                                         let extra_ram = hw.host_ram_for(
-                                            mmproj_reserve.saturating_add(parallel_reserve),
-                                            engram_ram_reserve,
+                                            mmproj_reserve.saturating_add(parallel_gpu_reserve),
+                                            engram_ram_reserve.saturating_add(parallel_ram_reserve),
                                         );
                                         prompt_cache = model.model.prompt_cache_for_hardware(
                                             &fit,
@@ -7183,10 +7249,19 @@ impl App {
                     self.emit_status();
                     bail!("{} was unloaded while it loaded", model.model.name);
                 }
+                let active_override_kv = if model.model.arch.eq_ignore_ascii_case("dory2") {
+                    self.model_run_config(id).dory2_override_kv()
+                } else {
+                    Vec::new()
+                };
                 let key = server
                     .as_llama()
                     .and(slot_dir.as_ref())
-                    .and_then(|_| conversations::Key::of(&model.entry_path()?, fit.kv, fit.context));
+                    .and_then(|_| {
+                        conversations::Key::of(&model.entry_path()?, fit.kv, fit.context)
+                            .map(|k| k.with_override_kv(&active_override_kv))
+                    });
+                let active_parallel = server.parallel_slots() as u32;
                 if let (Some(llama), Some(key)) = (server.as_llama(), &key) {
                     let stage = "Restoring saved conversation…".to_string();
                     set_state(LoadState::Loading {
@@ -7221,7 +7296,10 @@ impl App {
                     );
                     self.loading_pids.lock().unwrap().remove(&load_id);
                     self.last_activity.lock().unwrap().insert(id.to_string(), Instant::now());
-                    set_state(LoadState::Running { context: fit.context });
+                    if let Some(m) = self.models.lock().unwrap().iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                        m.parallel = active_parallel;
+                        m.state = LoadState::Running { context: fit.context };
+                    }
                 }
                 self.sync_upstreams().await;
                 cancel_guard.armed = false;
@@ -7556,26 +7634,110 @@ impl App {
         }
 
         let wt_dir = self.paths.worktrees_dir();
-        if let Ok(entries) = std::fs::read_dir(&wt_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-                let canon = std::fs::canonicalize(&path).unwrap_or(path.clone());
-                if !tracked_canons.contains(&canon) {
-                    summary.orphaned_dirs += 1;
-                    summary.total_bytes = summary
-                        .total_bytes
-                        .saturating_add(crate::git::directory_disk_usage_bytes(&canon));
-                }
-            }
+        for canon in Self::collect_orphan_worktree_dirs(&wt_dir, &tracked_canons) {
+            summary.orphaned_dirs += 1;
+            summary.total_bytes = summary
+                .total_bytes
+                .saturating_add(crate::git::directory_disk_usage_bytes(&canon));
         }
 
         summary
+    }
+
+    /// Splits extra `--parallel` slot reserve bytes between `(gpu_bytes, ram_only_bytes)`.
+    /// On discrete GPUs with `--no-kv-offload`, extra slots' KV caches live in host RAM rather
+    /// than GPU VRAM; on unified-memory Macs and GPU-resident KV machines, they come out of the
+    /// GPU/unified budget.
+    fn split_parallel_reserve(kv_in_ram: bool, hw: &Hardware, reserve: u64) -> (u64, u64) {
+        if kv_in_ram && hw.has_discrete_gpu() {
+            (0, reserve)
+        } else {
+            (reserve, 0)
+        }
+    }
+
+    /// Returns the active concurrent inference slot count (`--parallel N`) for the specified
+    /// running model (matched by id or alias, or the first running model when `None`), falling
+    /// back to `1`.
+    pub fn running_parallel_slots(&self, model_id_or_alias: Option<&str>) -> usize {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let picked = match model_id_or_alias {
+            Some(target) => models
+                .iter()
+                .find(|m| {
+                    matches!(m.state, LoadState::Running { .. })
+                        && (m.id == target || m.alias.eq_ignore_ascii_case(target))
+                })
+                .or_else(|| {
+                    models
+                        .iter()
+                        .find(|m| matches!(m.state, LoadState::Running { .. }))
+                }),
+            None => models
+                .iter()
+                .find(|m| matches!(m.state, LoadState::Running { .. })),
+        };
+        picked.map(|m| m.parallel.max(1) as usize).unwrap_or(1)
+    }
+
+    fn is_tracked_worktree_or_ancestor(canon: &Path, tracked_canons: &HashSet<PathBuf>) -> bool {
+        tracked_canons
+            .iter()
+            .any(|t| t == canon || t.starts_with(canon) || canon.starts_with(t))
+    }
+
+    /// Enumerates orphaned leaf worktree directories inside `worktrees_dir`.
+    ///
+    /// Linked worktrees are created two levels deep (`<worktrees_dir>/<project_slug>/<folder_name>`).
+    /// Level-1 `<project_slug>` containers are descended into rather than treated as orphans so
+    /// active/dirty worktrees inside a project container can never be recursively deleted.
+    fn collect_orphan_worktree_dirs(
+        worktrees_dir: &Path,
+        tracked_canons: &HashSet<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let mut orphans = Vec::new();
+        let Ok(entries) = std::fs::read_dir(worktrees_dir) else {
+            return orphans;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            // Legacy flat worktree directly under `worktrees_dir/` (contains `.git`).
+            if canon.join(".git").exists() {
+                if !Self::is_tracked_worktree_or_ancestor(&canon, tracked_canons) {
+                    orphans.push(canon);
+                }
+                continue;
+            }
+            // Standard `<worktrees_dir>/<project_slug>/<worktree_leaf>` layout: inspect leaves only.
+            let Ok(sub_entries) = std::fs::read_dir(&canon) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                let Ok(sub_ft) = sub.file_type() else {
+                    continue;
+                };
+                if sub_ft.is_symlink() || !sub_ft.is_dir() {
+                    continue;
+                }
+                let Ok(sub_canon) = std::fs::canonicalize(&sub_path) else {
+                    continue;
+                };
+                if !Self::is_tracked_worktree_or_ancestor(&sub_canon, tracked_canons) {
+                    orphans.push(sub_canon);
+                }
+            }
+        }
+        orphans
     }
 
     /// Removes linked Git worktrees for archived/settled threads whose archive age meets the
@@ -7713,36 +7875,40 @@ impl App {
                     let mut errs = Vec::new();
                     let min_orphan_age = Duration::from_secs(3600);
                     let sys_now = SystemTime::now();
-                    if let Ok(entries) = std::fs::read_dir(&wt_dir_clone) {
-                        for entry in entries.flatten() {
-                            let path = entry.path();
-                            let Ok(ft) = entry.file_type() else {
-                                continue;
-                            };
-                            if ft.is_symlink() || !ft.is_dir() {
-                                continue;
-                            }
-                            let Ok(canon) = std::fs::canonicalize(&path) else {
-                                continue;
-                            };
-                            if tracked_canons.contains(&canon) {
-                                continue;
-                            }
-                            let mtime = entry
-                                .metadata()
-                                .and_then(|m| m.modified())
-                                .unwrap_or(UNIX_EPOCH);
-                            if sys_now.duration_since(mtime).is_ok_and(|age| age < min_orphan_age) {
-                                continue;
-                            }
-                            let bytes = crate::git::directory_disk_usage_bytes(&canon);
-                            match crate::git::remove_orphan_worktree_dir(&wt_dir_clone, &canon) {
-                                Ok(()) => {
-                                    removed += 1;
-                                    reclaimed = reclaimed.saturating_add(bytes);
+                    let candidates =
+                        Self::collect_orphan_worktree_dirs(&wt_dir_clone, &tracked_canons);
+                    let mut touched_parents: HashSet<PathBuf> = HashSet::new();
+                    for canon in candidates {
+                        // Double-check against tracked worktrees and their ancestors.
+                        if Self::is_tracked_worktree_or_ancestor(&canon, &tracked_canons) {
+                            continue;
+                        }
+                        let mtime = std::fs::metadata(&canon)
+                            .and_then(|m| m.modified())
+                            .unwrap_or(UNIX_EPOCH);
+                        if sys_now.duration_since(mtime).is_ok_and(|age| age < min_orphan_age) {
+                            continue;
+                        }
+                        let parent = canon.parent().map(Path::to_path_buf);
+                        let bytes = crate::git::directory_disk_usage_bytes(&canon);
+                        match crate::git::remove_orphan_worktree_dir(&wt_dir_clone, &canon) {
+                            Ok(()) => {
+                                removed += 1;
+                                reclaimed = reclaimed.saturating_add(bytes);
+                                if let Some(p) = parent {
+                                    touched_parents.insert(p);
                                 }
-                                Err(e) => errs.push(format!("{}: {e:#}", canon.display())),
                             }
+                            Err(e) => errs.push(format!("{}: {e:#}", canon.display())),
+                        }
+                    }
+                    // Clean up now-empty `<project_slug>` containers strictly non-recursively.
+                    let wt_base = std::fs::canonicalize(&wt_dir_clone).ok();
+                    for parent in touched_parents {
+                        if wt_base.as_deref() != Some(parent.as_path())
+                            && !Self::is_tracked_worktree_or_ancestor(&parent, &tracked_canons)
+                        {
+                            let _ = std::fs::remove_dir(&parent);
                         }
                     }
                     (removed, reclaimed, errs)
@@ -9397,6 +9563,7 @@ mod tests {
             kv_in_ram: false,
             kv_ram_bytes: 0,
             ram_offload_bytes: 0,
+            parallel: 1,
             ram,
             load_id: 1,
         };
@@ -9434,10 +9601,14 @@ mod tests {
                 kv_in_ram: false,
                 kv_ram_bytes: 0,
                 ram_offload_bytes: 0,
+                parallel: 3,
                 ram: 1,
                 load_id: 1,
             });
         }
+        assert_eq!(app.running_parallel_slots(Some("qwen3-27b")), 3);
+        assert_eq!(app.running_parallel_slots(Some("m1")), 3);
+        assert_eq!(app.running_parallel_slots(None), 3);
         assert_eq!(app.record_call_start(Some("QWEN3-27B")).as_deref(), Some("m1"));
         assert_eq!(app.active_calls.lock().unwrap().get("m1"), Some(&1));
 
@@ -9817,6 +9988,7 @@ mod tests {
                 kv_in_ram: false,
                 kv_ram_bytes: 0,
                 ram_offload_bytes: 0,
+                parallel: 1,
                 ram: 1,
                 load_id: 1,
             });
@@ -10083,6 +10255,7 @@ mod tests {
             kv_in_ram: false,
             kv_ram_bytes: 0,
             ram_offload_bytes: 0,
+            parallel: 1,
             memory: 8_000_000_000,
             ram: 9_000_000_000,
             state: LoadState::Loading { progress: Some(0.5), stage: Some("Loading weights…".into()) },
@@ -10282,6 +10455,50 @@ mod tests {
         // Dirty and recent worktrees remain untouched.
         assert!(wt_old_dirty.path.exists());
         assert!(wt_recent.path.exists());
+
+        // Orphan sweep must inspect level-2 leaves only and NEVER delete the `<project_slug>`
+        // container holding active/dirty worktrees, even when the container is >1h old.
+        let tracked_canons: HashSet<PathBuf> = app
+            .all_chat_worktrees()
+            .into_iter()
+            .filter_map(|(_, _, wt)| std::fs::canonicalize(&wt.path).ok())
+            .collect();
+        assert!(
+            App::collect_orphan_worktree_dirs(&worktrees, &tracked_canons).is_empty(),
+            "active/tracked level-2 worktrees inside <project_slug> must not be reported as orphans"
+        );
+
+        let proj_container = wt_recent.path.parent().unwrap();
+        let orphan_leaf = proj_container.join("stale-orphan-abc123");
+        std::fs::create_dir_all(&orphan_leaf).unwrap();
+        std::fs::write(orphan_leaf.join("leftover.txt"), "old orphan\n").unwrap();
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
+        let old_times = std::fs::FileTimes::new().set_modified(two_hours_ago);
+        let _ = std::fs::File::open(&orphan_leaf)
+            .and_then(|f| f.set_times(old_times));
+        let _ = std::fs::File::open(proj_container)
+            .and_then(|f| f.set_times(old_times));
+
+        let found_orphans = App::collect_orphan_worktree_dirs(&worktrees, &tracked_canons);
+        assert_eq!(found_orphans.len(), 1);
+        assert_eq!(
+            found_orphans[0],
+            std::fs::canonicalize(&orphan_leaf).unwrap()
+        );
+
+        let orphan_report = app
+            .cleanup_archived_worktrees_in(&worktrees, true, false)
+            .await;
+        assert_eq!(orphan_report.removed_orphans, 1, "report={orphan_report:?}");
+        assert!(!orphan_leaf.exists(), "aged orphan leaf should be removed");
+        assert!(
+            wt_old_dirty.path.exists(),
+            "dirty tracked worktree inside aged project container must survive orphan sweep"
+        );
+        assert!(
+            wt_recent.path.exists(),
+            "recent tracked worktree inside aged project container must survive orphan sweep"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

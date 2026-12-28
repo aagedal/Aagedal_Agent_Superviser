@@ -1177,12 +1177,24 @@ pub fn effective_web_search_config(
 }
 
 /// Probes live host RAM and computes Entropy's adaptive local [`RuntimeProfile`] for a given
-/// context window (used in turn setup and the Chat context popover).
-///
-/// Agent Superviser launches `llama-server` with `--parallel 1` (single KV-cache slot), so we
-/// pass `Some(1)` to reflect single-slot sequential sub-agent concurrency accurately.
+/// context window and active concurrent slot count (used in turn setup and the Chat context
+/// popover).
+pub fn detect_local_runtime_profile_with_slots(
+    context_window: u64,
+    total_slots: usize,
+) -> RuntimeProfile {
+    RuntimeProfile::from_signals_with_slots(
+        true,
+        context_window,
+        probe_host_memory(),
+        Some(total_slots.max(1)),
+    )
+}
+
+/// Probes live host RAM and computes Entropy's adaptive local [`RuntimeProfile`] assuming a
+/// single KV-cache slot.
 pub fn detect_local_runtime_profile(context_window: u64) -> RuntimeProfile {
-    RuntimeProfile::from_signals_with_slots(true, context_window, probe_host_memory(), Some(1))
+    detect_local_runtime_profile_with_slots(context_window, 1)
 }
 
 /// Applies trusted Entropy endpoint options (`first_step_effort`, `reasoning_summary`,
@@ -4310,10 +4322,11 @@ async fn run_project_turn(
     );
     endpoint.reasoning_effort = reasoning_effort;
 
-    // Agent Superviser runs local `llama-server` instances with `--parallel 1` so one slot owns
-    // the full sized context window; inform Entropy's KV-cache slot tracker so `RuntimeProfile`
-    // and sub-agent requests avoid probing/retrying `id_slot: 1`.
-    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
+    // Inform Entropy's KV-cache slot tracker of the running server's actual `--parallel` slot
+    // count so `RuntimeProfile` enables parallel sub-agent concurrency when headroom allows and
+    // avoids probing extra slots when running single-slot.
+    let local_slots = app.running_parallel_slots(Some(model_alias));
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, local_slots);
 
     let runtime_profile = RuntimeProfile::detect(&endpoint);
     let read_tracker = session.file_tracker();
@@ -5919,7 +5932,8 @@ async fn run_subagent(
     if !parent_request_overrides.is_empty() {
         endpoint = endpoint.with_request_overrides(parent_request_overrides.clone());
     }
-    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
+    let local_slots = app.running_parallel_slots(Some(&endpoint.model));
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, local_slots);
 
     let observer: Arc<dyn SubagentObserver> = Arc::new(BackendSubagentObserver {
         app: Arc::clone(&app),
@@ -6675,7 +6689,8 @@ pub async fn run_fresh_review(
         store: ChatStore::in_data_dir(&app.paths.data),
         project_id: project.id.clone(),
     };
-    entropy::wire::record_local_total_slots(&endpoint.completions_url, 1);
+    let local_slots = app.running_parallel_slots(Some(&endpoint.model));
+    entropy::wire::record_local_total_slots(&endpoint.completions_url, local_slots);
     let profile = RuntimeProfile::detect(&endpoint);
     let mut budget = SubagentBudget::for_profile(&profile, SubagentMode::ReadOnly);
     budget.max_steps = budget.max_steps.clamp(4, 12);

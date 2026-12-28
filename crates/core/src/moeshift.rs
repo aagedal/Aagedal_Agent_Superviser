@@ -352,6 +352,16 @@ fn verify_moeshift_archive_sha256(
     Ok(())
 }
 
+fn is_likely_prebuilt_binary_archive(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "-macos", "_macos", "-darwin", "_darwin", "-arm64", "_arm64", "-aarch64", "_aarch64",
+        "-x86_64", "_x86_64", "-x64", "_x64", "-bin", "_bin", "-linux", "_linux", "-win", "_win",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 fn select_latest_moeshift_release(releases: &[GitHubRelease]) -> Option<MoeshiftRelease> {
     let pinned = pinned_moeshift_source();
     let mut best: Option<MoeshiftRelease> = None;
@@ -363,7 +373,10 @@ fn select_latest_moeshift_release(releases: &[GitHubRelease]) -> Option<Moeshift
             .assets
             .iter()
             .find_map(|a| {
-                if !is_safe_asset_name(&a.name) || !a.name.ends_with(".tar.gz") {
+                if !is_safe_asset_name(&a.name)
+                    || !a.name.ends_with(".tar.gz")
+                    || is_likely_prebuilt_binary_archive(&a.name)
+                {
                     return None;
                 }
                 let expected_url = format!("{DOWNLOAD_PREFIX}{}/{}", r.tag_name, a.name);
@@ -459,6 +472,13 @@ async fn download_and_build_moeshift(
         .context("parsing GitHub MoEShift releases response")?;
 
     let latest = select_latest_moeshift_release(&releases)
+        .or_else(|| {
+            pinned_moeshift_source().map(|(tag, tarball_url, sha256)| MoeshiftRelease {
+                tag,
+                tarball_url,
+                sha256,
+            })
+        })
         .context("no SHA-256 verified MoEShift release found on GitHub")?;
 
     if only_if_newer
@@ -1983,6 +2003,20 @@ mod tests {
             assets: vec![],
         }];
         assert_eq!(select_latest_moeshift_release(&unverified_only), None);
+
+        // Skips prebuilt platform binary tarballs when searching for a source archive.
+        let binary_only = vec![GitHubRelease {
+            tag_name: "v9.9.9".into(),
+            draft: false,
+            assets: vec![GitHubAsset {
+                name: "moeshift-v9.9.9-macos-arm64.tar.gz".into(),
+                browser_download_url: format!(
+                    "{DOWNLOAD_PREFIX}v9.9.9/moeshift-v9.9.9-macos-arm64.tar.gz"
+                ),
+                digest: Some(format!("sha256:{sha_11}")),
+            }],
+        }];
+        assert_eq!(select_latest_moeshift_release(&binary_only), None);
     }
 
     #[test]
