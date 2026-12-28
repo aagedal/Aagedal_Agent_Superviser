@@ -606,7 +606,7 @@ impl ChatWindow {
             let active_ts = self.effective_toolset();
             push_action(
                 &format!("Inspect active toolset ({})", active_ts.preset_label()),
-                Some("Show enabled Entropy v0.19.0 tools and schema budget (/tools)"),
+                Some("Show enabled Entropy tools and schema budget (/tools)"),
                 None,
                 IconName::Wrench,
                 "tools toolset preset apply_patch git_read memory board swarm",

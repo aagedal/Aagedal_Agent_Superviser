@@ -27,18 +27,22 @@ pub const DEFAULT_SPEC_DRAFT_N_MAX: u32 = 2;
 pub const MAX_PARALLEL_SLOTS: u32 = 4;
 
 /// Chooses `(parallel_slots, extra_slot_reserve_bytes)` for a GGUF `llama-server` instance
-/// given remaining GPU/unified memory headroom (`spare_budget`).
+/// given remaining GPU/unified memory headroom (`spare_budget`), capped at `max_slots`
+/// (which itself is clamped to `1..=MAX_PARALLEL_SLOTS`).
 ///
 /// With `--kv-unified`, full-attention KV cells are shared dynamically across slots up to
 /// `--ctx-size`, while sliding-window caches (`kv_fixed_bytes`), linear-attention recurrent
 /// states, and batched scratch scale per slot. Leaves at least 512 MiB of headroom untouched so
 /// tight models stay at 1 slot instead of risking OOM.
-pub fn recommended_parallel_slots(
+pub fn recommended_parallel_slots_capped(
     model: &crate::catalog::CatalogModel,
     fit: &crate::catalog::Fit,
     spare_budget: u64,
+    max_slots: u32,
 ) -> (u32, u64) {
-    if !model.format.is_gguf()
+    let cap = max_slots.clamp(1, MAX_PARALLEL_SLOTS);
+    if cap <= 1
+        || !model.format.is_gguf()
         || fit.ram_offload_bytes > 0
         || model.arch.eq_ignore_ascii_case("dory2")
     {
@@ -51,8 +55,18 @@ pub fn recommended_parallel_slots(
     }
     let fixed_per_slot = fit.kv.bytes(model.kv_fixed_bytes);
     let per_extra_slot = fixed_per_slot.max(256 << 20).saturating_add(128 << 20);
-    let extra = (usable / per_extra_slot).min(u64::from(MAX_PARALLEL_SLOTS - 1)) as u32;
+    let extra = (usable / per_extra_slot).min(u64::from(cap - 1)) as u32;
     (1 + extra, u64::from(extra).saturating_mul(per_extra_slot))
+}
+
+/// Chooses `(parallel_slots, extra_slot_reserve_bytes)` for a GGUF `llama-server` instance
+/// given remaining GPU/unified memory headroom (`spare_budget`).
+pub fn recommended_parallel_slots(
+    model: &crate::catalog::CatalogModel,
+    fit: &crate::catalog::Fit,
+    spare_budget: u64,
+) -> (u32, u64) {
+    recommended_parallel_slots_capped(model, fit, spare_budget, MAX_PARALLEL_SLOTS)
 }
 
 /// Extra headroom reserved beyond a companion draft file's weights for its KV cache and buffers.
@@ -579,6 +593,7 @@ pub struct LlamaServer {
     pub port: u16,
     pub alias: String,
     pub context: u64,
+    pub parallel: u32,
     api_key: Option<String>,
     _ephemeral_key_file: Option<crate::secrets::EphemeralKeyFile>,
     client: reqwest::Client,
@@ -1319,6 +1334,7 @@ impl LlamaServer {
             port: config.port,
             alias: config.alias,
             context: config.context,
+            parallel: config.parallel.max(1),
             api_key: Some(api_key),
             _ephemeral_key_file: None,
             client,
@@ -1574,6 +1590,14 @@ impl ModelServer {
         match self {
             Self::Llama(s) => Some(s),
             Self::Mlx(_) | Self::Splash(_) | Self::Moeshift(_) | Self::Basalt(_) => None,
+        }
+    }
+
+    /// Number of concurrent inference slots this server was launched with.
+    pub fn parallel_slots(&self) -> usize {
+        match self {
+            Self::Llama(s) => s.parallel.max(1) as usize,
+            Self::Mlx(_) | Self::Splash(_) | Self::Moeshift(_) | Self::Basalt(_) => 1,
         }
     }
 }

@@ -102,6 +102,7 @@ impl ChatWindow {
             return false;
         };
         self.cmd_held = false;
+        self.open_sidebar_menu_session = None;
         self.close_all_header_popovers();
         self.mark_sidebar_user_action();
         self.sidebar_list_view
@@ -142,6 +143,9 @@ impl ChatWindow {
     ) {
         self.mark_sidebar_user_action();
         self.bump_sidebar_partition_gen();
+        self.open_sidebar_menu_session = None;
+        self.hovered_sidebar_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         let key = (project_id.clone(), session_id.clone());
         let next = !self.pinned.contains(&key);
         let mut clear_archived = false;
@@ -1443,6 +1447,9 @@ impl ChatWindow {
             .find(|s| s.project_id == project_id && s.id == session_id)
             .map(|s| self.display_session_title(s))
             .unwrap_or_default();
+        self.open_sidebar_menu_session = None;
+        self.hovered_sidebar_session = None;
+        self.sidebar_list_view.update(cx, |v, cx| v.clear_hover(cx));
         self.renaming_session = Some((project_id, session_id));
         self.rename_session_input.update(cx, |s, cx| {
             s.set_value(current, window, cx);
@@ -1612,7 +1619,7 @@ impl ChatWindow {
                     return true;
                 }
             }
-            return true;
+            return !mods.platform && !mods.control;
         }
 
         // -3.5. Integrated GPUI Presentation Mode handles slide navigation and traps typing

@@ -813,7 +813,23 @@ pub fn import_from_t3_code(
                 }
 
                 let chat_id = deterministic_imported_chat_id(&thread.thread_id);
-                let already_exists = store.load(sup_project_id, &chat_id).is_ok();
+                let existing = store.load(sup_project_id, &chat_id).ok();
+                if let Some(ref existing_chat) = existing {
+                    // Never clobber follow-up messages or edits added locally inside Agent
+                    // Superviser: only refresh when the existing transcript is still an exact
+                    // prefix of the T3 Code transcript.
+                    let local_diverged = existing_chat.messages.len() > msgs.len()
+                        || existing_chat.messages.iter().zip(msgs.iter()).any(|(em, tm)| {
+                            em.get("role").and_then(|v| v.as_str()) != Some(tm.role.as_str())
+                                || em.get("content").and_then(|v| v.as_str())
+                                    != Some(tm.text.as_str())
+                        });
+                    if local_diverged {
+                        report.threads_skipped += 1;
+                        continue;
+                    }
+                }
+                let already_exists = existing.is_some();
                 let mut chat = Chat::new(sup_project_id);
                 chat.id = chat_id.clone();
                 if !thread.title.trim().is_empty() {
@@ -1145,6 +1161,29 @@ mod tests {
         assert_eq!(report2.threads_updated, 2);
         let imp_sum2 = app.imported_usage_summary(UsagePeriod::AllTime);
         assert_eq!(imp_sum2.total_tokens(), 6500);
+
+        // Appending a local follow-up message in Agent Superviser must prevent subsequent T3
+        // re-imports from wiping local progress.
+        let sup_proj_id = app.settings.lock().unwrap().projects[0].id.clone();
+        let store = ChatStore::in_data_dir(&app.paths.data);
+        let imported_id = deterministic_imported_chat_id("th-1");
+        let mut local_chat = store.load(&sup_proj_id, &imported_id).unwrap();
+        let orig_len = local_chat.messages.len();
+        local_chat.messages.push(json!({
+            "role": "user",
+            "content": "Follow-up written in Agent Superviser",
+        }));
+        store.save(&mut local_chat).unwrap();
+
+        let report3 = import_from_t3_code(&app, &t3_dir, T3ImportOptions::default()).unwrap();
+        assert_eq!(report3.threads_skipped, 1);
+        assert_eq!(report3.threads_updated, 1);
+        let preserved = store.load(&sup_proj_id, &imported_id).unwrap();
+        assert_eq!(preserved.messages.len(), orig_len + 1);
+        assert_eq!(
+            preserved.messages.last().and_then(|m| m.get("content")).and_then(|v| v.as_str()),
+            Some("Follow-up written in Agent Superviser")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

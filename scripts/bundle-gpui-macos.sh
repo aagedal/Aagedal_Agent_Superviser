@@ -73,7 +73,7 @@ done
 if [ "$DO_BUILD" -eq 1 ]; then
   BUILD_ARGS=(-p agent-superviser-gpui)
   if [ "$PROFILE" = "release" ]; then
-    BUILD_ARGS+=(--release)
+    BUILD_ARGS+=(--release --locked)
   fi
   if [ -n "$TARGET" ]; then
     BUILD_ARGS+=(--target "$TARGET")

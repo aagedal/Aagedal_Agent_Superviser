@@ -8638,7 +8638,8 @@ impl Render for ChatWindow {
                 let held = window.is_window_active()
                     && ev.modifiers.platform
                     && !ev.modifiers.shift
-                    && !ev.modifiers.alt;
+                    && !ev.modifiers.alt
+                    && !ev.modifiers.control;
                 if this.cmd_held != held {
                     this.cmd_held = held;
                     cx.notify();

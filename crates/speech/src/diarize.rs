@@ -119,11 +119,24 @@ pub fn diarize_segments(
 
     // Segments with at least 12 active speech frames (~120ms+ of speech) drive clustering;
     // very short interjections attach to the best cluster afterward.
+    // Cap the core set used for O(N^2) agglomerative clustering so multi-hour meetings with
+    // tens of thousands of VAD segments never allocate hundreds of megabytes for `sim_mat`;
+    // the nearest-centroid pass below assigns all remaining segments in O(N * K).
+    const MAX_CORE_SEGMENTS: usize = 2_048;
     let mut core_positions: Vec<usize> = Vec::new();
     for (pos, (emb, &frames)) in raw_embeddings.iter().zip(&active_frames_counts).enumerate() {
         if emb.is_some() && frames >= 12 {
             core_positions.push(pos);
         }
+    }
+    if core_positions.len() > MAX_CORE_SEGMENTS {
+        core_positions.sort_by(|&a, &b| {
+            active_frames_counts[b]
+                .cmp(&active_frames_counts[a])
+                .then_with(|| a.cmp(&b))
+        });
+        core_positions.truncate(MAX_CORE_SEGMENTS);
+        core_positions.sort_unstable();
     }
 
     if core_positions.len() < 2 {

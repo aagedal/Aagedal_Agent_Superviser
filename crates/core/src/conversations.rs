@@ -42,13 +42,27 @@ pub struct Key {
     pub modified: u64,
     pub kv: KvType,
     pub context: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub override_kv: Vec<String>,
 }
 
 impl Key {
     pub fn of(model: &Path, kv: KvType, context: u64) -> Option<Self> {
         let meta = std::fs::metadata(model).ok()?;
         let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
-        Some(Self { model: model.to_path_buf(), size: meta.len(), modified, kv, context })
+        Some(Self {
+            model: model.to_path_buf(),
+            size: meta.len(),
+            modified,
+            kv,
+            context,
+            override_kv: Vec::new(),
+        })
+    }
+
+    pub fn with_override_kv(mut self, override_kv: &[String]) -> Self {
+        self.override_kv = override_kv.to_vec();
+        self
     }
 }
 
@@ -350,7 +364,14 @@ mod tests {
     }
 
     fn key(context: u64) -> Key {
-        Key { model: "/m/a.gguf".into(), size: 1, modified: 2, kv: KvType::Q8, context }
+        Key {
+            model: "/m/a.gguf".into(),
+            size: 1,
+            modified: 2,
+            kv: KvType::Q8,
+            context,
+            override_kv: Vec::new(),
+        }
     }
 
     /// A conversation as [`Conversations::save`] leaves it, `age` seconds after it was used.
@@ -367,6 +388,11 @@ mod tests {
         assert_eq!(c.restorable("model-a", &key(65_536)), Some(Conversations::file_name("model-a")));
         // Loaded at another context: deleted, not loaded.
         assert_eq!(c.restorable("model-a", &key(32_768)), None);
+        assert_eq!(c.summary().count, 0);
+        // Loaded with different --override-kv (e.g. Dory 2.0 loop/KV setting): deleted, not loaded.
+        put(&c, "model-a", 10, 0);
+        let with_override = key(65_536).with_override_kv(&["dory2.num_loops=int:3".to_string()]);
+        assert_eq!(c.restorable("model-a", &with_override), None);
         assert_eq!(c.summary().count, 0);
         std::fs::remove_dir_all(&c.dir).ok();
     }

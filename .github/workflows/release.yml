@@ -28,6 +28,7 @@ env:
   TARGET: aarch64-apple-darwin
   RELEASE_TAG: ${{ inputs.tag }}
   MACOSX_DEPLOYMENT_TARGET: "13.0"
+  RUST_TOOLCHAIN: "1.100.1"
 
 jobs:
   build:
@@ -80,7 +81,8 @@ jobs:
 
       - name: Install Rust
         run: |
-          rustup update stable
+          rustup toolchain install "${{ env.RUST_TOOLCHAIN }}" --profile minimal --component clippy
+          rustup default "${{ env.RUST_TOOLCHAIN }}"
           rustup target add "$TARGET"
 
       - name: Run workspace lints and tests
