@@ -2,6 +2,23 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.1.0] - 2026-12-28
+
+### Built-in Entropy (`v0.20.1`), Local Runtimes & Model Catalog
+- **Upgraded Entropy harness (`v0.16.0` → `v0.20.1`)**: Updates the embedded `entropy` crate and `EMBEDDED_VERSION` to `0.20.1`, adding composable `ToolSet` presets (`/tools`, per-model `[model_tools]`), opt-in `apply_patch`, `git_read`, `memory`, `board`, and async `swarm` workers, per-server MCP tool enable/disable, automatic oversized image resizing (`2048px` default, also applied to external ACP harnesses), one-click Export and queued Compact in Context popovers, and `v0.20.0`/`v0.20.1` approval, sandbox, symlink, `apply_patch`, repetition-spiral, and multi-thread isolation hardening (#112, #120).
+- **Auto-scaled `llama-server` parallel slots with unified KV**: Automatically scales GGUF `llama-server` to `--parallel 1..=4 --kv-unified` when GPU/unified memory headroom allows, with automatic single-slot fallback, discrete-GPU host-RAM accounting, and live slot count reporting into Entropy's `RuntimeProfile` (#126).
+- **Splash 1.9.3, MoEShift `v0.1.0-alpha.13`, `llama.cpp` `b13721` & Dory 2.0**: Adds Splash 1.9.2/1.9.3 support (4-bit KV, SSD streaming floor, live GPU share, resilient startup retries, cache cleanup, dated log parsing), upgrades MoEShift to upstream `davide-troiani/moeshift` `v0.1.0-alpha.13` and bundled `llama.cpp` to `b13721`, adds **Dory 2.0** (`--override-kv` loop count and `last_loop` KV controls with slot cache invalidation) and **Muse Glimmer 1.5**, and fixes `glm-loop` MLA KV sizing and `Old_Support` quant deduplication (#112, #117, #125, #126).
+
+### Workspace Apps, Workflow, Chat & Terminal Upgrades
+- **Sandboxed Workspace Apps & durable run recovery**: Adds interactive `.superviser/apps/<slug>/` workspace apps with optimistic state revisions and JSON Schema validation, durable crash-recovery run tracking with `ReplayPolicy` classification across all Superviser tool providers, and dynamic `/v1/superviser/policy` guard discovery (#113, #116).
+- **Thread Snooze, `#` PR autocomplete & sidebar ergonomics**: Adds T3 Code-style thread snooze with presets, sidebar shelf, and auto-wake; `#` contextual PR autocomplete prioritizing open PRs; simplified sidebar rows with context menu, hover ellipsis, direct Snooze/Archive hover icons, and `⌘1`–`⌘9` thread jumps; thread relocation, rewind prompt restore, and per-project GitHub account override; composer `/secret` chips with paste-time key detection and turn-scoped masking; and composer busy-queueing & focus fixes (#115, #116, #123, #124, #125, #126).
+- **Files, Terminal, MCP & Usage**: Adds quick-view inline-edit file modal with line-range quoting and copy-to-clipboard; `⌘F` terminal search, inline clickable preview/file links, and OSC 7501 Program Status Protocol tab badges; on-demand lazy MCP startup with schema caching and idle reaping; persistent daily usage history with local impact summary; archived worktree auto-cleanup; T3 Code userdata importer; and Pi Roam Connect guide (#113, #115, #116, #121).
+
+### Performance, Cross-Platform CI & Pre-Release Bug Fixes
+- **UI & backend performance**: Precomputes Diff Review syntax/intraline layouts, offloads filesystem/JSON/file-viewer lexing off the UI thread, unifies `ActiveModal`, virtualizes heavy views, eliminates per-frame clones, uses O(1) subagent lookups, and hardens ACP/SSE/reader/diarizer hot paths (#118, #119, #122).
+- **Security, reliability & cross-platform fixes**: Isolates Rex terminal multiplexer in Seatbelt and guard self-protection; hardens `git_guard`, inline interpreter rules, macOS updater, HTTP clients, AudioPlayer locking, resampler anti-aliasing, PDF/ZIP/deck bounds, and Linux/Windows CI builds (#116, #121, #124).
+- **Final pre-release bug fixes**: Fixed level-2 `<project_slug>/<worktree>` walking in archived-worktree orphan cleanup and storage summary so active/dirty worktrees inside aged project containers are never deleted; fixed Compact sidebar inline Delete confirmation and Rename input clipping in `uniform_list`; restored Sidebar Shift Guard on hover Snooze/Archive buttons, cleared stale virtualized hover and dropdown menu states across shelf/modal transitions, and fixed `SnoozePicker` OS shortcut passthrough and `Ctrl+⌘` badge flashing; preserved locally edited/continued chats on T3 Code re-import; capped speaker diarization clustering core segments at 2,048 and removed an unchecked Linux PipeWire `.unwrap()`; added MoEShift pinned-source fallback and prebuilt binary archive filtering; validated Workspace App `initial_state` before writing manifest/HTML; and pinned `RUST_TOOLCHAIN` + `--locked` release builds.
+
 ## [1.0.3] - 2026-12-23
 
 ### macOS In-App Updater Fix
