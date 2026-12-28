@@ -34,3 +34,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # speeds up incremental `cargo run` links and silences the macOS `ld` `__eh_frame` warning.
 [profile.dev.package."*"]
 debug = "line-tables-only"
+
+# Strip symbols and enable thin LTO in release builds to reduce app bundle and update size.
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

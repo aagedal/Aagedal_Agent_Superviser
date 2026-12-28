@@ -28,6 +28,7 @@ PASSWORD_FILE=""
 NO_BUILD=0
 NO_NOTARIZE=0
 DRAFT_RELEASE=0
+WITH_MLX=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -65,6 +66,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --draft-release)
       DRAFT_RELEASE=1
+      shift
+      ;;
+    --with-mlx)
+      WITH_MLX=1
       shift
       ;;
     *)
@@ -203,6 +208,9 @@ except Exception:
 BUNDLE_ARGS=(--release --target "$TARGET")
 if [ "$NO_BUILD" -eq 1 ]; then
   BUNDLE_ARGS+=(--no-build)
+fi
+if [ "$WITH_MLX" -eq 1 ]; then
+  BUNDLE_ARGS+=(--with-mlx)
 fi
 
 "$ROOT/scripts/bundle-gpui-macos.sh" "${BUNDLE_ARGS[@]}"
@@ -343,10 +351,11 @@ DMG_PATH="$DIST_DIR/$DMG_NAME"
 echo "Creating $DMG_PATH..."
 # macOS 27+ deprecates `hdiutil create` in favor of `diskutil image create from`;
 # fall back to `hdiutil create` on older macOS (e.g. macOS 15 CI runners).
+# Use ULMO (LZMA, supported on macOS 10.15+) for substantially smaller DMGs than UDZO (zlib).
 if [[ "$(diskutil image create from --help 2>&1 || true)" == *"--volumeName"* ]]; then
   rm -f "$DMG_PATH"
   diskutil image create from \
-    --format UDZO \
+    --format ULMO \
     --volumeName "Agent Superviser" \
     "$STAGE" \
     "$DMG_PATH"
@@ -355,8 +364,7 @@ else
     -volname "Agent Superviser" \
     -srcfolder "$STAGE" \
     -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
+    -format ULMO \
     "$DMG_PATH"
 fi
 

@@ -1489,7 +1489,7 @@ pub fn format_badge(
             p.accent.opacity(0.45),
             p.accent,
             "MLX · Apple Silicon native",
-            "Runs directly on Apple Silicon unified Metal memory with zero CPU↔GPU copies via the bundled mlx-lm runtime.",
+            "Runs directly on Apple Silicon unified Metal memory with zero CPU↔GPU copies via the managed mlx-lm runtime (installed automatically on first use).",
         ),
         ModelFormat::Gguf => (
             "GGUF",

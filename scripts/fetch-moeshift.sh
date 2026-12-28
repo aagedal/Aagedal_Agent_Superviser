@@ -74,10 +74,13 @@ marker = os.path.join(binaries_dir, f".{folder}.sha256")
 version_file = os.path.join(dest, "VERSION")
 os.makedirs(binaries_dir, exist_ok=True)
 
+# Bump stamp suffix when build/strip flags change so cached binaries rebuild cleanly.
+cache_stamp = f"{expected_sha}:stripped-v1"
+
 if (
     os.path.isfile(os.path.join(dest, "moeshift"))
     and os.path.isfile(marker)
-    and open(marker, "r", encoding="utf-8").read().strip() == expected_sha
+    and open(marker, "r", encoding="utf-8").read().strip() == cache_stamp
 ):
     if version and (
         not os.path.isfile(version_file)
@@ -160,6 +163,10 @@ with tempfile.TemporaryDirectory(prefix="superviser-moeshift-") as tmp:
         dst_bin = os.path.join(staged, "moeshift")
         shutil.copy2(built_bin, dst_bin)
         os.chmod(dst_bin, os.stat(dst_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if shutil.which("strip"):
+            subprocess.run(["strip", "-S", "-x", dst_bin], check=True)
+            if shutil.which("codesign"):
+                subprocess.run(["codesign", "--force", "--sign", "-", dst_bin], check=True)
 
         license_src = os.path.join(src_root, "LICENSE")
         if os.path.isfile(license_src):
@@ -177,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix="superviser-moeshift-") as tmp:
         os.replace(staged, dest)
         staged = None
         with open(marker, "w", encoding="utf-8") as f:
-            f.write(expected_sha + "\n")
+            f.write(cache_stamp + "\n")
     finally:
         if staged and os.path.exists(staged):
             shutil.rmtree(staged, ignore_errors=True)

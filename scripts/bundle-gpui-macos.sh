@@ -5,13 +5,16 @@ set -euo pipefail
 # (`target/[<target>/]{debug,release}/Agent Superviser.app`) with `AppIcon.icns`,
 # `Info.plist`, bundled `Contents/Resources/llama.cpp/` (`llama-server` + dylibs),
 # bundled `Contents/Resources/kiwix/` (`kiwix-serve` for offline ZIM knowledge libraries),
-# and (on Apple Silicon) bundled `Contents/Resources/mlx/` (standalone Python + `mlx-lm` + `uv`).
+# and (on Apple Silicon) bundled `Contents/Resources/moeshift/` and `Contents/Resources/whisper.cpp/`.
+# The Apple Silicon MLX runtime (`mlx-lm` + standalone Python) installs automatically on demand
+# on first use to keep release/update DMGs small; pass `--with-mlx` to bundle it offline.
 #
 # Usage:
 #   ./scripts/bundle-gpui-macos.sh                                             # build + bundle debug app
 #   ./scripts/bundle-gpui-macos.sh --release                                   # build + bundle release app
 #   ./scripts/bundle-gpui-macos.sh --release --target aarch64-apple-darwin
-#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama --no-kiwix --no-mlx   # re-bundle existing binary offline
+#   ./scripts/bundle-gpui-macos.sh --release --with-mlx                        # also bundle MLX runtime offline
+#   ./scripts/bundle-gpui-macos.sh --no-build --no-llama --no-kiwix            # re-bundle existing binary offline
 #   ./scripts/bundle-gpui-macos.sh --release --dmg dist/App.dmg                # also create a macOS DMG
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +23,7 @@ TARGET=""
 DO_BUILD=1
 BUNDLE_LLAMA=1
 BUNDLE_KIWIX=1
-BUNDLE_MLX=1
+BUNDLE_MLX=0
 BUNDLE_MOESHIFT=1
 BUNDLE_WHISPER=1
 DMG_PATH=""
@@ -41,6 +44,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-kiwix)
       BUNDLE_KIWIX=0
+      shift
+      ;;
+    --with-mlx)
+      BUNDLE_MLX=1
       shift
       ;;
     --no-mlx)
@@ -200,10 +207,11 @@ if [ -n "$DMG_PATH" ]; then
   mkdir -p "$(dirname "$DMG_PATH")"
   # macOS 27+ deprecates `hdiutil create` in favor of `diskutil image create from`;
   # fall back to `hdiutil create` on older macOS (e.g. macOS 15 CI runners).
+  # Use ULMO (LZMA, supported on macOS 10.15+) for substantially smaller DMGs than UDZO (zlib).
   if [[ "$(diskutil image create from --help 2>&1 || true)" == *"--volumeName"* ]]; then
     rm -f "$DMG_PATH"
     diskutil image create from \
-      --format UDZO \
+      --format ULMO \
       --volumeName "Agent Superviser" \
       "$STAGE" \
       "$DMG_PATH"
@@ -212,8 +220,7 @@ if [ -n "$DMG_PATH" ]; then
       -volname "Agent Superviser" \
       -srcfolder "$STAGE" \
       -ov \
-      -format UDZO \
-      -imagekey zlib-level=9 \
+      -format ULMO \
       "$DMG_PATH"
   fi
 fi
