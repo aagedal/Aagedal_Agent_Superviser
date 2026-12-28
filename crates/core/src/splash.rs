@@ -922,6 +922,45 @@ pub fn args(config: &SplashServerConfig) -> Vec<String> {
     args
 }
 
+/// Strips a leading Splash 1.9.3+ date/time prefix (`YYYY-MM-DD HH:MM:SS ` or `HH:MM:SS `)
+/// from a lowercased log line so status keywords match regardless of timestamp format.
+fn strip_splash_log_timestamp(line: &str) -> &str {
+    let mut s = line.trim_start();
+    // Optional `YYYY-MM-DD `
+    let b = s.as_bytes();
+    if b.len() >= 11
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && (b[10] == b' ' || b[10] == b't')
+    {
+        s = s[11..].trim_start();
+    }
+    // Optional `HH:MM:SS ` (with optional `.mmm`)
+    let b = s.as_bytes();
+    if b.len() >= 8
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[2] == b':'
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && b[5] == b':'
+        && b[6..8].iter().all(u8::is_ascii_digit)
+    {
+        let mut idx = 8;
+        if b.get(idx) == Some(&b'.') {
+            idx += 1;
+            while b.get(idx).is_some_and(u8::is_ascii_digit) {
+                idx += 1;
+            }
+        }
+        if idx == b.len() || b[idx].is_ascii_whitespace() {
+            s = s[idx..].trim_start();
+        }
+    }
+    s
+}
+
 /// Estimates `splash serve` startup progress from its log output.
 pub fn parse_load_progress(log: &str) -> LoadProgress {
     let mut fraction: f32 = 0.05;
@@ -945,7 +984,7 @@ pub fn parse_load_progress(log: &str) -> LoadProgress {
         stage = "Compiling Metal kernels (first launch after update)…".into();
     }
 
-    // Parse Splash's `Warming up · 3 of 11 steps` progress lines.
+    // Parse Splash's `Warming up · 3 of 11 steps` progress lines (including 1.9.3+ dated lines).
     for line in log.lines().rev() {
         if let Some(idx) = line.to_ascii_lowercase().find("warming up") {
             let tail = &line[idx..];
@@ -968,7 +1007,11 @@ pub fn parse_load_progress(log: &str) -> LoadProgress {
         }
     }
 
-    if lower.contains("\nready") || lower.starts_with("ready") || lower.contains("listening on") {
+    let is_ready = lower.contains("listening on")
+        || lower
+            .lines()
+            .any(|line| strip_splash_log_timestamp(line).starts_with("ready"));
+    if is_ready {
         fraction = fraction.max(0.95);
         stage = "Finishing startup…".into();
     }
@@ -1386,6 +1429,19 @@ mod tests {
         assert!(p2.stage.contains("6/12"));
         let p3 = parse_load_progress("Warming up · 12 of 12 steps\nReady\n");
         assert!(p3.fraction >= 0.95);
+        // Splash 1.9.3+ prefixes status lines with date and time (`YYYY-MM-DD HH:MM:SS`).
+        let p4 = parse_load_progress(
+            "2026-12-28 15:00:01 Loading weights...\n2026-12-28 15:00:03 Warming up · 6 of 12 steps\n",
+        );
+        assert!(p4.fraction >= 0.70);
+        assert!(p4.stage.contains("6/12"));
+        let p5 = parse_load_progress(
+            "2026-12-28 15:00:05 Warming up · 12 of 12 steps\n2026-12-28 15:00:06 Ready\n",
+        );
+        assert!(p5.fraction >= 0.95);
+        assert_eq!(kv_format_for_arch("nemochonk", KvType::Q8), "int8");
+        assert_eq!(kv_format_for_arch("nemochonk", KvType::F16), "bf16");
+        assert!(!supports_4bit_kv("nemochonk"));
     }
 
     #[test]

@@ -205,6 +205,7 @@ pub struct ChatWindow {
     sidebar_partition_gen: u64,
     sidebar_partition_cache: std::cell::RefCell<Option<(u64, Arc<PartitionedSidebarSessions>)>>,
     hovered_sidebar_session: Option<(String, String)>,
+    open_sidebar_menu_session: Option<(String, String)>,
     mru_sessions: Vec<(String, String, ChatEngine)>,
     collapsed_projects: HashSet<String>,
     sidebar_group_by_project: bool,
@@ -1572,6 +1573,7 @@ impl ChatWindow {
             sidebar_partition_gen: 0,
             sidebar_partition_cache: std::cell::RefCell::new(None),
             hovered_sidebar_session: None,
+            open_sidebar_menu_session: None,
             mru_sessions: Vec::new(),
             collapsed_projects: HashSet::new(),
             sidebar_group_by_project,
@@ -8836,8 +8838,10 @@ impl Render for ChatWindow {
                                                             .icon(IconName::Eye)
                                                             .tooltip("Customize sidebar layout & rows"),
                                                     )
-                                                    .content(move |_, _, _| {
+                                                    .content(move |_, _, cx| {
+                                                        let pop_state = cx.entity().downgrade();
                                                         let ent_grp = ent_group.clone();
+                                                        let ent_new_grp = ent_group.clone();
                                                         let toggle_opt = |id: &'static str,
                                                                           label: &'static str,
                                                                           checked: bool,
@@ -9017,6 +9021,53 @@ impl Render for ChatWindow {
                                                                 row_opts.show_isolation,
                                                                 |o| o.show_isolation = !o.show_isolation,
                                                             ))
+                                                            .child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .h(px(1.0))
+                                                                    .my_0p5()
+                                                                    .bg(p.line.opacity(0.65)),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .id("sb-row-new-group")
+                                                                    .w_full()
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .gap_1p5()
+                                                                    .items_center()
+                                                                    .rounded(crate::design::radius::SM)
+                                                                    .hover(move |d| d.bg(p.hover))
+                                                                    .on_click(move |_, window, cx| {
+                                                                        if let Some(pop) = pop_state.upgrade() {
+                                                                            pop.update(cx, |s, cx| {
+                                                                                s.dismiss(window, cx);
+                                                                            });
+                                                                        }
+                                                                        if let Some(v) = ent_new_grp.upgrade() {
+                                                                            v.update(cx, |this, cx| {
+                                                                                this.show_new_group_input = true;
+                                                                                this.new_group_input
+                                                                                    .update(cx, |s, cx| {
+                                                                                        s.focus(window, cx)
+                                                                                    });
+                                                                                cx.notify();
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(IconName::Folder)
+                                                                            .size(px(12.0))
+                                                                            .text_color(p.muted),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(p.text)
+                                                                            .child("New thread group…"),
+                                                                    ),
+                                                            )
                                                     }),
                                             )
                                             .child(

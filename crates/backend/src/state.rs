@@ -3013,6 +3013,7 @@ impl App {
             moe_offload: runtime::MoeOffload::None,
             thermal_mode: ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
         let mut server = LlamaServer::start(config)
@@ -6176,8 +6177,7 @@ impl App {
                     bail!("{} was unloaded while it loaded", model.model.name);
                 }
                 let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
-                let (selective_mmap, prefill_bank) =
-                    superviser_core::moeshift::manifest_runtime_tuning(&experts_dir);
+                let tuning = superviser_core::moeshift::manifest_runtime_tuning(&experts_dir);
                 let config = MoeshiftServerConfig {
                     binary: moeshift_rt.path,
                     model_path: entry.clone(),
@@ -6191,10 +6191,11 @@ impl App {
                     prompt_cache,
                     sampling: self.effective_sampling_for_model(id, curated.and_then(|m| m.sampling)),
                     kv: fit.kv,
-                    selective_mmap,
-                    prefill_bank,
-                    protected_slots: 6,
-                    threads: 8,
+                    selective_mmap: tuning.selective_mmap,
+                    prefill_bank: tuning.prefill_bank,
+                    prefetch_read: tuning.prefetch_read,
+                    protected_slots: tuning.protected_slots,
+                    threads: tuning.threads,
                 };
                 let mut server = MoeshiftServer::start(config.clone())
                     .await?
@@ -6476,6 +6477,7 @@ impl App {
                     moe_offload: initial_moe_offload,
                     thermal_mode: self.thermal_mode(),
                     ubatch_size: low_mem_ubatch,
+                    no_context_shift: model.model.arch.eq_ignore_ascii_case("dory2"),
                     slot_dir: slot_dir.clone(),
                 };
                 loop {
@@ -6564,6 +6566,18 @@ impl App {
                             .await
                             .unwrap_or_default();
                             let log_lower = log_text.to_ascii_lowercase();
+                            if log_lower.contains("unknown model architecture") {
+                                self.loading_pids.lock().unwrap().remove(&load_id);
+                                clear_pid_if_owned();
+                                if model.model.arch.eq_ignore_ascii_case("dory2")
+                                    || log_lower.contains("'dory2'")
+                                {
+                                    break Err(e.context(
+                                        "Dory 2.0 (architecture 'dory2') requires a llama-server build with ggml-org/llama.cpp#32766 (set SUPERVISER_LLAMA_SERVER until merged upstream)",
+                                    ));
+                                }
+                                break Err(e.context(format!("see {}", log_file.display())));
+                            }
                             if config.moe_offload == runtime::MoeOffload::AutoFit
                                 && (log_lower.contains("invalid argument: --fit")
                                     || log_lower.contains("unknown argument: --fit")

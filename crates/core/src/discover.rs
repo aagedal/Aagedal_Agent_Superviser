@@ -589,7 +589,8 @@ fn evaluate(candidate: Candidate) -> Result<InstalledModel, String> {
         return Err("an embedding model, not a chat model".into());
     }
     // Unsloth's own layout of looped models (Inkling 2): mainline llama.cpp gives gibberish.
-    if info.ints.contains_key("num_loops") {
+    // Dory 2.0 (`dory2`) natively declares `dory2.num_loops` and is not an Unsloth-only layout.
+    if info.arch != "dory2" && info.ints.contains_key("num_loops") {
         return Err("made for Unsloth's llama.cpp build; download it in the app instead".into());
     }
     let label = quant::label(&entry)
@@ -874,12 +875,32 @@ mod tests {
         tree.file("models--ggml-org--Clef-2-GGUF/snapshots/f/Clef-2-Q8_0.gguf", &model(65_536, 7));
         let looped = header_with("inkling2", &[], &[("block_count", 48), ("context_length", 1_048_576), ("num_loops", 3)], &[]);
         tree.file("models--unsloth--Inkling-2-Mini-GGUF/snapshots/d/Inkling-2-Mini-UD-Q4_K_M.gguf", &looped);
+        let dory2 = header_with(
+            "dory2",
+            &[("general.file_type", 32)],
+            &[("block_count", 52), ("context_length", 262_144), ("num_loops", 4)],
+            &[],
+        );
+        tree.file(
+            "models--nvidia--NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF/snapshots/g/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf",
+            &dory2,
+        );
         tree.file("models--mlx-community--Qwen3.5-2B-4bit/snapshots/c/config.json", b"{}");
         tree.file("models--mlx-community--Qwen3.5-2B-4bit/snapshots/c/model.safetensors", b"");
 
         let found = scan(&Locations { hf_hub: vec![tree.0.clone()], ..Default::default() });
-        assert_eq!(names(&found), ["unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"]);
-        let model = &found.models[0];
+        assert_eq!(
+            names(&found),
+            [
+                "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:BF16",
+                "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL",
+            ]
+        );
+        let model = found
+            .models
+            .iter()
+            .find(|m| m.alias == "qwen3.8-27b")
+            .expect("Qwen3.8 discovered");
         assert_eq!(model.source, Source::HuggingFace);
         assert_eq!(model.alias, "qwen3.8-27b");
         assert_eq!(model.model.kv_bytes_per_token, Some(32 * 8 * 256 * 2));

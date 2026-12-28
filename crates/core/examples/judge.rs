@@ -61,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         moe_offload: superviser_core::runtime::MoeOffload::None,
         thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
+        no_context_shift: false,
         slot_dir: None,
     })
     .await?;

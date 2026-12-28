@@ -524,6 +524,9 @@ pub struct ServerConfig {
     pub thermal_mode: crate::hardware::ThermalMode,
     /// Optional micro-batch size (`--ubatch-size`) to keep prefill scratch memory lean when GPU headroom is tight.
     pub ubatch_size: Option<u32>,
+    /// Disable automatic context shifting (`--no-context-shift`), required by hybrid looped
+    /// recurrent models such as Dory 2.0 (`dory2`).
+    pub no_context_shift: bool,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
     pub slot_dir: Option<PathBuf>,
 }
@@ -1092,6 +1095,9 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
     if config.kv_in_ram {
         args.push("--no-kv-offload".into());
     }
+    if config.no_context_shift {
+        args.push("--no-context-shift".into());
+    }
     match config.moe_offload {
         MoeOffload::None => {}
         MoeOffload::AutoFit => {
@@ -1609,10 +1615,13 @@ mod tests {
             moe_offload: MoeOffload::None,
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
-        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
+        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--no-context-shift" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
         assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
+        let dory = args(&ServerConfig { no_context_shift: true, ..config.clone() });
+        assert!(dory.iter().any(|a| a == "--no-context-shift"));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
         let with_ple = args(&ServerConfig { ple_path: Some("/m/engram/qwen4-engram-Q8_0.gguf_file".into()), ..config.clone() });
@@ -1683,6 +1692,7 @@ mod tests {
             moe_offload: MoeOffload::None,
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
         let args = args(&config);
@@ -1720,6 +1730,7 @@ mod tests {
             moe_offload: MoeOffload::None,
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
         let built = args(&config);
@@ -1996,6 +2007,7 @@ mod tests {
             moe_offload: MoeOffload::None,
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
 
@@ -2083,6 +2095,7 @@ mod tests {
             moe_offload: MoeOffload::None,
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
+            no_context_shift: false,
             slot_dir: None,
         };
 

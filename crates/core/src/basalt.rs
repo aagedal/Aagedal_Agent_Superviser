@@ -539,6 +539,7 @@ pub fn gguf_info_from_meta(meta: &Value) -> anyhow::Result<GgufInfo> {
         file_type,
         ints,
         int_arrays,
+        strings: HashMap::new(),
     })
 }
 
