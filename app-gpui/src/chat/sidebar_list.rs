@@ -222,12 +222,16 @@ pub(super) struct SessionRowArgs<'a> {
 
 /// Single shared sidebar session-row component used by both `SidebarListView` (`uniform_list`)
 /// and `ChatWindow::render_session_row` (Pinned, Working, Snoozed, and Archived shelves).
+///
+/// Takes `chat: &ChatWindow` directly (in addition to `chat_ent: &Entity<ChatWindow>` for
+/// deferred click/menu handlers) so calling it from `ChatWindow::render` never re-entrantly
+/// borrows `chat_ent.read(cx)` while `ChatWindow` is already leased for rendering.
 pub(super) fn render_shared_session_row(
     args: SessionRowArgs<'_>,
+    chat: &ChatWindow,
     chat_ent: &Entity<ChatWindow>,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
     window: &mut Window,
-    cx: &mut App,
 ) -> gpui_kit::AnyElement {
     let SessionRowArgs {
         idx,
@@ -276,7 +280,6 @@ pub(super) fn render_shared_session_row(
         confirming_del,
         is_menu_open,
     ) = {
-        let chat = chat_ent.read(cx);
         let is_ren = chat
             .renaming_session
             .as_ref()
@@ -1776,6 +1779,7 @@ impl SidebarListView {
                         cx.notify();
                     }
                 });
+                let chat = chat_ent.read(cx);
                 render_shared_session_row(
                     SessionRowArgs {
                         idx,
@@ -1798,10 +1802,10 @@ impl SidebarListView {
                         p,
                         is_dark: snap.is_dark,
                     },
+                    chat,
                     chat_ent,
                     on_hover,
                     window,
-                    cx,
                 )
             }
         }

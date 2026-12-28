@@ -3383,10 +3383,10 @@ impl ChatWindow {
                 p,
                 is_dark,
             },
+            self,
             &chat_ent,
             on_hover,
             window,
-            cx,
         )
     }
 
