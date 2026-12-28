@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-26",
+  "generated": "2026-12-28",
   "models": [
     {
       "repo": "unsloth/Qwen3.5-4B-GGUF",
@@ -1362,6 +1362,61 @@
         "min_p": 0.005,
         "presence_penalty": 0.0,
         "repeat_penalty": 1.0
+      },
+      "is_moe": true,
+      "quant": {
+        "label": "UD-Q4_K_XL",
+        "files": [
+          {
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 49524185280,
+            "sha256": "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+          },
+          {
+            "path": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf",
+            "size": 3858659584,
+            "sha256": "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+          }
+        ],
+        "size": 53382844864
+      }
+    },
+    {
+      "repo": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "230bd63684ec5070de38c6feecec8ce2767de429",
+      "name": "NemoChonk Nano 95B-A7B",
+      "description": "Splash-accelerated Mistral 5 Nano 95B-A7B with DFlash 2 speculative decoding, 1M context, and custom Metal kernels (M3+ / macOS 26.4+).",
+      "format": "splash",
+      "capability": 10,
+      "active_params": 6.7,
+      "arch": "nemochonk",
+      "context_length": 1048576,
+      "kv_bytes_per_token": 12288,
+      "kv_fixed_bytes": 0,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.005,
+        "presence_penalty": 0.0,
+        "repeat_penalty": 1.0
+      },
+      "splash_draft": {
+        "repo": "tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+        "revision": "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6",
+        "files": [
+          {
+            "path": "config.json",
+            "size": 1234,
+            "sha256": null
+          },
+          {
+            "path": "model.safetensors",
+            "size": 1119685744,
+            "sha256": "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53"
+          }
+        ],
+        "size": 1119686978
       },
       "is_moe": true,
       "quant": {

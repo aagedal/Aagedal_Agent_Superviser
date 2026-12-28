@@ -32,11 +32,11 @@
     }
   },
   "moeshift": {
-    "version": "v0.1.0-alpha.12",
+    "version": "v0.1.0-alpha.13",
     "folder": "moeshift",
     "aarch64-apple-darwin": {
-      "url": "https://github.com/aagedal/moeshift/archive/refs/tags/v0.1.0-alpha.12.tar.gz",
-      "sha256": "5a8aad15c5dfadfb28c947d348cbe7957f3ad7fa951a0a2788a126669eb0d474"
+      "url": "https://github.com/davide-troiani/moeshift/archive/refs/tags/v0.1.0-alpha.13.tar.gz",
+      "sha256": "8d9f3b265824670e9b31136dc77cd4420682e87d1ff994665f514cb96d26e910"
     }
   },
   "whisper-server": {

@@ -1430,14 +1430,7 @@ impl CatalogModel {
     ) -> anyhow::Result<Self> {
         let info = hub.model_info(repo).await?;
         let groups = hub.quant_groups(repo, &info.sha).await?;
-        let chosen_label = preferred_quant
-            .and_then(|want| {
-                groups
-                    .iter()
-                    .find(|g| g.label.eq_ignore_ascii_case(want))
-                    .map(|g| g.label.clone())
-            })
-            .or_else(|| quant::preferred(groups.iter().map(|g| g.label.as_str())).map(str::to_string));
+        let chosen_label = pick_gguf_quant(&groups, preferred_quant);
         if let Some(label) = chosen_label {
             let group = groups.into_iter().find(|g| g.label == label).unwrap();
             let entry = group.entry_file().ok_or_else(|| anyhow::anyhow!("{repo}: no first shard for {label}"))?;
@@ -1648,6 +1641,35 @@ impl CatalogModel {
         model.splash_draft = Some(draft);
         Ok(model)
     }
+}
+
+/// Picks the GGUF quant label to install from a repository's allowed (`>= 4-bit`) groups:
+/// 1. Explicit `preferred_quant` match (case-insensitive)
+/// 2. Standard 4-bit preference (`quant::preferred`)
+/// 3. For repos that only publish higher-precision GGUFs (e.g. BF16-only releases such as
+///    `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`), prefer common higher-precision formats
+///    (`Q5_K_M`, `Q6_K`, `Q8_0`, `BF16`, `F16`) and finally the smallest allowed group.
+fn pick_gguf_quant(groups: &[QuantGroup], preferred_quant: Option<&str>) -> Option<String> {
+    if let Some(want) = preferred_quant
+        && let Some(found) = groups.iter().find(|g| g.label.eq_ignore_ascii_case(want))
+    {
+        return Some(found.label.clone());
+    }
+    if let Some(pref) = quant::preferred(groups.iter().map(|g| g.label.as_str())) {
+        return Some(pref.to_string());
+    }
+    const HIGHER_PRECISION_FALLBACK: &[&str] = &[
+        "Q5_K_M", "UD-Q5_K_XL", "Q5_K_S", "Q6_K", "UD-Q6_K_XL", "Q8_0", "BF16", "F16", "F32",
+    ];
+    for want in HIGHER_PRECISION_FALLBACK {
+        if let Some(found) = groups.iter().find(|g| g.label.eq_ignore_ascii_case(want)) {
+            return Some(found.label.clone());
+        }
+    }
+    groups
+        .iter()
+        .min_by_key(|g| g.size)
+        .map(|g| g.label.clone())
 }
 
 /// Compute buffers grow with the model; half a GiB covers the small ones.
@@ -2176,7 +2198,7 @@ mod tests {
             assert!(nemochonk_moeshift.fit.required <= mac.model_budget);
         }
 
-        // 96 GB Apple Silicon Macs see both full-RAM GGUF and MoEShift grouped under NemoChonk.
+        // 96 GB Apple Silicon Macs (M3+ / macOS 26.4+) see GGUF, Splash, and MoEShift grouped under NemoChonk.
         let mac96 = Hardware {
             total_memory: 96 * GIB,
             vram_total: None,
@@ -2195,7 +2217,7 @@ mod tests {
             .find(|g| g.name == "NemoChonk Nano 95B-A7B")
             .expect("NemoChonk Nano 95B-A7B group on 96 GiB Mac");
         let formats96: Vec<ModelFormat> = nemochonk96.variants.iter().map(|v| v.model.format).collect();
-        assert_eq!(formats96, vec![ModelFormat::Gguf, ModelFormat::Moeshift]);
+        assert_eq!(formats96, vec![ModelFormat::Gguf, ModelFormat::Splash, ModelFormat::Moeshift]);
     }
 
     #[test]
@@ -2447,5 +2469,30 @@ mod tests {
             .expect("Muse Glimmer Basalt fits 24 GB Blackwell at Q8");
         assert_eq!(bw_auto.kv, KvType::Q4);
         assert!(bw_auto.context > bw_q8.context);
+    }
+
+    #[test]
+    fn pick_gguf_quant_falls_back_to_bf16_for_bf16_only_repos() {
+        let bf16_only = vec![QuantGroup {
+            label: "BF16".into(),
+            files: vec![crate::hub::RemoteFile {
+                path: "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf".into(),
+                size: 8_600_000_000,
+                sha256: None,
+            }],
+            size: 8_600_000_000,
+        }];
+        assert_eq!(pick_gguf_quant(&bf16_only, None).as_deref(), Some("BF16"));
+
+        let mixed = vec![
+            bf16_only[0].clone(),
+            QuantGroup {
+                label: "Q4_K_M".into(),
+                files: vec![],
+                size: 2_500_000_000,
+            },
+        ];
+        assert_eq!(pick_gguf_quant(&mixed, None).as_deref(), Some("Q4_K_M"));
+        assert_eq!(pick_gguf_quant(&mixed, Some("BF16")).as_deref(), Some("BF16"));
     }
 }

@@ -37,6 +37,7 @@ async fn start(model: &Path, work: &Path, conversations: &Conversations, kv: KvT
         moe_offload: superviser_core::runtime::MoeOffload::None,
         thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
+        no_context_shift: false,
         slot_dir: Some(conversations.prepare()?.to_path_buf()),
     })
     .await?;

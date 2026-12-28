@@ -1,4 +1,4 @@
-//! Apple Silicon MoEShift (`aagedal/moeshift`, forked from `davide-troiani/moeshift`) SSD-streaming
+//! Apple Silicon MoEShift (`davide-troiani/moeshift`) SSD-streaming
 //! MoE runtime support: platform eligibility checks (Apple Silicon M1+ on macOS), runtime
 //! resolution & on-demand build/install, pure-Rust GGUF routed-expert extraction (`layer_NNN.bin`
 //! + `manifest.json`), and supervised local `moeshift --worker` server lifecycle behind the guard.
@@ -29,9 +29,9 @@ pub const BINARY_ENV: &str = "SUPERVISER_MOESHIFT_SERVER";
 /// Folder inside the macOS `.app` bundle (`Contents/Resources/moeshift/moeshift`).
 const BUNDLED_FOLDER: &str = "moeshift";
 
-const RELEASES_API: &str = "https://api.github.com/repos/aagedal/moeshift/releases?per_page=10";
-const ARCHIVE_PREFIX: &str = "https://github.com/aagedal/moeshift/archive/refs/tags/";
-const DOWNLOAD_PREFIX: &str = "https://github.com/aagedal/moeshift/releases/download/";
+const RELEASES_API: &str = "https://api.github.com/repos/davide-troiani/moeshift/releases?per_page=10";
+const ARCHIVE_PREFIX: &str = "https://github.com/davide-troiani/moeshift/archive/refs/tags/";
+const DOWNLOAD_PREFIX: &str = "https://github.com/davide-troiani/moeshift/releases/download/";
 const SIDECARS_JSON: &str = include_str!("../../../app-gpui/sidecars.json");
 
 /// Default resident memory footprint estimate (bytes) for Qwen4-35B-A3B UD-Q4_K_M on MoEShift
@@ -1336,24 +1336,52 @@ pub fn read_manifest_model_info(experts_dir: &Path) -> Option<(String, u32, u32)
     ))
 }
 
-/// Derives `(selective_mmap, prefill_bank)` from a prepared `experts_dir/manifest.json`.
-///
-/// Selective weight mapping (`no-mmap: false`) is enabled for `qwen4exp`, while other
-/// architectures (such as `nemochonk`) use `--no-mmap`. The prefill bank scales with
-/// `expert_count` clamped to `[128, 512]` (e.g., `256` for Qwen4-35B-A3B, `512` for
-/// NemoChonk-Nano-95B-A7B).
-pub fn manifest_runtime_tuning(experts_dir: &Path) -> (bool, u32) {
+/// Architecture-specific MoEShift runtime tuning derived from `experts_dir/manifest.json`,
+/// matching upstream MoEShift `v0.1.0-alpha.13` presets (`configs/moeshift.json` and
+/// `configs/nemochonk.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoeshiftTuning {
+    /// Enables selective weight mapping (`no-mmap: false`), supported on `qwen4exp` and
+    /// `nemochonk` in MoEShift `v0.1.0-alpha.13+`.
+    pub selective_mmap: bool,
+    /// Shared prefill expert bank (`expert_count` clamped to `[128, 512]`).
+    pub prefill_bank: u32,
+    /// Predictive decode prefetch reads (`LLAMA_MOE_PREFETCH_READ`): `0` (demand reads) for
+    /// `nemochonk`, `2` for Qwen / Inkling presets.
+    pub prefetch_read: u32,
+    /// Extra protected LRFU decode slots (`LLAMA_MOE_PROTECTED_SLOTS`): `24` for 512-expert
+    /// `qwen4exp` (Flash Next), `6` otherwise.
+    pub protected_slots: u32,
+    /// CPU thread count (`10` for 512-expert `qwen4exp`, `8` otherwise).
+    pub threads: u32,
+}
+
+/// Derives architecture-specific runtime tuning from a prepared `experts_dir/manifest.json`.
+pub fn manifest_runtime_tuning(experts_dir: &Path) -> MoeshiftTuning {
     match read_manifest_model_info(experts_dir) {
         Some((arch, expert_count, _)) => {
-            let selective_mmap = arch == "qwen4exp";
             let prefill_bank = if expert_count > 0 {
                 expert_count.clamp(128, 512)
             } else {
                 256
             };
-            (selective_mmap, prefill_bank)
+            let is_nemochonk = arch == "nemochonk";
+            let is_large_qwen4 = arch == "qwen4exp" && expert_count >= 512;
+            MoeshiftTuning {
+                selective_mmap: (arch == "qwen4exp" && !is_large_qwen4) || is_nemochonk,
+                prefill_bank,
+                prefetch_read: if is_nemochonk { 0 } else { 2 },
+                protected_slots: if is_large_qwen4 { 24 } else { 6 },
+                threads: if is_large_qwen4 { 10 } else { 8 },
+            }
         }
-        None => (true, 256),
+        None => MoeshiftTuning {
+            selective_mmap: true,
+            prefill_bank: 256,
+            prefetch_read: 2,
+            protected_slots: 6,
+            threads: 8,
+        },
     }
 }
 
@@ -1570,13 +1598,15 @@ pub struct MoeshiftServerConfig {
     pub prompt_cache: u64,
     pub sampling: Option<Sampling>,
     pub kv: KvType,
-    /// Enables selective weight mapping (`no-mmap: false` on Qwen4, cutting resident RAM ~40%).
+    /// Enables selective weight mapping (`no-mmap: false` on Qwen4 and NemoChonk).
     pub selective_mmap: bool,
-    /// Prefill shared expert bank size (`256` for Qwen4-35B-A3B).
+    /// Prefill shared expert bank size (`256` for Qwen4-35B-A3B, `512` for NemoChonk).
     pub prefill_bank: u32,
-    /// Extra protected LRFU decode slots (`6` default for Qwen4-35B-A3B).
+    /// Predictive decode prefetch reads (`LLAMA_MOE_PREFETCH_READ`: `0` for NemoChonk, `2` for Qwen4/Inkling).
+    pub prefetch_read: u32,
+    /// Extra protected LRFU decode slots (`6` default, `24` for Flash Next).
     pub protected_slots: u32,
-    /// CPU thread count (`8` default for Qwen4-35B-A3B).
+    /// CPU thread count (`8` default, `10` for Flash Next).
     pub threads: u32,
 }
 
@@ -1710,7 +1740,7 @@ impl MoeshiftServer {
             .env("LLAMA_GPU_KEEPALIVE", "1")
             .env("LLAMA_MOE_DECODE_WINDOW", "12")
             .env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1")
-            .env("LLAMA_MOE_PREFETCH_READ", "2")
+            .env("LLAMA_MOE_PREFETCH_READ", config.prefetch_read.to_string())
             .env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "3")
             .env("LLAMA_MOE_PREFILL_PIPELINE", "1")
             .env("LLAMA_MOE_PROTECTED_SLOTS", config.protected_slots.to_string())
@@ -1855,14 +1885,14 @@ mod tests {
 
     #[test]
     fn parses_and_orders_moeshift_versions() {
-        assert_eq!(parse_moeshift_version("v0.1.0-alpha.11"), Some((0, 1, 0, 0, 11)));
+        assert_eq!(parse_moeshift_version("v0.1.0-alpha.13"), Some((0, 1, 0, 0, 13)));
         assert_eq!(parse_moeshift_version("MoEShift 0.1.0-alpha.9"), Some((0, 1, 0, 0, 9)));
         assert_eq!(parse_moeshift_version("v0.1.0-beta.1"), Some((0, 1, 0, 1, 1)));
         assert_eq!(parse_moeshift_version("v0.1.0"), Some((0, 1, 0, 3, 0)));
-        assert!(is_newer_moeshift_version("v0.1.0-alpha.11", "v0.1.0-alpha.9"));
-        assert!(is_newer_moeshift_version("v0.1.0", "v0.1.0-alpha.11"));
-        assert!(!is_newer_moeshift_version("v0.1.0-alpha.11", "v0.1.0-alpha.11"));
-        assert!(is_safe_moeshift_tag("v0.1.0-alpha.11"));
+        assert!(is_newer_moeshift_version("v0.1.0-alpha.13", "v0.1.0-alpha.12"));
+        assert!(is_newer_moeshift_version("v0.1.0", "v0.1.0-alpha.13"));
+        assert!(!is_newer_moeshift_version("v0.1.0-alpha.13", "v0.1.0-alpha.13"));
+        assert!(is_safe_moeshift_tag("v0.1.0-alpha.13"));
         assert!(!is_safe_moeshift_tag("../v0.1.0"));
         assert!(!is_safe_moeshift_tag("v0.1.0 "));
     }
@@ -1929,7 +1959,7 @@ mod tests {
         assert_eq!(picked.tag, "v0.1.0-alpha.11");
         assert_eq!(
             picked.tarball_url,
-            "https://github.com/aagedal/moeshift/releases/download/v0.1.0-alpha.11/moeshift-v0.1.0-alpha.11.tar.gz"
+            "https://github.com/davide-troiani/moeshift/releases/download/v0.1.0-alpha.11/moeshift-v0.1.0-alpha.11.tar.gz"
         );
         assert_eq!(picked.sha256, sha_11);
 
@@ -1992,6 +2022,7 @@ mod tests {
             kv: KvType::Q8,
             selective_mmap: true,
             prefill_bank: 256,
+            prefetch_read: 2,
             protected_slots: 6,
             threads: 8,
         };
@@ -2246,7 +2277,16 @@ mod tests {
             read_manifest_model_info(&experts_dir),
             Some(("nemochonk".to_string(), 16, 10))
         );
-        assert_eq!(manifest_runtime_tuning(&experts_dir), (false, 128));
+        assert_eq!(
+            manifest_runtime_tuning(&experts_dir),
+            MoeshiftTuning {
+                selective_mmap: true,
+                prefill_bank: 128,
+                prefetch_read: 0,
+                protected_slots: 6,
+                threads: 8,
+            }
+        );
 
         let layer1 = std::fs::read(experts_dir.join("layer_001.bin")).unwrap();
         let stride = up_bpe + down_bpe;

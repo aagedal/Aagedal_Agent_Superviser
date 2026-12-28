@@ -24,6 +24,8 @@ pub struct GgufInfo {
     pub file_type: Option<u64>,
     pub ints: HashMap<String, u64>,
     pub int_arrays: HashMap<String, Vec<u64>>,
+    /// Short `{arch}.*` string metadata keys (e.g. `dory2.layer_pattern`, `dory2.recurrent_kv_cache_mode`).
+    pub strings: HashMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -192,6 +194,9 @@ pub fn parse(data: &[u8]) -> Result<GgufInfo, GgufError> {
                     Value::Ints(v) => {
                         info.int_arrays.insert(rest.to_string(), v);
                     }
+                    Value::Str(s) if s.len() <= MAX_KV_ARRAY_LEN => {
+                        info.strings.insert(rest.to_string(), s.to_string());
+                    }
                     _ => {}
                 }
             }
@@ -344,7 +349,12 @@ impl GgufInfo {
             None => None,
         };
         let pattern = self.int_arrays.get("attention.sliding_window_pattern");
-        let per_layer_heads: Vec<u64> = match self.int_arrays.get("attention.head_count_kv") {
+        let layer_pattern = self
+            .strings
+            .get("layer_pattern")
+            .filter(|p| p.contains('*'))
+            .map(String::as_bytes);
+        let mut per_layer_heads: Vec<u64> = match self.int_arrays.get("attention.head_count_kv") {
             Some(per_layer) => {
                 if per_layer.is_empty() || per_layer.len() > MAX_LAYERS as usize {
                     return None;
@@ -353,6 +363,15 @@ impl GgufInfo {
             }
             None => vec![self.int("attention.head_count_kv").unwrap_or(heads); layers as usize],
         };
+        // Hybrid architectures like `dory2` encode per-layer block types in `{arch}.layer_pattern`
+        // (`*` = attention with KV cache, `M` = Gated DeltaProduct / SSM recurrent, `-` = MLP).
+        if let Some(lp) = layer_pattern {
+            for (idx, h) in per_layer_heads.iter_mut().enumerate() {
+                if lp.get(idx) != Some(&b'*') {
+                    *h = 0;
+                }
+            }
+        }
         let mut slots: Vec<usize> = (0..per_layer_heads.len()).collect();
         if let (Some(start), Some(end), Some(count)) = (self.int("loop.start"), self.int("loop.end"), self.int("loop.count")) {
             if count > MAX_LOOP_COUNT {
@@ -364,6 +383,31 @@ impl GgufInfo {
                 let core = start..end;
                 for _ in 1..count {
                     slots.extend(core.clone());
+                }
+            }
+        } else if let (Some(input_n), Some(rec_n), Some(count)) = (
+            self.int("input_layer_count"),
+            self.int("recurrent_layer_count"),
+            self.int("num_loops"),
+        ) {
+            // Dory 2.0 (`dory2`): `input_layer_count` input layers, `recurrent_layer_count`
+            // shared layers looped `num_loops` times, then `output_layer_count` output layers.
+            // With `recurrent_kv_cache_mode = "last_loop"`, KV stays at the 1-loop footprint.
+            if count > MAX_LOOP_COUNT {
+                return None;
+            }
+            let last_loop_only = self
+                .strings
+                .get("recurrent_kv_cache_mode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("last_loop"));
+            if !last_loop_only && count > 1 {
+                let start = usize::try_from(input_n).ok()?;
+                let end = usize::try_from(input_n.checked_add(rec_n)?).ok()?.min(per_layer_heads.len());
+                if start < end {
+                    let core = start..end;
+                    for _ in 1..count {
+                        slots.extend(core.clone());
+                    }
                 }
             }
         }
@@ -808,5 +852,65 @@ pub(crate) mod tests {
         let kv = info.kv_cache().unwrap();
         assert_eq!(kv.per_token, 13 * 2 * 256 * 2);
         assert_eq!(kv.fixed, 39 * (2048 + SWA_BATCH) * 2 * 256 * 2);
+    }
+
+    #[test]
+    fn dory2_layer_pattern_and_loop_kv_cache_modes() {
+        fn dory2_header(kv_mode: &str, num_loops: u32) -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            let kvs: Vec<(&str, bool, u64, &str)> = vec![
+                ("general.architecture", true, 0, "dory2"),
+                ("dory2.block_count", false, 52, ""),
+                ("dory2.context_length", false, 262_144, ""),
+                ("dory2.embedding_length", false, 3072, ""),
+                ("dory2.attention.head_count", false, 24, ""),
+                ("dory2.attention.head_count_kv", false, 8, ""),
+                ("dory2.attention.key_length", false, 128, ""),
+                ("dory2.attention.value_length", false, 128, ""),
+                ("dory2.input_layer_count", false, 14, ""),
+                ("dory2.recurrent_layer_count", false, 24, ""),
+                ("dory2.output_layer_count", false, 14, ""),
+                ("dory2.num_loops", false, u64::from(num_loops), ""),
+                (
+                    "dory2.layer_pattern",
+                    true,
+                    0,
+                    "M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M*-M-M-M-M*-M-M-M-M-",
+                ),
+                ("dory2.recurrent_kv_cache_mode", true, 0, kv_mode),
+            ];
+            buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, is_str, v, s) in kvs {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                if is_str {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(s.as_bytes());
+                } else {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&(v as u32).to_le_bytes());
+                }
+            }
+            buf
+        }
+
+        // Real NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf layout:
+        // 2 input '*' + 3 recurrent '*' * 4 loops + 1 output '*' = 15 attention KV slots.
+        let per_loop = parse(&dory2_header("per_loop", 4)).unwrap();
+        assert_eq!(per_loop.arch, "dory2");
+        assert_eq!(per_loop.context_length(), Some(262_144));
+        let kv4 = per_loop.kv_cache().unwrap();
+        assert_eq!(kv4.fixed, 0);
+        assert_eq!(kv4.per_token, 15 * 8 * 256 * 2);
+
+        // `last_loop` keeps attention KV at the 1-loop footprint (2 + 3 + 1 = 6 attention slots).
+        let last_loop = parse(&dory2_header("last_loop", 4)).unwrap();
+        let kv_last = last_loop.kv_cache().unwrap();
+        assert_eq!(kv_last.fixed, 0);
+        assert_eq!(kv_last.per_token, 6 * 8 * 256 * 2);
     }
 }

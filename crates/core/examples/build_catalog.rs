@@ -70,7 +70,14 @@ async fn main() -> anyhow::Result<()> {
             Some(model) => model.clone(),
             None => match source.splash_draft_repo.as_deref() {
                 Some(draft_repo) => {
-                    if let Some(base) = models.iter().find(|m| m.repo == source.repo && m.format == ModelFormat::Gguf) {
+                    if let Some(base) = models.iter().find(|m| {
+                        m.repo == source.repo
+                            && m.format == ModelFormat::Gguf
+                            && source
+                                .quant
+                                .as_deref()
+                                .is_none_or(|q| m.quant.label.eq_ignore_ascii_case(q))
+                    }) {
                         let mut m = base.clone();
                         let draft = CatalogModel::resolve_splash_draft(&hub, draft_repo).await?;
                         m.format = ModelFormat::Splash;
