@@ -7760,6 +7760,22 @@ impl App {
         include_orphans: bool,
         ignore_age_threshold: bool,
     ) -> WorktreeCleanupReport {
+        self.cleanup_archived_worktrees_in_with_orphan_age(
+            worktrees_dir,
+            include_orphans,
+            ignore_age_threshold,
+            Duration::from_secs(3600),
+        )
+        .await
+    }
+
+    pub(crate) async fn cleanup_archived_worktrees_in_with_orphan_age(
+        &self,
+        worktrees_dir: &Path,
+        include_orphans: bool,
+        ignore_age_threshold: bool,
+        min_orphan_age: Duration,
+    ) -> WorktreeCleanupReport {
         let mut report = WorktreeCleanupReport::default();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7873,7 +7889,6 @@ impl App {
                     let mut removed = 0usize;
                     let mut reclaimed = 0u64;
                     let mut errs = Vec::new();
-                    let min_orphan_age = Duration::from_secs(3600);
                     let sys_now = SystemTime::now();
                     let candidates =
                         Self::collect_orphan_worktree_dirs(&wt_dir_clone, &tracked_canons);
@@ -10472,12 +10487,6 @@ mod tests {
         let orphan_leaf = proj_container.join("stale-orphan-abc123");
         std::fs::create_dir_all(&orphan_leaf).unwrap();
         std::fs::write(orphan_leaf.join("leftover.txt"), "old orphan\n").unwrap();
-        let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
-        let old_times = std::fs::FileTimes::new().set_modified(two_hours_ago);
-        let _ = std::fs::File::open(&orphan_leaf)
-            .and_then(|f| f.set_times(old_times));
-        let _ = std::fs::File::open(proj_container)
-            .and_then(|f| f.set_times(old_times));
 
         let found_orphans = App::collect_orphan_worktree_dirs(&worktrees, &tracked_canons);
         assert_eq!(found_orphans.len(), 1);
@@ -10486,8 +10495,22 @@ mod tests {
             std::fs::canonicalize(&orphan_leaf).unwrap()
         );
 
-        let orphan_report = app
+        // Fresh orphan directories under the 1h grace period are left untouched.
+        let fresh_report = app
             .cleanup_archived_worktrees_in(&worktrees, true, false)
+            .await;
+        assert_eq!(fresh_report.removed_orphans, 0, "report={fresh_report:?}");
+        assert!(orphan_leaf.exists(), "fresh orphan should respect grace period");
+
+        // Once past the grace period, the orphan leaf is removed while tracked worktrees
+        // inside the same `<project_slug>` container survive intact.
+        let orphan_report = app
+            .cleanup_archived_worktrees_in_with_orphan_age(
+                &worktrees,
+                true,
+                false,
+                Duration::ZERO,
+            )
             .await;
         assert_eq!(orphan_report.removed_orphans, 1, "report={orphan_report:?}");
         assert!(!orphan_leaf.exists(), "aged orphan leaf should be removed");
