@@ -765,6 +765,10 @@ impl ChatWindow {
         p: crate::theme::Palette,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.thread_groups.is_empty() && !self.show_new_group_input {
+            return div();
+        }
+
         let mut container = v_flex()
             .w_full()
             .gap_1()
@@ -773,9 +777,11 @@ impl ChatWindow {
             .border_b_1()
             .border_color(p.line.opacity(0.6));
 
-        // Header row with "+ Group" quick button
+        // Header row with hover-revealed "+ New" quick button
+        let groups_hdr_grp: SharedString = "sidebar-groups-hdr".into();
         container = container.child(
             h_flex()
+                .group(groups_hdr_grp.clone())
                 .px_1p5()
                 .py(px(2.0))
                 .justify_between()
@@ -806,6 +812,8 @@ impl ChatWindow {
                         .rounded(crate::design::radius::XS)
                         .text_size(px(10.0))
                         .text_color(p.muted)
+                        .opacity(if self.show_new_group_input { 1.0 } else { 0.0 })
+                        .group_hover(groups_hdr_grp, |s| s.opacity(1.0))
                         .hover(move |d| d.bg(p.hover).text_color(p.text))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.show_new_group_input = !this.show_new_group_input;
@@ -854,9 +862,11 @@ impl ChatWindow {
             let active_key_for_add = active_key.clone();
 
             let mut g_col = v_flex().w_full().gap_0p5();
+            let grp_row_name: SharedString = format!("sidebar-group-row-{gi}").into();
             g_col = g_col.child(
                 h_flex()
                     .id(("sidebar-group-hdr", gi))
+                    .group(grp_row_name.clone())
                     .px_1p5()
                     .py(px(3.0))
                     .gap_1()
@@ -905,6 +915,8 @@ impl ChatWindow {
                         h_flex()
                             .gap_0p5()
                             .items_center()
+                            .opacity(0.0)
+                            .group_hover(grp_row_name, |s| s.opacity(1.0))
                             .when_some(active_key_for_add, |row, (pid, sid)| {
                                 row.child(
                                     div()

@@ -2089,6 +2089,13 @@ impl ChatWindow {
         if self.renaming_session.as_ref().is_some_and(|(p, s)| p == &pid && s == &chat_id_for_cleanup) {
             self.renaming_session = None;
         }
+        if self
+            .open_sidebar_menu_session
+            .as_ref()
+            .is_some_and(|(p, s)| p == &pid && s == &chat_id_for_cleanup)
+        {
+            self.open_sidebar_menu_session = None;
+        }
         let acp_cleanup_key = (pid.clone(), chat_id_for_cleanup);
         self.mark_sidebar_user_action();
         self.archived.remove(&acp_cleanup_key);

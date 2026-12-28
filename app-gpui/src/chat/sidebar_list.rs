@@ -15,10 +15,146 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, Context, Entity, IntoElement, Pixels, Render, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, div, hsla, px, uniform_list,
+    WeakEntity, Window,
+    component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    div, hsla, px, uniform_list,
 };
 
 use super::*;
+
+#[derive(Clone)]
+struct SessionMenuParams {
+    chat_ent: Entity<ChatWindow>,
+    project_id: String,
+    session_id: String,
+    title: String,
+    engine: ChatEngine,
+    click_ref: ReferencedThread,
+    active: bool,
+    is_archived: bool,
+    is_pinned: bool,
+    is_snoozed: bool,
+}
+
+fn build_session_action_menu(mut menu: PopupMenu, params: SessionMenuParams) -> PopupMenu {
+    if !params.active {
+        let ce = params.chat_ent.clone();
+        let cref = params.click_ref.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Reference in current chat")
+                .icon(IconName::Link2)
+                .on_click(move |_, _, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.attach_referenced_thread(cref.clone(), cx);
+                    });
+                }),
+        );
+    }
+
+    if !params.is_archived {
+        let ce = params.chat_ent.clone();
+        let pid = params.project_id.clone();
+        let sid = params.session_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(if params.is_pinned {
+                "Unpin"
+            } else {
+                "Pin to top"
+            })
+            .icon(if params.is_pinned {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            })
+            .on_click(move |_, _, cx| {
+                ce.update(cx, |this, cx| {
+                    this.toggle_pin_chat(pid.clone(), sid.clone(), cx);
+                });
+            }),
+        );
+    }
+
+    {
+        let ce = params.chat_ent.clone();
+        let pid = params.project_id.clone();
+        let sid = params.session_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Rename")
+                .icon(IconName::Pencil)
+                .on_click(move |_, window, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.begin_rename_session(pid.clone(), sid.clone(), window, cx);
+                    });
+                }),
+        );
+    }
+
+    if !params.is_archived {
+        let ce = params.chat_ent.clone();
+        let pid = params.project_id.clone();
+        let sid = params.session_id.clone();
+        let snoozed = params.is_snoozed;
+        menu = menu.item(
+            PopupMenuItem::new(if snoozed {
+                "Wake thread"
+            } else {
+                "Snooze…"
+            })
+            .icon(IconName::Clock)
+            .on_click(move |_, window, cx| {
+                ce.update(cx, |this, cx| {
+                    if snoozed {
+                        this.snooze_chat(pid.clone(), sid.clone(), None, window, cx);
+                    } else {
+                        this.open_snooze_picker(pid.clone(), sid.clone(), cx);
+                    }
+                });
+            }),
+        );
+    }
+
+    {
+        let ce = params.chat_ent.clone();
+        let pid = params.project_id.clone();
+        let sid = params.session_id.clone();
+        let archived = params.is_archived;
+        menu = menu.item(
+            PopupMenuItem::new(if archived { "Restore" } else { "Archive" })
+                .icon(if archived {
+                    IconName::ArchiveRestore
+                } else {
+                    IconName::Archive
+                })
+                .on_click(move |_, window, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.archive_chat(pid.clone(), sid.clone(), !archived, window, cx);
+                    });
+                }),
+        );
+    }
+
+    {
+        let ce = params.chat_ent.clone();
+        let pid = params.project_id.clone();
+        let sid = params.session_id.clone();
+        let title = params.title.clone();
+        let eng = params.engine;
+        menu = menu.separator().item(
+            PopupMenuItem::new("Delete")
+                .icon(IconName::Trash)
+                .danger()
+                .on_click(move |_, _, cx| {
+                    ce.update(cx, |this, cx| {
+                        this.confirm_delete_chat =
+                            Some((pid.clone(), sid.clone(), title.clone(), eng));
+                        cx.notify();
+                    });
+                }),
+        );
+    }
+
+    menu
+}
 
 /// One virtualized item inside [`SidebarListView`]'s `uniform_list`.
 #[derive(Clone)]
@@ -132,6 +268,7 @@ pub(super) fn render_shared_session_row(
         is_renaming,
         rename_input,
         confirming_del,
+        is_menu_open,
     ) = {
         let chat = chat_ent.read(cx);
         let is_ren = chat
@@ -143,6 +280,10 @@ pub(super) fn render_shared_session_row(
                 cpid == &s.project_id && cid == &s.id && *ceng == s.engine
             },
         );
+        let is_menu_open = chat
+            .open_sidebar_menu_session
+            .as_ref()
+            .is_some_and(|(mp, ms)| mp == &s.project_id && ms == &s.id);
         let hit = if !search_empty {
             chat.sidebar_search_hits
                 .get(&(s.project_id.clone(), s.id.clone()))
@@ -174,6 +315,7 @@ pub(super) fn render_shared_session_row(
             is_ren,
             is_ren.then(|| chat.rename_session_input.clone()),
             confirming_del,
+            is_menu_open,
         )
     };
 
@@ -235,7 +377,7 @@ pub(super) fn render_shared_session_row(
     let is_focused = existing_focus_handle
         .as_ref()
         .is_some_and(|fh| fh.is_focused(window));
-    let show_row_actions = active || is_focused || confirming_del || is_hovered;
+    let show_more_btn = !is_renaming && !confirming_del && (is_hovered || is_focused || is_menu_open);
 
     let drag_ref = ReferencedThread {
         project_id: s.project_id.clone(),
@@ -248,7 +390,58 @@ pub(super) fn render_shared_session_row(
     let click_ref = drag_ref.clone();
     let drop_accent = p.accent;
 
-    let hover_tooltip = (is_hovered && !is_renaming && !confirming_del).then(|| {
+    let menu_params = SessionMenuParams {
+        chat_ent: chat_ent.clone(),
+        project_id: s.project_id.clone(),
+        session_id: s.id.clone(),
+        title: display_title.clone(),
+        engine: s.engine,
+        click_ref,
+        active,
+        is_archived,
+        is_pinned,
+        is_snoozed,
+    };
+
+    let render_more_button = || {
+        let btn_params = menu_params.clone();
+        let ce_menu = chat_ent.clone();
+        let pid_menu = s.project_id.clone();
+        let sid_menu = s.id.clone();
+        div()
+            .id(SharedString::from(format!(
+                "{id_prefix}-more-wrap-{}-{}",
+                s.project_id, s.id
+            )))
+            .flex_shrink_0()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new(SharedString::from(format!(
+                    "{id_prefix}-more-{}-{}",
+                    s.project_id, s.id
+                )))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .tooltip("Thread actions")
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    build_session_action_menu(menu, btn_params.clone())
+                })
+                .on_open_change(move |open, _, cx| {
+                    let target = (pid_menu.clone(), sid_menu.clone());
+                    ce_menu.update(cx, |this, cx| {
+                        if *open {
+                            this.open_sidebar_menu_session = Some(target);
+                        } else if this.open_sidebar_menu_session.as_ref() == Some(&target) {
+                            this.open_sidebar_menu_session = None;
+                        }
+                        cx.notify();
+                    });
+                }),
+            )
+    };
+
+    let hover_tooltip = (is_hovered && !is_renaming && !confirming_del && !is_menu_open).then(|| {
         let title: SharedString = display_title.clone().into();
         let mut bits = vec![s.project_name.clone()];
         if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
@@ -284,11 +477,11 @@ pub(super) fn render_shared_session_row(
             points.push(("Snoozed".into(), format!("Wakes in / at {until}").into()));
         }
         let hint: SharedString = if is_archived {
-            "Archived · Click to view · a Restore · Drop files to attach".into()
+            "Archived · Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
         } else if is_snoozed {
-            "Snoozed · Click to view · h Wake now · a Archive · Drop files to attach".into()
+            "Snoozed · Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
         } else {
-            "Click to open · h Snooze · a Archive · p Pin · r Rename · Drop files to attach".into()
+            "Click to open · Right-click or ⋯ for actions · Drop files to attach".into()
         };
         (title, body, points, hint)
     });
@@ -309,7 +502,10 @@ pub(super) fn render_shared_session_row(
     let chat_key = chat_ent.clone();
 
     let mut card = v_flex()
-        .id(SharedString::from(format!("{id_prefix}-row-{idx}")))
+        .id(SharedString::from(format!(
+            "{id_prefix}-row-{}-{}",
+            s.project_id, s.id
+        )))
         .relative()
         .flex_1()
         .min_w_0()
@@ -558,7 +754,36 @@ pub(super) fn render_shared_session_row(
                 .into_any_element()
         };
 
-        let compact_right = if awaiting_approval {
+        let compact_right = if show_more_btn {
+            if awaiting_approval || working_elapsed.is_some() {
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .child(if awaiting_approval {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(p.warn)
+                            .child("Approve")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .font_family(crate::design::font::mono())
+                            .text_size(px(10.5))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(p.accent)
+                            .child(working_elapsed.clone().unwrap_or_default())
+                            .into_any_element()
+                    })
+                    .child(render_more_button())
+                    .into_any_element()
+            } else {
+                render_more_button().into_any_element()
+            }
+        } else if awaiting_approval {
             div()
                 .flex_shrink_0()
                 .text_size(px(10.5))
@@ -590,7 +815,6 @@ pub(super) fn render_shared_session_row(
             div().into_any_element()
         };
 
-        let hover_bg = if active { p.selected } else { p.bg };
         let wt_compact = row_opts.show_worktree.then(|| worktree_badge.clone()).flatten();
         let pr_compact = row_opts.show_pr.then(|| pr_watch_badge.clone()).flatten();
         let model_compact = row_opts
@@ -599,235 +823,93 @@ pub(super) fn render_shared_session_row(
             .flatten()
             .filter(|m| !m.is_empty());
 
-        let pid_p = s.project_id.clone();
-        let sid_p = s.id.clone();
-        let pid_sn = s.project_id.clone();
-        let sid_sn = s.id.clone();
-        let pid_a = s.project_id.clone();
-        let sid_a = s.id.clone();
-        let pid_d = s.project_id.clone();
-        let sid_d = s.id.clone();
-        let title_d = display_title.clone();
-        let eng_d = s.engine;
-        let ce_pin = chat_ent.clone();
-        let ce_sn = chat_ent.clone();
-        let ce_arc = chat_ent.clone();
-        let ce_del = chat_ent.clone();
-
-        card = card
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(compact_status_dot)
-                            .when(row_opts.show_isolation, |row| {
-                                row.child(render_isolation_icon(
-                                    SharedString::from(format!("{id_prefix}-iso-c-{idx}")),
-                                    s.isolation,
-                                    p,
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .line_height(px(17.0))
-                                    .text_color(if active {
-                                        p.text
-                                    } else {
-                                        p.text.opacity(0.88)
-                                    })
-                                    .font_weight(if active {
-                                        gpui_kit::FontWeight::SEMIBOLD
-                                    } else {
-                                        gpui_kit::FontWeight::NORMAL
-                                    })
-                                    .truncate()
-                                    .child(display_title.clone()),
-                            )
-                            .when_some(wt_compact, |row, br| {
-                                let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .max_w(px(64.0))
-                                        .px_1()
-                                        .rounded(crate::design::radius::XS)
-                                        .bg(p.accent.opacity(0.10))
-                                        .font_family(crate::design::font::mono())
-                                        .text_size(px(9.5))
-                                        .text_color(p.accent)
-                                        .truncate()
-                                        .child(short_br),
-                                )
-                            })
-                            .when_some(pr_compact, |row, watch| {
-                                let dot_color = super::git_modals::pr_watch_color(&watch, p);
-                                row.child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(3.0))
-                                        .px_1()
-                                        .rounded(crate::design::radius::XS)
-                                        .bg(dot_color.opacity(0.12))
-                                        .font_family(crate::design::font::mono())
-                                        .text_size(px(9.5))
-                                        .text_color(dot_color)
-                                        .child(div().size(px(5.0)).rounded_full().bg(dot_color))
-                                        .child(format!("#{}", watch.pr_number)),
-                                )
-                            })
-                            .when_some(model_compact, |row, m| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .max_w(px(72.0))
-                                        .text_size(px(10.0))
-                                        .text_color(p.muted.opacity(0.75))
-                                        .truncate()
-                                        .child(m),
-                                )
-                            }),
-                    )
-                    .child(compact_right),
-            )
-            .when(is_hovered || is_focused, |card| {
-                card.child(
+        card = card.child(
+            h_flex()
+                .w_full()
+                .min_h(px(20.0))
+                .items_center()
+                .justify_between()
+                .gap_1p5()
+                .child(
                     h_flex()
-                        .absolute()
-                        .right_1()
-                        .top(px(2.0))
-                        .bottom(px(2.0))
-                        .px_1()
-                        .gap(px(1.0))
+                        .flex_1()
+                        .min_w_0()
                         .items_center()
-                        .rounded(crate::design::radius::SM)
-                        .bg(hover_bg)
-                        .when(!is_archived, |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!("{id_prefix}-c-pin-{idx}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if is_pinned {
-                                        IconName::PinOff
-                                    } else {
-                                        IconName::Pin
-                                    })
-                                    .tooltip(if is_pinned { "Unpin (p)" } else { "Pin (p)" })
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        ce_pin.update(cx, |this, cx| {
-                                            if !this.sidebar_click_guarded() {
-                                                this.toggle_pin_chat(
-                                                    pid_p.clone(),
-                                                    sid_p.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    }),
-                            )
-                        })
-                        .when(!is_archived, |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-c-snooze-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Clock)
-                                .tooltip(if is_snoozed {
-                                    "Wake / unsnooze (h)"
-                                } else {
-                                    "Snooze (h)"
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ce_sn.update(cx, |this, cx| {
-                                        if this.sidebar_click_guarded() {
-                                            return;
-                                        }
-                                        if is_snoozed {
-                                            this.snooze_chat(
-                                                pid_sn.clone(),
-                                                sid_sn.clone(),
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            this.open_snooze_picker(
-                                                pid_sn.clone(),
-                                                sid_sn.clone(),
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                            )
+                        .gap_1p5()
+                        .child(compact_status_dot)
+                        .when(row_opts.show_isolation, |row| {
+                            row.child(render_isolation_icon(
+                                SharedString::from(format!("{id_prefix}-iso-c-{idx}")),
+                                s.isolation,
+                                p,
+                            ))
                         })
                         .child(
-                            Button::new(SharedString::from(format!("{id_prefix}-c-arch-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(if is_archived {
-                                    IconName::ArchiveRestore
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(17.0))
+                                .text_color(if active {
+                                    p.text
                                 } else {
-                                    IconName::Archive
+                                    p.text.opacity(0.88)
                                 })
-                                .tooltip(if is_archived {
-                                    "Restore (a)"
+                                .font_weight(if active {
+                                    gpui_kit::FontWeight::SEMIBOLD
                                 } else {
-                                    "Archive (a)"
+                                    gpui_kit::FontWeight::NORMAL
                                 })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ce_arc.update(cx, |this, cx| {
-                                        if !this.sidebar_click_guarded() {
-                                            this.archive_chat(
-                                                pid_a.clone(),
-                                                sid_a.clone(),
-                                                !is_archived,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
+                                .truncate()
+                                .child(display_title.clone()),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("{id_prefix}-c-del-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Trash)
-                                .tooltip("Delete chat")
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    ce_del.update(cx, |this, cx| {
-                                        if !this.sidebar_click_guarded() {
-                                            this.confirm_delete_chat = Some((
-                                                pid_d.clone(),
-                                                sid_d.clone(),
-                                                title_d.clone(),
-                                                eng_d,
-                                            ));
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        ),
+                        .when_some(wt_compact, |row, br| {
+                            let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(64.0))
+                                    .px_1()
+                                    .rounded(crate::design::radius::XS)
+                                    .bg(p.accent.opacity(0.10))
+                                    .font_family(crate::design::font::mono())
+                                    .text_size(px(9.5))
+                                    .text_color(p.accent)
+                                    .truncate()
+                                    .child(short_br),
+                            )
+                        })
+                        .when_some(pr_compact, |row, watch| {
+                            let dot_color = super::git_modals::pr_watch_color(&watch, p);
+                            row.child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .px_1()
+                                    .rounded(crate::design::radius::XS)
+                                    .bg(dot_color.opacity(0.12))
+                                    .font_family(crate::design::font::mono())
+                                    .text_size(px(9.5))
+                                    .text_color(dot_color)
+                                    .child(div().size(px(5.0)).rounded_full().bg(dot_color))
+                                    .child(format!("#{}", watch.pr_number)),
+                            )
+                        })
+                        .when_some(model_compact, |row, m| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(72.0))
+                                    .text_size(px(10.0))
+                                    .text_color(p.muted.opacity(0.75))
+                                    .truncate()
+                                    .child(m),
+                            )
+                        }),
                 )
-            });
+                .child(compact_right),
+        );
     } else {
         // Comfortable multi-line layout (or inline rename / delete confirmation / search excerpt)
         let status_right = if awaiting_approval {
@@ -892,26 +974,9 @@ pub(super) fn render_shared_session_row(
             div().into_any_element()
         };
 
-        let pid_p = s.project_id.clone();
-        let sid_p = s.id.clone();
-        let pid_r = s.project_id.clone();
-        let sid_r = s.id.clone();
-        let pid_sn = s.project_id.clone();
-        let sid_sn = s.id.clone();
-        let pid_a = s.project_id.clone();
-        let sid_a = s.id.clone();
-        let pid_d = s.project_id.clone();
-        let sid_d = s.id.clone();
         let pid_del_yes = s.project_id.clone();
         let sid_del_yes = s.id.clone();
-        let title_d = display_title.clone();
         let eng_d = s.engine;
-        let ce_ref = chat_ent.clone();
-        let ce_pin = chat_ent.clone();
-        let ce_ren = chat_ent.clone();
-        let ce_sn = chat_ent.clone();
-        let ce_arc = chat_ent.clone();
-        let ce_del = chat_ent.clone();
         let ce_del_yes = chat_ent.clone();
         let ce_del_no = chat_ent.clone();
 
@@ -1247,179 +1312,18 @@ pub(super) fn render_shared_session_row(
                             })
                         }),
                 )
-                .when(show_row_actions, |row| {
-                    row.child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_0p5()
-                            .items_center()
-                            .when(!active, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-ref-{idx}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Link2)
-                                    .tooltip("Reference thread in current chat (or drag into chat)")
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        ce_ref.update(cx, |this, cx| {
-                                            this.attach_referenced_thread(click_ref.clone(), cx);
-                                        });
-                                    }),
-                                )
-                            })
-                            .when(!is_archived, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-pin-{idx}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if is_pinned {
-                                        IconName::PinOff
-                                    } else {
-                                        IconName::Pin
-                                    })
-                                    .tooltip(if is_pinned {
-                                        "Unpin thread (p)"
-                                    } else {
-                                        "Pin thread to top (p)"
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        ce_pin.update(cx, |this, cx| {
-                                            if !this.sidebar_click_guarded() {
-                                                this.toggle_pin_chat(
-                                                    pid_p.clone(),
-                                                    sid_p.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    }),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-ren-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Pencil)
-                                .tooltip("Rename thread (⌘⇧U)")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ce_ren.update(cx, |this, cx| {
-                                        if !this.sidebar_click_guarded() {
-                                            this.begin_rename_session(
-                                                pid_r.clone(),
-                                                sid_r.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                            )
-                            .when(!is_archived, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-snooze-{idx}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Clock)
-                                    .tooltip(if is_snoozed {
-                                        "Wake thread back to Active (h)"
-                                    } else {
-                                        "Snooze thread (h)"
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        ce_sn.update(cx, |this, cx| {
-                                            if this.sidebar_click_guarded() {
-                                                return;
-                                            }
-                                            if is_snoozed {
-                                                this.snooze_chat(
-                                                    pid_sn.clone(),
-                                                    sid_sn.clone(),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                this.open_snooze_picker(
-                                                    pid_sn.clone(),
-                                                    sid_sn.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                        });
-                                    }),
-                                )
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-arc-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(if is_archived {
-                                    IconName::ArchiveRestore
-                                } else {
-                                    IconName::Archive
-                                })
-                                .tooltip(if is_archived {
-                                    "Restore chat to active list"
-                                } else {
-                                    "Archive chat"
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    ce_arc.update(cx, |this, cx| {
-                                        if !this.sidebar_click_guarded() {
-                                            this.archive_chat(
-                                                pid_a.clone(),
-                                                sid_a.clone(),
-                                                !is_archived,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    });
-                                }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-del-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Trash)
-                                .tooltip("Delete chat")
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    ce_del.update(cx, |this, cx| {
-                                        if !this.sidebar_click_guarded() {
-                                            this.confirm_delete_chat = Some((
-                                                pid_d.clone(),
-                                                sid_d.clone(),
-                                                title_d.clone(),
-                                                eng_d,
-                                            ));
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                            ),
-                    )
-                })
+                .when(show_more_btn, |row| row.child(render_more_button()))
                 .into_any_element()
         });
     }
+
+    let card_el = if !is_renaming && !confirming_del {
+        let ctx_params = menu_params;
+        card.context_menu(move |menu, _, _| build_session_action_menu(menu, ctx_params.clone()))
+            .into_any_element()
+    } else {
+        card.into_any_element()
+    };
 
     let left_pad = if in_group { 6.0 } else { 0.0 } + (depth.min(3) as f32) * 10.0;
     let mut wrap = h_flex()
@@ -1435,7 +1339,7 @@ pub(super) fn render_shared_session_row(
                     .bg(if active { p.accent } else { p.line }),
             )
         })
-        .child(card);
+        .child(card_el);
 
     if let Some(h) = fixed_height {
         wrap = wrap.h(h).pb(px(3.0)).overflow_hidden();
@@ -1643,7 +1547,7 @@ impl SidebarListView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .opacity(0.55)
+                            .opacity(0.0)
                             .group_hover(proj_hdr_grp, |s| s.opacity(1.0))
                             .child(
                                 Button::new(("proj-group-new", gi))
