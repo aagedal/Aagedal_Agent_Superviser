@@ -75,8 +75,8 @@ marker = os.path.join(binaries_dir, f".{folder}.sha256")
 version_file = os.path.join(dest, "VERSION")
 os.makedirs(binaries_dir, exist_ok=True)
 
-# Bump stamp suffix when build flags / Core ML compute-unit patch change so cached binaries rebuild.
-cache_stamp = f"{expected_sha}:coreml-ane-v2"
+# Bump stamp suffix when build/strip flags or Core ML compute-unit patch change so cached binaries rebuild.
+cache_stamp = f"{expected_sha}:coreml-ane-v3"
 
 if (
     os.path.isfile(os.path.join(dest, "whisper-server"))
@@ -194,6 +194,10 @@ with tempfile.TemporaryDirectory(prefix="superviser-whisper-cpp-") as tmp:
         dst_bin = os.path.join(staged, "whisper-server")
         shutil.copy2(built_bin, dst_bin)
         os.chmod(dst_bin, os.stat(dst_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if shutil.which("strip"):
+            subprocess.run(["strip", "-S", "-x", dst_bin], check=True)
+            if shutil.which("codesign"):
+                subprocess.run(["codesign", "--force", "--sign", "-", dst_bin], check=True)
 
         license_src = os.path.join(src_root, "LICENSE")
         if os.path.isfile(license_src):
