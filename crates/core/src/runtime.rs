@@ -22,6 +22,39 @@ pub const BINARY_ENV: &str = "SUPERVISER_LLAMA_SERVER";
 /// and Apple Silicon: keeps draft latency low while still delivering 1.4x–2.2x decode speedups.
 pub const DEFAULT_SPEC_DRAFT_N_MAX: u32 = 2;
 
+/// Upper bound on auto-scaled concurrent `llama-server --parallel` slots (paired with
+/// `--kv-unified` so single-thread requests still get the full context window).
+pub const MAX_PARALLEL_SLOTS: u32 = 4;
+
+/// Chooses `(parallel_slots, extra_slot_reserve_bytes)` for a GGUF `llama-server` instance
+/// given remaining GPU/unified memory headroom (`spare_budget`).
+///
+/// With `--kv-unified`, full-attention KV cells are shared dynamically across slots up to
+/// `--ctx-size`, while sliding-window caches (`kv_fixed_bytes`), linear-attention recurrent
+/// states, and batched scratch scale per slot. Leaves at least 512 MiB of headroom untouched so
+/// tight models stay at 1 slot instead of risking OOM.
+pub fn recommended_parallel_slots(
+    model: &crate::catalog::CatalogModel,
+    fit: &crate::catalog::Fit,
+    spare_budget: u64,
+) -> (u32, u64) {
+    if !model.format.is_gguf()
+        || fit.ram_offload_bytes > 0
+        || model.arch.eq_ignore_ascii_case("dory2")
+    {
+        return (1, 0);
+    }
+    const HEADROOM_FLOOR: u64 = 512 << 20;
+    let usable = spare_budget.saturating_sub(HEADROOM_FLOOR);
+    if usable == 0 {
+        return (1, 0);
+    }
+    let fixed_per_slot = fit.kv.bytes(model.kv_fixed_bytes);
+    let per_extra_slot = fixed_per_slot.max(256 << 20).saturating_add(128 << 20);
+    let extra = (usable / per_extra_slot).min(u64::from(MAX_PARALLEL_SLOTS - 1)) as u32;
+    (1 + extra, u64::from(extra).saturating_mul(per_extra_slot))
+}
+
 /// Extra headroom reserved beyond a companion draft file's weights for its KV cache and buffers.
 const DRAFT_OVERHEAD_BYTES: u64 = 256 << 20;
 
@@ -530,6 +563,11 @@ pub struct ServerConfig {
     /// Optional GGUF metadata overrides passed via `--override-kv k1=t1:v1,k2=t2:v2`
     /// (e.g. `dory2.num_loops=int:4`, `dory2.recurrent_kv_cache_mode=str:last_loop`).
     pub override_kv: Vec<String>,
+    /// Number of concurrent inference slots (`--parallel N`, clamped to `>= 1`).
+    pub parallel: u32,
+    /// Pass `--kv-unified` when `parallel > 1` so all slots dynamically share the full `--ctx-size`
+    /// KV pool instead of statically splitting context per slot.
+    pub kv_unified: bool,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
     pub slot_dir: Option<PathBuf>,
 }
@@ -642,6 +680,7 @@ pub fn parse_load_progress(log: &str) -> LoadProgress {
 /// Its conversation as `/slots` describes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slot {
+    pub id: usize,
     pub tokens: u64,
     pub busy: bool,
 }
@@ -1075,9 +1114,8 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
         config.port.to_string(),
         "--ctx-size".into(),
         config.context.to_string(),
-        // One slot gets the whole context we sized memory for.
         "--parallel".into(),
-        "1".into(),
+        config.parallel.max(1).to_string(),
         "--cache-ram".into(),
         (config.prompt_cache >> 20).to_string(),
         "--jinja".into(),
@@ -1085,6 +1123,9 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
         "--api-key-file".into(),
         config.api_key_file.display().to_string(),
     ];
+    if config.parallel.max(1) > 1 && config.kv_unified {
+        args.push("--kv-unified".into());
+    }
     if config.kv != KvType::F16 {
         args.extend([
             "--flash-attn".into(),
@@ -1303,16 +1344,38 @@ impl LlamaServer {
         }
     }
 
-    /// The conversation in its one slot.
+    /// Selects the representative slot from `GET /slots`: if any slot is actively processing,
+    /// reports busy so conversation saving waits; otherwise picks the idle slot holding the most
+    /// prompt tokens.
+    fn select_slot_from_json(slots: &serde_json::Value) -> Option<Slot> {
+        let arr = slots.as_array()?;
+        if arr.is_empty() {
+            return None;
+        }
+        let mut best_idle: Option<Slot> = None;
+        for (idx, entry) in arr.iter().enumerate() {
+            let id = entry["id"].as_u64().map(|v| v as usize).unwrap_or(idx);
+            let tokens = entry["n_prompt_tokens"].as_u64().unwrap_or(0);
+            let busy = entry["is_processing"].as_bool().unwrap_or(false);
+            if busy {
+                return Some(Slot { id, tokens, busy: true });
+            }
+            if best_idle.is_none_or(|b| tokens > b.tokens) {
+                best_idle = Some(Slot { id, tokens, busy: false });
+            }
+        }
+        best_idle
+    }
+
+    /// The conversation in its active slot (or the most-populated idle slot when `--parallel > 1`).
     pub async fn slot(&self) -> anyhow::Result<Slot> {
         let request = self.client.get(format!("{}/slots", self.base_url())).timeout(Duration::from_secs(5));
         let slots: serde_json::Value = self.authorized(request).send().await?.error_for_status()?.json().await?;
-        let slot = slots.get(0).context("llama-server listed no slots")?;
-        Ok(Slot { tokens: slot["n_prompt_tokens"].as_u64().unwrap_or(0), busy: slot["is_processing"].as_bool().unwrap_or(false) })
+        Self::select_slot_from_json(&slots).context("llama-server listed no slots")
     }
 
-    async fn slot_action(&self, action: &str, filename: &str) -> anyhow::Result<serde_json::Value> {
-        let url = format!("{}/slots/0?action={action}", self.base_url());
+    async fn slot_action(&self, slot_id: usize, action: &str, filename: &str) -> anyhow::Result<serde_json::Value> {
+        let url = format!("{}/slots/{slot_id}?action={action}", self.base_url());
         let request = self.client.post(url).json(&serde_json::json!({ "filename": filename })).timeout(SLOT_TIMEOUT);
         let response = self.authorized(request).send().await?;
         let status = response.status();
@@ -1323,15 +1386,20 @@ impl LlamaServer {
         Ok(body)
     }
 
-    /// Writes its conversation to `filename` in the slot folder.
-    pub async fn save_slot(&self, filename: &str) -> anyhow::Result<Saved> {
-        let body = self.slot_action("save", filename).await?;
+    /// Writes slot `slot_id`'s conversation to `filename` in the slot folder.
+    pub async fn save_slot_id(&self, slot_id: usize, filename: &str) -> anyhow::Result<Saved> {
+        let body = self.slot_action(slot_id, "save", filename).await?;
         Ok(Saved { tokens: body["n_saved"].as_u64().unwrap_or(0), bytes: body["n_written"].as_u64().unwrap_or(0) })
+    }
+
+    /// Writes slot 0's conversation to `filename` in the slot folder.
+    pub async fn save_slot(&self, filename: &str) -> anyhow::Result<Saved> {
+        self.save_slot_id(0, filename).await
     }
 
     /// Loads a conversation saved by [`LlamaServer::save_slot`]; returns its tokens.
     pub async fn restore_slot(&self, filename: &str) -> anyhow::Result<u64> {
-        let body = self.slot_action("restore", filename).await?;
+        let body = self.slot_action(0, "restore", filename).await?;
         Ok(body["n_restored"].as_u64().unwrap_or(0))
     }
 
@@ -1623,10 +1691,19 @@ mod tests {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
-        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--no-context-shift" || a == "--override-kv" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
+        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--no-context-shift" || a == "--override-kv" || a == "--kv-unified" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
         assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
+        let multi = args(&ServerConfig { parallel: 4, kv_unified: true, ..config.clone() });
+        assert!(multi.windows(2).any(|w| w == ["--parallel", "4"]));
+        assert!(multi.iter().any(|a| a == "--kv-unified"));
+        // Single-slot ignores kv_unified.
+        let single_unified = args(&ServerConfig { parallel: 1, kv_unified: true, ..config.clone() });
+        assert!(single_unified.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(!single_unified.iter().any(|a| a == "--kv-unified"));
         let dory = args(&ServerConfig {
             no_context_shift: true,
             override_kv: vec![
@@ -1709,6 +1786,8 @@ mod tests {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
         let args = args(&config);
@@ -1748,6 +1827,8 @@ mod tests {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
         let built = args(&config);
@@ -2026,6 +2107,8 @@ mod tests {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
 
@@ -2115,6 +2198,8 @@ mod tests {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
 
@@ -2148,5 +2233,114 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recommended_parallel_slots_scales_with_headroom_and_respects_exclusions() {
+        use crate::catalog::{CatalogModel, Fit, ModelFormat};
+        use crate::hub::QuantGroup;
+
+        let make_model = |format: ModelFormat, arch: &str, kv_fixed_bytes: u64| CatalogModel {
+            repo: "test/m".into(),
+            revision: "main".into(),
+            name: "Test".into(),
+            description: String::new(),
+            format,
+            capability: None,
+            active_params: None,
+            arch: arch.into(),
+            context_length: Some(65536),
+            kv_bytes_per_token: Some(65536),
+            kv_fixed_bytes,
+            sampling: None,
+            reasoning_budget: None,
+            spec_draft_n_max: None,
+            lazy_bytes: 0,
+            splash_draft: None,
+            splash_resident_bytes: 0,
+            moeshift_resident_bytes: 0,
+            moeshift_experts_bytes: 0,
+            basalt_vram_core_bytes: 0,
+            basalt_experts_bytes: 0,
+            basalt_has_vision: false,
+            is_moe: false,
+            quant: QuantGroup { label: "Q4_K_M".into(), size: 0, files: Vec::new() },
+        };
+        let make_fit = |kv: KvType, ram_offload_bytes: u64| Fit {
+            context: 65536,
+            required: 4 << 30,
+            kv_ram_bytes: 0,
+            ram_offload_bytes,
+            ssd_offload_bytes: 0,
+            kv,
+            kv_in_ram: false,
+        };
+
+        let gguf = make_model(ModelFormat::Gguf, "qwen35", 0);
+        let fit = make_fit(KvType::Q8, 0);
+
+        // At or below the 512 MiB headroom floor -> 1 slot, 0 reserve.
+        assert_eq!(recommended_parallel_slots(&gguf, &fit, 512 << 20), (1, 0));
+        // 512 MiB floor + 384 MiB (1 extra slot) = 896 MiB -> 2 slots.
+        assert_eq!(
+            recommended_parallel_slots(&gguf, &fit, (512 + 384) << 20),
+            (2, 384 << 20)
+        );
+        // Ample headroom caps at MAX_PARALLEL_SLOTS (4) and reserves 3 * 384 MiB.
+        assert_eq!(
+            recommended_parallel_slots(&gguf, &fit, 10 << 30),
+            (MAX_PARALLEL_SLOTS, 3 * (384 << 20))
+        );
+
+        // Sliding-window model with large kv_fixed_bytes (e.g. 2 GiB F16 -> ~1088 MiB Q8 + 128 MiB).
+        let swa = make_model(ModelFormat::Gguf, "gemma4", 2 << 30);
+        let expected_per_slot = KvType::Q8.bytes(2 << 30) + (128 << 20);
+        assert_eq!(
+            recommended_parallel_slots(&swa, &fit, (512 << 20) + expected_per_slot),
+            (2, expected_per_slot)
+        );
+        assert_eq!(
+            recommended_parallel_slots(&swa, &fit, (512 << 20) + expected_per_slot - 1),
+            (1, 0)
+        );
+
+        // Non-GGUF, Dory 2.0, and hybrid RAM-offloaded models stay single-slot.
+        assert_eq!(
+            recommended_parallel_slots(&make_model(ModelFormat::Mlx, "qwen35", 0), &fit, 10 << 30),
+            (1, 0)
+        );
+        assert_eq!(
+            recommended_parallel_slots(&make_model(ModelFormat::Gguf, "dory2", 0), &fit, 10 << 30),
+            (1, 0)
+        );
+        assert_eq!(
+            recommended_parallel_slots(&gguf, &make_fit(KvType::Q8, 1 << 30), 10 << 30),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn select_slot_from_json_handles_multi_slot_servers() {
+        // When all slots are idle, pick the one with the most prompt tokens.
+        let idle = serde_json::json!([
+            { "id": 0, "n_prompt_tokens": 120, "is_processing": false },
+            { "id": 1, "n_prompt_tokens": 4096, "is_processing": false },
+            { "id": 2, "n_prompt_tokens": 512, "is_processing": false },
+        ]);
+        let picked = LlamaServer::select_slot_from_json(&idle).unwrap();
+        assert_eq!(picked.id, 1);
+        assert_eq!(picked.tokens, 4096);
+        assert!(!picked.busy);
+
+        // If any slot is actively processing, report busy so conversation saving waits.
+        let active = serde_json::json!([
+            { "id": 0, "n_prompt_tokens": 4096, "is_processing": false },
+            { "id": 2, "n_prompt_tokens": 100, "is_processing": true },
+        ]);
+        let busy = LlamaServer::select_slot_from_json(&active).unwrap();
+        assert_eq!(busy.id, 2);
+        assert!(busy.busy);
+
+        assert!(LlamaServer::select_slot_from_json(&serde_json::json!([])).is_none());
     }
 }

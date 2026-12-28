@@ -63,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
         ubatch_size: None,
         no_context_shift: false,
         override_kv: Vec::new(),
+        parallel: 1,
+        kv_unified: false,
         slot_dir: None,
     })
     .await?;

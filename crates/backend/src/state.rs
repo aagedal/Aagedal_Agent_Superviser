@@ -921,6 +921,7 @@ fn companion_kind_for_path(path: &str) -> CompanionKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GgufStartupHint {
+    Parallel,
     KvCache,
     OutOfMemory,
     Mmproj,
@@ -932,6 +933,7 @@ enum GgufStartupHint {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GgufRetryAction {
+    SingleSlot,
     KvF16,
     OffloadKvToRam,
     DropMmproj,
@@ -943,6 +945,18 @@ enum GgufRetryAction {
 
 fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
     let lower = log.to_ascii_lowercase();
+    let has_parallel_error_line = lower.lines().any(|line| {
+        let is_err = line.contains("error")
+            || line.contains("fail")
+            || line.contains("unsupported")
+            || line.contains("invalid")
+            || line.contains("unknown")
+            || line.contains("unrecognized");
+        (line.contains("kv-unified") || line.contains("kv_unified")) && is_err
+    });
+    if has_parallel_error_line {
+        return GgufStartupHint::Parallel;
+    }
     // Match KV-cache / flash-attention errors line-by-line so benign startup metadata lines
     // (such as `type q8_0: 120 tensors` and `llama_kv_cache: ...`) never combine across lines to
     // mask an actual mmproj, --ple, --lazy-mode, or speculative-decoding failure.
@@ -1020,44 +1034,54 @@ fn classify_gguf_startup_failure(log: &str) -> GgufStartupHint {
     GgufStartupHint::Unknown
 }
 
-fn choose_gguf_retry_action(
-    hint: GgufStartupHint,
+#[derive(Debug, Clone, Copy)]
+struct GgufRetryCaps {
+    can_reduce_parallel: bool,
     can_kv_f16: bool,
     can_offload_kv_to_ram: bool,
     has_mmproj: bool,
     has_ple: bool,
     can_downgrade_engram: bool,
     can_downgrade_spec: bool,
-) -> GgufRetryAction {
+}
+
+fn choose_gguf_retry_action(hint: GgufStartupHint, caps: GgufRetryCaps) -> GgufRetryAction {
     // 1. Honor the specific failure diagnostic first without stripping unrelated capabilities.
     match hint {
-        GgufStartupHint::KvCache if can_kv_f16 => return GgufRetryAction::KvF16,
-        GgufStartupHint::OutOfMemory if can_offload_kv_to_ram => {
+        GgufStartupHint::Parallel if caps.can_reduce_parallel => return GgufRetryAction::SingleSlot,
+        GgufStartupHint::KvCache if caps.can_kv_f16 => return GgufRetryAction::KvF16,
+        GgufStartupHint::OutOfMemory if caps.can_reduce_parallel => {
+            return GgufRetryAction::SingleSlot;
+        }
+        GgufStartupHint::OutOfMemory if caps.can_offload_kv_to_ram => {
             return GgufRetryAction::OffloadKvToRam;
         }
-        GgufStartupHint::Mmproj if has_mmproj => return GgufRetryAction::DropMmproj,
-        GgufStartupHint::Ple if has_ple => return GgufRetryAction::DropPle,
-        GgufStartupHint::LazyEngram if can_downgrade_engram => {
+        GgufStartupHint::Mmproj if caps.has_mmproj => return GgufRetryAction::DropMmproj,
+        GgufStartupHint::Ple if caps.has_ple => return GgufRetryAction::DropPle,
+        GgufStartupHint::LazyEngram if caps.can_downgrade_engram => {
             return GgufRetryAction::DowngradeLazyEngram;
         }
-        GgufStartupHint::Speculative if can_downgrade_spec => {
+        GgufStartupHint::Speculative if caps.can_downgrade_spec => {
             return GgufRetryAction::DowngradeSpeculative;
         }
         _ => {}
     }
-    // 2. Fallback order when logs don't pinpoint a cause: try 16-bit KV cache before stripping
-    //    speculative decoding, Engram placement, `--ple`, `--mmproj`, or spilling KV to host RAM.
-    if can_kv_f16 {
+    // 2. Fallback order when logs don't pinpoint a cause: try 16-bit KV cache, then drop extra
+    //    parallel slots before stripping speculative decoding, Engram placement, `--ple`,
+    //    `--mmproj`, or spilling KV to host RAM.
+    if caps.can_kv_f16 {
         GgufRetryAction::KvF16
-    } else if can_downgrade_spec {
+    } else if caps.can_reduce_parallel {
+        GgufRetryAction::SingleSlot
+    } else if caps.can_downgrade_spec {
         GgufRetryAction::DowngradeSpeculative
-    } else if can_downgrade_engram {
+    } else if caps.can_downgrade_engram {
         GgufRetryAction::DowngradeLazyEngram
-    } else if has_ple {
+    } else if caps.has_ple {
         GgufRetryAction::DropPle
-    } else if has_mmproj {
+    } else if caps.has_mmproj {
         GgufRetryAction::DropMmproj
-    } else if can_offload_kv_to_ram {
+    } else if caps.can_offload_kv_to_ram {
         GgufRetryAction::OffloadKvToRam
     } else {
         GgufRetryAction::GiveUp
@@ -3047,6 +3071,8 @@ impl App {
             ubatch_size: None,
             no_context_shift: false,
             override_kv: Vec::new(),
+            parallel: 1,
+            kv_unified: false,
             slot_dir: None,
         };
         let mut server = LlamaServer::start(config)
@@ -5484,10 +5510,10 @@ impl App {
             } else {
                 runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
             };
-            let model_memory = base_gpu.saturating_add(draft_reserve);
-            let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
+            let base_model_memory = base_gpu.saturating_add(draft_reserve);
+            let base_host_ram = hw.host_ram_for(base_model_memory, fit.ram_only_bytes());
             let (initial_lazy_engram, engram_ram_reserve) = if is_gguf && effective_engram_bytes > 0 {
-                let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(model_host_ram));
+                let spare_ram = hw.ram_budget.saturating_sub(ram_used.saturating_add(base_host_ram));
                 let keep_threshold = effective_engram_bytes
                     .saturating_add(effective_engram_bytes / 10);
                 if spare_ram >= keep_threshold {
@@ -5498,11 +5524,31 @@ impl App {
             } else {
                 (LazyEngram::None, 0)
             };
+            let (initial_parallel, parallel_reserve) = if !is_gguf {
+                (1, 0)
+            } else {
+                let spare_gpu_after_draft = spare_gpu.saturating_sub(draft_reserve);
+                let spare_ram_after_model = hw.ram_budget.saturating_sub(
+                    ram_used
+                        .saturating_add(base_host_ram)
+                        .saturating_add(engram_ram_reserve),
+                );
+                let spare_for_slots = if fit.kv_in_ram || !hw.has_discrete_gpu() {
+                    spare_gpu_after_draft.min(spare_ram_after_model)
+                } else {
+                    spare_gpu_after_draft
+                };
+                runtime::recommended_parallel_slots(&model.model, &fit, spare_for_slots)
+            };
+            let model_memory = base_model_memory.saturating_add(parallel_reserve);
+            let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
             let prompt_cache = if !is_gguf {
                 0
             } else {
                 let extra_ram = hw.host_ram_for(
-                    active_mmproj_bytes.saturating_add(draft_reserve),
+                    active_mmproj_bytes
+                        .saturating_add(draft_reserve)
+                        .saturating_add(parallel_reserve),
                     engram_ram_reserve,
                 );
                 model.model.prompt_cache_for_hardware(
@@ -5569,6 +5615,8 @@ impl App {
                 active_mmproj_bytes,
                 initial_lazy_engram,
                 engram_ram_reserve,
+                initial_parallel,
+                parallel_reserve,
             ))
         };
         let Some((
@@ -5580,6 +5628,8 @@ impl App {
             mut mmproj_reserve,
             initial_lazy_engram,
             mut engram_ram_reserve,
+            initial_parallel,
+            mut parallel_reserve,
         )) = claimed else {
             self.touch(id);
             self.sync_upstreams().await;
@@ -5685,8 +5735,13 @@ impl App {
             armed: true,
         };
         self.emit_status();
+        let parallel_suffix = if initial_parallel > 1 {
+            format!(", {initial_parallel} parallel slots (unified KV)")
+        } else {
+            String::new()
+        };
         tracing::info!(
-            "{} ({}): {} context ({}{}), {} MiB for saved conversations, speculative: {}",
+            "{} ({}): {} context ({}{}), {} MiB for saved conversations, speculative: {}{}",
             model.alias,
             model.model.format.label(),
             format_context(fit.context),
@@ -5694,6 +5749,7 @@ impl App {
             if fit.kv_in_ram { " KV in RAM" } else { "" },
             prompt_cache >> 20,
             initial_speculative.label().as_deref().unwrap_or("off"),
+            parallel_suffix,
         );
         let log_file = self.paths.logs().join(format!(
             "{}-{file_key}.log",
@@ -6535,6 +6591,8 @@ impl App {
                     ubatch_size: low_mem_ubatch,
                     no_context_shift: is_dory2,
                     override_kv,
+                    parallel: initial_parallel,
+                    kv_unified: initial_parallel > 1,
                     slot_dir: slot_dir.clone(),
                 };
                 loop {
@@ -6661,14 +6719,57 @@ impl App {
                                 };
                             let action = choose_gguf_retry_action(
                                 hint,
-                                config.kv != KvType::F16,
-                                can_offload_kv_to_ram,
-                                config.mmproj_path.is_some(),
-                                config.ple_path.is_some(),
-                                config.lazy_engram.downgrade().is_some(),
-                                config.speculative.downgrade().is_some(),
+                                GgufRetryCaps {
+                                    can_reduce_parallel: config.parallel > 1,
+                                    can_kv_f16: config.kv != KvType::F16,
+                                    can_offload_kv_to_ram,
+                                    has_mmproj: config.mmproj_path.is_some(),
+                                    has_ple: config.ple_path.is_some(),
+                                    can_downgrade_engram: config.lazy_engram.downgrade().is_some(),
+                                    can_downgrade_spec: config.speculative.downgrade().is_some(),
+                                },
                             );
                             match action {
+                                GgufRetryAction::SingleSlot => {
+                                    self.loading_pids.lock().unwrap().remove(&load_id);
+                                    clear_pid_if_owned();
+                                    tracing::warn!(
+                                        "{}: {e:#}; retrying with single inference slot (--parallel 1)",
+                                        model.alias
+                                    );
+                                    config.parallel = 1;
+                                    config.kv_unified = false;
+                                    if parallel_reserve > 0 {
+                                        parallel_reserve = 0;
+                                        let (_, unloading_ram) = self.unloading_used(id);
+                                        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+                                        let (_, ram_used) = Self::used(&models, id);
+                                        let ram_used = ram_used.saturating_add(unloading_ram);
+                                        let hw = self.model_hardware();
+                                        let base_mem = fit
+                                            .required
+                                            .saturating_add(mmproj_reserve)
+                                            .saturating_add(draft_reserve);
+                                        let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
+                                        let extra_ram = hw.host_ram_for(
+                                            mmproj_reserve.saturating_add(draft_reserve),
+                                            engram_ram_reserve,
+                                        );
+                                        prompt_cache = model.model.prompt_cache_for_hardware(
+                                            &fit,
+                                            &hw,
+                                            hw.ram_budget.saturating_sub(ram_used.saturating_add(extra_ram)),
+                                        );
+                                        config.prompt_cache = prompt_cache;
+                                        if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
+                                            m.memory = base_mem;
+                                            m.ram = base_host_ram
+                                                .saturating_add(engram_ram_reserve)
+                                                .saturating_add(prompt_cache);
+                                        }
+                                    }
+                                    config.port = runtime::free_port()?;
+                                }
                                 GgufRetryAction::KvF16 => {
                                     self.loading_pids.lock().unwrap().remove(&load_id);
                                     clear_pid_if_owned();
@@ -6740,14 +6841,14 @@ impl App {
                                         runtime::detect_speculative(&entry, spare_gpu, spec_n_max)
                                     };
                                     draft_reserve = new_draft_reserve;
-                                    let model_memory = fit
+                                    let base_model_memory = fit
                                         .required
                                         .saturating_add(mmproj_reserve)
                                         .saturating_add(draft_reserve);
-                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
+                                    let base_host_ram = hw.host_ram_for(base_model_memory, fit.ram_only_bytes());
                                     if engram_ram_reserve > 0
                                         && ram_used
-                                            .saturating_add(model_host_ram)
+                                            .saturating_add(base_host_ram)
                                             .saturating_add(engram_ram_reserve)
                                             > hw.ram_budget
                                     {
@@ -6759,8 +6860,38 @@ impl App {
                                         config.lazy_engram = LazyEngram::StreamFromDisk;
                                         engram_ram_reserve = 0;
                                     }
+                                    let (next_parallel, next_parallel_reserve) = if config.parallel > 1 {
+                                        let spare_gpu_after_draft = spare_gpu.saturating_sub(draft_reserve);
+                                        let spare_ram_after_model = hw.ram_budget.saturating_sub(
+                                            ram_used
+                                                .saturating_add(base_host_ram)
+                                                .saturating_add(engram_ram_reserve),
+                                        );
+                                        let spare_for_slots = if fit.kv_in_ram || !hw.has_discrete_gpu() {
+                                            spare_gpu_after_draft.min(spare_ram_after_model)
+                                        } else {
+                                            spare_gpu_after_draft
+                                        };
+                                        let (rec_slots, rec_reserve) = runtime::recommended_parallel_slots(
+                                            &model.model,
+                                            &fit,
+                                            spare_for_slots,
+                                        );
+                                        if rec_slots < config.parallel {
+                                            (rec_slots, rec_reserve)
+                                        } else {
+                                            (config.parallel, rec_reserve)
+                                        }
+                                    } else {
+                                        (1, 0)
+                                    };
+                                    parallel_reserve = next_parallel_reserve;
+                                    let model_memory = base_model_memory.saturating_add(parallel_reserve);
+                                    let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
                                     let extra_ram = hw.host_ram_for(
-                                        mmproj_reserve.saturating_add(draft_reserve),
+                                        mmproj_reserve
+                                            .saturating_add(draft_reserve)
+                                            .saturating_add(parallel_reserve),
                                         engram_ram_reserve,
                                     );
                                     prompt_cache = model.model.prompt_cache_for_hardware(
@@ -6790,8 +6921,23 @@ impl App {
                                     } else {
                                         runtime::MoeOffload::None
                                     };
-                                    (config.kv, config.kv_in_ram, config.context, config.prompt_cache, config.speculative) =
-                                        (fit.kv, fit.kv_in_ram, fit.context, prompt_cache, speculative);
+                                    (
+                                        config.kv,
+                                        config.kv_in_ram,
+                                        config.context,
+                                        config.prompt_cache,
+                                        config.speculative,
+                                        config.parallel,
+                                        config.kv_unified,
+                                    ) = (
+                                        fit.kv,
+                                        fit.kv_in_ram,
+                                        fit.context,
+                                        prompt_cache,
+                                        speculative,
+                                        next_parallel,
+                                        next_parallel > 1,
+                                    );
                                     config.port = runtime::free_port()?;
                                 }
                                 GgufRetryAction::OffloadKvToRam => {
@@ -6820,7 +6966,8 @@ impl App {
                                     let model_memory = fit
                                         .required
                                         .saturating_add(mmproj_reserve)
-                                        .saturating_add(draft_reserve);
+                                        .saturating_add(draft_reserve)
+                                        .saturating_add(parallel_reserve);
                                     let model_host_ram = hw.host_ram_for(model_memory, fit.ram_only_bytes());
                                     if engram_ram_reserve > 0
                                         && ram_used
@@ -6836,7 +6983,9 @@ impl App {
                                         engram_ram_reserve = 0;
                                     }
                                     let extra_ram = hw.host_ram_for(
-                                        mmproj_reserve.saturating_add(draft_reserve),
+                                        mmproj_reserve
+                                            .saturating_add(draft_reserve)
+                                            .saturating_add(parallel_reserve),
                                         engram_ram_reserve,
                                     );
                                     prompt_cache = model.model.prompt_cache_for_hardware(
@@ -6874,7 +7023,10 @@ impl App {
                                         mmproj_reserve = 0;
                                         let hw = self.model_hardware();
                                         let mut models = self.models.lock().unwrap();
-                                        let base_mem = fit.required.saturating_add(draft_reserve);
+                                        let base_mem = fit
+                                            .required
+                                            .saturating_add(draft_reserve)
+                                            .saturating_add(parallel_reserve);
                                         let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
@@ -6902,10 +7054,13 @@ impl App {
                                             let base_mem = fit
                                                 .required
                                                 .saturating_add(mmproj_reserve)
-                                                .saturating_add(draft_reserve);
+                                                .saturating_add(draft_reserve)
+                                                .saturating_add(parallel_reserve);
                                             let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                             let extra_ram = hw.host_ram_for(
-                                                mmproj_reserve.saturating_add(draft_reserve),
+                                                mmproj_reserve
+                                                    .saturating_add(draft_reserve)
+                                                    .saturating_add(parallel_reserve),
                                                 0,
                                             );
                                             prompt_cache = model.model.prompt_cache_for_hardware(
@@ -6938,7 +7093,8 @@ impl App {
                                         let base_mem = fit
                                             .required
                                             .saturating_add(mmproj_reserve)
-                                            .saturating_add(draft_reserve);
+                                            .saturating_add(draft_reserve)
+                                            .saturating_add(parallel_reserve);
                                         let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
                                         if let Some(m) = models.iter_mut().find(|m| m.id == id && m.load_id == load_id) {
                                             m.memory = base_mem;
@@ -6968,9 +7124,15 @@ impl App {
                                         let (_, ram_used) = Self::used(&models, id);
                                         let ram_used = ram_used.saturating_add(unloading_ram);
                                         let hw = self.model_hardware();
-                                        let base_mem = fit.required.saturating_add(mmproj_reserve);
+                                        let base_mem = fit
+                                            .required
+                                            .saturating_add(mmproj_reserve)
+                                            .saturating_add(parallel_reserve);
                                         let base_host_ram = hw.host_ram_for(base_mem, fit.ram_only_bytes());
-                                        let extra_ram = hw.host_ram_for(mmproj_reserve, engram_ram_reserve);
+                                        let extra_ram = hw.host_ram_for(
+                                            mmproj_reserve.saturating_add(parallel_reserve),
+                                            engram_ram_reserve,
+                                        );
                                         prompt_cache = model.model.prompt_cache_for_hardware(
                                             &fit,
                                             &hw,
@@ -9564,39 +9726,73 @@ mod tests {
         );
 
         assert_eq!(
+            classify_gguf_startup_failure("error: invalid argument: --kv-unified"),
+            GgufStartupHint::Parallel
+        );
+        assert_eq!(
             classify_gguf_startup_failure("ggml_cuda_op_mul_mat: cudaMalloc failed: out of memory"),
             GgufStartupHint::OutOfMemory
         );
 
+        let all_caps = GgufRetryCaps {
+            can_reduce_parallel: true,
+            can_kv_f16: true,
+            can_offload_kv_to_ram: true,
+            has_mmproj: true,
+            has_ple: true,
+            can_downgrade_engram: true,
+            can_downgrade_spec: true,
+        };
+
         // KV cache error (and even unknown failure) tries F16 FIRST without stripping Engram/spec/ple/mmproj.
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::KvCache, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::KvCache, all_caps),
             GgufRetryAction::KvF16
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Unknown, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Unknown, all_caps),
             GgufRetryAction::KvF16
+        );
+        // Once already on F16, unknown failure drops extra parallel slots before stripping features.
+        assert_eq!(
+            choose_gguf_retry_action(
+                GgufStartupHint::Unknown,
+                GgufRetryCaps { can_kv_f16: false, ..all_caps },
+            ),
+            GgufRetryAction::SingleSlot
         );
 
         // Specific log hints target only the offending component.
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::OutOfMemory, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Parallel, all_caps),
+            GgufRetryAction::SingleSlot
+        );
+        // OOM drops extra parallel slots first, then falls back to offloading KV to RAM.
+        assert_eq!(
+            choose_gguf_retry_action(GgufStartupHint::OutOfMemory, all_caps),
+            GgufRetryAction::SingleSlot
+        );
+        assert_eq!(
+            choose_gguf_retry_action(
+                GgufStartupHint::OutOfMemory,
+                GgufRetryCaps { can_reduce_parallel: false, ..all_caps },
+            ),
             GgufRetryAction::OffloadKvToRam
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Mmproj, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Mmproj, all_caps),
             GgufRetryAction::DropMmproj
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Ple, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Ple, all_caps),
             GgufRetryAction::DropPle
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::LazyEngram, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::LazyEngram, all_caps),
             GgufRetryAction::DowngradeLazyEngram
         );
         assert_eq!(
-            choose_gguf_retry_action(GgufStartupHint::Speculative, true, true, true, true, true, true),
+            choose_gguf_retry_action(GgufStartupHint::Speculative, all_caps),
             GgufRetryAction::DowngradeSpeculative
         );
     }
