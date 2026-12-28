@@ -325,7 +325,8 @@ fn default_pr_max_fix_attempts() -> u32 {
 }
 
 /// Per-model pre-load default run overrides (context cap, sampling temperature/top-p, default
-/// reasoning level) editable in Settings → Models before loading the model, and shareable as JSON.
+/// reasoning level, and Dory 2.0 loop/KV overrides) editable in Settings → Models before loading
+/// the model, and shareable as JSON.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelRunConfig {
@@ -337,6 +338,14 @@ pub struct ModelRunConfig {
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningLevel>,
+    /// Optional Dory 2.0 (`dory2`) recurrent loop count override (`1..=4`), passed as
+    /// `--override-kv dory2.num_loops=int:K`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dory2_num_loops: Option<u8>,
+    /// When true on a Dory 2.0 (`dory2`) model, passes
+    /// `--override-kv dory2.recurrent_kv_cache_mode=str:last_loop` to cut recurrent KV RAM usage.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dory2_last_loop_kv: bool,
 }
 
 impl ModelRunConfig {
@@ -345,6 +354,8 @@ impl ModelRunConfig {
             && self.temperature.is_none()
             && self.top_p.is_none()
             && self.reasoning.is_none()
+            && self.dory2_num_loops.is_none()
+            && !self.dory2_last_loop_kv
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -356,7 +367,20 @@ impl ModelRunConfig {
             .top_p
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| (v.clamp(0.05, 1.0) * 100.0).round() / 100.0);
+        self.dory2_num_loops = self.dory2_num_loops.map(|k| k.clamp(1, 4));
         self
+    }
+
+    /// Builds `llama-server --override-kv` entries for a Dory 2.0 (`dory2`) model.
+    pub fn dory2_override_kv(&self) -> Vec<String> {
+        let mut overrides = Vec::new();
+        if let Some(loops) = self.dory2_num_loops {
+            overrides.push(format!("dory2.num_loops=int:{}", loops.clamp(1, 4)));
+        }
+        if self.dory2_last_loop_kv {
+            overrides.push("dory2.recurrent_kv_cache_mode=str:last_loop".to_string());
+        }
+        overrides
     }
 
     pub fn apply_to_sampling(&self, base: Option<catalog::Sampling>) -> Option<catalog::Sampling> {
@@ -381,15 +405,23 @@ impl ModelRunConfig {
     }
 
     pub fn to_shareable_json(&self, model_id: &str) -> String {
-        serde_json::to_string_pretty(&serde_json::json!({
+        let mut obj = serde_json::json!({
             "schema": "agent-superviser/model-run-config/v1",
             "model_id": model_id,
             "context_target": self.context_target,
             "temperature": self.temperature,
             "top_p": self.top_p,
             "reasoning": self.reasoning,
-        }))
-        .unwrap_or_else(|_| "{}".to_string())
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(loops) = self.dory2_num_loops {
+                map.insert("dory2_num_loops".into(), serde_json::json!(loops));
+            }
+            if self.dory2_last_loop_kv {
+                map.insert("dory2_last_loop_kv".into(), serde_json::json!(true));
+            }
+        }
+        serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn from_shareable_json(raw: &str) -> anyhow::Result<Self> {
@@ -3014,6 +3046,7 @@ impl App {
             thermal_mode: ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
         let mut server = LlamaServer::start(config)
@@ -4389,6 +4422,15 @@ impl App {
             self.installed_cache_gen.load(Ordering::SeqCst)
         };
         let mut models = installed::list(&self.paths);
+        for m in &mut models {
+            if m.model.format.is_splash()
+                && m.model.splash_resident_bytes == 0
+                && let Some(curated) = self.catalog.curated_for(&m.model.repo, m.model.format)
+                && curated.splash_resident_bytes > 0
+            {
+                m.model.splash_resident_bytes = curated.splash_resident_bytes;
+            }
+        }
         for found in &self.discovery.lock().unwrap().models {
             if !models.iter().any(|m| m.id == found.id) {
                 let mut found = found.clone();
@@ -5899,6 +5941,14 @@ impl App {
                         .required
                         .max(remaining_budget / 2)
                         .min(remaining_budget);
+                    if current_fit.ssd_offload_bytes > 0 {
+                        tracing::info!(
+                            "{}: using Splash SSD expert streaming (~{:.1} GiB streamed from SSD, --max-memory {:.1} GiB)",
+                            model.alias,
+                            current_fit.ssd_offload_bytes as f64 / (1u64 << 30) as f64,
+                            max_memory as f64 / (1u64 << 30) as f64
+                        );
+                    }
                     let ephemeral_key = secrets::EphemeralKeyFile::create(&self.paths)?;
                     let config = SplashServerConfig {
                         binary: splash_rt.path.clone(),
@@ -6456,6 +6506,12 @@ impl App {
                 } else {
                     runtime::MoeOffload::None
                 };
+                let is_dory2 = model.model.arch.eq_ignore_ascii_case("dory2");
+                let override_kv = if is_dory2 {
+                    self.model_run_config(id).dory2_override_kv()
+                } else {
+                    Vec::new()
+                };
                 let mut config = ServerConfig {
                     binary,
                     model_path: entry.clone(),
@@ -6477,7 +6533,8 @@ impl App {
                     moe_offload: initial_moe_offload,
                     thermal_mode: self.thermal_mode(),
                     ubatch_size: low_mem_ubatch,
-                    no_context_shift: model.model.arch.eq_ignore_ascii_case("dory2"),
+                    no_context_shift: is_dory2,
+                    override_kv,
                     slot_dir: slot_dir.clone(),
                 };
                 loop {
@@ -10178,7 +10235,16 @@ mod tests {
             temperature: Some(0.2),
             top_p: Some(0.9),
             reasoning: Some(ReasoningLevel::High),
+            dory2_num_loops: Some(3),
+            dory2_last_loop_kv: true,
         };
+        assert_eq!(
+            cfg.dory2_override_kv(),
+            vec![
+                "dory2.num_loops=int:3".to_string(),
+                "dory2.recurrent_kv_cache_mode=str:last_loop".to_string(),
+            ]
+        );
         let raw = cfg.to_shareable_json("demo/model");
         let parsed = ModelRunConfig::from_shareable_json(&raw).unwrap();
         assert_eq!(parsed, cfg);

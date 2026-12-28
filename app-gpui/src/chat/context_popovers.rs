@@ -1762,18 +1762,31 @@ impl ChatWindow {
                             "{} · {ctx_label} · VRAM + RAM",
                             m.model.quant.label
                         )
+                    } else if fit.ssd_offload_bytes > 0 {
+                        format!(
+                            "{} · {ctx_label} · SSD streamed",
+                            m.model.quant.label
+                        )
                     } else if fit.kv_in_ram {
                         format!("{} · {ctx_label} · KV RAM", m.model.quant.label)
                     } else {
                         format!("{} · {ctx_label}", m.model.quant.label)
                     };
-                    let offload_warning = (fit.ram_offload_bytes > 0).then(|| {
+                    let offload_warning = if fit.ram_offload_bytes > 0 {
                         let vram_gb = fit.required as f64 / (1u64 << 30) as f64;
                         let ram_gb = fit.ram_offload_bytes as f64 / (1u64 << 30) as f64;
-                        format!(
+                        Some(format!(
                             "Hybrid VRAM + RAM offloading (~{vram_gb:.1} GiB VRAM + ~{ram_gb:.1} GiB host RAM). Overflow MoE experts read over system RAM bandwidth, so decode (tok/s) and prompt prefill are noticeably slower than an all-VRAM model."
-                        )
-                    });
+                        ))
+                    } else if fit.ssd_offload_bytes > 0 {
+                        let ram_gb = fit.required as f64 / (1u64 << 30) as f64;
+                        let ssd_gb = fit.ssd_offload_bytes as f64 / (1u64 << 30) as f64;
+                        Some(format!(
+                            "Splash 1.9.3+ SSD expert streaming (~{ram_gb:.1} GiB unified RAM + ~{ssd_gb:.1} GiB streamed from SSD). Hot experts stay cached in RAM while cold routed experts stream on demand."
+                        ))
+                    } else {
+                        None
+                    };
                     let mut perf = all_perf.get(&m.id).cloned().unwrap_or_default();
                     if perf.decode_tps().is_none()
                         && let Some(live_tps) = proxy_models

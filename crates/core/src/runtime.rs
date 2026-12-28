@@ -527,6 +527,9 @@ pub struct ServerConfig {
     /// Disable automatic context shifting (`--no-context-shift`), required by hybrid looped
     /// recurrent models such as Dory 2.0 (`dory2`).
     pub no_context_shift: bool,
+    /// Optional GGUF metadata overrides passed via `--override-kv k1=t1:v1,k2=t2:v2`
+    /// (e.g. `dory2.num_loops=int:4`, `dory2.recurrent_kv_cache_mode=str:last_loop`).
+    pub override_kv: Vec<String>,
     /// Where it may save its conversation and load it back ([`LlamaServer::save_slot`]).
     pub slot_dir: Option<PathBuf>,
 }
@@ -1098,6 +1101,9 @@ pub fn args(config: &ServerConfig) -> Vec<String> {
     if config.no_context_shift {
         args.push("--no-context-shift".into());
     }
+    if !config.override_kv.is_empty() {
+        args.extend(["--override-kv".into(), config.override_kv.join(",")]);
+    }
     match config.moe_offload {
         MoeOffload::None => {}
         MoeOffload::AutoFit => {
@@ -1616,12 +1622,21 @@ mod tests {
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
-        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--no-context-shift" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
+        assert!(!args(&config).iter().any(|a| a == "--ubatch-size" || a == "--no-kv-offload" || a == "--no-context-shift" || a == "--override-kv" || a == "--fit" || a == "--cpu-moe" || a == "--poll" || a == "--prio"));
         assert!(!args(&config).iter().any(|a| a == "--cache-type-k" || a == "--slot-save-path" || a == "--flash-attn" || a == "--mmproj" || a == "--ple" || a == "--lazy-mode"));
-        let dory = args(&ServerConfig { no_context_shift: true, ..config.clone() });
+        let dory = args(&ServerConfig {
+            no_context_shift: true,
+            override_kv: vec![
+                "dory2.num_loops=int:2".into(),
+                "dory2.recurrent_kv_cache_mode=str:last_loop".into(),
+            ],
+            ..config.clone()
+        });
         assert!(dory.iter().any(|a| a == "--no-context-shift"));
+        assert!(dory.windows(2).any(|w| w == ["--override-kv", "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:last_loop"]));
         let with_mmproj = args(&ServerConfig { mmproj_path: Some("/m/mmproj-BF16.gguf".into()), ..config.clone() });
         assert!(with_mmproj.windows(2).any(|w| w == ["--mmproj", "/m/mmproj-BF16.gguf"]));
         let with_ple = args(&ServerConfig { ple_path: Some("/m/engram/qwen4-engram-Q8_0.gguf_file".into()), ..config.clone() });
@@ -1693,6 +1708,7 @@ mod tests {
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
         let args = args(&config);
@@ -1731,6 +1747,7 @@ mod tests {
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
         let built = args(&config);
@@ -2008,6 +2025,7 @@ mod tests {
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
 
@@ -2096,6 +2114,7 @@ mod tests {
             thermal_mode: crate::hardware::ThermalMode::FullSpeed,
             ubatch_size: None,
             no_context_shift: false,
+            override_kv: Vec::new(),
             slot_dir: None,
         };
 

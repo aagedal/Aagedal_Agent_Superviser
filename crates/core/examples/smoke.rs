@@ -58,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
         thermal_mode: superviser_core::hardware::ThermalMode::FullSpeed,
         ubatch_size: None,
         no_context_shift: false,
+        override_kv: Vec::new(),
         slot_dir: None,
         speculative: superviser_core::runtime::Speculative::Ngram,
         lazy_engram: superviser_core::runtime::LazyEngram::None,

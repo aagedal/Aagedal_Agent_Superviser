@@ -26,6 +26,8 @@ struct Source {
     spec_draft_n_max: Option<u32>,
     splash_draft_repo: Option<String>,
     #[serde(default)]
+    splash_resident_bytes: u64,
+    #[serde(default)]
     quant: Option<String>,
     #[serde(default)]
     moeshift: bool,
@@ -126,6 +128,9 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
         };
+        if is_splash {
+            model.splash_resident_bytes = source.splash_resident_bytes;
+        }
         if is_moeshift {
             model.moeshift_resident_bytes = source.moeshift_resident_bytes;
             model.moeshift_experts_bytes = source.moeshift_experts_bytes;

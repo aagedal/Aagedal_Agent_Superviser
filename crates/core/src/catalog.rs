@@ -190,6 +190,11 @@ pub struct CatalogModel {
     /// Pinned DFlash 2 draft weights paired with a [`ModelFormat::Splash`] entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub splash_draft: Option<SplashDraft>,
+    /// Minimum resident working-set bytes in unified memory for [`ModelFormat::Splash`] MoE models
+    /// using Splash 1.9.3+ SSD expert streaming (`ExpertStore`, excluding the DFlash 2 draft, KV
+    /// cache, and compute buffers). `0` requires all weights to stay resident in memory.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub splash_resident_bytes: u64,
     /// Resident working-set bytes in RAM for [`ModelFormat::Moeshift`] SSD-streaming models
     /// (excluding KV cache and compute overhead). `0` for non-MoEShift models.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -450,6 +455,9 @@ pub struct Fit {
     /// Host RAM bytes used for offloaded MoE experts (e.g. Basalt hybrid VRAM + RAM offloading).
     #[serde(default)]
     pub ram_offload_bytes: u64,
+    /// Routed MoE expert bytes streamed from SSD (e.g. Splash 1.9.3+ `ExpertStore` on 36–64 GB Macs).
+    #[serde(default)]
+    pub ssd_offload_bytes: u64,
     pub kv: KvType,
     /// True when the KV cache is offloaded to host RAM (`llama-server --no-kv-offload`).
     #[serde(default)]
@@ -622,25 +630,27 @@ impl Catalog {
             })
             .filter_map(|model| {
                 let fit = model.fit_for_hardware(hardware, options)?;
-                let fast = model.fast() && fit.ram_offload_bytes == 0;
+                let fast = model.fast() && fit.ram_offload_bytes == 0 && fit.ssd_offload_bytes == 0;
                 Some(Offer { model: model.clone(), fit, recommended: false, fast })
             })
             .collect();
         offers.sort_by_key(|offer| std::cmp::Reverse(offer.model.quant.size));
         // A model squeezed down to the smallest context leaves no headroom: suggest the
         // largest one that gets the full requested context, preferring all-VRAM GGUF over
-        // slower RAM-offloaded hybrid models.
+        // slower RAM-offloaded or SSD-streamed hybrid models.
         let full = options.context_target.max_tokens();
         let pick = offers
             .iter()
             .position(|o| {
                 o.model.format == ModelFormat::Gguf
                     && o.fit.ram_offload_bytes == 0
+                    && o.fit.ssd_offload_bytes == 0
                     && (o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context))
             })
             .or_else(|| {
                 offers.iter().position(|o| {
                     o.fit.ram_offload_bytes == 0
+                        && o.fit.ssd_offload_bytes == 0
                         && (o.fit.context >= full || o.model.context_length.is_some_and(|c| c <= o.fit.context))
                 })
             })
@@ -854,6 +864,7 @@ impl CatalogModel {
                     required,
                     kv_ram_bytes: 0,
                     ram_offload_bytes: experts_in_ram,
+                    ssd_offload_bytes: 0,
                     kv,
                     kv_in_ram: false,
                 })
@@ -903,10 +914,9 @@ impl CatalogModel {
             .saturating_add(self.moeshift_experts_bytes)
     }
 
-    /// Resident weight bytes kept in unified memory / VRAM during inference (excluding KV cache
-    /// and compute buffers). MoEShift streams routed experts from SSD so only a compact resident
-    /// working set lives in RAM.
-    pub fn resident_bytes(&self) -> u64 {
+    /// Full resident weight bytes when all model weights stay in unified memory / VRAM
+    /// (excluding KV cache and compute buffers).
+    pub fn full_resident_bytes(&self) -> u64 {
         if self.format.is_moeshift() {
             if self.moeshift_resident_bytes > 0 {
                 self.moeshift_resident_bytes
@@ -918,6 +928,28 @@ impl CatalogModel {
                 .size
                 .saturating_sub(self.lazy_bytes)
                 .saturating_add(self.splash_draft_bytes())
+        }
+    }
+
+    /// Minimum resident weight bytes (core + hot `ExpertStore` cache + DFlash 2 draft) when a
+    /// [`ModelFormat::Splash`] MoE streams overflow routed experts from SSD via Splash 1.9.3+.
+    pub fn splash_streaming_floor_bytes(&self) -> Option<u64> {
+        if !self.format.is_splash() || self.splash_resident_bytes == 0 {
+            return None;
+        }
+        let non_lazy = self.quant.size.saturating_sub(self.lazy_bytes);
+        (self.splash_resident_bytes < non_lazy)
+            .then(|| self.splash_resident_bytes.saturating_add(self.splash_draft_bytes()))
+    }
+
+    /// Minimum resident weight bytes kept in unified memory / VRAM during inference (excluding KV
+    /// cache and compute buffers). MoEShift and Splash 1.9.3+ SSD-streamed MoEs stream overflow
+    /// routed experts from SSD so only their resident working set must fit in RAM.
+    pub fn resident_bytes(&self) -> u64 {
+        if let Some(floor) = self.splash_streaming_floor_bytes() {
+            floor
+        } else {
+            self.full_resident_bytes()
         }
     }
 
@@ -984,16 +1016,42 @@ impl CatalogModel {
     }
 
     /// Fits this model on GPU with a specific `kv` type across `tiers`.
+    /// For [`ModelFormat::Splash`] MoEs with [`Self::splash_resident_bytes`] set, tries fitting
+    /// all weights in unified memory first (full speed on 96 GB+ Macs) and falls back to Splash
+    /// 1.9.3+ SSD expert streaming (`ExpertStore`) on tighter machines (36–64 GB Macs), filling
+    /// spare budget with hot cached experts and recording the remainder in `ssd_offload_bytes`.
     pub fn fit_with_tiers(&self, budget: u64, kv: KvType, tiers: &[u64]) -> Option<Fit> {
-        let resident = self.resident_bytes();
-        fit_tiers(
-            resident.saturating_add(self.effective_fixed_kv_bytes(kv)),
+        let fixed_kv = self.effective_fixed_kv_bytes(kv);
+        let full = self.full_resident_bytes();
+        if let Some(full_fit) = fit_tiers(
+            full.saturating_add(fixed_kv),
             self.kv_bytes_per_token,
             self.context_length,
             budget,
             kv,
             tiers,
-        )
+        ) {
+            return Some(full_fit);
+        }
+        let floor = self.splash_streaming_floor_bytes()?;
+        let mut streaming = fit_tiers(
+            floor.saturating_add(fixed_kv),
+            self.kv_bytes_per_token,
+            self.context_length,
+            budget,
+            kv,
+            tiers,
+        )?;
+        let streamable_experts = full.saturating_sub(floor);
+        let overhead_delta = compute_overhead(full.saturating_add(fixed_kv))
+            .saturating_sub(compute_overhead(floor.saturating_add(fixed_kv)));
+        let spare = budget
+            .saturating_sub(streaming.required)
+            .saturating_sub(overhead_delta);
+        let extra_cached = spare.min(streamable_experts);
+        streaming.required = streaming.required.saturating_add(extra_cached);
+        streaming.ssd_offload_bytes = streamable_experts.saturating_sub(extra_cached);
+        Some(streaming)
     }
 
     /// Fits this GGUF model with weights + compute scratch in `hardware.model_budget` (GPU/VRAM)
@@ -1028,6 +1086,7 @@ impl CatalogModel {
                 required: gpu_required,
                 kv_ram_bytes,
                 ram_offload_bytes: 0,
+                ssd_offload_bytes: 0,
                 kv,
                 kv_in_ram: true,
             })
@@ -1124,6 +1183,7 @@ impl CatalogModel {
                 required,
                 kv_ram_bytes: 0,
                 ram_offload_bytes: experts_in_ram,
+                ssd_offload_bytes: 0,
                 kv,
                 kv_in_ram: false,
             })
@@ -1282,7 +1342,11 @@ impl CatalogModel {
         let raw_kv_per_tok = kv.bytes(self.kv_bytes_per_token.unwrap_or(FALLBACK_KV_PER_TOKEN));
         let kv_per_tok = raw_kv_per_tok.max(1);
         let kv_fixed = self.effective_fixed_kv_bytes(kv);
-        let resident = self.resident_bytes();
+        let resident = if capacity_fit.is_some_and(|f| f.ssd_offload_bytes == 0) {
+            self.full_resident_bytes()
+        } else {
+            self.resident_bytes()
+        };
 
         let use_ram_kv = match capacity_fit {
             Some(f) => f.kv_in_ram,
@@ -1471,6 +1535,7 @@ impl CatalogModel {
                 spec_draft_n_max: None,
                 lazy_bytes,
                 splash_draft: None,
+                splash_resident_bytes: 0,
                 moeshift_resident_bytes: 0,
                 moeshift_experts_bytes: 0,
                 basalt_vram_core_bytes: 0,
@@ -1542,6 +1607,7 @@ impl CatalogModel {
                 spec_draft_n_max: None,
                 lazy_bytes,
                 splash_draft: None,
+                splash_resident_bytes: 0,
                 moeshift_resident_bytes: 0,
                 moeshift_experts_bytes: 0,
                 basalt_vram_core_bytes: vram_core,
@@ -1586,6 +1652,7 @@ impl CatalogModel {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
             basalt_vram_core_bytes: 0,
@@ -1697,6 +1764,7 @@ pub fn fit_tiers(weights: u64, kv_per_token: Option<u64>, model_context: Option<
             required,
             kv_ram_bytes: 0,
             ram_offload_bytes: 0,
+            ssd_offload_bytes: 0,
             kv: kv_type,
             kv_in_ram: false,
         })
@@ -1979,7 +2047,7 @@ mod tests {
     fn prompt_cache_holds_one_conversation_and_stays_in_free_memory() {
         let catalog = Catalog::bundled();
         let model = catalog.models.iter().find(|m| m.repo == "unsloth/Qwen3.5-4B-GGUF").unwrap();
-        let fit = Fit { context: 32_768, required: 5 * GIB, kv_ram_bytes: 0, ram_offload_bytes: 0, kv: KvType::F16, kv_in_ram: false };
+        let fit = Fit { context: 32_768, required: 5 * GIB, kv_ram_bytes: 0, ram_offload_bytes: 0, ssd_offload_bytes: 0, kv: KvType::F16, kv_in_ram: false };
         // 40 KiB per token at 32k context, plus room for a short one.
         assert_eq!(model.prompt_cache(&fit, 60 * GIB), (1280 + 256) << 20);
         // 8-bit: 17 + 8 KiB per token.
@@ -2014,6 +2082,7 @@ mod tests {
             quant: QuantGroup { label: "UD-Q4_K_M".into(), size: 33 * GIB, files: Vec::new() },
             lazy_bytes: 0,
             splash_draft: None,
+            splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
             basalt_vram_core_bytes: 0,
@@ -2218,6 +2287,56 @@ mod tests {
             .expect("NemoChonk Nano 95B-A7B group on 96 GiB Mac");
         let formats96: Vec<ModelFormat> = nemochonk96.variants.iter().map(|v| v.model.format).collect();
         assert_eq!(formats96, vec![ModelFormat::Gguf, ModelFormat::Splash, ModelFormat::Moeshift]);
+        let nemo_splash_96 = nemochonk96
+            .variants
+            .iter()
+            .find(|v| v.model.format == ModelFormat::Splash)
+            .expect("NemoChonk Splash on 96 GB Mac");
+        assert_eq!(nemo_splash_96.fit.ssd_offload_bytes, 0, "96 GB Mac keeps full NemoChonk Splash weights in RAM");
+        assert!(nemo_splash_96.fast, "all-RAM NemoChonk Splash should be marked fast");
+
+        // 36 GB, 48 GB, and 64 GB M3+ Macs offer NemoChonk Splash via Splash 1.9.3+ SSD expert streaming,
+        // while 32 GB Macs leave it out (using MoEShift instead) to avoid thrashing.
+        let mac32 = Hardware {
+            total_memory: 32 * GIB,
+            vram_total: None,
+            model_budget: hardware::model_budget(32 * GIB, true, None),
+            ram_budget: hardware::ram_budget(32 * GIB, true),
+            unified_memory: true,
+            splash_supported: true,
+            basalt_supported: false,
+            os: "macos",
+            arch: "aarch64",
+        };
+        assert!(
+            !catalog
+                .offers(&mac32)
+                .iter()
+                .any(|o| o.model.name == "NemoChonk Nano 95B-A7B" && o.model.format == ModelFormat::Splash),
+            "32 GB Mac should not offer 4-bit NemoChonk Splash"
+        );
+        for total_gb in [36u64, 48, 64] {
+            let mac = Hardware {
+                total_memory: total_gb * GIB,
+                vram_total: None,
+                model_budget: hardware::model_budget(total_gb * GIB, true, None),
+                ram_budget: hardware::ram_budget(total_gb * GIB, true),
+                unified_memory: true,
+                splash_supported: true,
+                basalt_supported: false,
+                os: "macos",
+                arch: "aarch64",
+            };
+            let offer = catalog
+                .offers(&mac)
+                .into_iter()
+                .find(|o| o.model.name == "NemoChonk Nano 95B-A7B" && o.model.format == ModelFormat::Splash)
+                .unwrap_or_else(|| panic!("expected NemoChonk Splash SSD-streamed offer on {total_gb} GB Mac"));
+            assert!(offer.fit.context >= 65_536, "{total_gb} GB ctx {}", offer.fit.context);
+            assert!(offer.fit.required <= mac.model_budget);
+            assert!(offer.fit.ssd_offload_bytes > 0, "{total_gb} GB should stream overflow experts from SSD");
+            assert!(!offer.fast, "SSD-streamed Splash offer should not be marked all-RAM fast");
+        }
     }
 
     #[test]
@@ -2240,6 +2359,7 @@ mod tests {
             spec_draft_n_max: None,
             lazy_bytes: 0,
             splash_draft: None,
+            splash_resident_bytes: 0,
             moeshift_resident_bytes: 0,
             moeshift_experts_bytes: 0,
             basalt_vram_core_bytes: 9_554_886_656,
