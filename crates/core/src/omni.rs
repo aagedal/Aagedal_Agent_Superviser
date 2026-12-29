@@ -19,7 +19,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
-use crate::runtime::{kill_process_group_sync, read_log_tail, stop_child_group};
+use crate::runtime::{format_log_tail_snippet, kill_process_group_sync, stop_child_group};
 
 /// Overrides where the `llama-omni-server` executable is found.
 pub const BINARY_ENV: &str = "SUPERVISER_OMNI_SERVER";
@@ -274,7 +274,9 @@ fn inspect_omni_model_dir(dir: &Path) -> Option<OmniModelInfo> {
             if !fname.ends_with(".gguf") {
                 continue;
             }
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            // `fs::metadata` follows symlinks (Hugging Face cache snapshots link into `blobs/`);
+            // `DirEntry::metadata` would report the link's own few-byte size on Unix.
+            let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             if fname.contains("audio") || fname.contains("apm") {
                 has_audio = true;
                 continue;
@@ -505,7 +507,7 @@ impl OmniServer {
         let mut ready = false;
         while Instant::now() < deadline {
             if let Some(exit) = child.try_wait()? {
-                let tail = read_log_tail(&log_path, 20).unwrap_or_default();
+                let tail = format_log_tail_snippet(&log_path).unwrap_or_default();
                 bail!("llama-omni-server exited early ({exit}):\n{tail}");
             }
             for probe in [format!("{base_url}/health"), format!("{base_url}/v1/health")] {
@@ -524,7 +526,7 @@ impl OmniServer {
         if !ready {
             let pgid = child.id();
             stop_child_group(&mut child, pgid).await;
-            let tail = read_log_tail(&log_path, 20).unwrap_or_default();
+            let tail = format_log_tail_snippet(&log_path).unwrap_or_default();
             bail!("llama-omni-server did not become ready in time:\n{tail}");
         }
 
@@ -557,6 +559,26 @@ fn pick_ephemeral_loopback_port() -> anyhow::Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_backbone_symlinked_from_hf_cache_blobs() {
+        let root = std::env::temp_dir().join(format!("superviser-omni-hf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let blobs = root.join("blobs");
+        let snap = root.join("snapshots").join("abc123");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&snap).unwrap();
+        // Sparse, so it takes no real disk space.
+        let blob = blobs.join("deadbeef");
+        std::fs::File::create(&blob).unwrap().set_len(1_200_000_000).unwrap();
+        std::os::unix::fs::symlink(&blob, snap.join("MiniCPM-o-4_5-Q4_K_M.gguf")).unwrap();
+
+        let info = inspect_omni_model_dir(&snap);
+        let _ = std::fs::remove_dir_all(&root);
+        let info = info.expect("symlinked backbone should be detected");
+        assert_eq!(info.size_bytes, 1_200_000_000);
+    }
 
     #[test]
     fn loopback_url_validator_rejects_remote_hosts() {
