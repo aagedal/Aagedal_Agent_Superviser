@@ -88,7 +88,8 @@ pub use speech::{
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
-    CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
+    CloudModelVersion, CompanionAddons, ContainerInstallStatus, DEFAULT_GUARD_PORT,
+    GuardProbeResult, GuardTotals,
     ImageResizePolicy, InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState,
     LoadedModel,
     ModelPerfStats, ModelRunConfig, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room,

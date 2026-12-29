@@ -4736,6 +4736,17 @@ impl ChatWindow {
                                 .available();
                                 let vm_ok = vm_avail.is_ok();
                                 let vm_unavail_hint = vm_avail.err();
+                                let can_auto_install =
+                                    !vm_ok && superviser_core::sandbox::container::can_auto_install();
+                                let install_status = self.backend.app.container_install_status();
+                                let install_err = match &install_status {
+                                    superviser_backend::ContainerInstallStatus::Failed { error } => {
+                                        Some(error.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let install_active = install_status.is_active();
+                                let install_label = install_status.label();
                                 v_flex()
                                     .gap_1()
                                     .child(
@@ -4785,7 +4796,7 @@ impl ChatWindow {
                                                             p.surface_subtle
                                                         },
                                                     )
-                                                    .when(!vm_ok, |d| d.opacity(0.55))
+                                                    .when(!vm_ok && !can_auto_install, |d| d.opacity(0.55))
                                                     .when(vm_ok, |d| {
                                                         d.cursor_pointer().on_click(cx.listener(
                                                             |this, _, _, cx| {
@@ -4834,11 +4845,39 @@ impl ChatWindow {
                                                         div()
                                                             .text_size(px(11.0))
                                                             .text_color(p.muted)
-                                                            .child(
+                                                            .child(if vm_ok {
+                                                                "Strongest privacy (default)".into()
+                                                            } else if can_auto_install {
+                                                                "Needs Apple container (1-click install)".into()
+                                                            } else {
                                                                 vm_unavail_hint
-                                                                    .unwrap_or_else(|| "Strongest privacy (default)".into()),
-                                                            ),
-                                                    ),
+                                                                    .unwrap_or_else(|| "Unavailable on this Mac".into())
+                                                            }),
+                                                    )
+                                                    .when(can_auto_install, |card| {
+                                                        card.child(
+                                                            h_flex()
+                                                                .pt_1()
+                                                                .child(
+                                                                    Button::new("modal-proj-install-vm")
+                                                                        .xsmall()
+                                                                        .primary()
+                                                                        .disabled(install_active)
+                                                                        .label(install_label.clone())
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.open_linux_vm_installer(cx);
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .when_some(install_err.clone(), |c, err| {
+                                                            c.child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(p.bad)
+                                                                    .child(err),
+                                                            )
+                                                        })
+                                                    }),
                                             )
                                             .child(
                                                 v_flex()

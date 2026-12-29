@@ -174,6 +174,15 @@ impl ChatWindow {
                 self.refresh_project_scripts(cx);
                 self.refresh_isolation_choices(cx);
                 self.refresh_sessions(cx);
+                if matches!(self.active_modal, Some(ActiveModal::NewProject { .. }))
+                    && self.backend.app.container_install_status()
+                        == superviser_backend::ContainerInstallStatus::Ready
+                    && superviser_core::sandbox::backend(Isolation::LinuxVm)
+                        .available()
+                        .is_ok()
+                {
+                    self.new_project_isolation = Isolation::LinuxVm;
+                }
                 cx.notify();
             }
             AppEvent::Providers => {

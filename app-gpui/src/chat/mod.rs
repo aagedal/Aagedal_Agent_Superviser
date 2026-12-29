@@ -2613,7 +2613,22 @@ impl ChatWindow {
         .detach();
     }
 
-    fn open_linux_vm_installer(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_linux_vm_installer(&mut self, cx: &mut Context<Self>) {
+        if superviser_core::sandbox::container::can_auto_install() {
+            if let Err(err) = self
+                .backend
+                .app
+                .start_container_install_on(self.backend.tokio.handle())
+            {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't start Linux VM install: {err:#}"),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+            }
+            cx.notify();
+            return;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let url = sandbox::container::installer_url().await;

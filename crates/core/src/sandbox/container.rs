@@ -64,9 +64,13 @@ pub const RELEASES: &str = "https://github.com/apple/container/releases/latest";
 const LATEST_API: &str = "https://api.github.com/repos/apple/container/releases/latest";
 /// The installer Apple signs and notarizes (not the unsigned one or debug symbols).
 const SIGNED_INSTALLER: &str = "-installer-signed.pkg";
+/// Maximum downloaded `.pkg` size accepted for Apple `container` (512 MiB).
+const MAX_INSTALLER_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
 struct Release {
+    #[serde(default)]
+    tag_name: String,
     assets: Vec<Asset>,
 }
 
@@ -76,31 +80,279 @@ struct Asset {
     browser_download_url: String,
 }
 
+/// Resolved signed macOS installer asset from Apple's `container` GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInstallerAsset {
+    pub version: String,
+    pub filename: String,
+    pub url: String,
+}
+
+fn is_trusted_container_download_url(url: &str) -> bool {
+    url.starts_with("https://github.com/apple/container/releases/download/")
+}
+
+fn is_trusted_github_redirect_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h == "objects.githubusercontent.com"
+        || h == "release-assets.githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+/// Locates Apple's `container` binary on `PATH` or at its default `.pkg` install location
+/// (`/usr/local/bin/container`), so a freshly installed `.pkg` is detected immediately without
+/// restarting Agent Superviser.
+pub fn find_container_binary() -> Option<PathBuf> {
+    crate::paths::find_program("container").or_else(|| {
+        let default_bin = PathBuf::from("/usr/local/bin/container");
+        default_bin.is_file().then_some(default_bin)
+    })
+}
+
+/// Resolves the latest Apple-signed `-installer-signed.pkg` release asset metadata.
+pub async fn latest_installer_asset() -> anyhow::Result<ContainerInstallerAsset> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let release: Release = client
+        .get(LATEST_API)
+        .send()
+        .await
+        .context("fetching latest Apple container release")?
+        .error_for_status()
+        .context("GitHub releases API returned an error")?
+        .json()
+        .await
+        .context("parsing Apple container release JSON")?;
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|a| a.name.ends_with(SIGNED_INSTALLER))
+        .context("no signed macOS `.pkg` installer found in latest Apple container release")?;
+    anyhow::ensure!(
+        crate::managed::is_safe_asset_name(&asset.name),
+        "unsafe installer filename: {}",
+        asset.name
+    );
+    anyhow::ensure!(
+        is_trusted_container_download_url(&asset.browser_download_url),
+        "untrusted installer download URL: {}",
+        asset.browser_download_url
+    );
+    let version = if release.tag_name.trim().is_empty() {
+        "latest".to_string()
+    } else {
+        release.tag_name.trim().to_string()
+    };
+    Ok(ContainerInstallerAsset {
+        version,
+        filename: asset.name,
+        url: asset.browser_download_url,
+    })
+}
+
 /// The download link of the latest signed `container` installer, else the release page.
 pub async fn installer_url() -> String {
-    let found = async {
-        let release: Release = reqwest::Client::builder()
-            .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .ok()?
-            .get(LATEST_API)
-            .send()
-            .await
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        release.assets.into_iter().find(|a| a.name.ends_with(SIGNED_INSTALLER)).map(|a| a.browser_download_url)
+    latest_installer_asset()
+        .await
+        .map(|a| a.url)
+        .unwrap_or_else(|_| RELEASES.to_string())
+}
+
+/// Validates `/usr/sbin/pkgutil --check-signature` stdout to ensure the `.pkg` carries a valid
+/// trusted Apple Developer distribution signature (rejecting unsigned or tampered packages).
+pub fn validate_pkgutil_signature_output(output: &str) -> anyhow::Result<()> {
+    let lower = output.to_ascii_lowercase();
+    let has_trusted_status = lower.contains("status: signed by a developer certificate issued by apple for distribution")
+        || (lower.contains("status: signed") && lower.contains("trusted by macos"));
+    let has_apple_chain = lower.contains("developer id installer:")
+        && lower.contains("apple root ca");
+    anyhow::ensure!(
+        has_trusted_status && has_apple_chain,
+        "installer package failed Apple signature verification"
+    );
+    Ok(())
+}
+
+/// Verifies that `pkg_path` has a valid Apple-trusted Developer ID Installer signature via
+/// `/usr/sbin/pkgutil --check-signature`.
+pub fn verify_signed_pkg(pkg_path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/sbin/pkgutil")
+            .arg("--check-signature")
+            .arg(pkg_path)
+            .output()
+            .with_context(|| format!("running pkgutil --check-signature on {}", pkg_path.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(
+            out.status.success(),
+            "pkgutil signature check failed: {}",
+            stderr.trim()
+        );
+        validate_pkgutil_signature_output(&stdout)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pkg_path;
+        anyhow::bail!("Apple container installer verification is only supported on macOS")
+    }
+}
+
+/// Downloads the latest Apple-signed `container-*-installer-signed.pkg` into a private staging
+/// folder under `paths.data/sandbox/installer/`, verifies its Apple Developer ID signature via
+/// `pkgutil --check-signature`, and returns `(version, verified_pkg_path)`.
+pub async fn download_and_verify_installer(
+    paths: &crate::paths::Paths,
+    on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
+) -> anyhow::Result<(String, PathBuf)> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let asset = latest_installer_asset().await?;
+    let installer_dir = paths.data.join("sandbox").join("installer");
+    crate::paths::private_dir(&installer_dir)?;
+    let part_path = installer_dir.join(format!("{}.part", asset.filename));
+    let final_path = installer_dir.join(&asset.filename);
+    let _ = std::fs::remove_file(&part_path);
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("non-HTTPS redirect rejected");
+        }
+        if !url
+            .host_str()
+            .is_some_and(is_trusted_github_redirect_host)
+        {
+            return attempt.error("redirect to untrusted host rejected");
+        }
+        attempt.follow()
+    });
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .redirect(redirect_policy)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+
+    let resp = client
+        .get(&asset.url)
+        .send()
+        .await
+        .context("downloading Apple container installer")?
+        .error_for_status()
+        .context("Apple container installer download failed")?;
+    let total = resp.content_length();
+    if let Some(len) = total {
+        anyhow::ensure!(
+            len <= MAX_INSTALLER_BYTES,
+            "installer exceeds maximum allowed size ({MAX_INSTALLER_BYTES} bytes)"
+        );
+    }
+
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&part_path)
+            .with_context(|| format!("creating {}", part_path.display()))?
+    };
+
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let download_res: anyhow::Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("reading installer download stream")?;
+            downloaded = downloaded.saturating_add(bytes.len() as u64);
+            anyhow::ensure!(
+                downloaded <= MAX_INSTALLER_BYTES,
+                "installer download exceeded maximum allowed size"
+            );
+            file.write_all(&bytes)
+                .context("writing installer download")?;
+            on_progress(downloaded, total);
+        }
+        file.flush().context("flushing installer download")?;
+        Ok(())
     }
     .await;
-    found.filter(|url| url.starts_with("https://github.com/apple/container/releases/download/")).unwrap_or_else(|| RELEASES.to_string())
+    drop(file);
+    if let Err(e) = download_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    let verify_path = part_path.clone();
+    let verify_res = tokio::task::spawn_blocking(move || verify_signed_pkg(&verify_path))
+        .await
+        .context("signature verification worker panicked")?;
+    if let Err(e) = verify_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    std::fs::rename(&part_path, &final_path).with_context(|| {
+        format!(
+            "moving verified installer {} -> {}",
+            part_path.display(),
+            final_path.display()
+        )
+    })?;
+    Ok((asset.version, final_path))
+}
+
+/// Opens a verified Apple `container` `.pkg` directly in macOS Installer.app.
+pub fn open_installer_pkg(pkg_path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg(pkg_path)
+            .status()
+            .context("launching macOS Installer")?;
+        anyhow::ensure!(status.success(), "macOS Installer failed to open");
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pkg_path;
+        anyhow::bail!("macOS Installer is only available on macOS")
+    }
+}
+
+/// Starts Apple `container`'s system service and installs the default Linux kernel if missing.
+pub fn bootstrap_system_after_install() -> anyhow::Result<()> {
+    let container = find_container_binary()
+        .context("Apple's `container` binary was not found after installation")?;
+    run(&container, &["system", "start", "--enable-kernel-install"])?;
+    Ok(())
+}
+
+/// Whether `container` is missing on an Apple Silicon Mac running macOS 26+ (eligible for 1-click
+/// in-app download & installation).
+pub fn can_auto_install() -> bool {
+    tool_missing()
 }
 
 /// Whether `container` is missing (rather than the Mac being too old for it).
 fn tool_missing() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS) && crate::paths::find_program("container").is_none()
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && macos_major().is_some_and(|v| v >= MIN_MACOS)
+        && find_container_binary().is_none()
 }
 
 pub struct LinuxVm;
@@ -160,7 +412,7 @@ impl Backend for LinuxVm {
         if macos_major().is_none_or(|v| v < MIN_MACOS) {
             return Err(format!("needs macOS {MIN_MACOS} or later"));
         }
-        if crate::paths::find_program("container").is_none() {
+        if find_container_binary().is_none() {
             return Err("needs Apple's container tool (github.com/apple/container)".into());
         }
         Ok(())
@@ -322,7 +574,7 @@ impl Vm {
             let path = folder.display().to_string();
             anyhow::ensure!(!path.contains(':') && !path.contains(','), "the Linux VM can't share {path}: its path has ':' or ','");
         }
-        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
+        let container = find_container_binary().context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let network = network_name(&container, request.network)?;
 
@@ -451,7 +703,7 @@ impl ShellVm {
                 "the Linux VM can't share {path}: its path has ':' or ','"
             );
         }
-        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
+        let container = find_container_binary().context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let net = network_name(&container, network)?;
 
@@ -617,7 +869,7 @@ impl ExternalHarnessVm {
             );
         }
 
-        let container = crate::paths::find_program("container")
+        let container = find_container_binary()
             .context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         // Always attach the `--internal` host-only network so outbound traffic MUST pass through
@@ -881,7 +1133,7 @@ pub fn stop(container: &Path, name: &str) {
 
 /// Stops chat and ephemeral bash VMs an earlier run of the app left (it was killed, or crashed).
 pub fn stop_chat_leftovers() {
-    let Some(container) = crate::paths::find_program("container") else { return };
+    let Some(container) = find_container_binary() else { return };
     let Ok(listed) = run(&container, &["list", "--quiet"]) else { return };
     for name in listed
         .lines()
@@ -1688,9 +1940,39 @@ mod tests {
 
     #[test]
     fn available_exactly_when_container_is_installed() {
-        let installed = crate::paths::find_program("container").is_some() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
+        let installed = find_container_binary().is_some() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
         assert_eq!(LinuxVm.available().is_ok(), installed);
         assert_eq!(LinuxVm.setup().is_some(), !installed && tool_missing());
+    }
+
+    #[test]
+    fn validates_pkgutil_apple_signature_and_trusted_urls() {
+        assert!(is_trusted_container_download_url(
+            "https://github.com/apple/container/releases/download/0.4.0/container-0.4.0-installer-signed.pkg"
+        ));
+        assert!(!is_trusted_container_download_url(
+            "https://evil.example/container-0.4.0-installer-signed.pkg"
+        ));
+        assert!(is_trusted_github_redirect_host("objects.githubusercontent.com"));
+        assert!(!is_trusted_github_redirect_host("evil-githubusercontent.com"));
+
+        let valid_pkgutil = "\
+Package \"container-0.4.0-installer-signed.pkg\":
+   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   Signed with a trusted timestamp on: 2026-09-01 12:00:00 +0000
+   Certificate Chain:
+    1. Developer ID Installer: Apple Inc. (XXXXXXXXXX)
+    2. Developer ID Certification Authority
+    3. Apple Root CA
+";
+        assert!(validate_pkgutil_signature_output(valid_pkgutil).is_ok());
+
+        let unsigned_pkgutil = "Package \"bad.pkg\":\n   Status: package is invalid (checksum did not verify)\n";
+        assert!(validate_pkgutil_signature_output(unsigned_pkgutil).is_err());
+
+        let untrusted_cert = "Status: signed by an untrusted certificate\nDeveloper ID Installer: Fake\n";
+        assert!(validate_pkgutil_signature_output(untrusted_cert).is_err());
     }
 
     #[test]

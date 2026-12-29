@@ -1264,6 +1264,61 @@ type OnDemandLoadSender = tokio::sync::watch::Sender<Option<Result<(), String>>>
 
 type UnloadingReservation = (u64, u64, tokio::sync::watch::Receiver<bool>);
 
+/// Live progress state for 1-click in-app Apple `container` (Linux VM) installation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ContainerInstallStatus {
+    #[default]
+    Idle,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    WaitingForInstaller {
+        version: String,
+    },
+    Initializing,
+    Ready,
+    Failed {
+        error: String,
+    },
+}
+
+impl ContainerInstallStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Downloading { .. }
+                | Self::Verifying
+                | Self::WaitingForInstaller { .. }
+                | Self::Initializing
+        )
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Idle => "Install Linux VM…".into(),
+            Self::Downloading { downloaded, total } => match total {
+                Some(t) if *t > 0 => {
+                    let pct = ((*downloaded as f64 / *t as f64) * 100.0).clamp(0.0, 100.0) as u32;
+                    format!("Downloading ({pct}%)…")
+                }
+                _ => {
+                    let mb = *downloaded as f64 / (1024.0 * 1024.0);
+                    format!("Downloading ({mb:.1} MB)…")
+                }
+            },
+            Self::Verifying => "Verifying Apple signature…".into(),
+            Self::WaitingForInstaller { version } => {
+                format!("Complete Installer ({version})…")
+            }
+            Self::Initializing => "Starting Linux VM runtime…".into(),
+            Self::Ready => "Linux VM ready".into(),
+            Self::Failed { .. } => "Retry install…".into(),
+        }
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     pub hardware: Hardware,
@@ -1272,6 +1327,8 @@ pub struct App {
     pub guard: Mutex<Option<GuardServer>>,
     /// Zero-MITM HTTP CONNECT egress proxy (loopback TCP + private Unix socket for Linux VMs).
     pub egress: Mutex<Option<EgressServer>>,
+    /// Live state of in-app Apple `container` `.pkg` download, verification, and bootstrap.
+    pub container_install_status: Mutex<ContainerInstallStatus>,
     /// UI-agnostic event bus for Tauri and GPUI windows + tray controllers.
     pub bus: EventBus,
     /// The model servers, by installed model id.
@@ -1873,6 +1930,7 @@ impl App {
             settings: Mutex::new(settings),
             guard: Mutex::new(None),
             egress: Mutex::new(None),
+            container_install_status: Mutex::new(ContainerInstallStatus::Idle),
             bus,
             running: tokio::sync::Mutex::new(HashMap::new()),
             models: Mutex::new(Vec::new()),
@@ -3668,6 +3726,151 @@ impl App {
         };
         self.record_event(&event);
         self.bus.emit(AppEvent::GuardCall(event));
+    }
+
+    /// Current in-app Apple `container` installation status.
+    pub fn container_install_status(&self) -> ContainerInstallStatus {
+        self.container_install_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_container_install_status(&self, status: ContainerInstallStatus) {
+        *self
+            .container_install_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = status;
+        self.bus.emit(AppEvent::Projects);
+    }
+
+    /// Starts the 1-click in-app Apple `container` download, Apple signature verification
+    /// (`pkgutil --check-signature`), macOS Installer launch, and automatic post-install
+    /// `container system start --enable-kernel-install` bootstrap.
+    ///
+    /// Safe to call from UI threads; spawns on the active Tokio runtime when called from an
+    /// async context, or accepts a handle via [`Self::start_container_install_on`].
+    pub fn start_container_install_on(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+    ) -> anyhow::Result<()> {
+        if sandbox::container::find_container_binary().is_some() {
+            self.set_container_install_status(ContainerInstallStatus::Ready);
+            return Ok(());
+        }
+        anyhow::ensure!(
+            sandbox::container::can_auto_install(),
+            "Linux VM requires an Apple silicon Mac running macOS 26 or later."
+        );
+        {
+            let mut slot = self
+                .container_install_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_active() {
+                return Ok(());
+            }
+            *slot = ContainerInstallStatus::Downloading {
+                downloaded: 0,
+                total: None,
+            };
+        }
+        self.bus.emit(AppEvent::Projects);
+
+        let app = Arc::clone(self);
+        handle.spawn(async move {
+            let progress_app = Arc::clone(&app);
+            let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+            let download_res = sandbox::container::download_and_verify_installer(
+                &app.paths,
+                move |downloaded, total| {
+                    let mut last = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+                    let is_done = total.is_some_and(|t| downloaded >= t);
+                    if is_done || last.elapsed() >= Duration::from_millis(180) {
+                        *last = Instant::now();
+                        drop(last);
+                        if is_done {
+                            progress_app.set_container_install_status(
+                                ContainerInstallStatus::Verifying,
+                            );
+                        } else {
+                            progress_app.set_container_install_status(
+                                ContainerInstallStatus::Downloading { downloaded, total },
+                            );
+                        }
+                    }
+                },
+            )
+            .await;
+
+            let (version, pkg_path) = match download_res {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!("Apple container installer download/verification failed: {e:#}");
+                    app.set_container_install_status(ContainerInstallStatus::Failed {
+                        error: format!("{e:#}"),
+                    });
+                    return;
+                }
+            };
+
+            let pkg_for_open = pkg_path.clone();
+            let open_res = tokio::task::spawn_blocking(move || {
+                sandbox::container::open_installer_pkg(&pkg_for_open)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("installer launch panicked: {e}")));
+            if let Err(e) = open_res {
+                let _ = std::fs::remove_file(&pkg_path);
+                app.set_container_install_status(ContainerInstallStatus::Failed {
+                    error: format!("{e:#}"),
+                });
+                return;
+            }
+
+            app.set_container_install_status(ContainerInstallStatus::WaitingForInstaller {
+                version,
+            });
+
+            // Poll for `/usr/local/bin/container` to appear after the user completes Installer.app
+            // (up to 10 minutes), then automatically start the system service & fetch Linux kernel.
+            let deadline = Instant::now() + Duration::from_secs(10 * 60);
+            let mut detected = false;
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if sandbox::container::find_container_binary().is_some() {
+                    detected = true;
+                    break;
+                }
+            }
+            if !detected {
+                app.set_container_install_status(ContainerInstallStatus::Idle);
+                return;
+            }
+
+            app.set_container_install_status(ContainerInstallStatus::Initializing);
+            let boot_res = tokio::task::spawn_blocking(
+                sandbox::container::bootstrap_system_after_install,
+            )
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("bootstrap worker panicked: {e}")));
+            let _ = std::fs::remove_file(&pkg_path);
+
+            match boot_res {
+                Ok(()) => {
+                    app.set_container_install_status(ContainerInstallStatus::Ready);
+                }
+                Err(e) => {
+                    tracing::warn!("Apple container post-install bootstrap failed: {e:#}");
+                    app.set_container_install_status(ContainerInstallStatus::Failed {
+                        error: format!(
+                            "Installed, but `container system start` failed: {e:#}"
+                        ),
+                    });
+                }
+            }
+        });
+        Ok(())
     }
 
     /// Snapshot of global harness privacy & egress settings.
