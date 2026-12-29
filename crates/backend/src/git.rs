@@ -4281,7 +4281,10 @@ async fn working_diff_summary_filtered(
         Duration::from_secs(5),
     )
     .await?;
-    let raw_short_txt = String::from_utf8_lossy(&short.stdout).trim().to_string();
+    // Only trim the end: each `--short` line starts with a fixed-width `XY ` status column, and
+    // trimming the leading space of an unstaged-only first entry (` M .env` → `M .env`) would
+    // shift the path that `filter_short_status_excluding_hidden` reads and leak hidden files.
+    let raw_short_txt = String::from_utf8_lossy(&short.stdout).trim_end().to_string();
     if raw_short_txt.is_empty() {
         bail!("There are no uncommitted changes to describe.");
     }
@@ -4740,6 +4743,37 @@ mod tests {
         assert_eq!(report.files.len(), 2);
         assert!(report.files.iter().any(|f| f.path == "hello.txt" && f.added == 1 && f.removed == 1));
         assert!(report.files.iter().any(|f| f.path == "extra.txt" && f.added == 2 && f.removed == 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn diff_summary_keeps_unstaged_hidden_first_entry_hidden() {
+        let dir = std::env::temp_dir().join(format!("superviser-git-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@example.com"],
+        ] {
+            assert!(run_output("git", args, &dir, Duration::from_secs(5)).await.unwrap().status.success());
+        }
+        std::fs::write(dir.join(".env"), "TOKEN=old\n").unwrap();
+        std::fs::write(dir.join("lib.rs"), "fn a() {}\n").unwrap();
+        commit(&dir, "Initial commit", true).await.unwrap();
+
+        // Unstaged-only change, so `git status --short` prints ` M .env` with a leading space.
+        std::fs::write(dir.join(".env"), "TOKEN=new\n").unwrap();
+        let hidden = vec![".env".to_string()];
+        let err = working_diff_summary_filtered(&dir, 10_000, &hidden).await.unwrap_err();
+        assert!(err.to_string().contains("Only hidden files"), "{err}");
+
+        // With a visible change too, the hidden entry is still dropped from the file list.
+        std::fs::write(dir.join("lib.rs"), "fn b() {}\n").unwrap();
+        let summary = working_diff_summary_filtered(&dir, 10_000, &hidden).await.unwrap();
+        assert!(summary.contains("lib.rs"), "{summary}");
+        assert!(!summary.contains("env"), "{summary}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
