@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use gpui_kit::{
     Context, Entity, HighlightStyle, IntoElement, Render, StyledText, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, component::menu::ContextMenuExt, uniform_list,
 };
 
 use super::file_viewer::{SyntaxKind, SyntaxLang, detect_syntax_lang, highlight_code_line, syntax_color};
@@ -945,6 +945,18 @@ impl DiffListView {
                                     .child(format!("-{removed}")),
                             ),
                     )
+                    .context_menu({
+                        let chat_menu = chat_ent.clone();
+                        let menu_path = path.to_string();
+                        move |menu, _, cx| {
+                            super::workspace::build_file_context_menu(
+                                menu,
+                                chat_menu.clone(),
+                                menu_path.clone(),
+                                cx,
+                            )
+                        }
+                    })
                     .into_any_element()
             }
             DiffVirtualRow::FileActions {
@@ -1128,7 +1140,7 @@ impl DiffListView {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::FolderOpen)
-                                    .tooltip("Reveal in Finder")
+                                    .tooltip(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL)
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         chat_finder.update(cx, |this, cx| {

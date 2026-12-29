@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui_kit::{
     Context, Entity, HighlightStyle, IntoElement, Render, StyledText, Subscription,
-    UniformListScrollHandle, WeakEntity, Window, uniform_list,
+    UniformListScrollHandle, WeakEntity, Window, component::menu::ContextMenuExt, uniform_list,
 };
 
 use super::*;
@@ -751,6 +751,8 @@ impl Render for FileTreeListView {
                         let is_dirty = snap.dirty_paths.contains(rel_path.as_str());
                         let open_path = rel_path.clone();
                         let chat_open = chat_ent.clone();
+                        let menu_path = rel_path.clone();
+                        let chat_menu = chat_ent.clone();
                         let (dir_part, file_part) = match rel_path.rsplit_once('/') {
                             Some((d, f)) => (Some(d.to_string()), f.to_string()),
                             None => (None, rel_path.clone()),
@@ -816,6 +818,14 @@ impl Render for FileTreeListView {
                                             .flex_shrink_0()
                                             .rounded_full()
                                             .bg(p.accent),
+                                    )
+                                })
+                                .context_menu(move |menu, _, cx| {
+                                    super::workspace::build_file_context_menu(
+                                        menu,
+                                        chat_menu.clone(),
+                                        menu_path.clone(),
+                                        cx,
                                     )
                                 })
                                 .into_any_element(),
@@ -1550,7 +1560,7 @@ impl ChatWindow {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::FolderOpen)
-                                                    .tooltip("Reveal in Finder")
+                                                    .tooltip(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.open_project_file(
@@ -2045,8 +2055,11 @@ impl ChatWindow {
                                             cx.notify();
                                         })),
                                 )
-                                .child(
+                                .child({
+                                    let chat_menu = cx.entity();
+                                    let menu_path = viewed.path.clone();
                                     div()
+                                        .id("file-viewer-path")
                                         .flex_1()
                                         .min_w_0()
                                         .font_family(mono_font)
@@ -2054,8 +2067,16 @@ impl ChatWindow {
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .truncate()
-                                        .child(viewed.path.clone()),
-                                )
+                                        .child(viewed.path.clone())
+                                        .context_menu(move |menu, _, cx| {
+                                            super::workspace::build_file_context_menu(
+                                                menu,
+                                                chat_menu.clone(),
+                                                menu_path.clone(),
+                                                cx,
+                                            )
+                                        })
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -2187,7 +2208,7 @@ impl ChatWindow {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::FolderOpen)
-                                        .tooltip("Reveal in Finder")
+                                        .tooltip(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_project_file(
                                                 path_finder.clone(),

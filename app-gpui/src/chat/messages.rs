@@ -1659,7 +1659,7 @@ impl ChatWindow {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::FolderOpen)
-                                .tooltip("Reveal in Finder")
+                                .tooltip(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.open_project_file(
@@ -2720,7 +2720,7 @@ impl ChatWindow {
                                                     .ghost()
                                                     .xsmall()
                                                     .icon(IconName::FolderOpen)
-                                                    .tooltip("Reveal in Finder")
+                                                    .tooltip(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL)
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.open_project_file(p_finder.clone(), "finder", cx);
                                                     })),
