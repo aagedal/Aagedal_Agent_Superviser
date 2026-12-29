@@ -1718,6 +1718,7 @@ impl ChatWindow {
                             project_id: Some(pid_target),
                         });
                         this.preview_source_text = src_text;
+                        this.preview_web_change_stamp = Some(std::time::SystemTime::now());
                     }
                     Err(err) => {
                         this.preview_error = Some(err);
@@ -1742,11 +1743,13 @@ impl ChatWindow {
         self.preview_dismissed_auto = false;
         self.preview_show_source = false;
         self.preview_target = Some(PreviewTarget::Url(url.clone()));
+        self.preview_web_change_stamp = Some(std::time::SystemTime::now());
         self.probe_preview_url(url, cx);
     }
 
     /// Reloads the currently active preview target (WebView or local Markdown file).
     pub(super) fn reload_active_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_web_change_stamp = Some(std::time::SystemTime::now());
         match self.preview_target.clone() {
             Some(PreviewTarget::Html { rel_path, .. }) => {
                 if let Ok(mut host) = self.html_preview_host.try_borrow_mut() {
@@ -1765,6 +1768,59 @@ impl ChatWindow {
             }
             None => {}
         }
+    }
+
+    /// When optional preview auto-refresh is enabled and the agent finishes or pauses a turn,
+    /// checks off the UI thread whether any relevant website file changed since the last reload
+    /// and refreshes the preview only if something actually changed.
+    pub(super) fn maybe_auto_refresh_preview_after_agent_pause(&mut self, cx: &mut Context<Self>) {
+        if !self.preview_auto_refresh {
+            return;
+        }
+        let Some(target) = self.preview_target.clone() else {
+            return;
+        };
+        let Some(scan_root) = (match &target {
+            PreviewTarget::Html { root, rel_path, .. } => {
+                let target_file = root.join(rel_path);
+                let dir = target_file
+                    .parent()
+                    .filter(|d| d.starts_with(root))
+                    .unwrap_or(root.as_path())
+                    .to_path_buf();
+                Some(dir)
+            }
+            PreviewTarget::Markdown { rel_path, .. } => {
+                self.project_root().map(|r| r.join(rel_path))
+            }
+            PreviewTarget::Url(_) => self.project_root(),
+        }) else {
+            return;
+        };
+        let last_stamp = self
+            .preview_web_change_stamp
+            .unwrap_or(std::time::UNIX_EPOCH);
+        let gen_check = self.preview_gen;
+        let (tx, rx) = oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let newest = latest_website_file_mtime(&scan_root);
+            let _ = tx.send(newest);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(newest)) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.preview_auto_refresh || this.preview_gen != gen_check {
+                    return;
+                }
+                if newest > last_stamp {
+                    this.preview_web_change_stamp = Some(newest);
+                    this.reload_active_preview(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Probes a local `http://localhost:<port>` URL asynchronously to populate the Live Preview tab.
@@ -2843,6 +2899,62 @@ impl ChatWindow {
                                                 .child("Source"),
                                         ),
                                 )
+                                .child({
+                                    let auto_on = self.preview_auto_refresh;
+                                    h_flex()
+                                        .id("preview-auto-refresh-btn")
+                                        .cursor_pointer()
+                                        .px_1p5()
+                                        .py(px(2.0))
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(crate::design::radius::SM)
+                                        .border_1()
+                                        .border_color(if auto_on {
+                                            p.good.opacity(0.55)
+                                        } else {
+                                            p.line
+                                        })
+                                        .bg(if auto_on {
+                                            p.good.opacity(0.14)
+                                        } else {
+                                            p.surface_subtle
+                                        })
+                                        .hover(move |d| {
+                                            d.bg(if auto_on {
+                                                p.good.opacity(0.22)
+                                            } else {
+                                                p.hover
+                                            })
+                                        })
+                                        .text_size(px(10.5))
+                                        .font_weight(if auto_on {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
+                                        .text_color(if auto_on { p.good } else { p.muted })
+                                        .tooltip(move |w, cx| {
+                                            let tip = if auto_on {
+                                                "Auto-refresh ON: reloads preview when the agent pauses after changing website files. Click to disable."
+                                            } else {
+                                                "Enable auto-refresh when the agent pauses after editing website files"
+                                            };
+                                            Tooltip::new(tip).build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preview_auto_refresh = !this.preview_auto_refresh;
+                                            if this.preview_auto_refresh {
+                                                this.preview_web_change_stamp =
+                                                    Some(std::time::SystemTime::now());
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .when(auto_on, |d| {
+                                            d.child(div().size(px(5.5)).rounded_full().bg(p.good))
+                                        })
+                                        .child("Auto")
+                                })
                                 .child(
                                     Button::new("preview-reload-btn")
                                         .ghost()
@@ -3655,6 +3767,87 @@ async fn terminate_process_tree(pid: Option<u32>) {
     }
 }
 
+fn is_website_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "svg"
+            | "json"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "md"
+            | "markdown"
+    )
+}
+
+/// Scans `root` (a single file or directory, bounded to 1,500 entries and skipping heavy build /
+/// VCS caches) and returns the newest modification time among website source files.
+fn latest_website_file_mtime(root: &std::path::Path) -> Option<std::time::SystemTime> {
+    if root.is_file() {
+        return std::fs::metadata(root).ok()?.modified().ok();
+    }
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 4 || visited >= 1_500 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited >= 1_500 {
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if matches!(
+                    name_str.as_ref(),
+                    "node_modules" | ".git" | "target" | ".next" | ".svelte-kit" | ".venv" | "venv"
+                ) {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && is_website_file(&path)
+                && let Ok(meta) = entry.metadata()
+                && let Ok(mtime) = meta.modified()
+            {
+                newest = Some(match newest {
+                    Some(cur) if cur >= mtime => cur,
+                    _ => mtime,
+                });
+            }
+        }
+    }
+    newest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3804,5 +3997,26 @@ mod tests {
         assert!(extract_osc_7501_updates("\x1b]7501;state=bogus\x07").is_empty());
         let huge = format!("\x1b]7501;state=working:app={}\x07", "a".repeat(5000));
         assert!(extract_osc_7501_updates(&huge).is_empty());
+    }
+
+    #[test]
+    fn latest_website_file_mtime_tracks_web_assets_and_skips_non_web_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-web-mtime-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "non-web").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/index.js"), "ignored").unwrap();
+        assert!(latest_website_file_mtime(&dir).is_none());
+
+        std::fs::write(dir.join("index.html"), "<h1>hi</h1>").unwrap();
+        assert!(latest_website_file_mtime(&dir).is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

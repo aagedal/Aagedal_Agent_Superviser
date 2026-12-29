@@ -29,6 +29,7 @@ pub enum TrayAction {
     StopServer,
     StartServer,
     StopMeeting,
+    StopVoiceLive,
     Quit,
 }
 
@@ -70,6 +71,16 @@ impl TrayController {
     }
 
     pub fn refresh(&self, app: &App) {
+        let tooltip = if app.omni.is_active() {
+            "Agent Superviser — Mic Live (MiniCPM-o Omni Duplex)"
+        } else if app.speech.is_voice_assistant_active() {
+            "Agent Superviser — Mic Live (Local Voice Assistant)"
+        } else if app.speech.is_recording() {
+            "Agent Superviser — Recording Meeting"
+        } else {
+            "Agent Superviser"
+        };
+        let _ = self.tray.set_tooltip(Some(tooltip));
         match build_menu(app) {
             Ok(menu) => self.tray.set_menu(Some(Box::new(menu))),
             Err(e) => tracing::warn!("failed to rebuild tray menu: {e:#}"),
@@ -107,6 +118,7 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "stop-server" => Some(TrayAction::StopServer),
         "start-server" => Some(TrayAction::StartServer),
         "stop-meeting" => Some(TrayAction::StopMeeting),
+        "stop-voice-live" => Some(TrayAction::StopVoiceLive),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
@@ -276,6 +288,21 @@ fn build_menu(app: &App) -> Result<Menu> {
         ])?;
     } else {
         menu.append_items(&[&models_sub, &stop_item, &PredefinedMenuItem::separator()])?;
+    }
+
+    if app.speech.is_voice_assistant_active() || app.omni.is_active() {
+        let label = if app.omni.is_active() {
+            "● Mic Live (MiniCPM-o Omni Duplex)"
+        } else {
+            "● Mic Live (Local Voice Assistant)"
+        };
+        let vl_status = MenuItem::with_id("voice-live-status", label, false, None);
+        let stop_vl = MenuItem::with_id("stop-voice-live", "Stop Voice Live", true, None);
+        menu.append_items(&[
+            &vl_status,
+            &stop_vl,
+            &PredefinedMenuItem::separator(),
+        ])?;
     }
 
     if let Some(live) = &recording_active {

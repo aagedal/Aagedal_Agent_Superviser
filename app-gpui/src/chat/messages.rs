@@ -1021,8 +1021,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         match block {
-            ChatBlock::Thinking { id, text, open, .. } => {
-                self.render_work_thinking(*id, text, *open, p, window, cx)
+            ChatBlock::Thinking { id, key, text, open } => {
+                let is_live = self.busy
+                    && matches!(self.working_phase, WorkingPhase::Thinking)
+                    && (key == "live-thought" || key == "current");
+                self.render_work_thinking(*id, text, *open, is_live, p, window, cx)
             }
             ChatBlock::ToolCall(tc) => self.render_work_tool_call(
                 tc,
@@ -1037,11 +1040,13 @@ impl ChatWindow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_work_thinking(
         &self,
         block_id: usize,
         text: &str,
         open: bool,
+        is_live: bool,
         p: crate::theme::Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1051,10 +1056,34 @@ impl ChatWindow {
             .read(cx)
             .clone();
         let is_focused = focus_handle.is_focused(window);
-        let preview_snippet = (!open).then(|| thought_preview(text)).filter(|s| s != "Thought");
+        let live_toks = is_live.then(|| approx_thought_tokens(text)).filter(|&t| t > 0);
+        let pulse_phase = self
+            .working_since
+            .map(|t| (t.elapsed().as_secs() % 3) as usize)
+            .unwrap_or(0);
+        let preview_snippet = (!open)
+            .then(|| {
+                if is_live {
+                    let tail = thought_live_tail(text, 120);
+                    if tail.is_empty() {
+                        thought_preview(text)
+                    } else {
+                        tail
+                    }
+                } else {
+                    thought_preview(text)
+                }
+            })
+            .filter(|s| s != "Thought");
         let has_preview = preview_snippet.is_some();
-        let label_color = if open { p.text.opacity(0.88) } else { p.muted };
-        let underline_color = if open {
+        let label_color = if is_live {
+            p.accent
+        } else if open {
+            p.text.opacity(0.88)
+        } else {
+            p.muted
+        };
+        let underline_color = if is_live || open {
             p.accent.opacity(0.6)
         } else {
             p.muted.opacity(0.55)
@@ -1064,6 +1093,12 @@ impl ChatWindow {
             .w_full()
             .flex_shrink_0()
             .gap(px(2.0))
+            .when(is_live, |col| {
+                col.rounded(px(7.0))
+                    .bg(p.accent.opacity(0.06))
+                    .border_1()
+                    .border_color(p.accent.opacity(0.28))
+            })
             .child(
                 h_flex()
                     .id(("thinking-toggle", block_id))
@@ -1102,15 +1137,15 @@ impl ChatWindow {
                         Icon::new(IconName::Brain)
                             .size(px(13.0))
                             .flex_shrink_0()
-                            .text_color(p.muted),
+                            .text_color(if is_live { p.accent } else { p.muted }),
                     )
                     .child(crate::learn::inline_explainer_popover(
                         format!("thought-exp-{block_id}"),
-                        "Thought",
+                        if is_live { "Thinking" } else { "Thought" },
                         &crate::learn::THOUGHT_CONCEPT,
                         None,
                         px(12.0),
-                        if open {
+                        if is_live || open {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
                             gpui_kit::FontWeight::NORMAL
@@ -1119,13 +1154,46 @@ impl ChatWindow {
                         underline_color,
                         p,
                     ))
+                    .when(is_live, |row| {
+                        row.child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children((0..3usize).map(|idx| {
+                                    let active_dot = idx == pulse_phase;
+                                    div()
+                                        .size(if active_dot { px(5.0) } else { px(4.0) })
+                                        .rounded_full()
+                                        .bg(p.accent.opacity(if active_dot { 0.95 } else { 0.30 }))
+                                })),
+                        )
+                    })
+                    .when_some(live_toks, |row, toks| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(p.accent.opacity(0.14))
+                                .text_size(px(10.0))
+                                .font_family(crate::design::font::MONO)
+                                .text_color(p.accent)
+                                .child(format!("~{} tok", format_tokens(toks as u64))),
+                        )
+                    })
                     .when_some(preview_snippet, |row, preview| {
                         row.child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(p.muted.opacity(0.85))
+                                .text_color(if is_live {
+                                    p.text.opacity(0.78)
+                                } else {
+                                    p.muted.opacity(0.85)
+                                })
                                 .truncate()
                                 .child(preview),
                         )
@@ -2313,8 +2381,11 @@ impl ChatWindow {
                         )
                     })
             }
-            ChatBlock::Thinking { id, text, open, .. } => {
-                self.render_work_thinking(*id, text, *open, p, window, cx)
+            ChatBlock::Thinking { id, key, text, open } => {
+                let is_live = self.busy
+                    && matches!(self.working_phase, WorkingPhase::Thinking)
+                    && (key == "live-thought" || key == "current");
+                self.render_work_thinking(*id, text, *open, is_live, p, window, cx)
             }
             ChatBlock::Assistant {
                 id,
@@ -2343,6 +2414,11 @@ impl ChatWindow {
                 let turn_citations = (*msg_index)
                     .and_then(|idx| self.citations_by_msg.get(&idx))
                     .cloned();
+                let turn_weather_cards = if has_text {
+                    weather_card::collect_turn_weather_cards(&self.blocks, block_idx)
+                } else {
+                    Vec::new()
+                };
                 let turn_edits = show_actions
                     .then(|| turn_edit_summaries.get(&block_id).copied())
                     .flatten();
@@ -2438,6 +2514,16 @@ impl ChatWindow {
                                     })),
                             )
                         }
+                    })
+                    .when(!turn_weather_cards.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .children(turn_weather_cards.iter().map(|card| {
+                                    weather_card::render_weather_card(card, p, is_dark)
+                                })),
+                        )
                     })
                     .when_some(turn_citations, |col, citations| {
                         col.child(self.render_offline_sources_card(block_id, citations, cx))

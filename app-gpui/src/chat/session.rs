@@ -2236,6 +2236,11 @@ impl ChatWindow {
                         break;
                     }
                     let id = this.alloc_image_id();
+                    if this.backend.app.omni.is_active()
+                        && let Some(src) = att.source_path.as_deref()
+                    {
+                        this.backend.app.omni.push_image(PathBuf::from(src));
+                    }
                     this.pending_images
                         .push(AttachedImage::from_attachment(id, att));
                     added += 1;
@@ -2246,6 +2251,7 @@ impl ChatWindow {
                     Some(errors.join(" · "))
                 };
                 if added > 0 {
+                    this.last_attachment_at = Some(Instant::now());
                     this.focus_composer(window, cx);
                 }
                 cx.notify();
@@ -2275,7 +2281,15 @@ impl ChatWindow {
                 let name = format!("Screenshot {id}.{}", gpui_img.format.extension());
                 match AttachedImage::from_gpui_image(id, gpui_img, name) {
                     Ok(attached) => {
+                        if self.backend.app.omni.is_active()
+                            && let Some(root) = self.project_root()
+                            && let Ok((dest_abs, _)) =
+                                attachments::copy_image_into_project(&attached.attachment, &root)
+                        {
+                            self.backend.app.omni.push_image(dest_abs);
+                        }
                         self.pending_images.push(attached);
+                        self.last_attachment_at = Some(Instant::now());
                         attached_any = true;
                     }
                     Err(e) => {
@@ -2515,6 +2529,7 @@ impl ChatWindow {
             match local_cmd {
                 LocalSlashCommand::Plan => self.toggle_plan_mode(cx),
                 LocalSlashCommand::Desk => self.toggle_desk_mode(cx),
+                LocalSlashCommand::Voice => self.toggle_voice_live(window, cx),
                 LocalSlashCommand::Goal { arg } => self.handle_goal_command(&arg, window, cx),
                 LocalSlashCommand::Tools { arg } => self.handle_tools_command(&arg, cx),
                 LocalSlashCommand::Minimal { arg } => self.handle_minimal_command(&arg, cx),
@@ -6645,6 +6660,7 @@ impl ChatWindow {
 pub(super) enum LocalSlashCommand {
     Plan,
     Desk,
+    Voice,
     Goal { arg: String },
     Tools { arg: String },
     Minimal { arg: String },
@@ -6686,6 +6702,7 @@ pub(super) fn parse_local_slash_command(text: &str) -> Option<LocalSlashCommand>
     match cmd.as_str() {
         "plan" | "readonly" => Some(LocalSlashCommand::Plan),
         "desk" | "office" => Some(LocalSlashCommand::Desk),
+        "voice" | "voice-live" | "listen" => Some(LocalSlashCommand::Voice),
         "goal" => Some(LocalSlashCommand::Goal {
             arg: rest.to_string(),
         }),

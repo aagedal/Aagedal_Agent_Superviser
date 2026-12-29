@@ -1274,6 +1274,79 @@ impl ChatWindow {
         .detach();
     }
 
+    /// Live-reloads the currently open Presentation Mode `.deck.json` when an external edit
+    /// (such as the agent calling `update_presentation`) modifies it on disk. Preserves the
+    /// active slide index, pushes the previous deck onto `undo_stack` so `⌘Z` cleanly reverts
+    /// agent changes, refreshes slide images, and syncs any external audience stage.
+    pub(super) fn reload_active_presentation_from_disk_if_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, root, expected_save_gen)) = self
+            .active_presentation
+            .as_ref()
+            .map(|p| (p.path.clone(), p.project_root.clone(), p.save_gen))
+        else {
+            return;
+        };
+        let path_bg = path.clone();
+        let root_bg = root.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn_blocking(move || {
+            let res = load_deck(&path_bg).map(|deck| {
+                let (images, dims) = load_deck_slide_images(&root_bg, &deck);
+                let mut resolved_citations = HashMap::new();
+                for slide in &deck.slides {
+                    for cite in &slide.citations {
+                        resolved_citations
+                            .entry(cite.clone())
+                            .or_insert_with(|| resolve_slide_citation_target(&root_bg, cite));
+                    }
+                }
+                (deck, images, dims, resolved_citations)
+            });
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok((new_deck, slide_images, image_dims, resolved_citations))) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(pres) = this.active_presentation.as_mut() else {
+                    return;
+                };
+                if pres.path != path || pres.save_gen != expected_save_gen {
+                    return;
+                }
+                if pres.deck == new_deck {
+                    return;
+                }
+                if pres.undo_stack.len() >= MAX_UNDO_HISTORY {
+                    pres.undo_stack.remove(0);
+                }
+                pres.undo_stack.push(pres.deck.clone());
+                pres.redo_stack.clear();
+                let new_total = new_deck.slides.len();
+                pres.next_el_seq = pres.next_el_seq.max(initial_next_el_seq(&new_deck));
+                pres.deck = new_deck;
+                pres.slide_images = slide_images;
+                pres.image_dims = image_dims;
+                pres.resolved_citations = resolved_citations;
+                if new_total > 0 {
+                    pres.slide_idx = pres.slide_idx.min(new_total - 1);
+                } else {
+                    pres.slide_idx = 0;
+                }
+                pres.status_msg = Some("Updated by agent · ⌘Z to undo".into());
+                this.sync_external_stage(cx);
+                this.hydrate_presentation_edit_inputs(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Pushes a snapshot of the current deck onto the in-session undo stack.
     fn push_presentation_undo(&mut self) {
         let Some(pres) = self.active_presentation.as_mut() else {
@@ -3126,6 +3199,7 @@ impl ChatWindow {
             .as_deref()
             .is_some_and(|n| !n.trim().is_empty());
 
+        let voice_live_pill = self.render_voice_live_privacy_pill("pres-voice-live-pill", sp, cx);
         let has_external_stage = pres.external_stage.is_some();
         let has_external_display = !external_displays_for(window, cx).is_empty();
         let pure_fullscreen =
@@ -3343,6 +3417,7 @@ impl ChatWindow {
                             .flex_shrink_0()
                             .text_color(sp.accent),
                     )
+                    .when_some(voice_live_pill, |row, pill| row.child(pill))
                     .when(has_external_stage, |row| {
                         row.child(
                             h_flex()

@@ -308,9 +308,16 @@ pub(super) fn render_shared_session_row(
                 .get(&s.id)
                 .is_some_and(|list| !list.is_empty())
                 || chat.pending_user_questions_by_session.contains_key(&s.id),
-            chat.working_since_by_session
-                .get(&s.id)
-                .map(|since| format_working_compact(since.elapsed().as_secs())),
+            chat.working_since_by_session.get(&s.id).map(|since| {
+                let elapsed = format_working_compact(since.elapsed().as_secs());
+                match chat.working_phase_by_session.get(&s.id).copied() {
+                    Some(WorkingPhase::Thinking) => format!("Thinking {elapsed}"),
+                    Some(WorkingPhase::Writing) => format!("Writing {elapsed}"),
+                    Some(WorkingPhase::RunningTool) => format!("Tool {elapsed}"),
+                    Some(WorkingPhase::ReadingPrompt) => format!("Reading {elapsed}"),
+                    Some(WorkingPhase::StartingAgent) | None => elapsed,
+                }
+            }),
             chat.done_sessions.contains(&s.id),
             chat.errored_sessions.contains(&s.id),
             chat.is_pinned(&s.project_id, &s.id),

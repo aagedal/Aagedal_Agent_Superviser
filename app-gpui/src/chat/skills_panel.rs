@@ -454,6 +454,46 @@ impl ChatWindow {
                                 }),
                         )
                         .into_any_element(),
+                    SlashMenuItem::Voice => {
+                        let voice_active = self.is_voice_live_active();
+                        h_flex()
+                            .id(("slash-item", i))
+                            .cursor_pointer()
+                            .px_2()
+                            .py(px(5.0))
+                            .gap_2()
+                            .items_center()
+                            .rounded(crate::design::radius::SM)
+                            .border_1()
+                            .border_color(if is_selected { p.accent } else { p.panel })
+                            .when(is_selected, move |d| d.bg(p.chip))
+                            .hover(move |d| d.bg(p.chip))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.activate_slash_item(SlashMenuItem::Voice, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(if voice_active { p.good } else { p.text })
+                                    .child("/voice"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(if voice_active {
+                                        "Stop hands-free Voice Live listening (⌘⇧L)"
+                                    } else {
+                                        "Start hands-free Voice Live with Smart Listen & drag+speak (⌘⇧L)"
+                                    }),
+                            )
+                            .into_any_element()
+                    }
                     SlashMenuItem::Goal => {
                         let desc = if let Some(goal) = self.active_goal.as_deref() {
                             format!("Active goal: {goal} · `/goal clear` to exit")

@@ -84,6 +84,7 @@ gpui_kit::actions!(
         AddProject,
         AttachImage,
         ToggleDictation,
+        ToggleVoiceLive,
         ToggleSidebar,
         ToggleInfoPanel,
         ToggleFilesViewer,
@@ -543,6 +544,10 @@ fn main() {
                             }
                             false
                         }
+                        AppEvent::VoiceAssistant(
+                            superviser_backend::VoiceAssistantEvent::StateChanged { .. },
+                        ) => true,
+                        AppEvent::VoiceAssistant(_) => false,
                         AppEvent::LoadProgress { .. }
                         | AppEvent::Providers
                         | AppEvent::Reasoning
@@ -633,6 +638,11 @@ fn main() {
                             TrayAction::StartServer => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_start_server();
+                            }
+                            TrayAction::StopVoiceLive => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                backend.app.speech.stop_voice_assistant();
+                                backend.app.omni.stop();
                             }
                             TrayAction::StopMeeting => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
@@ -725,6 +735,8 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-i", AttachImage, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-shift-v", ToggleDictation, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-v", ToggleDictation, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-shift-l", ToggleVoiceLive, Some("ChatWindow")),
+        KeyBinding::new("cmd-shift-l", ToggleVoiceLive, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow")),
         KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow")),

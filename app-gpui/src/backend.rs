@@ -102,6 +102,8 @@ impl Backend {
                 self.pr_poller.abort();
                 self.automation_scheduler.abort();
                 self.app.speech.stop_audio();
+                self.app.speech.stop_voice_assistant();
+                self.app.omni.stop();
                 crate::chat::terminate_all_active_terminal_trees();
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
@@ -580,6 +582,83 @@ impl Backend {
             let _enter = handle.enter();
             let res = app.speech.start_dictation().map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts continuous hands-free Voice Live listening off the UI thread.
+    pub fn start_voice_assistant(
+        self: &Arc<Self>,
+        vocab_scope: Option<superviser_backend::VocabularyScope>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<String, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .speech
+                .start_voice_assistant(vocab_scope)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Starts a Phase 2 native MiniCPM-o full-duplex session (TTS disabled) off the UI thread.
+    pub fn start_omni_duplex(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<std::result::Result<String, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let mic = app.speech.settings().mic_device;
+            let res = app
+                .omni
+                .start(mic, None)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Clones and builds `OpenBMB/llama.cpp-omni` (`llama-omni-server`) into managed runtimes.
+    pub fn install_omni_runtime(
+        self: &Arc<Self>,
+    ) -> tokio::sync::oneshot::Receiver<
+        std::result::Result<superviser_core::omni::OmniRuntimeInfo, String>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let res = app
+                .omni
+                .install_runtime()
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    /// Classifies an overheard Voice Live utterance locally (Skydive-style addressee gating).
+    pub fn classify_voice_utterance(
+        self: &Arc<Self>,
+        raw_text: String,
+        ctx: superviser_backend::VoiceGateContext,
+        preferred_model_id: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<superviser_backend::VoiceGateDecision> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.app.clone();
+        self.tokio.spawn(async move {
+            let decision = superviser_backend::classify_voice_utterance(
+                &app,
+                &raw_text,
+                &ctx,
+                preferred_model_id.as_deref(),
+            )
+            .await;
+            let _ = tx.send(decision);
         });
         rx
     }

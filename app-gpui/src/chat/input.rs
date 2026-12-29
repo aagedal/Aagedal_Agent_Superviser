@@ -742,6 +742,14 @@ impl ChatWindow {
             .cloned()
             .map(SlashMenuItem::Skill)
             .collect();
+        if q.is_empty()
+            || "voice".contains(&q)
+            || "voice-live".contains(&q)
+            || "listen".contains(&q)
+            || "hands-free".contains(&q)
+        {
+            items.push(SlashMenuItem::Voice);
+        }
         if self.engine == ChatEngine::Builtin {
             if q.is_empty() || "plan".contains(&q) || "readonly".contains(&q) {
                 items.push(SlashMenuItem::Plan);
@@ -950,6 +958,10 @@ impl ChatWindow {
             }
             SlashMenuItem::Desk => {
                 self.toggle_desk_mode(cx);
+                self.focus_composer(window, cx);
+            }
+            SlashMenuItem::Voice => {
+                self.toggle_voice_live(window, cx);
                 self.focus_composer(window, cx);
             }
             SlashMenuItem::Goal => {

@@ -71,7 +71,7 @@ use crate::{
     JumpToThread8, JumpToThread9, NewChat, NewChatInCurrentProject, NextChat, OpenCommandPalette,
     PrevChat, RenameActiveChat, StopGeneration, ToggleDeskDrawer, ToggleDictation,
     ToggleFilesViewer, ToggleGitCommit, ToggleInfoPanel, ToggleShortcutsHelp, ToggleSidebar,
-    ToggleSplitThread, ToggleTerminal,
+    ToggleSplitThread, ToggleTerminal, ToggleVoiceLive,
 };
 
 
@@ -103,6 +103,8 @@ mod turn_folding;
 mod types;
 mod ux_enhancements;
 mod visuals;
+mod voice_live;
+mod weather_card;
 mod workspace;
 
 use helpers::*;
@@ -251,6 +253,20 @@ pub struct ChatWindow {
     dictation_ticker_active: bool,
     dictating_busy: bool,
     dictating_starting: bool,
+    voice_live_starting: bool,
+    voice_live_engine: voice_live::VoiceLiveEngine,
+    voice_live_omni_setup_open: bool,
+    voice_live_omni_notice: Option<String>,
+    voice_live_ticker_active: bool,
+    voice_live_phase: f32,
+    voice_live_smoothed_level: f32,
+    voice_live_smart_listen: bool,
+    voice_live_chimes: bool,
+    voice_live_checking: bool,
+    voice_live_partial: Option<String>,
+    voice_live_pending_confirm: Option<voice_live::VoicePendingConfirm>,
+    voice_live_turn_pending_chime: bool,
+    last_attachment_at: Option<Instant>,
     desk_meetings: Vec<superviser_backend::MeetingFileSummary>,
     desk_audio_files: Vec<superviser_backend::ProjectAudioFile>,
     desk_documents: Vec<superviser_backend::ProjectDocumentSummary>,
@@ -438,6 +454,7 @@ pub struct ChatWindow {
     workspace_trust: superviser_backend::agent::ProjectWorkspaceTrustStatus,
     workspace_trust_dismissed_project: Option<String>,
     mcp_busy: bool,
+    cached_global_mcp_servers: Vec<superviser_backend::GlobalMcpServerEntry>,
     git_status: Option<GitStatus>,
     git_pr_snapshot: Option<git::PrSnapshot>,
     git_branches: Vec<git::BranchInfo>,
@@ -589,6 +606,8 @@ pub struct ChatWindow {
     preview_target: Option<terminal_drawer::PreviewTarget>,
     preview_dismissed_auto: bool,
     preview_show_source: bool,
+    preview_auto_refresh: bool,
+    preview_web_change_stamp: Option<std::time::SystemTime>,
     preview_source_text: Option<String>,
     preview_error: Option<String>,
     project_apps: Vec<superviser_backend::ProjectApp>,
@@ -1631,6 +1650,20 @@ impl ChatWindow {
             dictation_ticker_active: false,
             dictating_busy: false,
             dictating_starting: false,
+            voice_live_starting: false,
+            voice_live_engine: voice_live::VoiceLiveEngine::LocalStt,
+            voice_live_omni_setup_open: false,
+            voice_live_omni_notice: None,
+            voice_live_ticker_active: false,
+            voice_live_phase: 0.0,
+            voice_live_smoothed_level: 0.0,
+            voice_live_smart_listen: true,
+            voice_live_chimes: true,
+            voice_live_checking: false,
+            voice_live_partial: None,
+            voice_live_pending_confirm: None,
+            voice_live_turn_pending_chime: false,
+            last_attachment_at: None,
             desk_meetings: Vec::new(),
             desk_audio_files: Vec::new(),
             desk_documents: Vec::new(),
@@ -1804,6 +1837,7 @@ impl ChatWindow {
             workspace_trust: superviser_backend::agent::ProjectWorkspaceTrustStatus::NoProjectConfig,
             workspace_trust_dismissed_project: None,
             mcp_busy: false,
+            cached_global_mcp_servers: superviser_backend::list_global_mcp_servers(),
             git_status: None,
             git_pr_snapshot: None,
             git_branches: Vec::new(),
@@ -1944,6 +1978,8 @@ impl ChatWindow {
             preview_target: None,
             preview_dismissed_auto: false,
             preview_show_source: false,
+            preview_auto_refresh: false,
+            preview_web_change_stamp: None,
             preview_source_text: None,
             preview_error: None,
             project_apps: Vec::new(),
@@ -4857,12 +4893,19 @@ impl ChatWindow {
             parts.join(" · ")
         };
         let is_dictating = self.backend.app.speech.is_dictating();
+        let is_voice_live = self.is_voice_live_active();
+        let voice_live_starting = self.voice_live_starting && !is_voice_live;
         let dictating_busy = self.dictating_busy;
         let dictating_starting = self.dictating_starting && !is_dictating;
         let has_model_for_send = self.engine.is_subscription() || self.selected_model.is_some();
         let build_color = p.info;
         let card_shadow = if is_dictating {
             crate::design::shadow::frame_accent(p.bad, centered, is_dark)
+        } else if is_voice_live || voice_live_starting {
+            let glow = p
+                .good
+                .opacity((0.65 + self.voice_live_smoothed_level * 0.35).clamp(0.65, 1.0));
+            crate::design::shadow::frame_accent(glow, centered, is_dark)
         } else if dictating_busy {
             crate::design::shadow::frame_accent(p.accent, centered, is_dark)
         } else if self.busy {
@@ -5796,6 +5839,11 @@ impl ChatWindow {
                     )
                 },
             )
+            // Hands-free Voice Live listening strip with live mic-reactive pulsing halo,
+            // Smart Listen addressee gating toggle, chimes toggle, and ignored-speech override.
+            .when_some(self.render_voice_live_composer_bar(p, cx), |card, bar| {
+                card.child(bar)
+            })
             // Inline voice dictation indicator strip inside the composer so the user clearly sees
             // that this box is receiving voice input and where the text will land.
             .when(is_dictating || dictating_busy, |card| {
@@ -6224,6 +6272,43 @@ impl ChatWindow {
                         let plus_has_proj = self.selected_project.is_some();
                         let plus_mem_count = mem_count;
                         let plus_skill_count = self.skills.len();
+                        let plus_mcp_enabled = self.backend.app.mcp_enabled();
+                        let plus_mcp_project_id = self.selected_project.clone();
+                        let plus_active_proj = self.active_project();
+                        let plus_project_mcp_off: Vec<String> = plus_active_proj
+                            .as_ref()
+                            .map(|pr| pr.mcp_off.clone())
+                            .unwrap_or_default();
+                        let plus_project_internet = plus_active_proj
+                            .as_ref()
+                            .is_some_and(|pr| pr.network == superviser_core::sandbox::Network::Internet);
+                        let plus_project_vm = plus_active_proj
+                            .as_ref()
+                            .is_some_and(|pr| pr.isolation == superviser_core::sandbox::Isolation::LinuxVm);
+                        let plus_mcp_servers: Vec<(String, bool, bool, Option<&'static str>)> = self
+                            .cached_global_mcp_servers
+                            .iter()
+                            .take(6)
+                            .map(|s| {
+                                let on_for_proj = plus_mcp_enabled
+                                    && s.enabled
+                                    && !plus_project_mcp_off.iter().any(|off| off == &s.name);
+                                let block_reason = if !on_for_proj {
+                                    None
+                                } else if s.is_http && !plus_project_internet {
+                                    Some("Offline")
+                                } else if !s.is_http && plus_project_vm {
+                                    Some("VM blocked")
+                                } else {
+                                    None
+                                };
+                                (s.name.clone(), s.is_http, on_for_proj, block_reason)
+                            })
+                            .collect();
+                        let plus_mcp_active_count = plus_mcp_servers
+                            .iter()
+                            .filter(|(_, _, on, blocked)| *on && blocked.is_none())
+                            .count();
                         h_flex()
                             .items_center()
                             .flex_wrap()
@@ -6652,6 +6737,236 @@ impl ChatWindow {
                                                             .text_size(px(10.5))
                                                             .text_color(p.muted)
                                                             .child(sk_right),
+                                                    )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(1.0))
+                                                    .my_0p5()
+                                                    .bg(p.line.opacity(0.65)),
+                                            )
+                                            .child({
+                                                let pop_mcp_mgr = cx.entity().downgrade();
+                                                let ent_mcp_list = plus_entity.clone();
+                                                let proj_id_mcp = plus_mcp_project_id.clone();
+                                                let mcp_badge = if !plus_mcp_enabled {
+                                                    "Off".to_string()
+                                                } else if plus_mcp_servers.is_empty() {
+                                                    "None".to_string()
+                                                } else {
+                                                    format!("{plus_mcp_active_count} on")
+                                                };
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        h_flex()
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .font_weight(
+                                                                        gpui_kit::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(p.muted)
+                                                                    .child("MCP SERVERS"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(if plus_mcp_active_count > 0 {
+                                                                        p.good
+                                                                    } else {
+                                                                        p.muted
+                                                                    })
+                                                                    .child(mcp_badge),
+                                                            ),
+                                                    )
+                                                    .children(
+                                                        plus_mcp_servers.iter().enumerate().map(
+                                                            |(idx, (srv_name, is_http, is_on, block_reason))| {
+                                                                let name_click = srv_name.clone();
+                                                                let pid_click = proj_id_mcp.clone();
+                                                                let ent_click = ent_mcp_list.clone();
+                                                                let next_on = !*is_on;
+                                                                let blocked_label = *block_reason;
+                                                                h_flex()
+                                                                    .id(("plus-opt-mcp-srv", idx))
+                                                                    .w_full()
+                                                                    .cursor_pointer()
+                                                                    .px_2()
+                                                                    .py(px(4.0))
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .rounded(px(6.0))
+                                                                    .hover(move |d| d.bg(p.chip))
+                                                                    .tooltip(move |w, cx| {
+                                                                        let tip = match blocked_label {
+                                                                            Some("Offline") => "Remote HTTP MCP requires Internet access on this project (enable in project network settings)",
+                                                                            Some("VM blocked") => "Local host stdio MCP is unavailable under Linux VM isolation (switch project to macOS Sandbox)",
+                                                                            _ => "Click to toggle this MCP server for the current project",
+                                                                        };
+                                                                        Tooltip::new(tip).build(w, cx)
+                                                                    })
+                                                                    .on_click(move |_, _, cx| {
+                                                                        if let Some(v) =
+                                                                            ent_click.upgrade()
+                                                                        {
+                                                                            v.update(cx, |this, cx| {
+                                                                                let res = if let Some(pid) =
+                                                                                    pid_click.as_deref()
+                                                                                {
+                                                                                    let _ = superviser_backend::set_global_mcp_server_enabled(
+                                                                                        &this.backend.app,
+                                                                                        &name_click,
+                                                                                        true,
+                                                                                    );
+                                                                                    this.backend
+                                                                                        .app
+                                                                                        .toggle_project_mcp_server(
+                                                                                            pid,
+                                                                                            &name_click,
+                                                                                            next_on,
+                                                                                        )
+                                                                                } else {
+                                                                                    if next_on {
+                                                                                        let _ = this.backend.app.set_mcp_enabled(true);
+                                                                                    }
+                                                                                    superviser_backend::set_global_mcp_server_enabled(
+                                                                                        &this.backend.app,
+                                                                                        &name_click,
+                                                                                        next_on,
+                                                                                    )
+                                                                                };
+                                                                                match res {
+                                                                                    Ok(()) => {
+                                                                                        this.cached_global_mcp_servers = superviser_backend::list_global_mcp_servers();
+                                                                                        this.show_toast(
+                                                                                            if next_on {
+                                                                                                format!("Enabled MCP `{name_click}`.")
+                                                                                            } else {
+                                                                                                format!("Disabled MCP `{name_click}` for this project.")
+                                                                                            },
+                                                                                            None,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                    Err(e) => {
+                                                                                        this.show_toast(
+                                                                                            format!("{e:#}"),
+                                                                                            None,
+                                                                                            cx,
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        }
+                                                                    })
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .gap_2()
+                                                                            .items_center()
+                                                                            .child(
+                                                                                div()
+                                                                                    .size(px(6.5))
+                                                                                    .rounded_full()
+                                                                                    .flex_shrink_0()
+                                                                                    .bg(if blocked_label.is_some() {
+                                                                                        p.warn
+                                                                                    } else if *is_on {
+                                                                                        p.good
+                                                                                    } else {
+                                                                                        p.muted.opacity(0.45)
+                                                                                    }),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .text_color(p.text)
+                                                                                    .truncate()
+                                                                                    .child(srv_name.clone()),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(10.0))
+                                                                            .text_color(if blocked_label.is_some() {
+                                                                                p.warn
+                                                                            } else if *is_on {
+                                                                                p.good
+                                                                            } else {
+                                                                                p.muted
+                                                                            })
+                                                                            .child(if let Some(reason) = blocked_label {
+                                                                                reason
+                                                                            } else if *is_on {
+                                                                                if *is_http {
+                                                                                    "HTTP · On"
+                                                                                } else {
+                                                                                    "On"
+                                                                                }
+                                                                            } else {
+                                                                                "Off"
+                                                                            }),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .id("plus-opt-add-mcp")
+                                                            .w_full()
+                                                            .cursor_pointer()
+                                                            .px_2()
+                                                            .py_1p5()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .rounded(px(6.0))
+                                                            .hover(move |d| d.bg(p.chip))
+                                                            .on_click(move |_, window, cx| {
+                                                                if let Some(pop) =
+                                                                    pop_mcp_mgr.upgrade()
+                                                                {
+                                                                    pop.update(cx, |s, cx| {
+                                                                        s.dismiss(window, cx)
+                                                                    });
+                                                                }
+                                                                open_settings(
+                                                                    Some(SettingsTab::Mcp),
+                                                                    cx,
+                                                                );
+                                                            })
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::Plus)
+                                                                            .size(px(13.0))
+                                                                            .text_color(p.accent),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .text_color(p.text)
+                                                                            .child("Add / manage MCP…"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(p.muted)
+                                                                    .child("Settings"),
+                                                            ),
                                                     )
                                             })
                                             .child(
@@ -7195,6 +7510,84 @@ impl ChatWindow {
                                         })
                                         .child(
                                             h_flex()
+                                                .id("composer-voice-live-btn-busy")
+                                                .h(px(28.0))
+                                                .when(!is_voice_live && !voice_live_starting, |d| {
+                                                    d.w(px(28.0))
+                                                })
+                                                .when(is_voice_live || voice_live_starting, |d| {
+                                                    d.px_2()
+                                                })
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_1()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if is_voice_live {
+                                                    p.good.opacity(0.65)
+                                                } else if voice_live_starting {
+                                                    p.accent.opacity(0.5)
+                                                } else {
+                                                    p.line
+                                                })
+                                                .bg(if is_voice_live {
+                                                    p.good.opacity(0.16)
+                                                } else if voice_live_starting {
+                                                    p.accent.opacity(0.12)
+                                                } else {
+                                                    p.surface_subtle
+                                                })
+                                                .hover(move |d| {
+                                                    d.bg(if is_voice_live {
+                                                        p.good.opacity(0.24)
+                                                    } else {
+                                                        p.hover
+                                                    })
+                                                })
+                                                .text_xs()
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(if is_voice_live {
+                                                    p.good
+                                                } else if voice_live_starting {
+                                                    p.accent
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .tooltip(move |w, cx| {
+                                                    let msg = if is_voice_live {
+                                                        "Voice Live is listening locally — click to stop (⌘⇧L)"
+                                                    } else if voice_live_starting {
+                                                        "Starting Voice Live…"
+                                                    } else if speech_ready {
+                                                        "Hands-free Voice Live assistant: speak to steer or act without clicking Send (⌘⇧L)"
+                                                    } else {
+                                                        "Install a local speech model in Settings → Speech to enable Voice Live"
+                                                    };
+                                                    Tooltip::new(msg).build(w, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_voice_live(window, cx);
+                                                }))
+                                                .child(if is_voice_live {
+                                                    self.render_pulsing_mic_orb(p.good, true)
+                                                } else {
+                                                    Icon::new(IconName::AudioWaveform)
+                                                        .size(px(13.0))
+                                                        .text_color(if voice_live_starting {
+                                                            p.accent
+                                                        } else if speech_ready {
+                                                            p.text
+                                                        } else {
+                                                            p.muted
+                                                        })
+                                                        .into_any_element()
+                                                })
+                                                .when(is_voice_live, |d| d.child("Live")),
+                                        )
+                                        .child(
+                                            h_flex()
                                                 .id("composer-mic-btn-busy")
                                                 .h(px(28.0))
                                                 .when(!is_dictating && !dictating_busy, |d| d.w(px(28.0)))
@@ -7319,6 +7712,86 @@ impl ChatWindow {
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .id("composer-voice-live-btn")
+                                            .h(px(30.0))
+                                            .when(!is_voice_live && !voice_live_starting, |d| {
+                                                d.w(px(30.0))
+                                            })
+                                            .when(is_voice_live || voice_live_starting, |d| {
+                                                d.px_2p5()
+                                            })
+                                            .flex_shrink_0()
+                                            .cursor_pointer()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if is_voice_live {
+                                                p.good.opacity(0.65)
+                                            } else if voice_live_starting {
+                                                p.accent.opacity(0.5)
+                                            } else {
+                                                p.line
+                                            })
+                                            .bg(if is_voice_live {
+                                                p.good.opacity(0.16)
+                                            } else if voice_live_starting {
+                                                p.accent.opacity(0.12)
+                                            } else {
+                                                p.surface_subtle
+                                            })
+                                            .hover(move |d| {
+                                                d.bg(if is_voice_live {
+                                                    p.good.opacity(0.24)
+                                                } else {
+                                                    p.hover
+                                                })
+                                            })
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(if is_voice_live {
+                                                p.good
+                                            } else if voice_live_starting {
+                                                p.accent
+                                            } else if speech_ready {
+                                                p.text
+                                            } else {
+                                                p.muted
+                                            })
+                                            .tooltip(move |w, cx| {
+                                                let msg = if is_voice_live {
+                                                    "Voice Live is listening locally — click to stop (⌘⇧L)"
+                                                } else if voice_live_starting {
+                                                    "Starting Voice Live…"
+                                                } else if speech_ready {
+                                                    "Hands-free Voice Live: drag images & speak to run tools automatically (⌘⇧L)"
+                                                } else {
+                                                    "Install a local speech model in Settings → Speech to enable Voice Live"
+                                                };
+                                                Tooltip::new(msg).build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_voice_live(window, cx);
+                                            }))
+                                            .child(if is_voice_live {
+                                                self.render_pulsing_mic_orb(p.good, true)
+                                            } else {
+                                                Icon::new(IconName::AudioWaveform)
+                                                    .size(px(14.0))
+                                                    .text_color(if voice_live_starting {
+                                                        p.accent
+                                                    } else if speech_ready {
+                                                        p.text
+                                                    } else {
+                                                        p.muted
+                                                    })
+                                                    .into_any_element()
+                                            })
+                                            .when(is_voice_live, |d| d.child("Live")),
+                                    )
                                     .child(
                                         h_flex()
                                             .id("composer-mic-btn")
@@ -7661,11 +8134,12 @@ impl Render for ChatWindow {
             .blocks
             .iter()
             .any(|b| matches!(b, ChatBlock::ToolCall(tc) if tc.approval.is_some()));
-        let elapsed = format_elapsed(
-            self.working_since
-                .map(|t| t.elapsed().as_secs())
-                .unwrap_or(0),
-        );
+        let elapsed_secs = self
+            .working_since
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        let elapsed = format_elapsed(elapsed_secs);
+        let working_pulse_phase = (elapsed_secs % 3) as usize;
         let is_first_turn = self
             .blocks
             .iter()
@@ -7676,6 +8150,37 @@ impl Render for ChatWindow {
             && self
                 .last_esc_stop_prompt
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let (model_active_calls, model_parallel_slots) =
+            if self.busy && !self.engine.is_subscription() {
+                self.backend
+                    .app
+                    .model_concurrency_info(self.selected_model.as_deref())
+            } else {
+                (0, 1)
+            };
+        let live_thought_toks = if self.busy && matches!(self.working_phase, WorkingPhase::Thinking)
+        {
+            self.blocks
+                .iter()
+                .rev()
+                .find_map(|b| match b {
+                    ChatBlock::Thinking { key, text, .. }
+                        if key == "live-thought" || key == "current" =>
+                    {
+                        Some(approx_thought_tokens(text))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let slot_share_suffix =
+            if model_active_calls > 1 && model_parallel_slots > 1 {
+                format!(" · {model_active_calls}/{model_parallel_slots} slots active")
+            } else {
+                String::new()
+            };
         let working_text = if esc_stop_armed {
             "Press Esc again (or ⌘.) to stop generation".to_string()
         } else if self.compacting {
@@ -7690,16 +8195,29 @@ impl Render for ChatWindow {
             match self.working_phase {
                 WorkingPhase::StartingAgent => format!("Starting agent… {elapsed}"),
                 WorkingPhase::ReadingPrompt => {
-                    if is_first_turn {
+                    if model_active_calls > 1 && model_parallel_slots <= 1 {
                         format!(
-                            "Reading prompt & tools… {elapsed} (first turn builds prompt cache)"
+                            "Waiting for model slot… {elapsed} ({model_active_calls} threads sharing 1 slot)"
+                        )
+                    } else if is_first_turn {
+                        format!(
+                            "Reading prompt & tools… {elapsed} (first turn builds prompt cache){slot_share_suffix}"
                         )
                     } else {
-                        format!("Reading prompt… {elapsed}")
+                        format!("Reading prompt… {elapsed}{slot_share_suffix}")
                     }
                 }
-                WorkingPhase::Thinking => format!("Thinking… {elapsed}"),
-                WorkingPhase::Writing => format!("Writing… {elapsed}"),
+                WorkingPhase::Thinking => {
+                    if live_thought_toks > 0 {
+                        format!(
+                            "Thinking… {elapsed} · ~{} tok{slot_share_suffix}",
+                            format_tokens(live_thought_toks as u64)
+                        )
+                    } else {
+                        format!("Thinking… {elapsed}{slot_share_suffix}")
+                    }
+                }
+                WorkingPhase::Writing => format!("Writing… {elapsed}{slot_share_suffix}"),
                 WorkingPhase::RunningTool => format!("Running tool… {elapsed}"),
             }
         };
@@ -8377,6 +8895,10 @@ impl Render for ChatWindow {
             .active_modal
             .as_ref()
             .is_some_and(ActiveModal::covers_preview)
+            || self.show_context_popover
+            || self.show_model_popover
+            || self.show_reasoning_popover
+            || self.show_memory_panel
             || self.show_skills_panel
             || self.git_panel.is_some()
             || self.pending_handoff.is_some()
@@ -8616,6 +9138,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.toggle_composer_dictation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleVoiceLive, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.toggle_voice_live(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusChatSearch, window, cx| {
                 if this.has_blocking_modal() {
@@ -10340,6 +10868,14 @@ impl Render for ChatWindow {
                                                 )
                                             },
                                         )
+                                        .when_some(
+                                            self.render_voice_live_privacy_pill(
+                                                "header-voice-live-pill",
+                                                p,
+                                                cx,
+                                            ),
+                                            |row, pill| row.child(pill),
+                                        )
                                         .when_some(self.active_parent_id.clone(), |row, parent_id| {
                                             let parent_title = self
                                                 .sessions
@@ -11754,21 +12290,87 @@ impl Render for ChatWindow {
                                                         .gap_2()
                                                         .items_center()
                                                         .when(self.busy || self.compacting, |row| {
-                                                            row.child(
-                                                                div()
-                                                                    .size(px(8.0))
-                                                                    .rounded_full()
-                                                                    .bg(if waiting_for_user {
-                                                                        p.warn
-                                                                    } else {
-                                                                        p.accent
-                                                                    }),
-                                                            )
+                                                            let is_thinking_now = !waiting_for_user
+                                                                && !self.compacting
+                                                                && matches!(
+                                                                    self.working_phase,
+                                                                    WorkingPhase::Thinking
+                                                                );
+                                                            let is_slot_waiting = !waiting_for_user
+                                                                && !self.compacting
+                                                                && matches!(
+                                                                    self.working_phase,
+                                                                    WorkingPhase::ReadingPrompt
+                                                                )
+                                                                && model_active_calls > 1
+                                                                && model_parallel_slots <= 1;
+                                                            let dot_color = if waiting_for_user
+                                                                || is_slot_waiting
+                                                            {
+                                                                p.warn
+                                                            } else {
+                                                                p.accent
+                                                            };
+                                                            row.when(waiting_for_user, |r| {
+                                                                r.child(
+                                                                    div()
+                                                                        .size(px(8.0))
+                                                                        .rounded_full()
+                                                                        .bg(p.warn),
+                                                                )
+                                                            })
+                                                            .when(!waiting_for_user, |r| {
+                                                                r.child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(3.0))
+                                                                        .children(
+                                                                            (0..3usize).map(|idx| {
+                                                                                let bright = idx
+                                                                                    == working_pulse_phase;
+                                                                                div()
+                                                                                    .size(if bright {
+                                                                                        px(6.5)
+                                                                                    } else {
+                                                                                        px(5.0)
+                                                                                    })
+                                                                                    .rounded_full()
+                                                                                    .bg(dot_color.opacity(
+                                                                                        if bright {
+                                                                                            0.95
+                                                                                        } else {
+                                                                                            0.30
+                                                                                        },
+                                                                                    ))
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when(is_thinking_now, |r| {
+                                                                r.child(
+                                                                    Icon::new(IconName::Brain)
+                                                                        .size(px(12.0))
+                                                                        .text_color(p.accent),
+                                                                )
+                                                            })
                                                             .child(
                                                                 div()
                                                                     .text_xs()
-                                                                    .text_color(if waiting_for_user {
+                                                                    .font_weight(
+                                                                        if is_thinking_now
+                                                                            || is_slot_waiting
+                                                                        {
+                                                                            gpui_kit::FontWeight::MEDIUM
+                                                                        } else {
+                                                                            gpui_kit::FontWeight::NORMAL
+                                                                        },
+                                                                    )
+                                                                    .text_color(if waiting_for_user
+                                                                        || is_slot_waiting
+                                                                    {
                                                                         p.warn
+                                                                    } else if is_thinking_now {
+                                                                        p.accent
                                                                     } else {
                                                                         p.muted
                                                                     })
