@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -412,7 +412,7 @@ impl EgressServer {
     /// Also serves the egress proxy on Unix domain socket `path` (`0o600` permissions) so Linux
     /// VMs running on the host-only network can reach it through a forwarded socket.
     #[cfg(unix)]
-    pub fn start_unix(&self, path: &Path) -> io::Result<()> {
+    pub fn start_unix(&self, path: &std::path::Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

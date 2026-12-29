@@ -1704,7 +1704,10 @@ mod tests {
         let paths = crate::paths::Paths::at("/tmp/as-test-data");
         assert_eq!(
             ExternalHarnessVm::provider_auth_dir(&paths, SubscriptionProvider::Claude),
-            PathBuf::from("/tmp/as-test-data/sandbox/provider-auth/claude")
+            PathBuf::from("/tmp/as-test-data")
+                .join("sandbox")
+                .join("provider-auth")
+                .join("claude")
         );
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"));
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}"));
