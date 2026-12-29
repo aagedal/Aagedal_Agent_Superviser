@@ -155,7 +155,13 @@ pub fn summary(args: &str) -> String {
             continue;
         }
         if in_space && chars_written > 0 {
-            if chars_written == MAX_SUMMARY - 1 {
+            // No room for a space plus at least one more char: mark truncation and stop.
+            // `>=` also covers a word ending exactly at `MAX_SUMMARY`, which previously skipped
+            // both checks and copied the rest of the text untruncated.
+            if chars_written >= MAX_SUMMARY - 1 {
+                if chars_written == MAX_SUMMARY {
+                    out.pop();
+                }
                 out.push('~');
                 return out;
             }
@@ -676,6 +682,21 @@ mod tests {
     use super::*;
     use crate::judge::JudgeOptions;
     use crate::policy::tests::bash_request;
+
+    #[test]
+    fn summary_is_capped_at_max_summary_chars() {
+        let long_tail = "y".repeat(500);
+        for word_len in [1, 78, 79, 80, 81, 200] {
+            let word = "x".repeat(word_len);
+            let s = summary(&serde_json::json!({ "command": format!("{word} {long_tail}") }).to_string());
+            assert_eq!(s.chars().count(), MAX_SUMMARY, "word_len={word_len}: {s}");
+            assert!(s.ends_with('~'), "word_len={word_len}: {s}");
+        }
+        // Text that fits exactly is returned whole, without a truncation marker.
+        let exact = "x".repeat(MAX_SUMMARY);
+        assert_eq!(summary(&serde_json::json!({ "command": &exact }).to_string()), exact);
+        assert_eq!(summary(r#"{"command":"ls   -la\n  src"}"#), "ls -la src");
+    }
 
     #[tokio::test]
     async fn log_only_flags_but_allows() {
