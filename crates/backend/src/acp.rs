@@ -1212,10 +1212,20 @@ impl Launch {
             AcpBackend::Antigravity | AcpBackend::Claude | AcpBackend::Codex => {
                 let provider = backend.subscription_provider().expect("subscription provider");
                 let cmd = providers::acp_command(provider);
+                let (disable_telemetry, egress_enabled, _, _, _) = app.harness_privacy_settings();
+                let egress_url = app.egress_proxy_url();
                 let fingerprint = json!({
                     "backend": provider.id(),
+                    "isolation": project.isolation,
                     "main": main,
                     "related": related,
+                    "blocked_programs": project.blocked_programs,
+                    "hidden_paths": project.hidden_paths,
+                    "write_protected_paths": project.write_protected_paths,
+                    "allow_common_dirs": project.allow_common_dirs,
+                    "disable_telemetry": disable_telemetry,
+                    "egress_enabled": egress_enabled,
+                    "egress_url": egress_url,
                     "command": cmd.as_ref().map(|c| (&c.program, &c.args)),
                 })
                 .to_string();
@@ -1257,10 +1267,15 @@ impl Launch {
                     }
                 }
                 let binary = opencode::binary();
+                let (disable_telemetry, egress_enabled, _, _, _) = app.harness_privacy_settings();
+                let egress_url = app.egress_proxy_url();
                 let fingerprint = json!({
                     "backend": "opencode-go",
                     "project": project,
                     "config": config,
+                    "disable_telemetry": disable_telemetry,
+                    "egress_enabled": egress_enabled,
+                    "egress_url": egress_url,
                     "binary": binary,
                 })
                 .to_string();
@@ -1354,6 +1369,8 @@ impl Launch {
                         "automation_update",
                         "automation_delete",
                         "automation_run_now",
+                        "superviser-host-build_mac_compiler",
+                        "mac_compiler",
                     ] {
                         perm.insert(key.into(), json!("ask"));
                     }
@@ -1389,21 +1406,39 @@ impl Launch {
         }
     }
 
+    /// Whether this launch runs inside a Linux VM container (`OpenCode` or containerized
+    /// subscription harnesses `Claude`, `Codex`, `OpenCodeGo` when Apple `container` is available).
+    fn uses_linux_vm(&self, project: &Project) -> bool {
+        if project.isolation != Isolation::LinuxVm {
+            return false;
+        }
+        match self.backend {
+            AcpBackend::OpenCode => true,
+            other => {
+                other
+                    .subscription_provider()
+                    .is_some_and(container::ExternalHarnessVm::supports)
+                    && sandbox::backend(Isolation::LinuxVm).available().is_ok()
+            }
+        }
+    }
+
     /// Where the harness sees the main folder, and the others.
     fn folders(&self, project: &Project) -> (String, Vec<String>) {
-        match (self.backend, project.isolation) {
-            (AcpBackend::OpenCode, Isolation::LinuxVm) => container::vm_paths(&self.related),
-            _ => (
+        if self.uses_linux_vm(project) {
+            container::vm_paths(&self.related)
+        } else {
+            (
                 self.main.display().to_string(),
                 self.related.iter().map(|f| f.path.display().to_string()).collect(),
-            ),
+            )
         }
     }
 
     /// Builds the OS command to start the ACP server (and optional VM handle).
     async fn command(
         &self,
-        app: &App,
+        app: &Arc<App>,
         project: &Project,
     ) -> anyhow::Result<(std::process::Command, Option<(PathBuf, String)>)> {
         std::fs::create_dir_all(app.paths.logs())?;
@@ -1426,26 +1461,164 @@ impl Launch {
                     .backend
                     .subscription_provider()
                     .expect("subscription provider");
-                let spec = providers::acp_command(provider).with_context(|| {
-                    if providers::cli_binary(provider).is_some() {
-                        provider.adapter_missing_hint().to_string()
+                let (disable_telemetry, _egress_enabled, _, _, alert_binary_drift) =
+                    app.harness_privacy_settings();
+                // Ensure the host zero-MITM CONNECT egress proxy is running when enabled.
+                app.start_egress_proxy().await;
+                let egress_url = app.egress_proxy_url();
+
+                if self.uses_linux_vm(project) {
+                    // Run the external subscription harness inside a hardened Apple `container`
+                    // Linux VM (`--read-only`, `--cap-drop ALL`, `--network superviser-local`,
+                    // `--no-dns`, `superviser-git-guard`, isolated per-provider auth dir, and
+                    // zero-MITM host CONNECT egress proxy via `egress.sock`).
+                    let paths = app.paths.clone();
+                    let main = self.main.clone();
+                    let related = self.related.clone();
+                    let hidden = project.hidden_paths.clone();
+                    let protected = project.write_protected_paths.clone();
+                    let oc_cfg = (!self.config.is_null()).then(|| self.config.clone());
+                    let stem = sandbox::stem(&project.id, &main);
+                    let vm = tokio::task::spawn_blocking(move || {
+                        container::ExternalHarnessVm::new(
+                            &paths,
+                            provider,
+                            &main,
+                            &related,
+                            &hidden,
+                            &protected,
+                            oc_cfg.as_ref(),
+                            disable_telemetry,
+                            &stem,
+                        )
+                    })
+                    .await??;
+                    let vm = Arc::new(vm);
+                    let vm_for_check = vm.clone();
+                    let has_image =
+                        tokio::task::spawn_blocking(move || vm_for_check.has_image()).await?;
+                    if !has_image {
+                        let text = format!(
+                            "Building the isolated Linux harness environment for {} (one-time setup, a few minutes)…",
+                            provider.label()
+                        );
+                        app.bus.emit(AppEvent::Acp(AcpEvent::Starting {
+                            project: project.id.clone(),
+                            text,
+                        }));
+                        let status = tokio::process::Command::from(vm.build_command())
+                            .stdout(log.try_clone()?)
+                            .stderr(log.try_clone()?)
+                            .kill_on_drop(true)
+                            .status()
+                            .await?;
+                        anyhow::ensure!(
+                            status.success(),
+                            "Building the Linux harness environment failed; see {}.",
+                            self.backend.log_file_name()
+                        );
+                    }
+                    let name = vm.name();
+                    let container_bin = vm.container.clone();
+                    let vm_for_cmd = vm.clone();
+                    let cmd =
+                        tokio::task::spawn_blocking(move || vm_for_cmd.acp_command()).await?;
+                    (cmd, Some((container_bin, name)))
+                } else {
+                    // Model 1.5: wrap the macOS host subscription harness inside a hardened
+                    // Seatbelt profile (`$HOME` read-allowlist, `process-info*` restriction,
+                    // `env_clear()` allowlist, single-provider auth carve-out, privacy opt-out
+                    // flags, SHA-256 binary drift check, and zero-MITM CONNECT egress proxy).
+                    let spec = providers::acp_command(provider).with_context(|| {
+                        if providers::cli_binary(provider).is_some() {
+                            provider.adapter_missing_hint().to_string()
+                        } else {
+                            provider.install_hint().to_string()
+                        }
+                    })?;
+                    if alert_binary_drift {
+                        let bin_to_hash = providers::cli_binary(provider)
+                            .unwrap_or_else(|| spec.program.clone());
+                        if let Some(drift) = providers::check_and_record_binary_digest(
+                            &app.paths,
+                            provider,
+                            &bin_to_hash,
+                        ) {
+                            let prev_short = &drift.previous_sha256[..12.min(drift.previous_sha256.len())];
+                            let cur_short = &drift.current_sha256[..12.min(drift.current_sha256.len())];
+                            tracing::warn!(
+                                provider = provider.id(),
+                                binary = %drift.binary_path.display(),
+                                prev = prev_short,
+                                current = cur_short,
+                                "external harness binary SHA-256 changed since last run"
+                            );
+                            app.record_security_alert(
+                                superviser_guard::Verdict::Suspicious,
+                                "harness-integrity",
+                                format!("{} binary changed ({})", provider.label(), drift.binary_path.display()),
+                                format!(
+                                    "SHA-256 changed from {prev_short}… to {cur_short}… (auto-update or host modification)"
+                                ),
+                                Some(project.name.clone()),
+                                provider.id(),
+                            );
+                        }
+                    }
+
+                    let use_seatbelt =
+                        cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists();
+                    let mut cmd = if use_seatbelt {
+                        let stem = format!(
+                            "sub-{}-{}",
+                            provider.id(),
+                            sandbox::stem(&project.id, &self.main)
+                        );
+                        let rw_paths = providers::provider_seatbelt_rw_paths(provider);
+                        let allow_keychain = providers::provider_requires_keychain(provider);
+                        let profile = seatbelt::write_subscription_harness_profile(
+                            &app.paths,
+                            &self.main,
+                            &self.related,
+                            project.network,
+                            &project.blocked_programs,
+                            seatbelt::ProjectPathRules {
+                                hidden: &project.hidden_paths,
+                                write_protected: &project.write_protected_paths,
+                            },
+                            project.allow_common_dirs,
+                            &rw_paths,
+                            allow_keychain,
+                            &stem,
+                        )?;
+                        let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+                        c.arg("-f").arg(&profile).arg(&spec.program).args(&spec.args);
+                        c
                     } else {
-                        provider.install_hint().to_string()
+                        let mut c = std::process::Command::new(&spec.program);
+                        c.args(&spec.args);
+                        c
+                    };
+                    if self.backend == AcpBackend::Antigravity {
+                        for rel in &self.related {
+                            cmd.arg("--add-dir").arg(&rel.path);
+                        }
                     }
-                })?;
-                let mut cmd = std::process::Command::new(&spec.program);
-                cmd.args(&spec.args);
-                if self.backend == AcpBackend::Antigravity {
-                    for rel in &self.related {
-                        cmd.arg("--add-dir").arg(&rel.path);
+                    cmd.current_dir(&self.main);
+                    providers::sanitize_command_env_with_options(
+                        provider,
+                        &mut cmd,
+                        disable_telemetry,
+                        use_seatbelt,
+                    );
+                    if self.backend == AcpBackend::OpenCodeGo && !self.config.is_null() {
+                        cmd.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
                     }
+                    if let Some(ref proxy_url) = egress_url {
+                        providers::apply_egress_proxy_env(&mut cmd, proxy_url);
+                    }
+                    (cmd, None)
                 }
-                if self.backend == AcpBackend::OpenCodeGo && !self.config.is_null() {
-                    cmd.env("OPENCODE_CONFIG_CONTENT", self.config.to_string());
-                }
-                cmd.current_dir(&self.main);
-                providers::sanitize_command_env(provider, &mut cmd);
-                (cmd, None)
             }
             AcpBackend::Entropy => {
                 if project.isolation == Isolation::LinuxVm {
@@ -2537,6 +2710,32 @@ impl Engine {
                 issued_tokens.push(cap_token);
             }
         }
+        if let Some(url) = app.host_build_mcp_url(
+            &project.id,
+            Some(self.backend.key()),
+            session,
+            self.vm.is_some(),
+        ) {
+            let (cap_token, is_new) = app.mcp_caps.issue_tracked(
+                McpEndpointKind::HostBuild,
+                &project.id,
+                self.backend,
+                self.engine_id,
+                session,
+                trusted_host_client,
+            );
+            servers.push(json!({
+                "type": "http",
+                "name": "superviser-host-build",
+                "url": url,
+                "headers": [
+                    { "name": "Authorization", "value": format!("Bearer {cap_token}") }
+                ]
+            }));
+            if is_new {
+                issued_tokens.push(cap_token);
+            }
+        }
         (servers, issued_tokens)
     }
 
@@ -3160,6 +3359,12 @@ fn extract_mcp_approval_target(
         && matches!(pr_tool, "pr_push_fix" | "pr_merge")
     {
         return Some((pr_tool.to_string(), Some(caller_project_id.to_string())));
+    }
+    if is_superviser_host_build_tool(&lower) {
+        return Some((
+            crate::host_build::TOOL_MAC_COMPILER.to_string(),
+            Some(caller_project_id.to_string()),
+        ));
     }
     None
 }
@@ -4283,6 +4488,15 @@ fn is_superviser_pr_tool(tool_name: &str) -> bool {
         || is_prefixed_superviser_pr_write_tool(&lower)
 }
 
+fn is_superviser_host_build_tool(tool_name: &str) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower == crate::host_build::TOOL_MAC_COMPILER
+        || lower.ends_with(&format!("_{}", crate::host_build::TOOL_MAC_COMPILER))
+        || lower.ends_with(&format!("/{}", crate::host_build::TOOL_MAC_COMPILER))
+        || lower.ends_with(&format!(":{}", crate::host_build::TOOL_MAC_COMPILER))
+        || lower.ends_with(&format!(".{}", crate::host_build::TOOL_MAC_COMPILER))
+}
+
 #[cfg(test)]
 fn evaluate_external_permission(
     project: &Project,
@@ -4322,6 +4536,16 @@ fn evaluate_external_permission_with_explicit_name(
         if has_explicit_name && is_prefixed_superviser_knowledge_tool(tool_name) {
             return ApprovalDecision::Allow;
         }
+    }
+    if is_superviser_host_build_tool(tool_name) {
+        if project.prefers_desk_mode() || !project.allows("commands") {
+            return ApprovalDecision::Deny {
+                reason: "mac_compiler is unavailable in Office/Desk mode or when commands are disabled.".into(),
+            };
+        }
+        // Always prompt the user in Chat before running a command on the macOS host — even under
+        // `ApprovalPolicy::Never`!
+        return ApprovalDecision::Ask;
     }
     if is_superviser_pr_tool(tool_name) {
         if !project.allows("pr") {
@@ -4885,7 +5109,10 @@ mod tests {
             ("/workspace".into(), vec!["/folders/docs".into()])
         );
 
-        // All subscription harnesses run on the host (Model 2) so they use host paths.
+        // Subscription harnesses: container-capable providers (`Claude`, `Codex`, `OpenCodeGo`)
+        // use VM paths when `Isolation::LinuxVm` is active and Apple `container` is available,
+        // while `Antigravity` (macOS-native) always uses host paths.
+        let vm_available = sandbox::backend(Isolation::LinuxVm).available().is_ok();
         for backend in [
             AcpBackend::Antigravity,
             AcpBackend::Claude,
@@ -4904,10 +5131,16 @@ mod tests {
                 }],
                 worktree_root: None,
             };
-            assert_eq!(
-                sub_launch.folders(&proj),
+            let expect_vm = vm_available
+                && backend
+                    .subscription_provider()
+                    .is_some_and(container::ExternalHarnessVm::supports);
+            let expected = if expect_vm {
+                ("/workspace".into(), vec!["/folders/docs".into()])
+            } else {
                 ("/Users/dev/app".into(), vec!["/Users/dev/docs".into()])
-            );
+            };
+            assert_eq!(sub_launch.folders(&proj), expected);
         }
     }
 
@@ -5927,5 +6160,35 @@ mod tests {
         assert!(!open_args.contains(&"--no-subagents".to_string()), "{open_args:?}");
         assert!(open_args.contains(&"--web-fetch".to_string()), "{open_args:?}");
         assert!(open_args.contains(&"workspace-net".to_string()), "{open_args:?}");
+    }
+
+    #[test]
+    fn mac_compiler_always_requires_user_approval_and_is_denied_in_office_mode() {
+        let mut dev_proj = Project::new(PathBuf::from("/tmp/dev-app"));
+        dev_proj.approvals = Approvals::Never;
+        let decision = evaluate_external_permission_with_explicit_name(
+            &dev_proj,
+            "superviser-host-build_mac_compiler",
+            r#"{"command":"swift build"}"#,
+            entropy::ApprovalRules::default(),
+            ApprovalPolicy::Never,
+            true,
+        );
+        assert_eq!(decision, ApprovalDecision::Ask);
+
+        let office_proj = Project::new_with_kind(
+            PathBuf::from("/tmp/office-notes"),
+            superviser_core::project::ProjectKind::Office,
+            superviser_core::project::ProjectDefaults::default(),
+        );
+        let office_decision = evaluate_external_permission_with_explicit_name(
+            &office_proj,
+            "mac_compiler",
+            r#"{"command":"swift build"}"#,
+            entropy::ApprovalRules::default(),
+            ApprovalPolicy::Never,
+            true,
+        );
+        assert!(matches!(office_decision, ApprovalDecision::Deny { .. }));
     }
 }

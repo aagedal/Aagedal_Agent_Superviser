@@ -36,8 +36,8 @@ use superviser_core::{opencode, secrets};
 use superviser_guard::journal::Journal;
 use superviser_guard::selfprotect::SelfProtection;
 use superviser_guard::{
-    CallEvent, GuardServer, Judge, JudgeOptions, ProjectRules, ProxyOptions, ProxyStatsSnapshot,
-    UpstreamTarget, Verdict,
+    CallEvent, EgressMode, EgressPolicy, EgressServer, GuardServer, Judge, JudgeOptions,
+    ProjectRules, ProxyOptions, ProxyStatsSnapshot, UpstreamTarget, Verdict,
 };
 
 use crate::events::{AppEvent, DownloadEvent, EventBus};
@@ -554,6 +554,31 @@ pub struct Settings {
     /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
     #[serde(default)]
     pub project_defaults: superviser_core::project::ProjectDefaults,
+    /// True once the user has explicitly saved `project_defaults` (otherwise newly created
+    /// projects default to `Isolation::default_for_host()` — `LinuxVm` when available).
+    #[serde(default)]
+    pub project_defaults_configured: bool,
+    /// Inject privacy/telemetry/auto-updater opt-out env flags (`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
+    /// `DISABLE_TELEMETRY=1`, `DISABLE_AUTOUPDATER=1`, etc.) into external harnesses by default.
+    #[serde(default = "default_true")]
+    pub disable_harness_telemetry: bool,
+    /// Route external harnesses through Agent Superviser's zero-MITM HTTP CONNECT egress proxy
+    /// (blocking telemetry/analytics domains and logging blocked connections to Safety).
+    #[serde(default = "default_true")]
+    pub egress_proxy_enabled: bool,
+    /// When `true` (default), the egress proxy enforces a strict domain allowlist (provider APIs,
+    /// optional package registries, and project `allowed_hosts`). When `false`, blocks known
+    /// telemetry/analytics domains and private/SSRF IPs while allowing other public hosts.
+    #[serde(default = "default_true")]
+    pub egress_strict_allowlist: bool,
+    /// Include standard developer package registries (`github.com`, `crates.io`, `registry.npmjs.org`,
+    /// `pypi.org`, etc.) in the strict egress allowlist.
+    #[serde(default = "default_true")]
+    pub egress_allow_package_registries: bool,
+    /// Hash-check host external harness binaries (SHA-256) before launch and log a Safety alert
+    /// if a binary changed unexpectedly since its previous run.
+    #[serde(default = "default_true")]
+    pub alert_on_harness_binary_drift: bool,
     /// Optional per-role default agent targets (`Code`, `Review`, `Plan`) for advanced users.
     #[serde(default)]
     pub agent_roles: crate::threads::AgentRolesConfig,
@@ -642,6 +667,12 @@ impl Default for Settings {
             subscription_reasoning: HashMap::new(),
             hidden_subscription_models: HashMap::new(),
             project_defaults: superviser_core::project::ProjectDefaults::default(),
+            project_defaults_configured: false,
+            disable_harness_telemetry: true,
+            egress_proxy_enabled: true,
+            egress_strict_allowlist: true,
+            egress_allow_package_registries: true,
+            alert_on_harness_binary_drift: true,
             agent_roles: crate::threads::AgentRolesConfig::default(),
             custom_system_prompt: String::new(),
             global_scripts: Vec::new(),
@@ -1239,6 +1270,8 @@ pub struct App {
     pub catalog: Catalog,
     pub settings: Mutex<Settings>,
     pub guard: Mutex<Option<GuardServer>>,
+    /// Zero-MITM HTTP CONNECT egress proxy (loopback TCP + private Unix socket for Linux VMs).
+    pub egress: Mutex<Option<EgressServer>>,
     /// UI-agnostic event bus for Tauri and GPUI windows + tray controllers.
     pub bus: EventBus,
     /// The model servers, by installed model id.
@@ -1427,6 +1460,7 @@ pub enum McpEndpointKind {
     Pr,
     Threads,
     Automations,
+    HostBuild,
 }
 
 /// Verified metadata bound to one host-generated MCP capability token.
@@ -1838,6 +1872,7 @@ impl App {
             catalog: Catalog::bundled(),
             settings: Mutex::new(settings),
             guard: Mutex::new(None),
+            egress: Mutex::new(None),
             bus,
             running: tokio::sync::Mutex::new(HashMap::new()),
             models: Mutex::new(Vec::new()),
@@ -3259,6 +3294,7 @@ impl App {
         let pr_mcp_app = Arc::downgrade(self);
         let threads_mcp_app = Arc::downgrade(self);
         let automations_mcp_app = Arc::downgrade(self);
+        let host_build_mcp_app = Arc::downgrade(self);
         let options = ProxyOptions {
             api_key: Some(secrets::local_api_key(&self.paths)?),
             upstream_api_key: Some(secrets::upstream_api_key(&self.paths)?),
@@ -3376,6 +3412,24 @@ impl App {
                     .await
                 })
             })),
+            // Stateless Streamable HTTP MCP server exposing `mac_compiler` (capability-token +
+            // mandatory single-use explicit user approval grant per call).
+            on_host_build_mcp_request: Some(Arc::new(move |project_id, path_and_query, presented_token, body| {
+                let host_build_mcp_app = host_build_mcp_app.clone();
+                Box::pin(async move {
+                    let Some(app) = host_build_mcp_app.upgrade() else {
+                        return (503, None);
+                    };
+                    crate::host_build::handle_host_build_mcp_jsonrpc(
+                        &app,
+                        project_id.as_deref(),
+                        &path_and_query,
+                        presented_token.as_deref(),
+                        &body,
+                    )
+                    .await
+                })
+            })),
         };
         let server = GuardServer::start(listener, config, options).await?;
         tracing::info!("guard listening on {}", server.addr);
@@ -3385,6 +3439,9 @@ impl App {
             tracing::warn!("guard socket {}: {e}", self.paths.guard_socket().display());
         }
         *self.guard.lock().unwrap() = Some(server);
+        // Start the zero-MITM HTTP CONNECT egress proxy alongside the guard (loopback TCP +
+        // private Unix socket for Linux VMs on the host-only network).
+        self.start_egress_proxy().await;
         let active_judge = self.active_judge.lock().unwrap().clone();
         let judge_default_on = self.settings.lock().unwrap().judge;
         if let Some(guard) = self.guard.lock().unwrap().as_ref() {
@@ -3418,6 +3475,9 @@ impl App {
         self.unload_model(None).await;
         if let Some(mut guard) = self.guard.lock().unwrap().take() {
             guard.stop();
+        }
+        if let Some(egress) = self.egress.lock().unwrap().take() {
+            egress.stop();
         }
         self.usage_history.flush();
         // Let the Axum listener task finish dropping the TCP socket so an immediate restart
@@ -3477,6 +3537,182 @@ impl App {
             guard.set_projects(rules);
             guard.set_project_keys(project_keys);
         }
+        self.sync_egress_policy();
+    }
+
+    /// Starts (or ensures running) the host zero-MITM HTTP CONNECT egress proxy.
+    pub async fn start_egress_proxy(self: &Arc<Self>) {
+        if self.egress.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            self.sync_egress_policy();
+            return;
+        }
+        let policy = self.build_egress_policy();
+        let weak_app = Arc::downgrade(self);
+        let hook = Arc::new(move |ev: superviser_guard::EgressEvent| {
+            if ev.allowed {
+                tracing::debug!(host = %ev.host, port = ev.port, "egress allowed");
+                return;
+            }
+            tracing::warn!(host = %ev.host, port = ev.port, reason = %ev.reason, "egress blocked");
+            if let Some(app) = weak_app.upgrade() {
+                app.record_security_alert(
+                    Verdict::Blocked,
+                    "egress",
+                    format!("{}:{}", ev.host, ev.port),
+                    ev.reason,
+                    None,
+                    "egress-proxy",
+                );
+            }
+        });
+        match EgressServer::start(policy, Some(hook)).await {
+            Ok(server) => {
+                tracing::info!("egress proxy listening on {}", server.addr);
+                #[cfg(unix)]
+                if let Err(e) = server.start_unix(&self.paths.egress_socket()) {
+                    tracing::warn!(
+                        "egress socket {}: {e}",
+                        self.paths.egress_socket().display()
+                    );
+                }
+                *self.egress.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
+            }
+            Err(e) => {
+                tracing::warn!("failed to start host egress proxy: {e}");
+            }
+        }
+    }
+
+    /// Current loopback URL of the host zero-MITM CONNECT egress proxy (`http://127.0.0.1:<port>`),
+    /// if enabled in Settings and running.
+    pub fn egress_proxy_url(&self) -> Option<String> {
+        let enabled = self
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .egress_proxy_enabled;
+        if !enabled {
+            return None;
+        }
+        self.egress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(EgressServer::proxy_url)
+    }
+
+    /// Builds the combined host egress proxy policy from Settings and all projects' `allowed_hosts`.
+    pub fn build_egress_policy(&self) -> EgressPolicy {
+        let (proxy_enabled, mode, allow_registries, extra_hosts) = {
+            let s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let mode = if s.egress_strict_allowlist {
+                EgressMode::StrictAllowlist
+            } else {
+                EgressMode::BlockTelemetryOnly
+            };
+            let mut extra = Vec::new();
+            for p in &s.projects {
+                extra.extend(p.allowed_hosts.iter().cloned());
+            }
+            (
+                s.egress_proxy_enabled,
+                mode,
+                s.egress_allow_package_registries,
+                extra,
+            )
+        };
+        if !proxy_enabled {
+            // Keep SSRF loopback/private-IP protection active for Linux VM socket relays while
+            // letting all public hosts pass through when the user disables egress filtering.
+            let mut passthrough = EgressPolicy::build(&[], &[], EgressMode::BlockTelemetryOnly, false);
+            passthrough.blocked_hosts.clear();
+            return passthrough;
+        }
+        let all_providers: Vec<&str> = SubscriptionProvider::ALL.iter().map(|p| p.id()).collect();
+        EgressPolicy::build(&all_providers, &extra_hosts, mode, allow_registries)
+    }
+
+    /// Pushes the latest egress domain policy to the live [`EgressServer`].
+    pub fn sync_egress_policy(&self) {
+        let policy = self.build_egress_policy();
+        if let Some(egress) = self.egress.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            egress.update_policy(policy);
+        }
+    }
+
+    /// Records a host-level security/privacy event (e.g. blocked egress domain, harness binary
+    /// SHA-256 drift, or `mac_compiler` request) into the Safety feed.
+    pub fn record_security_alert(
+        &self,
+        verdict: Verdict,
+        tool: &str,
+        summary: String,
+        reason: String,
+        project: Option<String>,
+        model: &str,
+    ) {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let event = CallEvent {
+            time,
+            verdict,
+            tool: tool.to_string(),
+            summary,
+            reason: Some(reason),
+            signals: Vec::new(),
+            judge: None,
+            model: model.to_string(),
+            journal_id: None,
+            project,
+        };
+        self.record_event(&event);
+        self.bus.emit(AppEvent::GuardCall(event));
+    }
+
+    /// Snapshot of global harness privacy & egress settings.
+    pub fn harness_privacy_settings(&self) -> (bool, bool, bool, bool, bool) {
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            s.disable_harness_telemetry,
+            s.egress_proxy_enabled,
+            s.egress_strict_allowlist,
+            s.egress_allow_package_registries,
+            s.alert_on_harness_binary_drift,
+        )
+    }
+
+    /// Updates global harness privacy & egress settings, persists `settings.json`, updates the
+    /// live egress proxy policy, and stops idle subscription engines so new env flags take effect.
+    pub fn set_harness_privacy_settings(
+        &self,
+        disable_harness_telemetry: bool,
+        egress_proxy_enabled: bool,
+        egress_strict_allowlist: bool,
+        egress_allow_package_registries: bool,
+        alert_on_harness_binary_drift: bool,
+    ) -> anyhow::Result<()> {
+        let env_changed = {
+            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            let env_changed = s.disable_harness_telemetry != disable_harness_telemetry
+                || s.egress_proxy_enabled != egress_proxy_enabled;
+            s.disable_harness_telemetry = disable_harness_telemetry;
+            s.egress_proxy_enabled = egress_proxy_enabled;
+            s.egress_strict_allowlist = egress_strict_allowlist;
+            s.egress_allow_package_registries = egress_allow_package_registries;
+            s.alert_on_harness_binary_drift = alert_on_harness_binary_drift;
+            env_changed
+        };
+        self.save_settings()?;
+        self.sync_egress_policy();
+        if env_changed {
+            for &backend in crate::acp::AcpBackend::ALL {
+                if backend.is_subscription() {
+                    self.engines.stop_idle_backend(backend);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn guard_url(&self) -> Option<String> {
@@ -3561,6 +3797,26 @@ impl App {
     ) -> Option<String> {
         let base_url = self.pr_mcp_url(project_id, backend, session_id, in_linux_vm)?;
         Some(base_url.replacen("/pr/mcp", "/automations/mcp", 1))
+    }
+
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for `mac_compiler`
+    /// (`/projects/<id>/host-build/mcp`), available on macOS Develop projects with commands enabled.
+    pub fn host_build_mcp_url(
+        &self,
+        project_id: &str,
+        backend: Option<&str>,
+        session_id: Option<&str>,
+        in_linux_vm: bool,
+    ) -> Option<String> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let proj = self.project(project_id)?;
+        if proj.prefers_desk_mode() || !proj.allows("commands") {
+            return None;
+        }
+        let base_url = self.pr_mcp_url(project_id, backend, session_id, in_linux_vm)?;
+        Some(base_url.replacen("/pr/mcp", "/host-build/mcp", 1))
     }
 
     /// Configured default agents for workflow roles (`Code`, `Review`, `Plan`).
@@ -9150,8 +9406,15 @@ impl App {
     }
 
     /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
+    /// Until explicitly customized, defaults isolation to `Isolation::default_for_host()`
+    /// (`LinuxVm` when Apple's `container` runtime is available, else `MacosSandbox`).
     pub fn project_defaults(&self) -> superviser_core::project::ProjectDefaults {
-        self.settings.lock().unwrap().project_defaults
+        let s = self.settings.lock().unwrap();
+        let mut defaults = s.project_defaults;
+        if !s.project_defaults_configured {
+            defaults.isolation = Isolation::default_for_host();
+        }
+        defaults
     }
 
     /// Saves default rules for newly created projects without modifying existing ones.
@@ -9166,10 +9429,11 @@ impl App {
         }
         let changed = {
             let mut settings = self.settings.lock().unwrap();
-            if settings.project_defaults == defaults {
+            if settings.project_defaults_configured && settings.project_defaults == defaults {
                 false
             } else {
                 settings.project_defaults = defaults;
+                settings.project_defaults_configured = true;
                 true
             }
         };
@@ -9191,6 +9455,17 @@ impl App {
         folder: &std::path::Path,
         kind: superviser_core::project::ProjectKind,
     ) -> anyhow::Result<Project> {
+        self.project_for_folder_with_kind_and_isolation(folder, kind, None)
+    }
+
+    /// The project whose main folder is `folder`, created with `kind` and optional explicit
+    /// `isolation_override` (e.g. from the New Project modal's quick-selection toggle).
+    pub fn project_for_folder_with_kind_and_isolation(
+        &self,
+        folder: &std::path::Path,
+        kind: superviser_core::project::ProjectKind,
+        isolation_override: Option<Isolation>,
+    ) -> anyhow::Result<Project> {
         let _guard = self.project_update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let existing = self
             .settings
@@ -9204,9 +9479,12 @@ impl App {
             Some(project) => Ok(project),
             None => {
                 let mut defaults = self.project_defaults();
+                if let Some(iso) = isolation_override {
+                    defaults.isolation = iso;
+                }
                 let backend = sandbox::backend(defaults.isolation);
                 if backend.available().and_then(|()| backend.suits(folder)).is_err() {
-                    defaults.isolation = Isolation::default();
+                    defaults.isolation = Isolation::MacosSandbox;
                 }
                 self.save_project_locked(Project::new_with_kind(
                     folder.to_path_buf(),
@@ -9230,10 +9508,21 @@ impl App {
         kind: superviser_core::project::ProjectKind,
         name: &str,
     ) -> anyhow::Result<Project> {
+        self.create_project_for_kind_with_isolation(kind, name, None)
+    }
+
+    /// Like [`Self::create_project_for_kind`], honoring an explicit `isolation_override` from the
+    /// New Project modal (`LinuxVm` or `MacosSandbox`).
+    pub fn create_project_for_kind_with_isolation(
+        &self,
+        kind: superviser_core::project::ProjectKind,
+        name: &str,
+        isolation_override: Option<Isolation>,
+    ) -> anyhow::Result<Project> {
         let folder = superviser_core::project::suggest_project_folder_for_kind(kind, name)?;
         std::fs::create_dir_all(&folder)
             .with_context(|| format!("creating project folder {}", folder.display()))?;
-        self.project_for_folder_with_kind(&folder, kind)
+        self.project_for_folder_with_kind_and_isolation(&folder, kind, isolation_override)
     }
 
     /// Opens a project in OpenCode, in a new Terminal window, isolated and limited as it says.
@@ -9347,6 +9636,9 @@ impl App {
         secrets::cleanup_stale_ephemeral_keys(&self.paths);
         if let Some(guard) = self.guard.lock().unwrap().as_mut() {
             guard.stop();
+        }
+        if let Some(egress) = self.egress.lock().unwrap().take() {
+            egress.stop();
         }
     }
 
@@ -9714,17 +10006,13 @@ mod tests {
         let existing_dir = dir.join("existing");
         std::fs::create_dir_all(&existing_dir).unwrap();
         let existing = app.project_for_folder(&existing_dir).unwrap();
-        assert_eq!(existing.isolation, Isolation::MacosSandbox);
+        let expected_default_iso = Isolation::default_for_host();
+        assert_eq!(existing.isolation, expected_default_iso);
         assert_eq!(existing.network, Network::Internet);
         assert!(existing.allow_common_dirs);
 
-        let vm_available = sandbox::backend(Isolation::LinuxVm).available().is_ok();
         let custom = superviser_core::project::ProjectDefaults {
-            isolation: if vm_available {
-                Isolation::LinuxVm
-            } else {
-                Isolation::MacosSandbox
-            },
+            isolation: Isolation::MacosSandbox,
             network: Network::LocalOnly,
             approvals: superviser_core::project::Approvals::Never,
             judge: superviser_core::project::ProjectJudge::On,
@@ -9734,7 +10022,7 @@ mod tests {
 
         // Existing project must remain untouched when defaults change.
         let existing_after = app.project(&existing.id).unwrap();
-        assert_eq!(existing_after.isolation, Isolation::MacosSandbox);
+        assert_eq!(existing_after.isolation, expected_default_iso);
         assert_eq!(existing_after.network, Network::Internet);
         assert_eq!(
             existing_after.approvals,

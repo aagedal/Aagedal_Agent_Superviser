@@ -15,6 +15,7 @@ pub mod explain;
 pub mod feeds;
 pub mod files;
 pub mod git;
+pub mod host_build;
 pub mod knowledge;
 pub mod mcp_rpc;
 pub mod memory;
