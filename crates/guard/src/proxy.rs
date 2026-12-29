@@ -151,6 +151,10 @@ pub struct UpstreamTarget {
     /// If set, requests containing image attachments are rejected cleanly with this actionable
     /// message instead of triggering an obscure upstream error or crash.
     pub no_vision_reason: Option<String>,
+    /// Number of concurrent inference slots configured on this upstream (`--parallel N`, >= 1).
+    /// When `> 1`, the guard dynamically avoids `id_slot` collisions across concurrent threads
+    /// while preserving per-thread KV-cache affinity via `prompt_cache_key`.
+    pub parallel_slots: usize,
 }
 
 impl UpstreamTarget {
@@ -161,6 +165,7 @@ impl UpstreamTarget {
             api_key: None,
             qwen4_thinking: false,
             no_vision_reason: None,
+            parallel_slots: 1,
         }
     }
 
@@ -171,6 +176,7 @@ impl UpstreamTarget {
             api_key: None,
             qwen4_thinking: false,
             no_vision_reason: None,
+            parallel_slots: 1,
         }
     }
 
@@ -187,6 +193,147 @@ impl UpstreamTarget {
     pub fn with_no_vision_reason(mut self, reason: Option<String>) -> Self {
         self.no_vision_reason = reason;
         self
+    }
+
+    pub fn with_parallel_slots(mut self, slots: usize) -> Self {
+        self.parallel_slots = slots.max(1);
+        self
+    }
+}
+
+/// Coordinates explicit `llama-server` `id_slot` pins across concurrent requests to the same
+/// multi-slot upstream so multiple threads never serialize onto `id_slot: 0` while other slots
+/// sit idle, while preserving sticky per-thread KV-cache affinity via `prompt_cache_key`.
+#[derive(Default)]
+struct SlotTracker {
+    inner: std::sync::Mutex<SlotTrackerState>,
+}
+
+#[derive(Default)]
+struct SlotTrackerState {
+    /// `(upstream_url, slot_id)` -> active in-flight lease count.
+    in_flight: HashMap<(String, i64), usize>,
+    /// `(upstream_url, prompt_cache_key)` -> `(preferred_slot, last_used_tick)`.
+    preferred: HashMap<(String, String), (i64, u64)>,
+    tick: u64,
+}
+
+struct SlotLeaseGuard {
+    tracker: Arc<SlotTracker>,
+    upstream_url: String,
+    slot_id: i64,
+}
+
+impl Drop for SlotLeaseGuard {
+    fn drop(&mut self) {
+        let mut state = self.tracker.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.upstream_url.clone(), self.slot_id);
+        if let Some(count) = state.in_flight.get_mut(&key) {
+            if *count <= 1 {
+                state.in_flight.remove(&key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl SlotTracker {
+    /// Resolves the `id_slot` to send upstream for a request that explicitly asked for
+    /// `requested_slot >= 0` on a server with `parallel_slots` slots.
+    ///
+    /// Returns `(Some(slot), lease)` to pin `id_slot = slot` (holding `lease` until the stream
+    /// completes), or `(None, None)` when all slots are actively busy so `id_slot` is stripped
+    /// and `llama-server` schedules onto whichever slot frees first.
+    fn acquire(
+        self: &Arc<Self>,
+        upstream_url: &str,
+        parallel_slots: usize,
+        requested_slot: i64,
+        cache_key: Option<&str>,
+    ) -> (Option<i64>, Option<SlotLeaseGuard>) {
+        if parallel_slots <= 1 {
+            return (Some(requested_slot), None);
+        }
+        let max_slot = parallel_slots as i64;
+        let cache_key = cache_key.map(str::trim).filter(|k| !k.is_empty());
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+
+        let is_free = |st: &SlotTrackerState, slot: i64| -> bool {
+            st.in_flight
+                .get(&(upstream_url.to_string(), slot))
+                .copied()
+                .unwrap_or(0)
+                == 0
+        };
+        let is_claimed_by_other = |st: &SlotTrackerState, slot: i64| -> bool {
+            st.preferred.iter().any(|((u, k), (s, _))| {
+                u == upstream_url && *s == slot && Some(k.as_str()) != cache_key
+            })
+        };
+
+        // 1. Honor this thread's sticky slot if it is still in range and free.
+        let mut chosen: Option<i64> = cache_key
+            .and_then(|k| state.preferred.get(&(upstream_url.to_string(), k.to_string())).copied())
+            .map(|(s, _)| s)
+            .filter(|&s| (0..max_slot).contains(&s) && is_free(&state, s));
+
+        // 2. Otherwise honor `requested_slot` when free — unless another thread recently owns its
+        //    warm KV cache and there is an unclaimed free slot we can use instead.
+        if chosen.is_none() && (0..max_slot).contains(&requested_slot) && is_free(&state, requested_slot) {
+            if is_claimed_by_other(&state, requested_slot) {
+                chosen = (0..max_slot)
+                    .find(|&s| is_free(&state, s) && !is_claimed_by_other(&state, s))
+                    .or(Some(requested_slot));
+            } else {
+                chosen = Some(requested_slot);
+            }
+        }
+
+        // 3. If `requested_slot` is occupied (or out of range), pick any free slot, preferring one
+        //    not recently claimed by another thread so we minimize KV cache evictions.
+        if chosen.is_none() {
+            chosen = (0..max_slot)
+                .find(|&s| is_free(&state, s) && !is_claimed_by_other(&state, s))
+                .or_else(|| (0..max_slot).find(|&s| is_free(&state, s)));
+        }
+
+        let Some(slot_id) = chosen else {
+            // All slots are actively busy: strip `id_slot` so llama-server queues onto the first
+            // slot that finishes rather than blocking behind a single pinned slot.
+            return (None, None);
+        };
+
+        *state
+            .in_flight
+            .entry((upstream_url.to_string(), slot_id))
+            .or_insert(0) += 1;
+
+        if let Some(key) = cache_key {
+            state
+                .preferred
+                .insert((upstream_url.to_string(), key.to_string()), (slot_id, tick));
+            if state.preferred.len() > 128 {
+                let mut entries: Vec<((String, String), u64)> = state
+                    .preferred
+                    .iter()
+                    .map(|(k, (_, t))| (k.clone(), *t))
+                    .collect();
+                entries.sort_by_key(|(_, t)| *t);
+                for (old_k, _) in entries.into_iter().take(64) {
+                    state.preferred.remove(&old_k);
+                }
+            }
+        }
+
+        let lease = SlotLeaseGuard {
+            tracker: Arc::clone(self),
+            upstream_url: upstream_url.to_string(),
+            slot_id,
+        };
+        (Some(slot_id), Some(lease))
     }
 }
 
@@ -232,6 +379,7 @@ struct AppState {
     judge: RwLock<(Option<Judge>, bool)>,
     /// Rules of the projects served at `/projects/<id>/`, by id.
     projects: RwLock<HashMap<String, Arc<ProjectRules>>>,
+    slot_tracker: Arc<SlotTracker>,
     stats: Arc<ProxyStats>,
     client: reqwest::Client,
 }
@@ -291,6 +439,7 @@ impl GuardServer {
             reasoning: RwLock::new(ReasoningDefaults::default()),
             judge,
             projects: RwLock::new(HashMap::new()),
+            slot_tracker: Arc::new(SlotTracker::default()),
             stats,
             client,
         });
@@ -385,6 +534,7 @@ impl GuardServer {
                 .with_api_key(t.api_key)
                 .with_qwen4_thinking(t.qwen4_thinking)
                 .with_no_vision_reason(t.no_vision_reason)
+                .with_parallel_slots(t.parallel_slots)
         };
         *self.state.upstreams.write().unwrap_or_else(|e| e.into_inner()) = Upstreams {
             by_model: by_model.into_iter().map(|(m, u)| (m, trim(u))).collect(),
@@ -1099,6 +1249,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         return fail(tracker, StatusCode::BAD_REQUEST, reason);
     }
     let reasoning_level = state.reasoning.read().unwrap_or_else(|e| e.into_inner()).pick(model.as_deref());
+    let mut slot_lease: Option<SlotLeaseGuard> = None;
     let (body, request_json) = match request_json {
         Some(mut req) if is_model_endpoint => {
             let mut mutated = false;
@@ -1130,6 +1281,37 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
                     && normalize_qwen4_request(obj)
                 {
                     mutated = true;
+                }
+                // Avoid explicit `id_slot: 0` collisions across concurrent threads hitting the
+                // same multi-slot `llama-server` while preserving sticky per-thread KV affinity.
+                if upstream.parallel_slots > 1
+                    && let Some(requested_slot) = req.get("id_slot").and_then(Value::as_i64)
+                    && requested_slot >= 0
+                {
+                    let cache_key = req
+                        .get("prompt_cache_key")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let (effective_slot, lease) = state.slot_tracker.acquire(
+                        &upstream.url,
+                        upstream.parallel_slots,
+                        requested_slot,
+                        cache_key.as_deref(),
+                    );
+                    slot_lease = lease;
+                    if let Some(obj) = req.as_object_mut() {
+                        match effective_slot {
+                            Some(s) if s != requested_slot => {
+                                obj.insert("id_slot".into(), json!(s));
+                                mutated = true;
+                            }
+                            None => {
+                                obj.remove("id_slot");
+                                mutated = true;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             if mutated {
@@ -1250,6 +1432,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             Body::from_stream(async_stream::stream! {
                 let _busy = busy;
                 let _inference_guard = inference_guard;
+                let _slot_lease = slot_lease;
                 let mut tracker = tracker;
                 while let Some(chunk) = upstream.next().await {
                     match chunk {
@@ -1293,6 +1476,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
         // untouched bodies stay byte-identical. Cap response size and fail closed on
         // unparseable 2xx model responses so malformed/BOM/SSE bodies cannot bypass the guard.
         Some(mut guard) => {
+            let _slot_lease = slot_lease;
             let mut stream = upstream_response.bytes_stream();
             let mut buf = Vec::new();
             while let Some(chunk) = stream.next().await {
@@ -2783,5 +2967,50 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn slot_tracker_avoids_concurrent_id_slot_collisions_and_preserves_sticky_affinity() {
+        let tracker = Arc::new(SlotTracker::default());
+        let url = "http://127.0.0.1:9999";
+
+        // Single-slot servers pass through `id_slot: 0` unchanged without leasing.
+        let (s_single, lease_single) = tracker.acquire(url, 1, 0, Some("entropy:main:a"));
+        assert_eq!(s_single, Some(0));
+        assert!(lease_single.is_none());
+
+        // Thread A gets slot 0; concurrent Thread B also asking for slot 0 is routed to slot 1.
+        let (s_a1, lease_a1) = tracker.acquire(url, 2, 0, Some("entropy:main:chat-a"));
+        assert_eq!(s_a1, Some(0));
+        assert!(lease_a1.is_some());
+
+        let (s_b1, lease_b1) = tracker.acquire(url, 2, 0, Some("entropy:main:chat-b"));
+        assert_eq!(s_b1, Some(1));
+        assert!(lease_b1.is_some());
+
+        // A 3rd concurrent request when all 2 slots are occupied strips `id_slot` so llama-server
+        // schedules onto whichever slot frees up first.
+        let (s_c1, lease_c1) = tracker.acquire(url, 2, 0, Some("entropy:main:chat-c"));
+        assert_eq!(s_c1, None);
+        assert!(lease_c1.is_none());
+
+        // Once both finish, Thread B's follow-up still returns to sticky slot 1 (preserving
+        // Thread A's warm KV cache on slot 0), and Thread A returns to slot 0.
+        drop(lease_a1);
+        drop(lease_b1);
+
+        let (s_b2, lease_b2) = tracker.acquire(url, 2, 0, Some("entropy:main:chat-b"));
+        assert_eq!(s_b2, Some(1));
+        let (s_a2, lease_a2) = tracker.acquire(url, 2, 0, Some("entropy:main:chat-a"));
+        assert_eq!(s_a2, Some(0));
+
+        drop(lease_b2);
+        drop(lease_a2);
+
+        // Even while Thread A is momentarily idle between tool calls, a brand-new Thread D
+        // avoids evicting Thread A's warm slot 0 if an unclaimed slot exists (e.g. on a 3-slot server).
+        let (s_d, lease_d) = tracker.acquire(url, 3, 0, Some("entropy:main:chat-d"));
+        assert_eq!(s_d, Some(2));
+        drop(lease_d);
     }
 }
