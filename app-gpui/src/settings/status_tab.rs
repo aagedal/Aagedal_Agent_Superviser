@@ -1015,7 +1015,13 @@ impl SettingsWindow {
                     .gap_2p5()
                     .items_stretch()
                     .flex_wrap()
-                    .child(render_speedometer_card(live_tps, avg_tps, max_tps, p))
+                    .child(render_speedometer_card(
+                        live_tps,
+                        avg_tps,
+                        max_tps,
+                        active_reqs.len(),
+                        p,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1245,15 +1251,25 @@ impl SettingsWindow {
                                 };
                                 let (dot, state_text) = match &m.state {
                                     LoadState::Running { context } => {
-                                        let act = if active_calls > 0 {
-                                            format!("{active_calls} active")
+                                        let slots = m.parallel.max(1) as usize;
+                                        let slot_word = if slots == 1 { "slot" } else { "slots" };
+                                        let act = if active_calls > slots {
+                                            format!("{active_calls} active ({slots} {slot_word} · queued)")
+                                        } else if active_calls > 0 {
+                                            format!("{active_calls}/{slots} {slot_word} active")
                                         } else if let Some(idle) = idle_secs {
-                                            format!("idle {}", format_uptime(idle))
+                                            format!("{slots} {slot_word} · idle {}", format_uptime(idle))
                                         } else {
-                                            "ready".into()
+                                            format!("{slots} {slot_word} · ready")
                                         };
                                         (
-                                            if active_calls > 0 { p.accent } else { p.good },
+                                            if active_calls > slots {
+                                                p.warn
+                                            } else if active_calls > 0 {
+                                                p.accent
+                                            } else {
+                                                p.good
+                                            },
                                             format!(
                                                 "{} ctx · {}{} · {act}",
                                                 format_context(*context),
@@ -2187,12 +2203,14 @@ fn render_speedometer_card(
     live_tps: Option<f64>,
     avg_tps: Option<f64>,
     max_tps: Option<f64>,
+    in_flight_count: usize,
     p: crate::theme::Palette,
 ) -> impl IntoElement {
     let live_tps = live_tps.filter(|v| v.is_finite() && *v > 0.0);
     let avg_tps = avg_tps.filter(|v| v.is_finite() && *v >= 0.0);
     let max_tps = max_tps.filter(|v| v.is_finite() && *v > 0.0);
     let is_live = live_tps.is_some();
+    let is_prefilling = !is_live && in_flight_count > 0;
     let current = live_tps.unwrap_or(0.0);
     let scale_max = speedometer_scale_max(live_tps, max_tps);
     let ratio = (current / scale_max).clamp(0.0, 1.0) as f32;
@@ -2229,7 +2247,13 @@ fn render_speedometer_card(
         .rounded(px(8.0))
         .bg(p.bg)
         .border_1()
-        .border_color(if is_live { p.good.opacity(0.55) } else { p.line })
+        .border_color(if is_live {
+            p.good.opacity(0.55)
+        } else if is_prefilling {
+            p.accent.opacity(0.55)
+        } else {
+            p.line
+        })
         .child(
             h_flex()
                 .justify_between()
@@ -2249,14 +2273,32 @@ fn render_speedometer_card(
                             div()
                                 .size(px(6.0))
                                 .rounded_full()
-                                .bg(if is_live { p.good } else { p.muted.opacity(0.35) }),
+                                .bg(if is_live {
+                                    p.good
+                                } else if is_prefilling {
+                                    p.accent
+                                } else {
+                                    p.muted.opacity(0.35)
+                                }),
                         )
                         .child(
                             div()
                                 .text_size(px(10.0))
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(if is_live { p.good } else { p.muted })
-                                .child(if is_live { "Live" } else { "Idle" }),
+                                .text_color(if is_live {
+                                    p.good
+                                } else if is_prefilling {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                })
+                                .child(if is_live {
+                                    "Live"
+                                } else if is_prefilling {
+                                    "Prefilling"
+                                } else {
+                                    "Idle"
+                                }),
                         ),
                 ),
         )
@@ -2407,8 +2449,12 @@ fn render_speedometer_card(
                                 .child(
                                     div()
                                         .text_size(px(10.0))
-                                        .text_color(p.muted)
-                                        .child("tok/s"),
+                                        .text_color(if is_prefilling { p.accent } else { p.muted })
+                                        .child(if is_prefilling {
+                                            "prefill / waiting"
+                                        } else {
+                                            "tok/s"
+                                        }),
                                 )
                                 .child(
                                     div()

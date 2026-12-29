@@ -2833,6 +2833,7 @@ impl SettingsWindow {
                         },
                     )))
                     .when(!mcp_servers.is_empty(), |card| {
+                        let global_mcp_on = self.backend.app.mcp_enabled();
                         card.child(
                             v_flex()
                                 .pt_2()
@@ -2840,10 +2841,31 @@ impl SettingsWindow {
                                 .border_t_1()
                                 .border_color(p.line)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child("MCP servers (uncheck to disable for this project)"),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted)
+                                                .child(if global_mcp_on {
+                                                    "MCP servers (uncheck to disable for this project)"
+                                                } else {
+                                                    "MCP servers (globally off in Settings → MCP)"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("proj-open-mcp-settings")
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(p.accent)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.set_tab(SettingsTab::Mcp, window, cx);
+                                                }))
+                                                .child("Manage MCP…"),
+                                        ),
                                 )
                                 .children(mcp_servers.iter().enumerate().map(|(i, srv)| {
                                     let enabled = !proj.mcp_off.iter().any(|m| m == srv);
