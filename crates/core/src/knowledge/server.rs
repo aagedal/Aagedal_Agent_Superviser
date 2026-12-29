@@ -3,14 +3,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use url::Url;
 
 use super::html::{self, DEFAULT_MAX_CHARS, ExtractedArticle};
 use super::opds::{self, RemoteLibrary, SearchResponse};
+use crate::managed::{self, read_version_file};
+use crate::paths::Paths;
 use crate::runtime;
 
 /// Environment variable overriding where `kiwix-serve` is resolved.
@@ -19,12 +25,24 @@ pub const KIWIX_BINARY_ENV: &str = "SUPERVISER_KIWIX_SERVE";
 /// Bundled resource subfolder inside `Contents/Resources/` (and dev `app-gpui/binaries/`).
 pub const KIWIX_BUNDLED_FOLDER: &str = "kiwix";
 
+const SIDECARS_JSON: &str = include_str!("../../../../app-gpui/sidecars.json");
+const KIWIX_DOWNLOAD_PREFIX: &str = "https://download.kiwix.org/release/kiwix-tools/";
+const MAX_KIWIX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Metadata about the resolved `kiwix-serve` executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KiwixRuntimeInfo {
     pub path: PathBuf,
     pub version: Option<String>,
     pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PinnedKiwixSource {
+    version: String,
+    url: String,
+    sha256: String,
+    member: String,
 }
 
 fn kiwix_binary_name() -> &'static str {
@@ -35,7 +53,81 @@ fn kiwix_binary_name() -> &'static str {
     }
 }
 
-use crate::managed::read_version_file;
+fn host_kiwix_target() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("x86_64-apple-darwin")
+    } else {
+        None
+    }
+}
+
+fn is_safe_kiwix_version(version: &str) -> bool {
+    !version.is_empty()
+        && version == version.trim()
+        && !version.contains('/')
+        && !version.contains('\\')
+        && !version.contains("..")
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_safe_archive_member(member: &str) -> bool {
+    !member.is_empty()
+        && !member.starts_with('/')
+        && !member.starts_with('\\')
+        && !member.contains('\0')
+        && member
+            .split(['/', '\\'])
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn pinned_kiwix_source_for_target(target: &str) -> Option<PinnedKiwixSource> {
+    let json: serde_json::Value = serde_json::from_str(SIDECARS_JSON).ok()?;
+    let entry = json.get("kiwix-serve")?;
+    let build = entry.get(target)?;
+    let version = build
+        .get("version")
+        .or_else(|| entry.get("version"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if !is_safe_kiwix_version(&version) {
+        return None;
+    }
+    let url = build.get("url")?.as_str()?.trim().to_string();
+    if !crate::app_update::is_trusted_url(&url, KIWIX_DOWNLOAD_PREFIX) {
+        return None;
+    }
+    let sha256 = build
+        .get("sha256")?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let member = build.get("member")?.as_str()?.trim().to_string();
+    if !is_safe_archive_member(&member) {
+        return None;
+    }
+    Some(PinnedKiwixSource {
+        version,
+        url,
+        sha256,
+        member,
+    })
+}
+
+/// Returns `true` when this host platform has a SHA-256-pinned `kiwix-serve` archive in
+/// `sidecars.json` that can be downloaded and installed automatically on demand.
+pub fn kiwix_auto_install_supported() -> bool {
+    host_kiwix_target()
+        .and_then(pinned_kiwix_source_for_target)
+        .is_some()
+}
 
 /// Locates the bundled `kiwix-serve` inside the `.app` bundle (or beside the executable in dev).
 pub fn bundled_kiwix_serve() -> Option<(PathBuf, Option<String>)> {
@@ -46,11 +138,29 @@ pub fn bundled_kiwix_serve() -> Option<(PathBuf, Option<String>)> {
     Some((path, version))
 }
 
+/// Locates the app-managed `kiwix-serve` in `<data>/kiwix/<version>/kiwix-serve` pointed to by
+/// `<data>/kiwix/current`.
+pub fn managed_kiwix_serve(paths: &Paths) -> Option<(PathBuf, String)> {
+    let root = paths.managed_kiwix_dir();
+    let version = std::fs::read_to_string(root.join("current"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_safe_kiwix_version(s))?;
+    let dir = root.join(&version);
+    let bin = dir.join(kiwix_binary_name());
+    if !bin.is_file() {
+        return None;
+    }
+    let label = read_version_file(&dir).unwrap_or(version);
+    Some((bin, label))
+}
+
 /// Resolves the active `kiwix-serve` executable, preferring:
 /// 1. [`KIWIX_BINARY_ENV`] (`SUPERVISER_KIWIX_SERVE`)
 /// 2. The bundled binary in `Contents/Resources/kiwix/kiwix-serve`
-/// 3. `PATH` (including login shell `PATH`)
-pub fn resolve_kiwix_serve() -> Option<KiwixRuntimeInfo> {
+/// 3. The app-managed binary in `<data>/kiwix/<version>/kiwix-serve`
+/// 4. `PATH` (including login shell `PATH`)
+pub fn resolve_kiwix_serve_with_paths(paths: Option<&Paths>) -> Option<KiwixRuntimeInfo> {
     if let Some(path) = std::env::var_os(KIWIX_BINARY_ENV).filter(|v| !v.is_empty()) {
         return Some(KiwixRuntimeInfo {
             path: PathBuf::from(path),
@@ -65,6 +175,13 @@ pub fn resolve_kiwix_serve() -> Option<KiwixRuntimeInfo> {
             source: "bundled".into(),
         });
     }
+    if let Some((path, version)) = paths.and_then(managed_kiwix_serve) {
+        return Some(KiwixRuntimeInfo {
+            path,
+            version: Some(version),
+            source: "managed".into(),
+        });
+    }
     crate::paths::find_program("kiwix-serve").map(|path| KiwixRuntimeInfo {
         path,
         version: None,
@@ -72,9 +189,228 @@ pub fn resolve_kiwix_serve() -> Option<KiwixRuntimeInfo> {
     })
 }
 
+/// Resolves the active `kiwix-serve` executable using default app [`Paths`].
+pub fn resolve_kiwix_serve() -> Option<KiwixRuntimeInfo> {
+    let default_paths = Paths::new().ok();
+    resolve_kiwix_serve_with_paths(default_paths.as_ref())
+}
+
 /// Returns the resolved path to `kiwix-serve`, if available.
 pub fn find_kiwix_serve() -> Option<PathBuf> {
     resolve_kiwix_serve().map(|info| info.path)
+}
+
+/// Ensures `kiwix-serve` is available, downloading and SHA-256-verifying the pinned release from
+/// `app-gpui/sidecars.json` into `<data>/kiwix/<version>/` when not already bundled or installed.
+pub async fn ensure_kiwix_serve(paths: &Paths) -> anyhow::Result<KiwixRuntimeInfo> {
+    if let Some(info) = resolve_kiwix_serve_with_paths(Some(paths)) {
+        return Ok(info);
+    }
+
+    static INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = INSTALL_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    if let Some(info) = resolve_kiwix_serve_with_paths(Some(paths)) {
+        return Ok(info);
+    }
+
+    let target = host_kiwix_target().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Automatic kiwix-serve download is not configured for this platform — install kiwix-serve or set {KIWIX_BINARY_ENV}."
+        )
+    })?;
+    let pinned = pinned_kiwix_source_for_target(target).ok_or_else(|| {
+        anyhow::anyhow!(
+            "No pinned kiwix-serve package found for {target} in sidecars.json — set {KIWIX_BINARY_ENV}."
+        )
+    })?;
+
+    let root = paths.managed_kiwix_dir();
+    crate::paths::private_dir(&root)
+        .with_context(|| format!("creating managed kiwix dir {}", root.display()))?;
+
+    let nonce = managed::random_nonce_hex(8)?;
+    let stage = root.join(format!(".stage-{nonce}"));
+    crate::paths::private_dir(&stage)
+        .with_context(|| format!("creating kiwix staging dir {}", stage.display()))?;
+
+    let result = download_and_install_kiwix(&root, &stage, &pinned).await;
+    let _ = std::fs::remove_dir_all(&stage);
+    result
+}
+
+async fn download_and_install_kiwix(
+    root: &Path,
+    stage: &Path,
+    pinned: &PinnedKiwixSource,
+) -> anyhow::Result<KiwixRuntimeInfo> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        if attempt.url().scheme() != "https" {
+            return attempt.error("refusing non-HTTPS redirect");
+        }
+        attempt.follow()
+    });
+    let client = reqwest::Client::builder()
+        .user_agent(format!("AgentSuperviser/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .timeout(Duration::from_secs(180))
+        .redirect(redirect_policy)
+        .build()
+        .context("building HTTPS client for kiwix-serve download")?;
+
+    let resp = client
+        .get(&pinned.url)
+        .send()
+        .await
+        .with_context(|| format!("downloading {}", pinned.url))?
+        .error_for_status()
+        .with_context(|| format!("downloading {}", pinned.url))?;
+
+    if let Some(len) = resp.content_length()
+        && len > MAX_KIWIX_ARCHIVE_BYTES
+    {
+        bail!(
+            "kiwix-serve archive from {} exceeds safety size limit ({} bytes)",
+            pinned.url,
+            len
+        );
+    }
+
+    let archive_path = stage.join("kiwix-tools.tar.gz");
+    let mut file = tokio::fs::File::create(&archive_path)
+        .await
+        .with_context(|| format!("creating {}", archive_path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("reading {}", pinned.url))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_KIWIX_ARCHIVE_BYTES {
+            bail!(
+                "kiwix-serve archive from {} exceeded safety size limit ({MAX_KIWIX_ARCHIVE_BYTES} bytes)",
+                pinned.url
+            );
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .with_context(|| format!("writing {}", archive_path.display()))?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    let actual_sha = hex::encode(hasher.finalize());
+    if actual_sha != pinned.sha256 {
+        bail!(
+            "SHA-256 mismatch for kiwix-serve {}: expected {}, got {}",
+            pinned.version,
+            pinned.sha256,
+            actual_sha
+        );
+    }
+
+    let root_owned = root.to_path_buf();
+    let stage_owned = stage.to_path_buf();
+    let archive_owned = archive_path.clone();
+    let pinned_owned = pinned.clone();
+    tokio::task::spawn_blocking(move || {
+        extract_and_promote_kiwix(&root_owned, &stage_owned, &archive_owned, &pinned_owned)
+    })
+    .await
+    .context("joining kiwix-serve install task")?
+}
+
+fn extract_and_promote_kiwix(
+    root: &Path,
+    stage: &Path,
+    archive_path: &Path,
+    pinned: &PinnedKiwixSource,
+) -> anyhow::Result<KiwixRuntimeInfo> {
+    let unpacked = stage.join("unpacked");
+    std::fs::create_dir_all(&unpacked)?;
+    let out = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&unpacked)
+        .output()
+        .context("running tar to extract kiwix-tools archive")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("failed to extract kiwix-tools archive: {}", stderr.trim());
+    }
+
+    let canon_unpacked = std::fs::canonicalize(&unpacked)?;
+    managed::verify_no_escaping_symlinks(&canon_unpacked, &unpacked, "kiwix-tools")?;
+
+    let member_path = unpacked.join(&pinned.member);
+    if !member_path.is_file() {
+        bail!(
+            "expected kiwix-serve binary not found in archive: {}",
+            pinned.member
+        );
+    }
+    let source_dir = member_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid kiwix-serve archive member {}", pinned.member))?;
+
+    let payload = stage.join("payload");
+    std::fs::create_dir_all(&payload)?;
+    let dest_bin = payload.join(kiwix_binary_name());
+    std::fs::copy(&member_path, &dest_bin)
+        .with_context(|| format!("copying {}", member_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dest_bin, std::fs::Permissions::from_mode(0o755))?;
+    }
+
+    for entry in std::fs::read_dir(source_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let upper = name_str.to_ascii_uppercase();
+        if name_str.ends_with(".dylib")
+            || upper.starts_with("LICENSE")
+            || upper.starts_with("COPYING")
+        {
+            let src = entry.path();
+            if src.is_file() {
+                std::fs::copy(&src, payload.join(&name))?;
+            }
+        }
+    }
+
+    std::fs::write(payload.join("VERSION"), format!("{}\n", pinned.version))?;
+
+    let final_dir = root.join(&pinned.version);
+    if final_dir.exists() {
+        std::fs::remove_dir_all(&final_dir)
+            .with_context(|| format!("replacing existing {}", final_dir.display()))?;
+    }
+    std::fs::rename(&payload, &final_dir).with_context(|| {
+        format!(
+            "promoting staged kiwix-serve to {}",
+            final_dir.display()
+        )
+    })?;
+    crate::paths::write_private(
+        &root.join("current"),
+        format!("{}\n", pinned.version).as_bytes(),
+    )?;
+
+    Ok(KiwixRuntimeInfo {
+        path: final_dir.join(kiwix_binary_name()),
+        version: Some(pinned.version.clone()),
+        source: "managed".into(),
+    })
 }
 
 /// Configuration for launching a supervised [`KiwixServer`].
@@ -629,6 +965,43 @@ mod tests {
         let err = srv.wait_ready(Duration::from_secs(2)).await;
         assert!(err.is_err());
         assert!(!pid_file.exists(), "early exit must clean up owned kiwix.pid");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecars_json_pins_kiwix_serve_for_macos_targets_and_managed_resolution_works() {
+        let arm64 = pinned_kiwix_source_for_target("aarch64-apple-darwin")
+            .expect("aarch64-apple-darwin kiwix-serve pin in sidecars.json");
+        assert!(is_safe_kiwix_version(&arm64.version));
+        assert!(arm64.url.starts_with(KIWIX_DOWNLOAD_PREFIX));
+        assert_eq!(arm64.sha256.len(), 64);
+        assert!(arm64.member.ends_with("/kiwix-serve"));
+
+        let x64 = pinned_kiwix_source_for_target("x86_64-apple-darwin")
+            .expect("x86_64-apple-darwin kiwix-serve pin in sidecars.json");
+        assert_eq!(x64.version, arm64.version);
+        assert!(!is_safe_kiwix_version("../4.0.0"));
+        assert!(!is_safe_archive_member("../kiwix-serve"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-managed-kiwix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::at(&dir);
+        assert!(managed_kiwix_serve(&paths).is_none());
+
+        let ver_dir = paths.managed_kiwix_dir().join("4.0.0");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let bin = ver_dir.join(kiwix_binary_name());
+        std::fs::write(&bin, b"fake").unwrap();
+        std::fs::write(ver_dir.join("VERSION"), "4.0.0\n").unwrap();
+        std::fs::write(paths.managed_kiwix_dir().join("current"), "4.0.0\n").unwrap();
+
+        let (found_path, found_ver) = managed_kiwix_serve(&paths).expect("managed kiwix-serve");
+        assert_eq!(found_path, bin);
+        assert_eq!(found_ver, "4.0.0");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

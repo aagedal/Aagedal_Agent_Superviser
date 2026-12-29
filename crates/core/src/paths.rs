@@ -232,6 +232,11 @@ impl Paths {
         self.data.join("basalt")
     }
 
+    /// App-managed on-demand `kiwix-serve` sidecar (`<data>/kiwix/<version>/kiwix-serve` + `current`).
+    pub fn managed_kiwix_dir(&self) -> PathBuf {
+        self.data.join("kiwix")
+    }
+
     /// Persistent Basalt conversation disk cache (`<cache>/basalt-conversations`).
     pub fn basalt_cache_dir(&self) -> PathBuf {
         self.cache.join("basalt-conversations")

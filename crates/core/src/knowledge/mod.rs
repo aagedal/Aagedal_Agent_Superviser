@@ -31,7 +31,9 @@ pub use packs::{
 };
 pub use server::{
     ArticleContent, KIWIX_BINARY_ENV, KIWIX_BUNDLED_FOLDER, KiwixClient, KiwixRuntimeInfo,
-    KiwixServer, KiwixServerConfig, bundled_kiwix_serve, find_kiwix_serve, resolve_kiwix_serve,
+    KiwixServer, KiwixServerConfig, bundled_kiwix_serve, ensure_kiwix_serve, find_kiwix_serve,
+    kiwix_auto_install_supported, managed_kiwix_serve, resolve_kiwix_serve,
+    resolve_kiwix_serve_with_paths,
 };
 
 use crate::paths::{self, Paths};
