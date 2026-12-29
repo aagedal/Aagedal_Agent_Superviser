@@ -29,6 +29,45 @@ pub(super) struct PendingDeleteFirstUpdate {
 }
 
 impl SettingsWindow {
+    pub(super) fn start_kiwix_install(&mut self, cx: &mut Context<Self>) {
+        if self.kiwix_installing {
+            return;
+        }
+        self.kiwix_installing = true;
+        self.kiwix_install_error = None;
+        cx.notify();
+
+        let app = self.backend.app.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.backend.tokio.spawn(async move {
+            let res = app
+                .knowledge
+                .install_kiwix_serve()
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.kiwix_installing = false;
+                    match res {
+                        Ok(info) => {
+                            this.kiwix_info = Some(info);
+                            this.kiwix_probed = true;
+                            this.kiwix_install_error = None;
+                        }
+                        Err(err) => {
+                            this.kiwix_install_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn run_knowledge_search(&mut self, cx: &mut Context<Self>) {
         self.knowledge_search_gen = self.knowledge_search_gen.wrapping_add(1);
         let my_gen = self.knowledge_search_gen;
@@ -502,10 +541,57 @@ impl SettingsWindow {
                     .when(
                         active_sub == KnowledgeSubTab::WikiDocs && kiwix_missing,
                         |col| {
+                            let can_auto_install =
+                                superviser_core::knowledge::kiwix_auto_install_supported();
+                            let installing = self.kiwix_installing;
+                            let install_err = self.kiwix_install_error.clone();
                             col.child(
-                                div().text_xs().text_color(p.bad).child(
-                                    "Offline ZIM reader (kiwix-serve) not found — bundle it or set SUPERVISER_KIWIX_SERVE.",
-                                ),
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if can_auto_install {
+                                                        p.warn
+                                                    } else {
+                                                        p.bad
+                                                    })
+                                                    .child(if can_auto_install {
+                                                        "Offline ZIM reader (kiwix-serve) isn’t installed yet — it downloads automatically when needed, or you can install it now."
+                                                    } else {
+                                                        "Offline ZIM reader (kiwix-serve) not found — install kiwix-serve or set SUPERVISER_KIWIX_SERVE."
+                                                    }),
+                                            )
+                                            .when(can_auto_install, |row| {
+                                                row.child(
+                                                    Button::new("knowledge-install-kiwix")
+                                                        .xsmall()
+                                                        .primary()
+                                                        .disabled(installing)
+                                                        .label(if installing {
+                                                            "Downloading kiwix-serve…"
+                                                        } else {
+                                                            "Download kiwix-serve"
+                                                        })
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.start_kiwix_install(cx);
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                    .when_some(install_err, |box_col, err| {
+                                        box_col.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.bad)
+                                                .child(format!("Download failed: {err}")),
+                                        )
+                                    }),
                             )
                         },
                     ),

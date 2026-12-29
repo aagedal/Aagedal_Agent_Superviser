@@ -94,6 +94,9 @@ pub struct ProxyOptions {
     /// Optional stateless Streamable HTTP MCP handler mounted at `/automations/mcp` and
     /// `/projects/<id>/automations/mcp` (authenticated by capability token, never forwarded upstream).
     pub on_automations_mcp_request: Option<PrMcpHook>,
+    /// Optional stateless Streamable HTTP MCP handler mounted at `/host-build/mcp` and
+    /// `/projects/<id>/host-build/mcp` (`mac_compiler`, capability-token + explicit user approval).
+    pub on_host_build_mcp_request: Option<PrMcpHook>,
 }
 
 /// See [`ProxyOptions::on_model_call`].
@@ -549,6 +552,7 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
     if split_stripped.eq_ignore_ascii_case("/pr/mcp")
         || split_stripped.eq_ignore_ascii_case("/threads/mcp")
         || split_stripped.eq_ignore_ascii_case("/automations/mcp")
+        || split_stripped.eq_ignore_ascii_case("/host-build/mcp")
     {
         let (hook_opt, disabled_msg) = if split_stripped.eq_ignore_ascii_case("/threads/mcp") {
             (
@@ -559,6 +563,11 @@ async fn forward_inner(state: &Arc<AppState>, request: Request) -> Response {
             (
                 &state.options.on_automations_mcp_request,
                 "automations MCP endpoint is not enabled",
+            )
+        } else if split_stripped.eq_ignore_ascii_case("/host-build/mcp") {
+            (
+                &state.options.on_host_build_mcp_request,
+                "host-build MCP endpoint is not enabled",
             )
         } else {
             (
@@ -1551,6 +1560,7 @@ mod tests {
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
             on_automations_mcp_request: None,
+            on_host_build_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_upstream(upstream);
@@ -1881,6 +1891,7 @@ mod tests {
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
             on_automations_mcp_request: None,
+            on_host_build_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options).await.unwrap();
         server.set_available_models(vec!["qwen3-27b".into(), "gemma-4b".into()]);
@@ -2636,6 +2647,7 @@ mod tests {
             on_pr_mcp_request: None,
             on_threads_mcp_request: None,
             on_automations_mcp_request: None,
+            on_host_build_mcp_request: None,
         };
         let server = GuardServer::start(listener, Config::default(), options)
             .await

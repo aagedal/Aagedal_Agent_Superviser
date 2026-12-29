@@ -179,6 +179,7 @@ pub struct ChatWindow {
     new_chat_selected: usize,
     new_project_name_input: Entity<InputState>,
     new_project_kind: superviser_core::project::ProjectKind,
+    new_project_isolation: superviser_core::sandbox::Isolation,
     _new_project_name_sub: Subscription,
     show_model_popover: bool,
     show_reasoning_popover: bool,
@@ -1557,6 +1558,7 @@ impl ChatWindow {
             new_chat_selected: 0,
             new_project_name_input,
             new_project_kind: superviser_core::project::ProjectKind::Develop,
+            new_project_isolation: superviser_core::sandbox::Isolation::default_for_host(),
             _new_project_name_sub: new_project_name_sub,
             show_model_popover: false,
             show_reasoning_popover: false,
@@ -2207,13 +2209,35 @@ impl ChatWindow {
             .app
             .engines
             .stop_backend(AcpBackend::from_subscription_provider(provider));
-        let paths = self.backend.app.paths.clone();
+        let app = self.backend.app.clone();
+        let paths = app.paths.clone();
+        let vm_workspace = self
+            .selected_project
+            .as_deref()
+            .and_then(|id| app.project(id))
+            .filter(|pr| pr.isolation == Isolation::LinuxVm)
+            .map(|pr| pr.main().to_path_buf())
+            .filter(|_| {
+                superviser_core::sandbox::container::ExternalHarnessVm::supports(provider)
+                    && superviser_core::sandbox::backend(Isolation::LinuxVm)
+                        .available()
+                        .is_ok()
+            });
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
-            let res = tokio::task::spawn_blocking(move || providers::launch_login(provider, &paths))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
-                .map_err(|e| format!("{e:#}"));
+            if vm_workspace.is_some() {
+                app.start_egress_proxy().await;
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                if let Some(ws) = vm_workspace {
+                    providers::launch_container_login(provider, &paths, &ws)
+                } else {
+                    providers::launch_login(provider, &paths)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("login task failed: {e}")))
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(res);
         });
         let origin_gen = self.chat_gen;
@@ -2589,7 +2613,22 @@ impl ChatWindow {
         .detach();
     }
 
-    fn open_linux_vm_installer(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_linux_vm_installer(&mut self, cx: &mut Context<Self>) {
+        if superviser_core::sandbox::container::can_auto_install() {
+            if let Err(err) = self
+                .backend
+                .app
+                .start_container_install_on(self.backend.tokio.handle())
+            {
+                self.blocks.push(ChatBlock::StatusNote {
+                    text: format!("Couldn't start Linux VM install: {err:#}"),
+                    is_error: true,
+                });
+                self.scroll_if_following();
+            }
+            cx.notify();
+            return;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.backend.tokio.spawn(async move {
             let url = sandbox::container::installer_url().await;

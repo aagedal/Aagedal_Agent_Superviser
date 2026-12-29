@@ -4710,7 +4710,103 @@ async fn run_project_turn(
         extra_tools.push(ask_provider as Arc<dyn ToolProvider>);
     }
 
+    // Host-level native build trigger (`mac_compiler` on macOS, `windows_compiler` on Windows):
+    // available on Develop projects when commands are enabled (excluded in Desk/Office mode,
+    // read-only Plan mode, and unsupported platforms). Always prompts the user via an interactive
+    // Chat confirmation card before executing on the host.
+    let host_compiler_tool = crate::host_build::host_compiler_tool_name();
+    let host_compiler_attached = host_compiler_tool.is_some()
+        && attach_host_tools
+        && !effective_read_only
+        && !options.desk_mode
+        && effective_commands;
+    if host_compiler_attached {
+        let pending_q = app.chats.pending_questions.clone();
+        let bus_q = app.bus.clone();
+        let confirm: crate::host_build::HostBuildConfirmFn =
+            Arc::new(move |chat_id, questions, mut cancel| {
+                let pending_q = pending_q.clone();
+                let bus_q = bus_q.clone();
+                Box::pin(async move {
+                    if *cancel.borrow() {
+                        return r#"{"cancelled":true}"#.to_string();
+                    }
+                    static HOST_BUILD_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let seq = HOST_BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let request_id = format!("host-build-{chat_id}-{seq}");
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let request = PendingUserQuestionRequest {
+                        chat: chat_id.clone(),
+                        request_id: request_id.clone(),
+                        questions: questions.clone(),
+                    };
+                    pending_q
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            request_id.clone(),
+                            PendingQuestionEntry {
+                                request,
+                                responder: tx,
+                                bus: bus_q.clone(),
+                            },
+                        );
+                    let _guard = PendingQuestionGuard {
+                        map: pending_q,
+                        request_id: request_id.clone(),
+                    };
+                    bus_q.emit(AppEvent::Chat(ChatEvent::UserQuestion {
+                        chat: chat_id,
+                        request_id,
+                        questions,
+                    }));
+                    tokio::select! {
+                        ans = rx => ans.unwrap_or_else(|_| r#"{"skipped":true}"#.to_string()),
+                        _ = cancel.wait_for(|&c| c) => r#"{"cancelled":true}"#.to_string(),
+                    }
+                })
+            });
+        let provider = Arc::new(crate::host_build::HostCompilerToolProvider::new(
+            app.clone(),
+            project.name.clone(),
+            main.clone(),
+            app.bus.clone(),
+            chat.id.clone(),
+            confirm,
+        ));
+        extra_tools.push(provider as Arc<dyn ToolProvider>);
+    }
+
     let mut system_prompt = entropy::prompt::build(&prompt_cfg);
+    if host_compiler_attached {
+        match host_compiler_tool {
+            Some(crate::host_build::TOOL_MAC_COMPILER)
+                if project.isolation == Isolation::LinuxVm =>
+            {
+                system_prompt.push_str(
+                    "\n\n## macOS Host Builds (`mac_compiler`)\n\
+                     Your shell runs inside an isolated Linux VM. Whenever you need to run a \
+                     macOS-native compiler, Xcode, Swift, or Apple SDK build/test command (e.g. \
+                     `swift build`, `xcodebuild`, or macOS `cargo build`), call the `mac_compiler` \
+                     tool instead of running it in Linux bash. Agent Superviser will ask the user \
+                     to confirm and run it directly on the macOS host, returning the build output \
+                     to you.\n",
+                );
+            }
+            Some(crate::host_build::TOOL_WINDOWS_COMPILER) => {
+                system_prompt.push_str(
+                    "\n\n## Windows Host Builds (`windows_compiler`)\n\
+                     Whenever you need to run a Windows-native build, compile, or test command \
+                     (e.g. `cargo build`, `msbuild`, `dotnet build`, or `cmake --build`), you can \
+                     call the `windows_compiler` tool. Agent Superviser will ask the user to \
+                     confirm and run it directly on the Windows host, returning the build output \
+                     to you.\n",
+                );
+            }
+            _ => {}
+        }
+    }
     if attach_host_tools {
         system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
     }

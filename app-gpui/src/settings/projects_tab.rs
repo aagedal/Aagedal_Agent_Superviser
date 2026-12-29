@@ -2331,12 +2331,28 @@ impl SettingsWindow {
                                                             })),
                                                     )
                                                     .when(setup_note.is_some(), |row| {
+                                                        let status = self.backend.app.container_install_status();
+                                                        let busy = status.is_active();
+                                                        let label = if sandbox::container::can_auto_install() {
+                                                            status.label()
+                                                        } else {
+                                                            "Get installer…".to_string()
+                                                        };
                                                         row.child(
                                                             Button::new(("iso-install", i))
                                                                 .link()
                                                                 .small()
-                                                                .label("Get installer…")
+                                                                .disabled(busy)
+                                                                .label(label)
                                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                                    if sandbox::container::can_auto_install() {
+                                                                        if let Err(e) = this.backend.app.start_container_install_on(this.backend.tokio.handle()) {
+                                                                            this.set_notice(format!("{e:#}"), true, cx);
+                                                                        } else {
+                                                                            cx.notify();
+                                                                        }
+                                                                        return;
+                                                                    }
                                                                     let (tx, rx) = tokio::sync::oneshot::channel();
                                                                     this.backend.tokio.spawn(async move {
                                                                         let url = sandbox::container::installer_url().await;

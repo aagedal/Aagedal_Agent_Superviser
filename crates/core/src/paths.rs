@@ -63,14 +63,24 @@ impl Paths {
     /// 103 bytes), so a long home folder falls back to a short hashed socket name inside a
     /// per-user temporary folder (never directly inside world-writable `/tmp`).
     pub fn guard_socket(&self) -> PathBuf {
-        let preferred = self.data.join("guard.sock");
+        self.short_unix_socket("guard.sock", "as")
+    }
+
+    /// The host HTTP CONNECT egress proxy's Unix socket for Linux VMs running on the internal
+    /// `superviser-local` network (allowing domain-allowlisted HTTPS without exposing direct NAT).
+    pub fn egress_socket(&self) -> PathBuf {
+        self.short_unix_socket("egress.sock", "as-eg")
+    }
+
+    fn short_unix_socket(&self, filename: &str, prefix: &str) -> PathBuf {
+        let preferred = self.data.join(filename);
         if preferred.as_os_str().len() <= 100 {
             return preferred;
         }
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(self.data.as_os_str().as_encoded_bytes());
         let tag = hex::encode(&digest[..6]);
-        let name = format!("as-{tag}.sock");
+        let name = format!("{prefix}-{tag}.sock");
         let tmp = std::env::temp_dir();
         let is_world_tmp = tmp == Path::new("/tmp")
             || tmp == Path::new("/private/tmp")
@@ -220,6 +230,11 @@ impl Paths {
     /// App-managed on-demand Basalt builds (`<data>/basalt/<tag>/bin/basalt` + `current`).
     pub fn managed_basalt_dir(&self) -> PathBuf {
         self.data.join("basalt")
+    }
+
+    /// App-managed on-demand `kiwix-serve` sidecar (`<data>/kiwix/<version>/kiwix-serve` + `current`).
+    pub fn managed_kiwix_dir(&self) -> PathBuf {
+        self.data.join("kiwix")
     }
 
     /// Persistent Basalt conversation disk cache (`<cache>/basalt-conversations`).

@@ -2104,48 +2104,81 @@ mod tests {
     }
 
     #[test]
-    fn discrete_24gb_vram_with_64gb_ram_runs_qwen4_35b_up_to_1m_with_kv_in_ram() {
+    fn discrete_vram_with_64gb_ram_runs_qwen4_35b_up_to_1m_with_hybrid_or_kv_in_ram() {
         let catalog = Catalog::bundled();
         let qwen4 = catalog
             .models
             .iter()
             .find(|m| m.repo == "unsloth/Qwen4-35B-A3B-GGUF")
             .expect("Qwen4 35B-A3B in catalog");
-        let pc = Hardware::discrete_pc(24 * GIB, 64 * GIB);
 
-        // GPU-only cannot fit 22.04 GiB weights + ~1.19 GiB scratch + KV in 23.5 GiB VRAM budget.
-        let gpu_only = qwen4.fit_for_hardware(&pc, FitOptions {
+        // On 24 GB VRAM + 64 GB RAM, UD-Q4_K_XL (23.37 GiB weights + ~1.17 GiB scratch) exceeds
+        // the 23.5 GiB VRAM budget for GPU-only, so Auto falls back to hybrid MoE expert offload.
+        let pc_24 = Hardware::discrete_pc(24 * GIB, 64 * GIB);
+        let gpu_only_24 = qwen4.fit_for_hardware(&pc_24, FitOptions {
             kv_offload: KvOffloadPolicy::GpuOnly,
             ..FitOptions::default()
         });
-        assert!(gpu_only.is_none());
+        assert!(gpu_only_24.is_none());
 
-        // Auto offloads KV to the 64 GB DDR5 RAM pool: 64k when capped, and full 1M by default (MaxNative).
-        let auto_64k = qwen4
+        let hybrid_64k = qwen4
             .fit_for_hardware(
-                &pc,
+                &pc_24,
                 FitOptions {
                     context_target: ContextTarget::Standard64k,
                     ..FitOptions::default()
                 },
             )
-            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 64k with KV in RAM");
-        assert!(auto_64k.kv_in_ram);
-        assert_eq!(auto_64k.context, 65_536);
-        assert_eq!(auto_64k.kv, KvType::Q8);
-        assert!(auto_64k.required <= pc.model_budget);
-        assert!(auto_64k.kv_ram_bytes > 0 && auto_64k.kv_ram_bytes < GIB);
+            .expect("Qwen4 UD-Q4_K_XL fits 24 GB VRAM + 64 GB RAM at 64k via hybrid MoE offload");
+        assert!(hybrid_64k.ram_offload_bytes > 0);
+        assert_eq!(hybrid_64k.context, 65_536);
+        assert_eq!(hybrid_64k.kv, KvType::Q8);
+        assert!(hybrid_64k.required <= pc_24.model_budget);
+
+        // On 32 GB VRAM + 64 GB RAM (e.g. RTX 5090), weights + scratch fit in VRAM, but 1M Q8 KV
+        // (~13.28 GiB) does not fit in the remaining ~7 GiB VRAM, so Auto offloads KV to 64 GB RAM.
+        let pc_32 = Hardware::discrete_pc(32 * GIB, 64 * GIB);
+        let gpu_only_32 = qwen4
+            .fit_for_hardware(&pc_32, FitOptions::default())
+            .filter(|f| !f.kv_in_ram);
+        let gpu_only_32_strict = qwen4
+            .fit_for_hardware(
+                &pc_32,
+                FitOptions {
+                    kv_offload: KvOffloadPolicy::GpuOnly,
+                    ..FitOptions::default()
+                },
+            )
+            .expect("Qwen4 UD-Q4_K_XL fits 32 GB VRAM at reduced context without KV offload");
+        assert!(gpu_only_32_strict.context < 1_048_576);
+        assert!(gpu_only_32.is_none());
+
+        let prefer_ram_64k = qwen4
+            .fit_for_hardware(
+                &pc_32,
+                FitOptions {
+                    kv_offload: KvOffloadPolicy::PreferRam,
+                    context_target: ContextTarget::Standard64k,
+                    ..FitOptions::default()
+                },
+            )
+            .expect("Qwen4 fits 32 GB VRAM + 64 GB RAM at 64k with KV in RAM");
+        assert!(prefer_ram_64k.kv_in_ram);
+        assert_eq!(prefer_ram_64k.context, 65_536);
+        assert_eq!(prefer_ram_64k.kv, KvType::Q8);
+        assert!(prefer_ram_64k.required <= pc_32.model_budget);
+        assert!(prefer_ram_64k.kv_ram_bytes > 0 && prefer_ram_64k.kv_ram_bytes < GIB);
 
         let auto_1m = qwen4
-            .fit_for_hardware(&pc, FitOptions::default())
-            .expect("Qwen4 fits 24 GB VRAM + 64 GB RAM at 1M by default with KV in RAM");
+            .fit_for_hardware(&pc_32, FitOptions::default())
+            .expect("Qwen4 fits 32 GB VRAM + 64 GB RAM at 1M by default with KV in RAM");
         assert!(auto_1m.kv_in_ram);
         assert_eq!(auto_1m.context, 1_048_576);
         assert_eq!(auto_1m.kv, KvType::Q8);
-        assert!(auto_1m.required <= pc.model_budget);
+        assert!(auto_1m.required <= pc_32.model_budget);
         // 1M Q8 KV is ~13.28 GiB, leaving >45 GiB of DDR5 for the 10.73 GiB Engram + prompt cache.
         assert!(auto_1m.kv_ram_bytes > 13 * GIB && auto_1m.kv_ram_bytes < 14 * GIB);
-        assert!(pc.ram_budget.saturating_sub(auto_1m.kv_ram_bytes) > qwen4.lazy_bytes);
+        assert!(pc_32.ram_budget.saturating_sub(auto_1m.kv_ram_bytes) > qwen4.lazy_bytes);
 
         // Smaller models that fit target context in 24 GB VRAM keep KV on GPU (no unnecessary offload).
         let qwen9b = catalog
@@ -2153,7 +2186,7 @@ mod tests {
             .iter()
             .find(|m| m.repo == "unsloth/Qwen3.5-9B-GGUF")
             .expect("Qwen3.5 9B in catalog");
-        let small_fit = qwen9b.fit_for_hardware(&pc, FitOptions::default()).unwrap();
+        let small_fit = qwen9b.fit_for_hardware(&pc_24, FitOptions::default()).unwrap();
         assert!(!small_fit.kv_in_ram);
         assert_eq!(small_fit.kv_ram_bytes, 0);
         assert_eq!(small_fit.context, 262_144);

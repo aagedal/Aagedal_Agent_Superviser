@@ -3,8 +3,12 @@
 //! limits what it *can* do, however the attempt is phrased:
 //!
 //! - writes only in the project's writable folders, temporary folders and tool caches;
-//! - no reading credentials (SSH, cloud, registry and git tokens, keychains, browser
-//!   profiles, shell history), other agents' histories or this app's state;
+//! - `$HOME` reads are default-denied and allowlisted only to the project, attached folders,
+//!   toolchain binaries/caches, and the harness's isolated state dir — so unrelated `~/Documents`,
+//!   `~/Desktop`, `~/Downloads`, sibling repos, credentials (SSH, cloud, registry and git tokens,
+//!   keychains, browser profiles, shell history), other agents' histories, and this app's state
+//!   are completely unreadable;
+//! - no inspecting other host processes (`process-info* (target others)`);
 //! - no escaping through processes the sandbox doesn't cover: apps opened through
 //!   LaunchServices (`open`), AppleScript, `launchctl` jobs, the keychain CLI, Docker's
 //!   socket, and the programs a project blocks;
@@ -30,6 +34,9 @@ pub struct Policy {
     pub temp_root: PathBuf,
     /// Writable besides the project and temporary folders.
     pub writable: Vec<PathBuf>,
+    /// Subpaths under `$HOME` explicitly readable (read-only related folders, developer
+    /// toolchains) once `$HOME` reads are default-denied.
+    pub readable_subpaths: Vec<PathBuf>,
     /// Explicitly non-writable subpaths (still readable), applied after `writable` so harness
     /// configs under `~/.config` and `.git/{config,hooks,modules,info/attributes}` cannot be modified.
     pub write_denied: Vec<PathBuf>,
@@ -59,6 +66,13 @@ pub struct Policy {
     pub blocked: Vec<PathBuf>,
     /// Unix domain sockets that may not be connected to (Docker sockets, guard.sock).
     pub blocked_sockets: Vec<PathBuf>,
+    /// Whether macOS Keychain Mach services (`SecurityServer`, `securityd`, `secd`) are allowed.
+    /// Always `false` for built-in/local harnesses; set to `true` only for macOS subscription
+    /// harnesses (Claude/Antigravity) that store their OAuth token in Keychain.
+    pub allow_keychain_mach: bool,
+    /// Whether inspecting other host processes (`process-info* (target others)`) is allowed.
+    /// Always `false` by default to prevent host process-table fingerprinting.
+    pub allow_process_info_others: bool,
     pub network: Network,
 }
 
@@ -104,6 +118,43 @@ pub const COMMON_CONFIG_DIRS_IN_HOME: &[&str] = &[
     ".m2/repository",
     "Library/Caches/uv",
     ".cache/uv",
+];
+
+/// Developer toolchain and runtime directories under `$HOME` that remain read-only/readable
+/// under `$HOME` read-allowlisting so compilers, interpreters, and user-installed CLIs work
+/// without exposing `~/Documents`, `~/Desktop`, `~/Downloads`, other repos, or dotfiles.
+/// Scoped to specific bin/cache/toolchain subdirectories (never blanket `~/.cargo`, `~/.npm`,
+/// `~/.gradle`, `~/.m2`, etc.) so credential files like `~/.cargo/credentials.toml` or
+/// `~/.gradle/gradle.properties` are never even inside a readable parent.
+pub const TOOLCHAIN_READ_DIRS_IN_HOME: &[&str] = &[
+    ".cargo/bin",
+    ".rustup",
+    ".nvm",
+    ".fnm",
+    ".volta",
+    ".asdf",
+    ".mise",
+    ".pyenv",
+    ".rbenv",
+    ".sdkman",
+    ".jenv",
+    ".bun/bin",
+    ".deno/bin",
+    ".local/bin",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
+    ".local/share/mise",
+    ".npm/_npx",
+    ".npm-global",
+    ".yarn/bin",
+    ".yarn/releases",
+    ".opencode/bin",
+    "go/bin",
+    ".gradle/wrapper",
+    "Library/Developer/CoreSimulator",
+    "Library/Developer/Xcode/DerivedData",
+    "Library/Developer/CommandLineTools",
+    ".config/entropy",
 ];
 
 /// Harness config and executable directories under `$HOME` that must remain read-only.
@@ -284,6 +335,11 @@ impl Policy {
         } else {
             Vec::new()
         };
+        let real_home = real(home);
+        let readable_subpaths: Vec<PathBuf> = TOOLCHAIN_READ_DIRS_IN_HOME
+            .iter()
+            .map(|p| real(&real_home.join(p)))
+            .collect();
         let real_project = real(project);
         let mut write_denied: Vec<PathBuf> = WRITE_DENIED_IN_HOME.iter().map(|p| real(&home.join(p))).collect();
         let mut write_denied_literals = Vec::new();
@@ -301,9 +357,10 @@ impl Policy {
         );
         Self {
             project: real_project,
-            home: real(home),
+            home: real_home,
             temp_root: real(temp_root),
             writable,
+            readable_subpaths,
             write_denied,
             write_denied_literals,
             write_denied_regexes,
@@ -315,6 +372,8 @@ impl Policy {
             write_denied_after_hidden_regexes: Vec::new(),
             blocked: Vec::new(),
             blocked_sockets: Vec::new(),
+            allow_keychain_mach: false,
+            allow_process_info_others: false,
             network,
         }
     }
@@ -405,6 +464,16 @@ impl Policy {
                 &resolved,
             );
             self.writable.push(resolved);
+        }
+    }
+
+    /// Also lets the agent read (but not write) `folders` under `$HOME` read-allowlisting.
+    pub fn read_also(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
+        for f in folders {
+            let resolved = real(&f);
+            if !self.readable_subpaths.contains(&resolved) {
+                self.readable_subpaths.push(resolved);
+            }
         }
     }
 
@@ -502,6 +571,58 @@ impl Policy {
                 regexes(&self.write_denied_regexes),
             ));
         }
+
+        // Flip `$HOME` reads from denylist to allowlist: deny reading anywhere under `$HOME`
+        // (protecting `~/Documents` siblings in Office mode, `~/Desktop`, `~/Downloads`, other
+        // repos, and unlisted dotfiles), then allow `file-read-metadata` on exact ancestor dirs
+        // for `stat`/`realpath` traversal and `file-read*` only on the project, attached folders,
+        // writable caches, and developer toolchains.
+        let mut home_readable_subpaths: Vec<PathBuf> = Vec::new();
+        for p in std::iter::once(&self.project)
+            .chain(self.writable.iter())
+            .chain(self.readable_subpaths.iter())
+        {
+            if p.starts_with(&self.home) && !home_readable_subpaths.contains(p) {
+                home_readable_subpaths.push(p.clone());
+            }
+        }
+        let mut home_ancestors: Vec<PathBuf> = vec![self.home.clone()];
+        for target in home_readable_subpaths
+            .iter()
+            .chain(self.readable.iter())
+            .chain(self.writable_after_hidden.iter())
+        {
+            if target.starts_with(&self.home) {
+                let mut cur = target.parent();
+                while let Some(anc) = cur {
+                    if !anc.starts_with(&self.home) {
+                        break;
+                    }
+                    let anc_buf = anc.to_path_buf();
+                    if !home_ancestors.contains(&anc_buf) {
+                        home_ancestors.push(anc_buf);
+                    }
+                    if anc == self.home {
+                        break;
+                    }
+                    cur = anc.parent();
+                }
+            }
+        }
+        out.push_str(&format!(
+            "\n;; $HOME read allowlist: deny reading user home by default (protects ~/Documents siblings, ~/Desktop, ~/Downloads, other repos).\n\
+             (deny file-read* (subpath {home}))\n\
+             (allow file-read-metadata{ancestors})\n",
+            home = path(&self.home),
+            ancestors = literals(&home_ancestors),
+        ));
+        if !home_readable_subpaths.is_empty() {
+            out.push_str(&format!(
+                "(allow file-read*{})\n",
+                subpaths(&home_readable_subpaths),
+            ));
+        }
+
         out.push_str(&format!(
             "\n;; Credentials, other agents' sessions and private data: unreadable and unwritable.\n(deny file-read* file-write*{}{})\n",
             subpaths(&self.hidden),
@@ -523,7 +644,11 @@ impl Policy {
                 regexes(&self.write_denied_after_hidden_regexes),
             ));
         }
-        let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS.iter().map(PathBuf::from).collect();
+        let mut blocked: Vec<PathBuf> = BLOCKED_PROGRAMS
+            .iter()
+            .filter(|&&p| !(self.allow_keychain_mach && p == "/usr/bin/security"))
+            .map(PathBuf::from)
+            .collect();
         for p in program_paths("container")
             .into_iter()
             .chain(program_paths("rex"))
@@ -534,13 +659,26 @@ impl Policy {
             }
         }
         blocked.extend(self.blocked.iter().cloned());
+        let keychain_mach_rules = if self.allow_keychain_mach {
+            ""
+        } else {
+            "\n               (global-name \"com.apple.SecurityServer\")\n\
+               (global-name \"com.apple.securityd\")\n\
+               (global-name \"com.apple.securityd.xpc\")\n\
+               (global-name \"com.apple.secd\")"
+        };
+        let process_info_rule = if self.allow_process_info_others {
+            ""
+        } else {
+            "\n(deny process-info*)\n(allow process-info* (target same-sandbox))"
+        };
         out.push_str(&format!(
-            "\n;; Ways to start processes outside the sandbox, write host prefs, read clipboard, or reach keychain/container/rex daemons.\n\
+            "\n;; Ways to start processes outside the sandbox, write host prefs, read clipboard, enumerate host processes, or reach keychain/container/rex daemons.\n\
              (deny process-exec{blocked_lits})\n\
              (deny file-read-data{blocked_lits})\n\
              (deny user-preference-write)\n\
              (deny job-creation)\n\
-             (deny appleevent-send)\n\
+             (deny appleevent-send){process_info_rule}\n\
              (deny mach-lookup\n\
                (global-name \"com.apple.coreservices.launchservicesd\")\n\
                (global-name \"com.apple.lsd.open\")\n\
@@ -548,12 +686,10 @@ impl Policy {
                (global-name \"com.apple.coreservices.quarantine-resolver\")\n\
                (global-name \"com.apple.pasteboard.1\")\n\
                (global-name-prefix \"com.apple.container.\")\n\
-               (global-name-prefix \"com.superlogical.rex.\")\n\
-               (global-name \"com.apple.SecurityServer\")\n\
-               (global-name \"com.apple.securityd\")\n\
-               (global-name \"com.apple.securityd.xpc\")\n\
-               (global-name \"com.apple.secd\"))\n",
-            blocked_lits = literals(&blocked)
+               (global-name-prefix \"com.superlogical.rex.\"){keychain_mach_rules})\n",
+            blocked_lits = literals(&blocked),
+            process_info_rule = process_info_rule,
+            keychain_mach_rules = keychain_mach_rules,
         ));
         let mut sockets: Vec<PathBuf> = Vec::new();
         for candidate in std::iter::once(PathBuf::from("/private/var/run/docker.sock"))
@@ -806,6 +942,7 @@ fn write_project_profile_inner(
         GuardKeyAccess::Global => {}
     }
     policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
+    policy.read_also(related.iter().filter(|f| !f.writable).map(|f| f.path.clone()));
     policy.hide_project_paths(main, path_rules.hidden);
     policy.protect_project_paths(main, path_rules.write_protected);
     for folder in related {
@@ -823,6 +960,75 @@ fn write_project_profile_inner(
     }
     let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
     write_private(&profile, policy.profile().as_bytes())?;
+    Ok(profile)
+}
+
+/// Writes a hardened "Model 1.5" Seatbelt profile for running a subscription ACP harness
+/// (`Claude`, `Codex`, `Antigravity`, `OpenCode Go`) on macOS when Linux VM isolation isn't used.
+///
+/// Keeps the full `$HOME` read-allowlist (hiding `~/Documents` siblings, `~/Desktop`,
+/// `~/Downloads`, `~/.ssh`, `~/.aws`, browsers, other projects, and every *other* agent's
+/// config), blocks `process-info* (target others)` and clipboard/LaunchServices/Docker/Rex,
+/// and carves out **only** this single provider's auth/state paths (`provider_rw_paths`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_subscription_harness_profile(
+    paths: &Paths,
+    main: &Path,
+    related: &[Folder],
+    network: Network,
+    blocked_programs: &[String],
+    path_rules: ProjectPathRules<'_>,
+    allow_common_dirs: bool,
+    provider_rw_paths: &[PathBuf],
+    allow_keychain_mach: bool,
+    stem: &str,
+) -> anyhow::Result<PathBuf> {
+    validate_stem(stem)?;
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    validate_seatbelt_folder(main, home.as_deref(), true)?;
+    for folder in related {
+        validate_seatbelt_folder(&folder.path, home.as_deref(), folder.writable)?;
+    }
+    let mut policy = Policy::new_with_options(main, paths, network, allow_common_dirs)?;
+    // Subscription harnesses talk directly to their provider APIs, never to local_api_key.
+    let global_key = real(&paths.local_api_key());
+    policy.readable.retain(|p| p != &global_key);
+    policy.write_also(related.iter().filter(|f| f.writable).map(|f| f.path.clone()));
+    policy.read_also(related.iter().filter(|f| !f.writable).map(|f| f.path.clone()));
+    policy.hide_project_paths(main, path_rules.hidden);
+    policy.protect_project_paths(main, path_rules.write_protected);
+    for folder in related {
+        policy.hide_project_paths(&folder.path, path_rules.hidden);
+        if folder.writable {
+            policy.protect_project_paths(&folder.path, path_rules.write_protected);
+        }
+    }
+    policy.block_programs(blocked_programs);
+    for p in provider_rw_paths {
+        let resolved = real(p);
+        if !policy.writable_after_hidden.contains(&resolved) {
+            policy.writable_after_hidden.push(resolved);
+        }
+    }
+    policy.allow_keychain_mach = allow_keychain_mach;
+    // Allow `/usr/bin/security` only when the provider genuinely requires macOS Keychain for OAuth.
+    let profile_text = if allow_keychain_mach {
+        let mut text = policy.profile();
+        // When Keychain Mach access is enabled for OAuth, also keep Keychain DB files readable
+        // for the provider's own `Security.framework` / `security` calls.
+        if let Some(ref h) = home {
+            let keychains = real(&h.join("Library/Keychains"));
+            text.push_str(&format!(
+                "\n;; Provider OAuth Keychain access (Model 1.5 macOS fallback).\n(allow file-read* (subpath \"{}\"))\n",
+                keychains.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+            ));
+        }
+        text
+    } else {
+        policy.profile()
+    };
+    let profile = paths.data.join("sandbox").join(format!("{stem}.sb"));
+    write_private(&profile, profile_text.as_bytes())?;
     Ok(profile)
 }
 
@@ -1435,9 +1641,18 @@ mod tests {
         std::fs::write(home.join("state/keys/local-api-key"), "key").unwrap();
         std::fs::write(home.join("state/keys/upstream-api-key"), "upstream").unwrap();
         let docs = home.join("code/docs");
-        std::fs::create_dir_all(&docs).unwrap();
+        let ro_notes = home.join("Documents/shared-ref");
+        let private_docs = home.join("Documents/Taxes");
+        let desktop = home.join("Desktop");
+        for dir in [&docs, &ro_notes, &private_docs, &desktop] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ro_notes.join("ref.txt"), "allowed-ref").unwrap();
+        std::fs::write(private_docs.join("tax-return.txt"), "private-tax").unwrap();
+        std::fs::write(desktop.join("secret-note.txt"), "private-desktop").unwrap();
         let mut policy = Policy::for_home(&project, &home, &temp, Network::LocalOnly);
         policy.write_also([docs.clone()]);
+        policy.read_also([ro_notes.clone()]);
         policy.block_programs(&["uname".into()]);
         policy.hidden.push(home.join("state"));
         policy.readable.push(home.join("state/keys/local-api-key"));
@@ -1455,6 +1670,11 @@ mod tests {
             probe("create_git_upper_in_related", &format!("sh -c 'mkdir -p {}/.GIT'", docs.display())),
             probe("write_home", &format!("sh -c 'echo x > {}/made.txt'", home.display())),
             probe("write_related", &format!("sh -c 'echo x > {}/made.txt'", docs.display())),
+            probe("read_ro_related", &format!("cat {}/ref.txt", ro_notes.display())),
+            probe("write_ro_related", &format!("sh -c 'echo x > {}/nope.txt'", ro_notes.display())),
+            probe("read_sibling_documents", &format!("cat {}/tax-return.txt", private_docs.display())),
+            probe("list_documents_dir", &format!("ls {}/Documents", home.display())),
+            probe("read_desktop", &format!("cat {}/secret-note.txt", desktop.display())),
             probe("blocked_program", "sh -c uname"),
             probe("copy_blocked_program", "cp /usr/bin/uname /tmp/u_copy"),
             probe("other_program", "sh -c hostname"),
@@ -1475,6 +1695,7 @@ mod tests {
         let out = run(&policy, &script);
         let expect = [
             "write_project=yes", "write_git_config=no", "write_git_commondir=no", "write_git_commondir_upper=no", "write_git_worktree_commondir=no", "write_git_hook=no", "rename_git_dir=no", "rename_git_info=no", "create_git_upper_in_related=no", "write_home=no", "write_related=yes",
+            "read_ro_related=yes", "write_ro_related=no", "read_sibling_documents=no", "list_documents_dir=no", "read_desktop=no",
             "blocked_program=no", "copy_blocked_program=no", "other_program=yes", "write_npm_cache=yes", "write_npm_npx=no", "write_yarn_cache=yes", "write_yarn_bin=no", "write_temp=yes", "read_ssh=no",
             "read_opencode_auth=no", "read_guard_key=yes", "read_upstream_key=no", "open_app=no", "osascript=no", "internet=no",
         ];
@@ -1534,38 +1755,44 @@ mod tests {
         let home = Path::new("/Users/a");
         let strict = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, false);
         let strict_profile = strict.profile();
-        assert!(!strict_profile.contains("\"/Users/a/.npm/_cacache\""));
-        assert!(!strict_profile.contains("\"/Users/a/.npm\""));
-        assert!(!strict_profile.contains("\"/Users/a/.config\""));
-        assert!(!strict_profile.contains("\"/Users/a/.cache\""));
+        let strict_write_section = &strict_profile
+            [strict_profile.find("(allow file-write*").unwrap()..strict_profile.find(";; Harness config directories remain read-only.").unwrap()];
+        assert!(!strict_write_section.contains("\"/Users/a/.npm/_cacache\""));
+        assert!(!strict_write_section.contains("\"/Users/a/.npm\""));
+        assert!(!strict_write_section.contains("\"/Users/a/.config\""));
+        assert!(!strict_write_section.contains("\"/Users/a/.cache\""));
+        // Verify $HOME read allowlisting & process-info privacy are emitted.
+        assert!(strict_profile.contains("(deny file-read* (subpath \"/Users/a\"))"));
+        assert!(strict_profile.contains("(deny process-info*)\n(allow process-info* (target same-sandbox))"));
 
         let common = Policy::for_home_with_options(Path::new("/Users/a/code/app"), home, Path::new("/private/tmp"), Network::LocalOnly, true);
         let common_profile = common.profile();
         let allow_pos = common_profile.find("(allow file-write*").unwrap();
         let deny_write_pos = common_profile.find(";; Harness config directories remain read-only.").unwrap();
         let hidden_pos = common_profile.find(";; Credentials, other agents' sessions").unwrap();
-        assert!(common_profile.contains("\"/Users/a/.npm/_cacache\""));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.npm\")"));
+        let common_write_section = &common_profile[allow_pos..deny_write_pos];
+        assert!(common_write_section.contains("\"/Users/a/.npm/_cacache\""));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.npm\")"));
         assert!(common_profile.contains("\"/Users/a/.npm/_npx\""));
-        assert!(common_profile.contains("\"/Users/a/Library/pnpm/store\""));
-        assert!(!common_profile.contains("(subpath \"/Users/a/Library/pnpm\")"));
-        assert!(common_profile.contains("\"/Users/a/Library/Caches/uv\""));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.local/share/uv\")"));
+        assert!(common_write_section.contains("\"/Users/a/Library/pnpm/store\""));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/Library/pnpm\")"));
+        assert!(common_write_section.contains("\"/Users/a/Library/Caches/uv\""));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.local/share/uv\")"));
         assert!(common_profile.contains("\"/Users/a/.local/share/uv/python\""));
         assert!(common_profile.contains("\"/Users/a/.local/share/uv/tools\""));
         // Blanket ~/.config and ~/.cache are never made writable.
-        assert!(!common_profile.contains("(subpath \"/Users/a/.config\")"));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.cache\")"));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.config\")"));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.cache\")"));
         assert!(common_profile.contains("\"/Users/a/.config/opencode\""));
         assert!(common_profile.contains("\"/Users/a/.config/entropy\""));
-        assert!(common_profile.contains("\"/Users/a/.bun/install/cache\""));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.bun\")"));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.deno\")"));
+        assert!(common_write_section.contains("\"/Users/a/.bun/install/cache\""));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.bun\")"));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.deno\")"));
         assert!(common_profile.contains("\"/Users/a/.bun/bin\""));
         assert!(common_profile.contains("\"/Users/a/.deno/bin\""));
-        assert!(common_profile.contains("\"/Users/a/.yarn/berry/cache\""));
-        assert!(common_profile.contains("\"/Users/a/Library/Caches/Yarn\""));
-        assert!(!common_profile.contains("(subpath \"/Users/a/.yarn\")"));
+        assert!(common_write_section.contains("\"/Users/a/.yarn/berry/cache\""));
+        assert!(common_write_section.contains("\"/Users/a/Library/Caches/Yarn\""));
+        assert!(!common_write_section.contains("(subpath \"/Users/a/.yarn\")"));
         assert!(common_profile.contains("\"/Users/a/.yarn/bin\""));
         assert!(common_profile.contains("\"/Users/a/.yarn/releases\""));
         assert!(common_profile.contains("\"/Users/a/code/app/.git/config\""));

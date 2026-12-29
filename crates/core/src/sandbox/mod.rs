@@ -24,9 +24,9 @@ pub use seatbelt::Policy;
 #[serde(rename_all = "kebab-case")]
 pub enum Network {
     /// Package installs and git work; the guard still checks where calls send data.
-    #[default]
     Internet,
     /// Only this machine (the guard, local servers). Installs and clones fail.
+    #[default]
     LocalOnly,
 }
 
@@ -37,6 +37,19 @@ pub enum Isolation {
     #[default]
     MacosSandbox,
     LinuxVm,
+}
+
+impl Isolation {
+    /// Recommended default isolation for newly created projects on this host:
+    /// prefers `LinuxVm` whenever Apple's `container` runtime is available (strongest
+    /// filesystem/process/network isolation), falling back to `MacosSandbox` otherwise.
+    pub fn default_for_host() -> Self {
+        if backend(Self::LinuxVm).available().is_ok() {
+            Self::LinuxVm
+        } else {
+            Self::MacosSandbox
+        }
+    }
 }
 
 /// Which external harness (or interactive shell) to open inside a project's sandbox.

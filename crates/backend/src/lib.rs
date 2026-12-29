@@ -15,6 +15,7 @@ pub mod explain;
 pub mod feeds;
 pub mod files;
 pub mod git;
+pub mod host_build;
 pub mod knowledge;
 pub mod mcp_rpc;
 pub mod memory;
@@ -87,7 +88,8 @@ pub use speech::{
 };
 pub use state::{
     AcpReasoningConfig, App, AppMode, ChatWorktree, CloudModelFamily, CloudModelSelection,
-    CloudModelVersion, CompanionAddons, DEFAULT_GUARD_PORT, GuardProbeResult, GuardTotals,
+    CloudModelVersion, CompanionAddons, ContainerInstallStatus, DEFAULT_GUARD_PORT,
+    GuardProbeResult, GuardTotals,
     ImageResizePolicy, InstalledCompanions, JUDGE_DOWNLOAD, JUDGE_NAME, JudgeStatus, LoadState,
     LoadedModel,
     ModelPerfStats, ModelRunConfig, RawCloudModel, ReasoningLevel, ResolvedCloudModel, Room,

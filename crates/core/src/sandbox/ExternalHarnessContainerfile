@@ -1,0 +1,69 @@
+# Hardened Linux VM environment for external subscription coding harnesses
+# (Claude Code, Codex CLI, OpenCode Go) on Apple `container`.
+# Built once per pinned package tuple; only `/workspace`, attached `/folders`,
+# and the single provider's isolated auth dir are shared in.
+# Runs on the `--internal` host-only network with `--no-dns` and `--read-only` rootfs:
+# all outbound HTTPS passes untouched (zero-MITM) through the host CONNECT egress proxy
+# relayed over `SSH_AUTH_SOCK` -> `127.0.0.1:8788`.
+FROM docker.io/library/debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl git openssh-client less procps unzip xz-utils socat \
+      build-essential pkg-config python3 python3-pip python3-venv nodejs npm \
+      ripgrep fd-find jq poppler-utils pandoc \
+ && rm -rf /var/lib/apt/lists/*
+
+ARG CLAUDE_CODE_VERSION=2.1.358
+ARG CLAUDE_ACP_VERSION=0.120.1
+ARG CODEX_CLI_VERSION=0.180.0
+ARG CODEX_ACP_VERSION=2.16.1
+ARG OPENCODE_VERSION=2.3.2
+
+RUN npm install -g \
+      "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+      "@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}" \
+      "@openai/codex@${CODEX_CLI_VERSION}" \
+      "@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}" \
+      "@opencode/cli@${OPENCODE_VERSION}" \
+ && npm cache clean --force
+
+RUN useradd --create-home --uid 1000 --shell /bin/bash agent \
+ && install -d -o agent -g agent \
+      /workspace \
+      /home/agent/.claude \
+      /home/agent/.codex \
+      /home/agent/.config \
+      /home/agent/.config/opencode \
+      /home/agent/.cache \
+      /home/agent/.local \
+      /home/agent/.local/share \
+      /home/agent/.local/share/opencode \
+      /home/agent/.local/state \
+      /home/agent/.local/state/opencode
+
+# Kernel-enforced SECCOMP_RET_USER_NOTIF filesystem guard protecting `/workspace` and `/folders`
+# against `.git` creation/modification and user-configured hidden/write-protected paths.
+COPY git_guard.c /tmp/git_guard.c
+RUN gcc -O2 -Wall -Wextra -Werror -pthread -o /usr/local/bin/superviser-git-guard /tmp/git_guard.c \
+ && chmod 755 /usr/local/bin/superviser-git-guard \
+ && rm -f /tmp/git_guard.c
+
+# Relay the forwarded host egress proxy Unix socket (`SSH_AUTH_SOCK`) to `127.0.0.1:8788`,
+# wait until port 8788 (0x2254, state 0A = LISTEN) is ready, then drop privileges to `agent`
+# under `superviser-git-guard` with `HTTP_PROXY`/`HTTPS_PROXY` pointed at the relay.
+RUN printf '%s\n' '#!/bin/sh' \
+      'if [ -n "${SSH_AUTH_SOCK:-}" ]; then' \
+      '  socat TCP-LISTEN:8788,bind=127.0.0.1,fork,max-children=128,reuseaddr UNIX-CONNECT:"${SSH_AUTH_SOCK}" &' \
+      '  i=0; while [ "$i" -lt 60 ] && ! grep -q ":2254 .* 0A " /proc/net/tcp 2>/dev/null; do sleep 0.05; i=$((i+1)); done' \
+      '  export HTTP_PROXY=http://127.0.0.1:8788 HTTPS_PROXY=http://127.0.0.1:8788 http_proxy=http://127.0.0.1:8788 https_proxy=http://127.0.0.1:8788 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1' \
+      'fi' \
+      'exec /usr/local/bin/superviser-git-guard --uid 1000 --gid 1000 --protect-root /workspace --protect-root /folders -- env HOME=/home/agent USER=agent LOGNAME=agent SSH_AUTH_SOCK= "$@"' \
+      > /usr/local/bin/superviser-harness-entry \
+ && chmod 755 /usr/local/bin/superviser-harness-entry
+
+ENV HOME=/home/agent
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/superviser-harness-entry"]
+CMD ["/bin/bash"]

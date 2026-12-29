@@ -32,12 +32,15 @@ use crate::project::Folder;
 
 const CONTAINERFILE: &str = include_str!("Containerfile");
 const SANDBOX_CONTAINERFILE: &str = include_str!("SandboxContainerfile");
+const EXTERNAL_HARNESS_CONTAINERFILE: &str = include_str!("ExternalHarnessContainerfile");
 const GIT_GUARD_C: &str = include_str!("git_guard.c");
 /// Bumped whenever `Containerfile` or `git_guard.c` changes, so images are rebuilt.
 const RECIPE: u32 = 7;
 const SANDBOX_RECIPE: u32 = 4;
+const EXTERNAL_HARNESS_RECIPE: u32 = 1;
 const IMAGE: &str = "agent-superviser/opencode";
 const SANDBOX_IMAGE: &str = "agent-superviser/sandbox";
+const EXTERNAL_HARNESS_IMAGE: &str = "agent-superviser/external-harness";
 /// The OpenCode version used when the host's can't be read.
 const DEFAULT_OPENCODE: &str = "2.3.2";
 /// The host-only network used when internet is off.
@@ -61,9 +64,13 @@ pub const RELEASES: &str = "https://github.com/apple/container/releases/latest";
 const LATEST_API: &str = "https://api.github.com/repos/apple/container/releases/latest";
 /// The installer Apple signs and notarizes (not the unsigned one or debug symbols).
 const SIGNED_INSTALLER: &str = "-installer-signed.pkg";
+/// Maximum downloaded `.pkg` size accepted for Apple `container` (512 MiB).
+const MAX_INSTALLER_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
 struct Release {
+    #[serde(default)]
+    tag_name: String,
     assets: Vec<Asset>,
 }
 
@@ -73,31 +80,279 @@ struct Asset {
     browser_download_url: String,
 }
 
+/// Resolved signed macOS installer asset from Apple's `container` GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerInstallerAsset {
+    pub version: String,
+    pub filename: String,
+    pub url: String,
+}
+
+fn is_trusted_container_download_url(url: &str) -> bool {
+    url.starts_with("https://github.com/apple/container/releases/download/")
+}
+
+fn is_trusted_github_redirect_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h == "objects.githubusercontent.com"
+        || h == "release-assets.githubusercontent.com"
+        || h.ends_with(".githubusercontent.com")
+}
+
+/// Locates Apple's `container` binary on `PATH` or at its default `.pkg` install location
+/// (`/usr/local/bin/container`), so a freshly installed `.pkg` is detected immediately without
+/// restarting Agent Superviser.
+pub fn find_container_binary() -> Option<PathBuf> {
+    crate::paths::find_program("container").or_else(|| {
+        let default_bin = PathBuf::from("/usr/local/bin/container");
+        default_bin.is_file().then_some(default_bin)
+    })
+}
+
+/// Resolves the latest Apple-signed `-installer-signed.pkg` release asset metadata.
+pub async fn latest_installer_asset() -> anyhow::Result<ContainerInstallerAsset> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let release: Release = client
+        .get(LATEST_API)
+        .send()
+        .await
+        .context("fetching latest Apple container release")?
+        .error_for_status()
+        .context("GitHub releases API returned an error")?
+        .json()
+        .await
+        .context("parsing Apple container release JSON")?;
+    let asset = release
+        .assets
+        .into_iter()
+        .find(|a| a.name.ends_with(SIGNED_INSTALLER))
+        .context("no signed macOS `.pkg` installer found in latest Apple container release")?;
+    anyhow::ensure!(
+        crate::managed::is_safe_asset_name(&asset.name),
+        "unsafe installer filename: {}",
+        asset.name
+    );
+    anyhow::ensure!(
+        is_trusted_container_download_url(&asset.browser_download_url),
+        "untrusted installer download URL: {}",
+        asset.browser_download_url
+    );
+    let version = if release.tag_name.trim().is_empty() {
+        "latest".to_string()
+    } else {
+        release.tag_name.trim().to_string()
+    };
+    Ok(ContainerInstallerAsset {
+        version,
+        filename: asset.name,
+        url: asset.browser_download_url,
+    })
+}
+
 /// The download link of the latest signed `container` installer, else the release page.
 pub async fn installer_url() -> String {
-    let found = async {
-        let release: Release = reqwest::Client::builder()
-            .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .ok()?
-            .get(LATEST_API)
-            .send()
-            .await
-            .ok()?
-            .json()
-            .await
-            .ok()?;
-        release.assets.into_iter().find(|a| a.name.ends_with(SIGNED_INSTALLER)).map(|a| a.browser_download_url)
+    latest_installer_asset()
+        .await
+        .map(|a| a.url)
+        .unwrap_or_else(|_| RELEASES.to_string())
+}
+
+/// Validates `/usr/sbin/pkgutil --check-signature` stdout to ensure the `.pkg` carries a valid
+/// trusted Apple Developer distribution signature (rejecting unsigned or tampered packages).
+pub fn validate_pkgutil_signature_output(output: &str) -> anyhow::Result<()> {
+    let lower = output.to_ascii_lowercase();
+    let has_trusted_status = lower.contains("status: signed by a developer certificate issued by apple for distribution")
+        || (lower.contains("status: signed") && lower.contains("trusted by macos"));
+    let has_apple_chain = lower.contains("developer id installer:")
+        && lower.contains("apple root ca");
+    anyhow::ensure!(
+        has_trusted_status && has_apple_chain,
+        "installer package failed Apple signature verification"
+    );
+    Ok(())
+}
+
+/// Verifies that `pkg_path` has a valid Apple-trusted Developer ID Installer signature via
+/// `/usr/sbin/pkgutil --check-signature`.
+pub fn verify_signed_pkg(pkg_path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("/usr/sbin/pkgutil")
+            .arg("--check-signature")
+            .arg(pkg_path)
+            .output()
+            .with_context(|| format!("running pkgutil --check-signature on {}", pkg_path.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::ensure!(
+            out.status.success(),
+            "pkgutil signature check failed: {}",
+            stderr.trim()
+        );
+        validate_pkgutil_signature_output(&stdout)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pkg_path;
+        anyhow::bail!("Apple container installer verification is only supported on macOS")
+    }
+}
+
+/// Downloads the latest Apple-signed `container-*-installer-signed.pkg` into a private staging
+/// folder under `paths.data/sandbox/installer/`, verifies its Apple Developer ID signature via
+/// `pkgutil --check-signature`, and returns `(version, verified_pkg_path)`.
+pub async fn download_and_verify_installer(
+    paths: &crate::paths::Paths,
+    on_progress: impl Fn(u64, Option<u64>) + Send + 'static,
+) -> anyhow::Result<(String, PathBuf)> {
+    use futures_util::StreamExt;
+    use std::io::Write;
+
+    let asset = latest_installer_asset().await?;
+    let installer_dir = paths.data.join("sandbox").join("installer");
+    crate::paths::private_dir(&installer_dir)?;
+    let part_path = installer_dir.join(format!("{}.part", asset.filename));
+    let final_path = installer_dir.join(&asset.filename);
+    let _ = std::fs::remove_file(&part_path);
+
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 6 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if url.scheme() != "https" {
+            return attempt.error("non-HTTPS redirect rejected");
+        }
+        if !url
+            .host_str()
+            .is_some_and(is_trusted_github_redirect_host)
+        {
+            return attempt.error("redirect to untrusted host rejected");
+        }
+        attempt.follow()
+    });
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("agent-superviser/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .redirect(redirect_policy)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()?;
+
+    let resp = client
+        .get(&asset.url)
+        .send()
+        .await
+        .context("downloading Apple container installer")?
+        .error_for_status()
+        .context("Apple container installer download failed")?;
+    let total = resp.content_length();
+    if let Some(len) = total {
+        anyhow::ensure!(
+            len <= MAX_INSTALLER_BYTES,
+            "installer exceeds maximum allowed size ({MAX_INSTALLER_BYTES} bytes)"
+        );
+    }
+
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&part_path)
+            .with_context(|| format!("creating {}", part_path.display()))?
+    };
+
+    let mut downloaded: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    let download_res: anyhow::Result<()> = async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.context("reading installer download stream")?;
+            downloaded = downloaded.saturating_add(bytes.len() as u64);
+            anyhow::ensure!(
+                downloaded <= MAX_INSTALLER_BYTES,
+                "installer download exceeded maximum allowed size"
+            );
+            file.write_all(&bytes)
+                .context("writing installer download")?;
+            on_progress(downloaded, total);
+        }
+        file.flush().context("flushing installer download")?;
+        Ok(())
     }
     .await;
-    found.filter(|url| url.starts_with("https://github.com/apple/container/releases/download/")).unwrap_or_else(|| RELEASES.to_string())
+    drop(file);
+    if let Err(e) = download_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    let verify_path = part_path.clone();
+    let verify_res = tokio::task::spawn_blocking(move || verify_signed_pkg(&verify_path))
+        .await
+        .context("signature verification worker panicked")?;
+    if let Err(e) = verify_res {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(e);
+    }
+
+    std::fs::rename(&part_path, &final_path).with_context(|| {
+        format!(
+            "moving verified installer {} -> {}",
+            part_path.display(),
+            final_path.display()
+        )
+    })?;
+    Ok((asset.version, final_path))
+}
+
+/// Opens a verified Apple `container` `.pkg` directly in macOS Installer.app.
+pub fn open_installer_pkg(pkg_path: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg(pkg_path)
+            .status()
+            .context("launching macOS Installer")?;
+        anyhow::ensure!(status.success(), "macOS Installer failed to open");
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pkg_path;
+        anyhow::bail!("macOS Installer is only available on macOS")
+    }
+}
+
+/// Starts Apple `container`'s system service and installs the default Linux kernel if missing.
+pub fn bootstrap_system_after_install() -> anyhow::Result<()> {
+    let container = find_container_binary()
+        .context("Apple's `container` binary was not found after installation")?;
+    run(&container, &["system", "start", "--enable-kernel-install"])?;
+    Ok(())
+}
+
+/// Whether `container` is missing on an Apple Silicon Mac running macOS 26+ (eligible for 1-click
+/// in-app download & installation).
+pub fn can_auto_install() -> bool {
+    tool_missing()
 }
 
 /// Whether `container` is missing (rather than the Mac being too old for it).
 fn tool_missing() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS) && crate::paths::find_program("container").is_none()
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && macos_major().is_some_and(|v| v >= MIN_MACOS)
+        && find_container_binary().is_none()
 }
 
 pub struct LinuxVm;
@@ -157,7 +412,7 @@ impl Backend for LinuxVm {
         if macos_major().is_none_or(|v| v < MIN_MACOS) {
             return Err(format!("needs macOS {MIN_MACOS} or later"));
         }
-        if crate::paths::find_program("container").is_none() {
+        if find_container_binary().is_none() {
             return Err("needs Apple's container tool (github.com/apple/container)".into());
         }
         Ok(())
@@ -275,6 +530,8 @@ pub enum Use {
 
 /// Names of the chat's VMs start with this.
 const CHAT_PREFIX: &str = "superviser-chat-";
+/// Names of containerized external subscription harness VMs start with this.
+const EXTERNAL_HARNESS_PREFIX: &str = "superviser-ext-";
 /// Names of ephemeral built-in harness bash VMs start with this.
 const EPHEMERAL_SHELL_PREFIX: &str = "superviser-bash-";
 
@@ -317,7 +574,7 @@ impl Vm {
             let path = folder.display().to_string();
             anyhow::ensure!(!path.contains(':') && !path.contains(','), "the Linux VM can't share {path}: its path has ':' or ','");
         }
-        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
+        let container = find_container_binary().context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let network = network_name(&container, request.network)?;
 
@@ -446,7 +703,7 @@ impl ShellVm {
                 "the Linux VM can't share {path}: its path has ':' or ','"
             );
         }
-        let container = crate::paths::find_program("container").context("Apple's container tool isn't installed")?;
+        let container = find_container_binary().context("Apple's container tool isn't installed")?;
         run(&container, &["system", "start", "--enable-kernel-install"])?;
         let net = network_name(&container, network)?;
 
@@ -534,6 +791,341 @@ impl ShellVm {
     }
 }
 
+/// Hardened Linux VM for external subscription ACP harnesses (`Claude`, `Codex`, `OpenCode Go`).
+///
+/// Runs the official pinned CLI + ACP adapter inside an isolated Apple `container` Linux VM
+/// with:
+/// - `--read-only` root filesystem + `--tmpfs /tmp` and `--tmpfs /var/tmp`;
+/// - dropped Linux capabilities (`--cap-drop ALL`, re-adding only `SETUID`/`SETGID`/`DAC_OVERRIDE`
+///   needed by the root socat relay to drop to uid 1000 inside `superviser-git-guard`);
+/// - `--network superviser-local --no-dns`: zero direct internet/DNS escape; all outbound HTTPS
+///   traverses the forwarded host zero-MITM CONNECT egress proxy (`egress.sock`);
+/// - an isolated per-provider auth directory (`paths.data/sandbox/provider-auth/<provider>`) so
+///   the harness authenticates officially inside the VM without touching host Keychain or `$HOME`;
+/// - per-project isolated cache/state directories so projects never cross-contaminate.
+pub struct ExternalHarnessVm {
+    pub container: PathBuf,
+    pub image: String,
+    pub provider: crate::providers::SubscriptionProvider,
+    context: PathBuf,
+    stem: String,
+    pub egress_socket: PathBuf,
+    pub options: Vec<String>,
+    opencode_version: String,
+}
+
+impl ExternalHarnessVm {
+    /// Returns `true` for subscription providers that can run inside the Linux VM container.
+    /// (`Antigravity` ships a macOS-native `agy` CLI and uses hardened macOS Seatbelt instead.)
+    pub fn supports(provider: crate::providers::SubscriptionProvider) -> bool {
+        matches!(
+            provider,
+            crate::providers::SubscriptionProvider::Claude
+                | crate::providers::SubscriptionProvider::Codex
+                | crate::providers::SubscriptionProvider::OpenCodeGo
+        )
+    }
+
+    /// Host directory storing the isolated in-VM login credentials for `provider`.
+    pub fn provider_auth_dir(
+        paths: &crate::paths::Paths,
+        provider: crate::providers::SubscriptionProvider,
+    ) -> PathBuf {
+        paths.data.join("sandbox").join("provider-auth").join(provider.id())
+    }
+
+    /// Prepares the container recipe, per-provider auth dir, per-project state/cache dirs, and
+    /// hardened `container run` flags for `provider`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        paths: &crate::paths::Paths,
+        provider: crate::providers::SubscriptionProvider,
+        project: &Path,
+        related: &[Folder],
+        hidden_paths: &[String],
+        write_protected_paths: &[String],
+        opencode_config: Option<&serde_json::Value>,
+        disable_telemetry: bool,
+        stem: &str,
+    ) -> anyhow::Result<Self> {
+        use crate::providers::SubscriptionProvider;
+        anyhow::ensure!(
+            Self::supports(provider),
+            "{} does not have a Linux VM container runner; use macOS sandbox isolation.",
+            provider.label()
+        );
+        anyhow::ensure!(
+            !stem.is_empty()
+                && stem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "bad VM stem"
+        );
+        for folder in std::iter::once(project).chain(related.iter().map(|f| f.path.as_path())) {
+            let path = folder.display().to_string();
+            anyhow::ensure!(
+                !path.contains(':') && !path.contains(','),
+                "the Linux VM can't share {path}: its path has ':' or ','"
+            );
+        }
+
+        let container = find_container_binary()
+            .context("Apple's container tool isn't installed")?;
+        run(&container, &["system", "start", "--enable-kernel-install"])?;
+        // Always attach the `--internal` host-only network so outbound traffic MUST pass through
+        // the host zero-MITM CONNECT egress proxy (zero direct internet or DNS bypass).
+        let net = network_name(&container, Network::LocalOnly)?;
+
+        let sandbox = paths.data.join("sandbox");
+        let context = sandbox.join("external-harness-image");
+        write_private(
+            &context.join("Containerfile"),
+            EXTERNAL_HARNESS_CONTAINERFILE.as_bytes(),
+        )?;
+        write_private(&context.join("git_guard.c"), GIT_GUARD_C.as_bytes())?;
+        let oc_ver = opencode_version();
+        let image = format!("{EXTERNAL_HARNESS_IMAGE}:v{EXTERNAL_HARNESS_RECIPE}-{oc_ver}");
+
+        let auth_dir = Self::provider_auth_dir(paths, provider);
+        crate::paths::private_dir(&auth_dir)?;
+        let proj_dir = sandbox.join(format!("vm-ext-{stem}-{}", provider.id()));
+        let cache_dir = proj_dir.join("cache");
+        let state_dir = proj_dir.join("state");
+        crate::paths::private_dir(&cache_dir)?;
+        crate::paths::private_dir(&state_dir)?;
+
+        let hardware = Hardware::detect();
+        let cpus = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2));
+        let memory_gib = (hardware.total_memory >> 30).div_ceil(4).clamp(2, 16);
+
+        let mut options: Vec<String> = [
+            "--rm",
+            "--ssh",
+            "--read-only",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/var/tmp",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "SETUID",
+            "--cap-add",
+            "SETGID",
+            "--cap-add",
+            "DAC_OVERRIDE",
+            "--network",
+            &net,
+            "--no-dns",
+            "--cpus",
+            &cpus.to_string(),
+            "--memory",
+            &format!("{memory_gib}G"),
+        ]
+        .map(String::from)
+        .into();
+
+        if disable_telemetry {
+            for &(k, v) in crate::providers::PRIVACY_OPT_OUT_ENV {
+                options.extend(["--env".into(), format!("{k}={v}")]);
+            }
+        }
+        append_path_rule_envs(&mut options, hidden_paths, write_protected_paths);
+
+        // Per-provider isolated auth volume & provider-specific supervision env vars.
+        match provider {
+            SubscriptionProvider::Claude => {
+                options.extend([
+                    "--volume".into(),
+                    format!("{}:{HOME}/.claude", auth_dir.display()),
+                    "--env".into(),
+                    format!("CLAUDE_CONFIG_DIR={HOME}/.claude"),
+                    "--env".into(),
+                    "ACP_PERMISSION_MODE=default".into(),
+                ]);
+            }
+            SubscriptionProvider::Codex => {
+                options.extend([
+                    "--volume".into(),
+                    format!("{}:{HOME}/.codex", auth_dir.display()),
+                    "--env".into(),
+                    format!("CODEX_HOME={HOME}/.codex"),
+                    "--env".into(),
+                    "INITIAL_AGENT_MODE=workspace-write".into(),
+                    "--env".into(),
+                    "MODEL_PROVIDER=openai".into(),
+                ]);
+            }
+            SubscriptionProvider::OpenCodeGo => {
+                options.extend([
+                    "--volume".into(),
+                    format!("{}:{HOME}/.local/share/opencode", auth_dir.display()),
+                    "--volume".into(),
+                    format!("{}:{HOME}/.local/state/opencode", state_dir.display()),
+                ]);
+                if let Some(cfg) = opencode_config
+                    && !cfg.is_null()
+                {
+                    options.extend(["--env".into(), format!("OPENCODE_CONFIG_CONTENT={cfg}")]);
+                }
+            }
+            SubscriptionProvider::Antigravity => unreachable!(),
+        }
+
+        // Per-project isolated cache + workspace + attached folders + `.git` read-only overlays.
+        options.extend(["--volume".into(), format!("{}:{HOME}/.cache", cache_dir.display())]);
+        options.extend(["--volume".into(), format!("{}:{WORKSPACE}", project.display())]);
+        append_git_readonly_overlays(&mut options, project, WORKSPACE)?;
+        for (folder, target) in vm_folders(related) {
+            let readonly = if folder.writable { "" } else { ",readonly" };
+            options.extend([
+                "--mount".into(),
+                format!(
+                    "type=bind,source={},target={target}{readonly}",
+                    folder.path.display()
+                ),
+            ]);
+            if folder.writable {
+                append_git_readonly_overlays(&mut options, &folder.path, &target)?;
+            }
+        }
+        options.extend(["--workdir".into(), WORKSPACE.into()]);
+
+        Ok(Self {
+            container,
+            image,
+            provider,
+            context,
+            stem: stem.to_string(),
+            egress_socket: paths.egress_socket(),
+            options,
+            opencode_version: oc_ver,
+        })
+    }
+
+    pub fn name(&self) -> String {
+        format!(
+            "{EXTERNAL_HARNESS_PREFIX}{}-{}",
+            self.provider.id(),
+            self.stem
+        )
+    }
+
+    fn build_args(&self) -> Vec<String> {
+        let containerfile = self.context.join("Containerfile").display().to_string();
+        [
+            "build",
+            "--progress",
+            "plain",
+            "-t",
+            &self.image,
+            "--build-arg",
+            &format!("CLAUDE_CODE_VERSION={}", crate::providers::PINNED_CLAUDE_CODE_VERSION),
+            "--build-arg",
+            &format!("CLAUDE_ACP_VERSION={}", crate::providers::PINNED_CLAUDE_ACP_VERSION),
+            "--build-arg",
+            &format!("CODEX_CLI_VERSION={}", crate::providers::PINNED_CODEX_CLI_VERSION),
+            "--build-arg",
+            &format!("CODEX_ACP_VERSION={}", crate::providers::PINNED_CODEX_ACP_VERSION),
+            "--build-arg",
+            &format!("OPENCODE_VERSION={}", self.opencode_version),
+            "-f",
+            &containerfile,
+            &self.context.display().to_string(),
+        ]
+        .map(String::from)
+        .into()
+    }
+
+    pub fn has_image(&self) -> bool {
+        Command::new(&self.container)
+            .args(["image", "inspect", &self.image])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    pub fn build_command(&self) -> Command {
+        let mut command = Command::new(&self.container);
+        command.args(self.build_args());
+        command
+    }
+
+    /// ACP stdio server args inside the container for this provider.
+    pub fn acp_args(&self) -> &'static [&'static str] {
+        use crate::providers::SubscriptionProvider;
+        match self.provider {
+            SubscriptionProvider::Claude => &["claude-agent-acp"],
+            SubscriptionProvider::Codex => &["codex-acp"],
+            SubscriptionProvider::OpenCodeGo => &["opencode", "acp"],
+            SubscriptionProvider::Antigravity => &[],
+        }
+    }
+
+    /// Builds the `container run -i ...` command that runs this provider's ACP server inside the
+    /// hardened Linux VM with `SSH_AUTH_SOCK` bound to the host zero-MITM CONNECT egress socket.
+    pub fn acp_command(&self) -> Command {
+        let name = self.name();
+        stop(&self.container, &name);
+        let mut command = Command::new(&self.container);
+        command
+            .args(["run", "-i", "--name", &name])
+            .args(&self.options)
+            .arg(&self.image)
+            .args(self.acp_args())
+            .env("SSH_AUTH_SOCK", &self.egress_socket);
+        command
+    }
+
+    /// Generates an interactive Terminal `.command` script that runs the provider's official login
+    /// flow (`claude auth login`, `codex login`, `opencode auth login`) *inside* the Linux VM so
+    /// credentials stay isolated in `provider-auth/<provider>` and never touch the host Keychain.
+    pub fn login_script(&self) -> String {
+        use crate::providers::SubscriptionProvider;
+        let login_cmd = match self.provider {
+            SubscriptionProvider::Claude => "claude auth login",
+            SubscriptionProvider::Codex => "codex login",
+            SubscriptionProvider::OpenCodeGo => "opencode auth login",
+            SubscriptionProvider::Antigravity => "true",
+        };
+        let c = shell_quote(&self.container.display().to_string());
+        let quoted = |args: &[String]| {
+            args.iter()
+                .map(|a| shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let name = shell_quote(&format!("superviser-login-{}", self.provider.id()));
+        let image = shell_quote(&self.image);
+        let build = quoted(&self.build_args());
+        let socket = shell_quote(&self.egress_socket.display().to_string());
+        let options = quoted(&self.options);
+        let label = self.provider.label();
+        format!(
+            "#!/bin/zsh -l\n\
+             # Generated by Agent Superviser: isolated Linux VM login for {label}.\n\
+             printf '\\033]0;{label} (Linux VM Login)\\007'\n\
+             echo 'Signing in to {label} inside the isolated Linux VM…'\n\
+             echo 'Credentials stay in Agent Superviser'\''s isolated provider volume (no host Keychain access).'\n\
+             echo\n\
+             {c} system start --enable-kernel-install >/dev/null || exit 1\n\
+             if ! {c} image inspect {image} >/dev/null 2>&1; then\n\
+               echo 'First start: building the Linux harness environment once (a few minutes)…'\n\
+               {c} {build} || exit 1\n\
+             fi\n\
+             {c} stop {name} >/dev/null 2>&1\n\
+             SSH_AUTH_SOCK={socket} {c} run -it --name {name} {options} {image} {login_cmd}\n\
+             rc=$?\n\
+             echo\n\
+             if [ $rc -eq 0 ]; then\n\
+               echo 'Signed in. You can close this window and return to Agent Superviser.'\n\
+             else\n\
+               echo \"Sign-in exited with code $rc.\"\n\
+             fi\n\
+             exit $rc\n"
+        )
+    }
+}
+
 /// Stops the VM called `name`, if it runs. Stopping `container run` alone leaves it running.
 pub fn stop(container: &Path, name: &str) {
     let _ = Command::new(container).args(["stop", "--time", "2", name]).output();
@@ -541,12 +1133,16 @@ pub fn stop(container: &Path, name: &str) {
 
 /// Stops chat and ephemeral bash VMs an earlier run of the app left (it was killed, or crashed).
 pub fn stop_chat_leftovers() {
-    let Some(container) = crate::paths::find_program("container") else { return };
+    let Some(container) = find_container_binary() else { return };
     let Ok(listed) = run(&container, &["list", "--quiet"]) else { return };
     for name in listed
         .lines()
         .map(str::trim)
-        .filter(|n| n.starts_with(CHAT_PREFIX) || n.starts_with(EPHEMERAL_SHELL_PREFIX))
+        .filter(|n| {
+            n.starts_with(CHAT_PREFIX)
+                || n.starts_with(EXTERNAL_HARNESS_PREFIX)
+                || n.starts_with(EPHEMERAL_SHELL_PREFIX)
+        })
     {
         tracing::info!("stopping a VM left from an earlier run ({name})");
         stop(&container, name);
@@ -1344,8 +1940,62 @@ mod tests {
 
     #[test]
     fn available_exactly_when_container_is_installed() {
-        let installed = crate::paths::find_program("container").is_some() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
+        let installed = find_container_binary().is_some() && cfg!(all(target_os = "macos", target_arch = "aarch64")) && macos_major().is_some_and(|v| v >= MIN_MACOS);
         assert_eq!(LinuxVm.available().is_ok(), installed);
         assert_eq!(LinuxVm.setup().is_some(), !installed && tool_missing());
+    }
+
+    #[test]
+    fn validates_pkgutil_apple_signature_and_trusted_urls() {
+        assert!(is_trusted_container_download_url(
+            "https://github.com/apple/container/releases/download/0.4.0/container-0.4.0-installer-signed.pkg"
+        ));
+        assert!(!is_trusted_container_download_url(
+            "https://evil.example/container-0.4.0-installer-signed.pkg"
+        ));
+        assert!(is_trusted_github_redirect_host("objects.githubusercontent.com"));
+        assert!(!is_trusted_github_redirect_host("evil-githubusercontent.com"));
+
+        let valid_pkgutil = "\
+Package \"container-0.4.0-installer-signed.pkg\":
+   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   Signed with a trusted timestamp on: 2026-09-01 12:00:00 +0000
+   Certificate Chain:
+    1. Developer ID Installer: Apple Inc. (XXXXXXXXXX)
+    2. Developer ID Certification Authority
+    3. Apple Root CA
+";
+        assert!(validate_pkgutil_signature_output(valid_pkgutil).is_ok());
+
+        let unsigned_pkgutil = "Package \"bad.pkg\":\n   Status: package is invalid (checksum did not verify)\n";
+        assert!(validate_pkgutil_signature_output(unsigned_pkgutil).is_err());
+
+        let untrusted_cert = "Status: signed by an untrusted certificate\nDeveloper ID Installer: Fake\n";
+        assert!(validate_pkgutil_signature_output(untrusted_cert).is_err());
+    }
+
+    #[test]
+    fn external_harness_vm_supports_linux_capable_providers_and_pins_packages() {
+        use crate::providers::SubscriptionProvider;
+        assert!(ExternalHarnessVm::supports(SubscriptionProvider::Claude));
+        assert!(ExternalHarnessVm::supports(SubscriptionProvider::Codex));
+        assert!(ExternalHarnessVm::supports(SubscriptionProvider::OpenCodeGo));
+        assert!(!ExternalHarnessVm::supports(SubscriptionProvider::Antigravity));
+
+        let paths = crate::paths::Paths::at("/tmp/as-test-data");
+        assert_eq!(
+            ExternalHarnessVm::provider_auth_dir(&paths, SubscriptionProvider::Claude),
+            PathBuf::from("/tmp/as-test-data")
+                .join("sandbox")
+                .join("provider-auth")
+                .join("claude")
+        );
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@openai/codex@${CODEX_CLI_VERSION}"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("superviser-git-guard"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("HTTPS_PROXY=http://127.0.0.1:8788"));
     }
 }

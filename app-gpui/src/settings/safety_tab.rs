@@ -23,6 +23,11 @@ impl SettingsWindow {
             pr_sys_notif,
             pr_notif_unfocused,
             pr_notif_other_thread,
+            disable_harness_telemetry,
+            egress_proxy_enabled,
+            egress_strict_allowlist,
+            egress_allow_package_registries,
+            alert_on_harness_binary_drift,
         ) = {
             let s = self.backend.app.settings.lock_or_recover();
             (
@@ -33,8 +38,14 @@ impl SettingsWindow {
                 s.pr_system_notifications,
                 s.pr_notify_when_unfocused,
                 s.pr_notify_in_other_thread,
+                s.disable_harness_telemetry,
+                s.egress_proxy_enabled,
+                s.egress_strict_allowlist,
+                s.egress_allow_package_registries,
+                s.alert_on_harness_binary_drift,
             )
         };
+        let egress_proxy_url = self.backend.app.egress_proxy_url();
         let judge_model = self.backend.app.catalog.judge.clone();
         let judge_installed = self.backend.app.judge_installed().is_some();
         let judge_fits = self.backend.app.judge_fits();
@@ -321,6 +332,136 @@ impl SettingsWindow {
                                     });
                                 })
                                 .detach();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.0))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.line)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("External harness privacy & egress"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(if egress_proxy_url.is_some() {
+                                        p.good
+                                    } else {
+                                        p.muted
+                                    })
+                                    .child(match &egress_proxy_url {
+                                        Some(url) => format!("Egress proxy · {url}"),
+                                        None if egress_proxy_enabled => "Starts with guard".into(),
+                                        None => "Egress proxy off".into(),
+                                    }),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(
+                        "Protects your Mac even against over-collecting or compromised external harness updates. Linux VM projects run external CLIs in a read-only container with isolated auth and zero-MITM CONNECT egress filtering; macOS Sandbox projects wrap them in a $HOME read-allowlist Seatbelt profile.",
+                    ))
+                    .child(
+                        Checkbox::new("harness-disable-telemetry")
+                            .checked(disable_harness_telemetry)
+                            .label("Disable telemetry, crash reporting, and auto-updaters in external harnesses")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
+                                    *checked,
+                                    egress_proxy_enabled,
+                                    egress_strict_allowlist,
+                                    egress_allow_package_registries,
+                                    alert_on_harness_binary_drift,
+                                ) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("harness-egress-proxy")
+                            .checked(egress_proxy_enabled)
+                            .label("Route external harnesses through zero-MITM HTTP CONNECT egress proxy")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
+                                    disable_harness_telemetry,
+                                    *checked,
+                                    egress_strict_allowlist,
+                                    egress_allow_package_registries,
+                                    alert_on_harness_binary_drift,
+                                ) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("harness-egress-strict")
+                            .checked(egress_strict_allowlist)
+                            .disabled(!egress_proxy_enabled)
+                            .label("Strict domain allowlist (allow only provider APIs, package registries, and project allowed hosts)")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
+                                    disable_harness_telemetry,
+                                    egress_proxy_enabled,
+                                    *checked,
+                                    egress_allow_package_registries,
+                                    alert_on_harness_binary_drift,
+                                ) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("harness-egress-registries")
+                            .checked(egress_allow_package_registries)
+                            .disabled(!egress_proxy_enabled || !egress_strict_allowlist)
+                            .label("Allow standard developer package registries (GitHub, crates.io, npm, PyPI, Go proxy)")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
+                                    disable_harness_telemetry,
+                                    egress_proxy_enabled,
+                                    egress_strict_allowlist,
+                                    *checked,
+                                    alert_on_harness_binary_drift,
+                                ) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("harness-binary-drift")
+                            .checked(alert_on_harness_binary_drift)
+                            .label("Alert in Safety feed if a host harness binary's SHA-256 changes between runs")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
+                                    disable_harness_telemetry,
+                                    egress_proxy_enabled,
+                                    egress_strict_allowlist,
+                                    egress_allow_package_registries,
+                                    *checked,
+                                ) {
+                                    this.set_notice(format!("{e:#}"), true, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             })),
                     ),
             )

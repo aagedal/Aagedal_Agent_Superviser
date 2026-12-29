@@ -4559,13 +4559,16 @@ impl ChatWindow {
             .child(
                 v_flex()
                     .id("new-project-card")
-                    .w(px(460.0))
+                    .w(px(520.0))
                     .max_w_full()
                     .rounded(crate::design::radius::XL)
                     .bg(p.panel)
                     .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
@@ -4573,12 +4576,15 @@ impl ChatWindow {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .justify_between()
-                            .items_center()
+                            .items_start()
                             .border_b_1()
                             .border_color(p.line)
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -4595,13 +4601,15 @@ impl ChatWindow {
                                     ),
                             )
                             .child(
-                                Button::new("new-project-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_new_project_modal(window, cx);
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("new-project-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_new_project_modal(window, cx);
+                                        })),
+                                ),
                             ),
                     )
                     // Body
@@ -4637,9 +4645,11 @@ impl ChatWindow {
                                                     p.surface_subtle
                                                 },
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.new_project_kind =
                                                     superviser_core::project::ProjectKind::Develop;
+                                                this.new_project_name_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }))
                                             .child(
@@ -4693,9 +4703,11 @@ impl ChatWindow {
                                                     p.surface_subtle
                                                 },
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.new_project_kind =
                                                     superviser_core::project::ProjectKind::Office;
+                                                this.new_project_name_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }))
                                             .child(
@@ -4727,6 +4739,241 @@ impl ChatWindow {
                                             ),
                                     ),
                             )
+                            // Isolation quick-select: Linux VM (default when available) vs macOS Sandbox
+                            .child({
+                                let iso = self.new_project_isolation;
+                                let vm_avail = superviser_core::sandbox::backend(
+                                    superviser_core::sandbox::Isolation::LinuxVm,
+                                )
+                                .available();
+                                let vm_ok = vm_avail.is_ok();
+                                let vm_unavail_hint = vm_avail.err();
+                                let can_auto_install =
+                                    !vm_ok && superviser_core::sandbox::container::can_auto_install();
+                                let install_status = self.backend.app.container_install_status();
+                                let install_err = match &install_status {
+                                    superviser_backend::ContainerInstallStatus::Failed { error } => {
+                                        Some(error.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let install_active = install_status.is_active();
+                                let install_label = install_status.label();
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("Isolation"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_right()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .truncate()
+                                                    .child(if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                        "Container isolation · mac_compiler available for host builds"
+                                                    } else {
+                                                        "Hardened Seatbelt ($HOME read-allowlist) · native macOS tools"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .id("modal-proj-iso-linux")
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .gap_0p5()
+                                                    .rounded(px(8.0))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        },
+                                                    )
+                                                    .bg(
+                                                        if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.surface_subtle
+                                                        },
+                                                    )
+                                                    .when(!vm_ok && !can_auto_install, |d| d.opacity(0.55))
+                                                    .when(vm_ok, |d| {
+                                                        d.cursor_pointer().on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.new_project_isolation =
+                                                                    superviser_core::sandbox::Isolation::LinuxVm;
+                                                                this.new_project_name_input
+                                                                    .update(cx, |s, cx| s.focus(window, cx));
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_1()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::Container)
+                                                                            .size(px(12.0))
+                                                                            .text_color(if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(p.text)
+                                                                            .child("Linux VM"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family(crate::design::font::MONO)
+                                                                    .text_color(p.muted)
+                                                                    .child("⌘3"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .child(if vm_ok {
+                                                                "Strongest privacy (default)".into()
+                                                            } else if can_auto_install {
+                                                                "Needs Apple container (1-click install)".into()
+                                                            } else {
+                                                                vm_unavail_hint
+                                                                    .unwrap_or_else(|| "Unavailable on this Mac".into())
+                                                            }),
+                                                    )
+                                                    .when(can_auto_install, |card| {
+                                                        card.child(
+                                                            h_flex()
+                                                                .pt_1()
+                                                                .child(
+                                                                    Button::new("modal-proj-install-vm")
+                                                                        .xsmall()
+                                                                        .primary()
+                                                                        .disabled(install_active)
+                                                                        .label(install_label.clone())
+                                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                                            this.open_linux_vm_installer(cx);
+                                                                        })),
+                                                                ),
+                                                        )
+                                                        .when_some(install_err.clone(), |c, err| {
+                                                            c.child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(p.bad)
+                                                                    .child(err),
+                                                            )
+                                                        })
+                                                    }),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .id("modal-proj-iso-macos")
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .gap_0p5()
+                                                    .cursor_pointer()
+                                                    .rounded(px(8.0))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        },
+                                                    )
+                                                    .bg(
+                                                        if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.surface_subtle
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.new_project_isolation =
+                                                            superviser_core::sandbox::Isolation::MacosSandbox;
+                                                        this.new_project_name_input
+                                                            .update(cx, |s, cx| s.focus(window, cx));
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_1()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::ShieldCheck)
+                                                                            .size(px(12.0))
+                                                                            .text_color(if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(p.text)
+                                                                            .child("macOS Sandbox"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family(crate::design::font::MONO)
+                                                                    .text_color(p.muted)
+                                                                    .child("⌘4"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .child("Xcode, Swift & macOS builds"),
+                                                    ),
+                                            ),
+                                    )
+                            })
                             // Primary option: create new folder in ~/Developer or ~/Documents
                             .child(
                                 v_flex()
@@ -4900,7 +5147,9 @@ impl ChatWindow {
                             .w_full()
                             .px_4()
                             .py_2()
-                            .gap_3()
+                            .gap_x_3()
+                            .gap_y_1()
+                            .flex_wrap()
                             .items_center()
                             .bg(p.bg)
                             .border_t_1()

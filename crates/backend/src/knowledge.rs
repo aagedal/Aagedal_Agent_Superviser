@@ -24,7 +24,7 @@ use superviser_core::knowledge::{
     KiwixServer, KiwixServerConfig, KnowledgeSettings, KnowledgeStore, LibraryUpdateStatus,
     PackUpdateStatus, RemoteGuidePack, RemoteLibrary, SearchHit, SearchResponse,
     check_pack_update, download_and_extract_pack, github_http_client, now_unix_secs,
-    release_tag_from_iso, resolve_kiwix_serve, strip_pack_book_id,
+    ensure_kiwix_serve, release_tag_from_iso, resolve_kiwix_serve_with_paths, strip_pack_book_id,
 };
 use superviser_core::paths::{Paths, write_private};
 use superviser_core::runtime;
@@ -510,11 +510,15 @@ impl KnowledgeManager {
             }
         }
 
-        let binary = resolve_kiwix_serve()
-            .context(
-                "kiwix-serve binary not found (expected bundled sidecar or SUPERVISER_KIWIX_SERVE)",
-            )?
-            .path;
+        let binary = match resolve_kiwix_serve_with_paths(Some(&self.paths)) {
+            Some(info) => info.path,
+            None => ensure_kiwix_serve(&self.paths)
+                .await
+                .context(
+                    "kiwix-serve binary not found and automatic install failed (bundle it or set SUPERVISER_KIWIX_SERVE)",
+                )?
+                .path,
+        };
         let port = runtime::free_port().context("allocating loopback port for kiwix-serve")?;
         let mut server = KiwixServer::spawn(KiwixServerConfig {
             binary,
@@ -740,6 +744,12 @@ impl KnowledgeManager {
         }
         let client = self.ensure_client().await?;
         client.read_article(book, path, section, max_chars).await
+    }
+
+    /// Downloads and installs the SHA-256-verified `kiwix-serve` sidecar into `<data>/kiwix/`
+    /// when not already bundled or present on `PATH`.
+    pub async fn install_kiwix_serve(&self) -> anyhow::Result<superviser_core::knowledge::KiwixRuntimeInfo> {
+        ensure_kiwix_serve(&self.paths).await
     }
 
     /// Stops the running `kiwix-serve` instance (if any). Safe to call repeatedly or on shutdown.

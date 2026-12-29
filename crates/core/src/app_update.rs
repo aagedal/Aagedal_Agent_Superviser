@@ -357,6 +357,7 @@ fn is_trusted_redirect_host(host: &str) -> bool {
         lower.as_str(),
         "github.com"
             | "api.github.com"
+            | "codeload.github.com"
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
     ) || (lower.ends_with(".githubusercontent.com")
@@ -1694,8 +1695,10 @@ TeamIdentifier=ABC1234567
         ));
         assert!(is_trusted_redirect_host("objects.githubusercontent.com"));
         assert!(is_trusted_redirect_host("github.com"));
+        assert!(is_trusted_redirect_host("codeload.github.com"));
         assert!(!is_trusted_redirect_host("evil.example.com"));
         assert!(!is_trusted_redirect_host("notgithubusercontent.com"));
+        assert!(!is_trusted_redirect_host("evilgithub.com"));
     }
 
     #[tokio::test]
