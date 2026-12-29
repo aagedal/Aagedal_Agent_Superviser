@@ -111,6 +111,7 @@ impl ChatWindow {
         self.backend.app.omni.stop();
         self.voice_live_omni_setup_open = false;
         self.voice_live_starting = true;
+        self.voice_live_start_stage = Some("Loading speech model…".to_string());
         self.voice_live_partial = None;
         self.voice_live_pending_confirm = None;
         let vocab_scope = self.active_vocab_scope();
@@ -125,6 +126,7 @@ impl ChatWindow {
             let _ = win_handle.update(cx, |_, _window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     this.voice_live_starting = false;
+                    this.voice_live_start_stage = None;
                     match res {
                         Ok(_model_name) => {
                             this.maybe_play_voice_chime(ChimeKind::ListeningStarted);
@@ -267,6 +269,7 @@ impl ChatWindow {
         self.backend.app.speech.stop_voice_assistant();
         self.backend.app.omni.stop();
         self.voice_live_starting = false;
+        self.voice_live_start_stage = None;
         self.voice_live_checking = false;
         self.voice_live_smoothed_level = 0.0;
         self.voice_live_partial = None;
@@ -294,6 +297,9 @@ impl ChatWindow {
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let active = this.is_voice_live_active();
+                        // Gate the mic while Read Aloud / voice-memo playback is audible.
+                        let speaker_busy = this.speaker_output_active();
+                        this.backend.app.speech.set_speaker_active(speaker_busy);
                         if !active {
                             this.voice_live_ticker_active = false;
                             this.voice_live_smoothed_level = 0.0;
@@ -341,6 +347,12 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         match event {
+            VoiceAssistantEvent::Starting { stage } => {
+                if self.voice_live_starting {
+                    self.voice_live_start_stage = Some(stage);
+                    cx.notify();
+                }
+            }
             VoiceAssistantEvent::StateChanged { active } => {
                 if active {
                     self.start_voice_live_ticker(cx);
@@ -350,6 +362,7 @@ impl ChatWindow {
                     self.voice_live_partial = None;
                     self.voice_live_smoothed_level = 0.0;
                 }
+                self.voice_live_start_stage = None;
                 cx.notify();
             }
             VoiceAssistantEvent::Partial { text } => {
@@ -477,6 +490,33 @@ impl ChatWindow {
                 .detach();
             }
         }
+    }
+
+    /// `true` while Read Aloud (`say`) or voice-memo playback child processes are still running.
+    fn speaker_output_active(&mut self) -> bool {
+        let running = |slot: &mut Option<(usize, std::process::Child)>| {
+            slot.as_mut()
+                .is_some_and(|(_, child)| matches!(child.try_wait(), Ok(None)))
+        };
+        running(&mut self.tts_child) | running(&mut self.voice_play_child)
+    }
+
+    /// Confirms the held "Was this for me?" utterance (⌘Y) and sends it to the agent.
+    /// No-op when no confirmation card is open.
+    pub(super) fn confirm_pending_voice_utterance(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self
+            .voice_live_pending_confirm
+            .take()
+            .filter(|c| !c.is_expired())
+        else {
+            return;
+        };
+        self.dispatch_voice_live_command(pending.text, window, cx);
+        cx.notify();
     }
 
     fn build_voice_gate_context(&self) -> VoiceGateContext {
@@ -825,30 +865,32 @@ impl ChatWindow {
         } else {
             p.good
         };
-        let status_label = if omni_setup {
-            "MiniCPM-o 5.5 Full-Duplex Setup"
+        let status_label: String = if omni_setup {
+            "MiniCPM-o 5.5 Full-Duplex Setup".to_string()
         } else if self.voice_live_starting {
             if self.voice_live_engine == VoiceLiveEngine::OmniDuplex {
-                "Starting MiniCPM-o Full-Duplex (TTS off)…"
+                "Starting MiniCPM-o Full-Duplex (TTS off)…".to_string()
             } else {
-                "Starting local microphone…"
+                self.voice_live_start_stage
+                    .clone()
+                    .unwrap_or_else(|| "Loading speech model…".to_string())
             }
         } else if omni_active {
             if hearing {
-                "MiniCPM-o Duplex · Hearing you…"
+                "MiniCPM-o Duplex · Hearing you…".to_string()
             } else {
-                "MiniCPM-o Duplex · Listening (TTS off)"
+                "MiniCPM-o Duplex · Listening (TTS off)".to_string()
             }
         } else if self.voice_live_checking {
-            "Checking if addressed to assistant…"
+            "Checking if addressed to assistant…".to_string()
         } else if self.voice_live_partial.is_some() {
-            "Listening… (keep speaking or pause to send)"
+            "Listening… (keep speaking or pause to send)".to_string()
         } else if hearing {
-            "Hearing you…"
+            "Hearing you…".to_string()
         } else if self.voice_live_smart_listen {
-            "Listening locally · Smart Listen"
+            "Listening locally · Smart Listen".to_string()
         } else {
-            "Listening locally · Hands-free"
+            "Listening locally · Hands-free".to_string()
         };
         let hint_text = if omni_setup {
             "Native audio+vision streaming via llama-omni-server (zero TTS voice)".to_string()
@@ -862,7 +904,7 @@ impl ChatWindow {
                 .map(|m| format!("{m} · Drag images & speak naturally"))
                 .unwrap_or_else(|| "Drag images & speak naturally".to_string())
         } else if self.voice_live_starting {
-            "Preparing on-device speech model".to_string()
+            "First start takes a few seconds while the on-device model loads".to_string()
         } else if !self.pending_images.is_empty() {
             "Image ready — speak to act immediately".to_string()
         } else if self.voice_live_smart_listen {
@@ -1276,7 +1318,7 @@ impl ChatWindow {
                                                                     .text_size(px(10.5))
                                                                     .text_color(p.muted)
                                                                     .child(format!(
-                                                                        "Say “yes” or click · {rem_secs}s"
+                                                                        "Say “yes”, press ⌘Y or click · {rem_secs}s"
                                                                     )),
                                                             ),
                                                     )
@@ -1315,7 +1357,7 @@ impl ChatWindow {
                                                             );
                                                         },
                                                     ))
-                                                    .child("Yes, send it"),
+                                                    .child("Yes, send it  ⌘Y"),
                                             )
                                             .child(
                                                 h_flex()

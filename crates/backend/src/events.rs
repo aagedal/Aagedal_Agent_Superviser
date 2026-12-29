@@ -129,6 +129,9 @@ pub struct DownloadEvent {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum VoiceAssistantEvent {
+    /// Voice Live is still preparing; `stage` is a short human-readable progress label
+    /// (e.g. "Loading speech model…", "Warming up…") shown in the composer banner.
+    Starting { stage: String },
     /// Voice Live listening started or stopped.
     StateChanged { active: bool },
     /// Partial in-progress transcript being buffered while waiting for the speaker to finish.
