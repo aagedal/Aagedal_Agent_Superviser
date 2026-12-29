@@ -398,8 +398,8 @@ fn open_output_stream(
         }
     };
 
-    // Track local cursor in fractional 16 kHz samples, resyncing whenever `pos_ms` is externally
-    // sought by more than 40 ms.
+    // Track local cursor in fractional 16 kHz samples, resyncing whenever `pos_ms` no longer
+    // matches the last value this callback wrote (i.e. it was sought externally).
     let step_per_out_frame = TARGET_SAMPLE_RATE as f64 / out_rate.max(1.0);
     let initial_ms = pos_ms.load(Ordering::Relaxed);
     let mut frac_idx = (initial_ms as f64 / 1000.0) * TARGET_SAMPLE_RATE as f64;
