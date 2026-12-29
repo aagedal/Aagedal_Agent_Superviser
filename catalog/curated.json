@@ -362,9 +362,9 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "name": "Qwen4 35B-A3B",
-      "description": "Flagship 3B-active mixture-of-experts model with Engram memory and embedded MTP for coding agents.",
+      "description": "Flagship 3B-active mixture-of-experts model in Unsloth Dynamic v3.5 4-bit with Engram memory and embedded MTP for coding agents.",
       "format": "gguf",
       "capability": 10,
       "active_params": 3.0,
@@ -383,20 +383,20 @@
       "lazy_bytes": 11520258240,
       "is_moe": true,
       "quant": {
-        "label": "UD-Q4_K_M",
+        "label": "UD-Q4_K_XL",
         "files": [
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-            "size": 23664328800,
-            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 25096552544,
+            "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
           },
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
             "size": 11520258240,
             "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
           }
         ],
-        "size": 35184587040
+        "size": 36616810784
       }
     },
     {
@@ -1039,9 +1039,9 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "name": "Qwen4 35B-A3B",
-      "description": "Splash-accelerated Qwen4 35B-A3B with DFlash 2 speculative decoding, 4-bit NVFP4 KV, and custom Metal kernels (M3+ / macOS 26.4+).",
+      "description": "Splash-accelerated Qwen4 35B-A3B (Unsloth Dynamic v3.5) with DFlash 2 speculative decoding, 4-bit NVFP4 KV, and custom Metal kernels (M3+ / macOS 26.4+).",
       "format": "splash",
       "capability": 10,
       "active_params": 3.0,
@@ -1077,20 +1077,20 @@
       },
       "is_moe": true,
       "quant": {
-        "label": "UD-Q4_K_M",
+        "label": "UD-Q4_K_XL",
         "files": [
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-            "size": 23664328800,
-            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 25096552544,
+            "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
           },
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
             "size": 11520258240,
             "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
           }
         ],
-        "size": 35184587040
+        "size": 36616810784
       }
     },
     {
@@ -1304,9 +1304,9 @@
     },
     {
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
-      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
       "name": "Qwen4 35B-A3B",
-      "description": "SSD-streamed 4-bit Qwen4 35B-A3B via MoEShift (~5.5 GB RAM, ~56 GB SSD) — brings Qwen4 to 16 GB+ Apple Silicon Macs.",
+      "description": "SSD-streamed Unsloth Dynamic v3.5 4-bit Qwen4 35B-A3B via MoEShift (~5.8 GB RAM, ~58 GB SSD) — brings Qwen4 to 16 GB+ Apple Silicon Macs.",
       "format": "moeshift",
       "capability": 10,
       "active_params": 3.0,
@@ -1323,24 +1323,24 @@
         "repeat_penalty": 1.0
       },
       "lazy_bytes": 11520258240,
-      "moeshift_resident_bytes": 4600000000,
-      "moeshift_experts_bytes": 20149427200,
+      "moeshift_resident_bytes": 4850000000,
+      "moeshift_experts_bytes": 21300000000,
       "is_moe": true,
       "quant": {
-        "label": "UD-Q4_K_M",
+        "label": "UD-Q4_K_XL",
         "files": [
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-            "size": 23664328800,
-            "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+            "size": 25096552544,
+            "sha256": "a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce"
           },
           {
-            "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+            "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
             "size": 11520258240,
             "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
           }
         ],
-        "size": 35184587040
+        "size": 36616810784
       }
     },
     {

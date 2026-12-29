@@ -1282,7 +1282,7 @@ mod tests {
             .iter()
             .find(|m| m.name == "Qwen4 35B-A3B" && m.format == ModelFormat::Moeshift)
             .expect("Qwen4 MoEShift catalog entry");
-        assert_eq!(model_id(moeshift_qwen4), "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M:moeshift");
+        assert_eq!(model_id(moeshift_qwen4), "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL:moeshift");
         let tmp = std::env::temp_dir().join(format!("superviser-moeshift-space-{}", std::process::id()));
         assert_eq!(
             missing_bytes(&tmp, moeshift_qwen4),
@@ -1476,28 +1476,29 @@ mod tests {
             .clone();
 
         // Build a synthetic single-file target matching a local GGUF in LM Studio (flat dir)
-        // and also test a Hugging Face cache symlink + a different quant (UD-Q4_K_XL).
+        // and also test a Hugging Face cache symlink + a different quant (UD-Q4_K_M).
         let lm_dir = tmp.join("lmstudio/unsloth/Qwen4-35B-A3B-GGUF");
-        let lm_file = lm_dir.join("Qwen4-35B-A3B-UD-Q4_K_M.gguf");
+        let lm_file = lm_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL.gguf");
         let size = write_minimal_qwen4_moe_gguf(&lm_file);
 
+        moeshift_target.quant.label = "UD-Q4_K_XL".into();
         moeshift_target.quant.files = vec![hub::RemoteFile {
-            path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(),
+            path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
             size,
             sha256: None,
         }];
         moeshift_target.quant.size = size;
 
         let lm_installed = InstalledModel {
-            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M".into(),
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL".into(),
             alias: "qwen4-35b-a3b".into(),
             model: CatalogModel {
                 format: ModelFormat::Gguf,
                 name: "Qwen4 35B A3B".into(), // discovered name without hyphen
                 quant: crate::hub::QuantGroup {
-                    label: "UD-Q4_K_M".into(),
+                    label: "UD-Q4_K_XL".into(),
                     files: vec![hub::RemoteFile {
-                        path: "Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(), // flat LM Studio layout
+                        path: "Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(), // flat LM Studio layout
                         size,
                         sha256: None,
                     }],
@@ -1522,31 +1523,31 @@ mod tests {
             moeshift_target.moeshift_experts_bytes
         );
 
-        // 2. Different quant (UD-Q4_K_XL) from Hugging Face cache via symlink.
-        let hf_blob = tmp.join("hf_cache/blobs/blob_q4xl");
-        let xl_size = write_minimal_qwen4_moe_gguf(&hf_blob);
+        // 2. Different quant (UD-Q4_K_M) from Hugging Face cache via symlink.
+        let hf_blob = tmp.join("hf_cache/blobs/blob_q4m");
+        let q4m_size = write_minimal_qwen4_moe_gguf(&hf_blob);
         let hf_snap = tmp.join("hf_cache/snapshots/rev1");
-        std::fs::create_dir_all(hf_snap.join("UD-Q4_K_XL")).unwrap();
-        let hf_link = hf_snap.join("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf");
+        std::fs::create_dir_all(hf_snap.join("UD-Q4_K_M")).unwrap();
+        let hf_link = hf_snap.join("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf");
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../../../blobs/blob_q4xl", &hf_link).unwrap();
+        std::os::unix::fs::symlink("../../../blobs/blob_q4m", &hf_link).unwrap();
         #[cfg(not(unix))]
         std::fs::copy(&hf_blob, &hf_link).unwrap();
 
-        let xl_installed = InstalledModel {
-            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL".into(),
+        let q4m_installed = InstalledModel {
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M".into(),
             alias: "qwen4-35b-a3b".into(),
             model: CatalogModel {
                 format: ModelFormat::Gguf,
                 name: "Qwen4 35B A3B".into(),
                 quant: crate::hub::QuantGroup {
-                    label: "UD-Q4_K_XL".into(),
+                    label: "UD-Q4_K_M".into(),
                     files: vec![hub::RemoteFile {
-                        path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
-                        size: xl_size,
+                        path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(),
+                        size: q4m_size,
                         sha256: None,
                     }],
-                    size: xl_size,
+                    size: q4m_size,
                 },
                 ..moeshift_target.clone()
             },
@@ -1555,41 +1556,41 @@ mod tests {
             dir: hf_snap.clone(),
         };
 
-        let compat = find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&xl_installed))
-            .expect("should reuse compatible UD-Q4_K_XL GGUF for MoEShift");
+        let compat = find_reusable_local_gguf(&moeshift_target, std::slice::from_ref(&q4m_installed))
+            .expect("should reuse compatible UD-Q4_K_M GGUF for MoEShift");
         assert!(!compat.is_exact());
-        assert_eq!(compat.source().model.quant.label, "UD-Q4_K_XL");
+        assert_eq!(compat.source().model.quant.label, "UD-Q4_K_M");
 
         // 3. `install_moeshift_from_local` hard-links the resolved HF blob and writes manifest.
         let installed_ms = install_moeshift_from_local_with_free_space(
             &paths,
             &moeshift_target,
-            &xl_installed,
+            &q4m_installed,
             Some(Some(100 << 30)),
         )
-        .expect("should set up MoEShift from local UD-Q4_K_XL GGUF");
+        .expect("should set up MoEShift from local UD-Q4_K_M GGUF");
         assert_eq!(installed_ms.model.format, ModelFormat::Moeshift);
-        assert_eq!(installed_ms.model.quant.label, "UD-Q4_K_XL");
+        assert_eq!(installed_ms.model.quant.label, "UD-Q4_K_M");
         assert_eq!(installed_ms.model.moeshift_experts_bytes, 3 * 256);
         let linked_entry = installed_ms.entry_path().expect("entry path");
         assert!(linked_entry.is_file());
         // Must not be a broken relative symlink when source came from HF cache.
         assert!(!linked_entry.symlink_metadata().unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::metadata(&linked_entry).unwrap().len(), xl_size);
+        assert_eq!(std::fs::metadata(&linked_entry).unwrap().len(), q4m_size);
 
         // 4. Sibling Splash folder is also reused for MoEShift exact matching.
-        let splash_dir = tmp.join("models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_M-splash");
-        let splash_entry = splash_dir.join("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf");
+        let splash_dir = tmp.join("models/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL-splash");
+        let splash_entry = splash_dir.join("UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf");
         let splash_size = write_minimal_qwen4_moe_gguf(&splash_entry);
         let splash_installed = InstalledModel {
-            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M:splash".into(),
+            id: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL:splash".into(),
             alias: "qwen4-35b-a3b-splash".into(),
             model: CatalogModel {
                 format: ModelFormat::Splash,
                 quant: crate::hub::QuantGroup {
-                    label: "UD-Q4_K_M".into(),
+                    label: "UD-Q4_K_XL".into(),
                     files: vec![hub::RemoteFile {
-                        path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M.gguf".into(),
+                        path: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into(),
                         size: splash_size,
                         sha256: None,
                     }],
