@@ -2516,6 +2516,15 @@ impl ChatWindow {
         cx.notify();
     }
 
+    /// Resolves a project-relative (or already absolute) path against the active chat root.
+    pub(super) fn absolute_project_path(&self, path: &str) -> Option<std::path::PathBuf> {
+        let p = std::path::Path::new(path);
+        if p.is_absolute() {
+            return Some(p.to_path_buf());
+        }
+        self.project_root().map(|root| root.join(p))
+    }
+
     // --- Global Expand/Collapse & In-Chat Transcript Find ---
 
     pub(super) fn work_group_ranges(&self) -> Vec<(usize, usize, usize)> {
@@ -3100,6 +3109,96 @@ pub(super) fn parse_file_patch(patch: &str) -> Vec<ParsedDiffRow> {
     }
 
     rows
+}
+
+/// Label for revealing a file in the platform's file manager.
+pub(super) const REVEAL_IN_FILE_MANAGER_LABEL: &str = if cfg!(target_os = "macos") {
+    "Show in Finder"
+} else if cfg!(windows) {
+    "Show in Explorer"
+} else {
+    "Show in File Manager"
+};
+
+/// Fills a right-click menu for a project file: view in the built-in viewer, open in the default
+/// app or code editor, reveal in Finder, and copy its path. `path` is project-relative (or
+/// absolute); all opening goes through `open_project_file`, so hidden-path rules and the
+/// "could run code" guard still apply.
+pub(super) fn build_file_context_menu(
+    mut menu: gpui_kit::component::menu::PopupMenu,
+    chat: Entity<ChatWindow>,
+    path: String,
+    cx: &App,
+) -> gpui_kit::component::menu::PopupMenu {
+    use gpui_kit::component::menu::PopupMenuItem;
+
+    let (editor_label, abs_path) = {
+        let this = chat.read(cx);
+        (
+            this.effective_editor_label(),
+            this.absolute_project_path(&path),
+        )
+    };
+
+    let item = |label: String, icon: IconName, how: &'static str| {
+        let chat = chat.clone();
+        let path = path.clone();
+        PopupMenuItem::new(label)
+            .icon(icon)
+            .on_click(move |_, _, cx| {
+                chat.update(cx, |this, cx| {
+                    if how == "viewer" {
+                        this.open_file_in_viewer(path.clone(), None, cx);
+                    } else {
+                        this.open_project_file(path.clone(), how, cx);
+                    }
+                });
+            })
+    };
+
+    // Deleted files (e.g. in the diff list) can only have their path copied.
+    let exists = abs_path.as_deref().is_some_and(|p| p.exists());
+    if exists {
+        menu = menu
+            .item(item("View in Files".into(), IconName::Eye, "viewer"))
+            .item(item(
+                "Open in Default App".into(),
+                IconName::ExternalLink,
+                "default",
+            ));
+        if let Some(ed) = editor_label {
+            menu = menu.item(item(format!("Open in {ed}"), IconName::Pencil, "editor"));
+        }
+        menu = menu
+            .separator()
+            .item(item(
+                REVEAL_IN_FILE_MANAGER_LABEL.into(),
+                IconName::FolderOpen,
+                "finder",
+            ))
+            .separator();
+    }
+    if let Some(abs) = abs_path {
+        let abs = abs.to_string_lossy().into_owned();
+        menu = menu.item(
+            PopupMenuItem::new("Copy Path")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(abs.clone()));
+                }),
+        );
+    }
+    if !std::path::Path::new(&path).is_absolute() {
+        let rel = path.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Copy Relative Path")
+                .icon(IconName::Copy)
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
+                }),
+        );
+    }
+    menu
 }
 
 #[cfg(test)]

@@ -801,7 +801,7 @@ impl ChatWindow {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(p.text)
-                                                                .child("Reveal in Finder"),
+                                                                .child(super::workspace::REVEAL_IN_FILE_MANAGER_LABEL),
                                                         ),
                                                 ),
                                         )
