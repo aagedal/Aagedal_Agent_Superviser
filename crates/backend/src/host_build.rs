@@ -1,15 +1,21 @@
-//! Host-level macOS build trigger (`mac_compiler`) for isolated Linux VM & sandboxed projects.
+//! Host-level native build trigger (`mac_compiler` on macOS, `windows_compiler` on Windows)
+//! for isolated VM & sandboxed projects.
 //!
-//! Lets an agent running inside an isolated Linux VM (or macOS Seatbelt sandbox) request a
-//! macOS-native compile/test command (`xcodebuild`, `swift build`, `cargo build`, etc.) without
-//! weakening the project's container isolation.
+//! Lets an agent running inside an isolated environment request a native host compile/test command
+//! (`xcodebuild`/`swift build`/`cargo build` on macOS; `cargo build`/`msbuild`/`dotnet build`/
+//! `cmake --build` on Windows) without weakening the project's isolation.
+//!
+//! **Platform exclusivity:**
+//! - macOS exposes **only** `mac_compiler` (`windows_compiler` is unavailable/denied).
+//! - Windows exposes **only** `windows_compiler` (`mac_compiler` is unavailable/denied).
+//! - Other platforms (e.g. Linux) expose neither tool.
 //!
 //! **Security invariants:**
 //! - **Always requires explicit user confirmation**: never auto-approved, even when a project
 //!   uses `Approvals::Never` or session auto-allow.
-//!   - In the built-in Entropy harness, `MacCompilerToolProvider` displays an interactive
-//!     confirmation card in Chat (`Run on macOS host` / `Deny`) and only executes if the user
-//!     clicks Run.
+//!   - In the built-in Entropy harness, `HostCompilerToolProvider` displays an interactive
+//!     confirmation card in Chat (`Run on macOS host` / `Run on Windows host` vs `Deny`) and only
+//!     executes if the user clicks Run.
 //!   - Over the Streamable HTTP MCP endpoint (`/projects/<id>/host-build/mcp`), requires both a
 //!     host-issued `McpEndpointKind::HostBuild` capability token AND a single-use explicit user
 //!     approval grant recorded when the user approves the ACP permission prompt.
@@ -28,7 +34,6 @@ use anyhow::{Context, bail};
 use entropy::{ApprovalPolicy, OutputCallback, ToolProvider, repair_tool_arguments};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use superviser_core::sandbox::seatbelt;
 use superviser_guard::Verdict;
 use tokio::sync::watch;
 
@@ -40,6 +45,7 @@ use crate::mcp_rpc::{
 use crate::state::{App, McpEndpointKind};
 
 pub const TOOL_MAC_COMPILER: &str = "mac_compiler";
+pub const TOOL_WINDOWS_COMPILER: &str = "windows_compiler";
 
 const MAX_COMMAND_LEN: usize = 4096;
 const MAX_OUTPUT_BYTES: usize = 128 * 1024;
@@ -47,8 +53,45 @@ const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
+/// Returns the native host compiler tool name for the current OS (`Some("mac_compiler")` on
+/// macOS, `Some("windows_compiler")` on Windows, `None` on other platforms).
+pub fn host_compiler_tool_name() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(TOOL_MAC_COMPILER)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(TOOL_WINDOWS_COMPILER)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Human-readable OS label for the active host compiler platform.
+pub fn host_platform_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "host"
+    }
+}
+
+fn approve_option_label() -> String {
+    format!("Run on {} host", host_platform_label())
+}
+
 #[derive(Debug, Deserialize)]
-struct MacCompilerArgs {
+struct HostCompilerArgs {
     command: String,
     #[serde(default)]
     reason: Option<String>,
@@ -58,7 +101,7 @@ struct MacCompilerArgs {
     timeout_secs: Option<u64>,
 }
 
-/// Result of executing a user-approved macOS host build command.
+/// Result of executing a user-approved native host build command.
 #[derive(Debug, Clone)]
 pub struct HostBuildResult {
     pub exit_code: i32,
@@ -69,19 +112,32 @@ pub struct HostBuildResult {
     pub elapsed_ms: u64,
 }
 
-/// JSON Schema definition for `mac_compiler` (shared between Entropy built-in and MCP).
-pub fn mac_compiler_tool_definition() -> Value {
-    json!({
+/// JSON Schema definition for the active platform's native host compiler tool (`mac_compiler` on
+/// macOS, `windows_compiler` on Windows, `None` on other platforms).
+pub fn host_compiler_tool_definition() -> Option<Value> {
+    let tool_name = host_compiler_tool_name()?;
+    let (description, command_desc) = match tool_name {
+        TOOL_MAC_COMPILER => (
+            "Request the user to run a macOS-native build, compile, or test command (such as `xcodebuild`, `swift build`, `swift test`, or macOS `cargo build`) directly on the macOS host while keeping the agent inside its isolated Linux VM/sandbox. Always prompts the user for explicit approval before executing.",
+            "Exact shell command to request on the macOS host (e.g. `swift build`, `xcodebuild -scheme App build`, `cargo check`).",
+        ),
+        TOOL_WINDOWS_COMPILER => (
+            "Request the user to run a Windows-native build, compile, or test command (such as `cargo build`, `msbuild`, `dotnet build`, or `cmake --build`) directly on the Windows host via PowerShell. Always prompts the user for explicit approval before executing.",
+            "Exact PowerShell command to request on the Windows host (e.g. `cargo check`, `dotnet build`, `msbuild /m`, `cmake --build build`).",
+        ),
+        _ => return None,
+    };
+    Some(json!({
         "type": "function",
         "function": {
-            "name": TOOL_MAC_COMPILER,
-            "description": "Request the user to run a macOS-native build, compile, or test command (such as `xcodebuild`, `swift build`, `swift test`, or macOS `cargo build`) directly on the macOS host while keeping the agent inside its isolated Linux VM/sandbox. Always prompts the user for explicit approval before executing.",
+            "name": tool_name,
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Exact shell command to request on the macOS host (e.g. `swift build`, `xcodebuild -scheme App build`, `cargo check`)."
+                        "description": command_desc
                     },
                     "reason": {
                         "type": "string",
@@ -99,7 +155,7 @@ pub fn mac_compiler_tool_definition() -> Value {
                 "required": ["command"]
             }
         }
-    })
+    }))
 }
 
 /// Validates and resolves `subdir` strictly beneath `project_root`, rejecting absolute paths,
@@ -131,7 +187,7 @@ pub fn resolve_host_build_cwd(project_root: &Path, subdir: Option<&str>) -> anyh
     Ok(canon_sub)
 }
 
-/// Validates raw `mac_compiler` command input.
+/// Validates raw host compiler command input.
 pub fn validate_host_build_command(command: &str) -> anyhow::Result<String> {
     let trimmed = command.trim();
     anyhow::ensure!(!trimmed.is_empty(), "command must not be empty");
@@ -143,8 +199,38 @@ pub fn validate_host_build_command(command: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Executes a user-approved command directly on the macOS host inside `cwd` with the user's
-/// login-shell `PATH` (so Xcode, Swift, Cargo, Homebrew, etc. work natively).
+fn build_host_shell_command(cwd: &Path, command: &str) -> anyhow::Result<std::process::Command> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::process::CommandExt;
+        let mut std_cmd = std::process::Command::new("/bin/zsh");
+        std_cmd
+            .args(["-c", command])
+            .current_dir(cwd)
+            .env("PATH", superviser_core::sandbox::seatbelt::login_path());
+        std_cmd.process_group(0);
+        Ok(std_cmd)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut std_cmd = std::process::Command::new("powershell.exe");
+        std_cmd
+            .args(["-NoProfile", "-NonInteractive", "-Command", command])
+            .current_dir(cwd)
+            .creation_flags(CREATE_NO_WINDOW);
+        Ok(std_cmd)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (cwd, command);
+        bail!("Host compiler tool is only available on macOS and Windows")
+    }
+}
+
+/// Executes a user-approved command directly on the native host (macOS `/bin/zsh` or Windows
+/// PowerShell) inside `cwd`.
 pub async fn execute_host_build_command(
     cwd: &Path,
     command: &str,
@@ -154,17 +240,7 @@ pub async fn execute_host_build_command(
 ) -> anyhow::Result<HostBuildResult> {
     let started = Instant::now();
     let timeout = Duration::from_secs(timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS));
-
-    let mut std_cmd = std::process::Command::new("/bin/zsh");
-    std_cmd
-        .args(["-c", command])
-        .current_dir(cwd)
-        .env("PATH", seatbelt::login_path());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        std_cmd.process_group(0);
-    }
+    let std_cmd = build_host_shell_command(cwd, command)?;
 
     let mut child = tokio::process::Command::from(std_cmd)
         .stdin(std::process::Stdio::null())
@@ -172,7 +248,7 @@ pub async fn execute_host_build_command(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("failed to spawn macOS host build shell")?;
+        .with_context(|| format!("failed to spawn {} host build shell", host_platform_label()))?;
     let pid = child.id();
 
     let stdout = child.stdout.take();
@@ -233,7 +309,7 @@ pub async fn execute_host_build_command(
         }
         _ = tokio::time::sleep(timeout) => {
             timed_out = true;
-            kill_process_group(pid);
+            kill_process_tree(pid);
             let _ = child.start_kill();
             let _ = child.wait().await;
             124
@@ -246,7 +322,7 @@ pub async fn execute_host_build_command(
             }
         } => {
             cancelled = true;
-            kill_process_group(pid);
+            kill_process_tree(pid);
             let _ = child.start_kill();
             let _ = child.wait().await;
             130
@@ -270,7 +346,7 @@ pub async fn execute_host_build_command(
     })
 }
 
-fn kill_process_group(pid: Option<u32>) {
+fn kill_process_tree(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid
         && p != 0
@@ -286,13 +362,25 @@ fn kill_process_group(pid: Option<u32>) {
                 .status();
         });
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    if let Some(p) = pid
+        && p != 0
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &p.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
     let _ = pid;
 }
 
 fn format_host_build_output(cwd: &Path, command: &str, res: &HostBuildResult) -> String {
     let mut header = format!(
-        "macOS host command completed (exit {}, {:.1}s)\nFolder: {}\nCommand: {}\n",
+        "{} host command completed (exit {}, {:.1}s)\nFolder: {}\nCommand: {}\n",
+        host_platform_label(),
         res.exit_code,
         res.elapsed_ms as f64 / 1000.0,
         cwd.display(),
@@ -312,8 +400,8 @@ fn format_host_build_output(cwd: &Path, command: &str, res: &HostBuildResult) ->
 }
 
 /// Interactive confirmation callback wired by `agent.rs` onto Chat's `UserQuestion` card so
-/// `mac_compiler` ALWAYS prompts the user directly (even under `Approvals::Never` or Session
-/// auto-approve).
+/// `mac_compiler` / `windows_compiler` ALWAYS prompts the user directly (even under
+/// `Approvals::Never` or Session auto-approve).
 pub type HostBuildConfirmFn = Arc<
     dyn Fn(
             String,
@@ -324,8 +412,9 @@ pub type HostBuildConfirmFn = Arc<
         + Sync,
 >;
 
-/// Built-in Entropy [`ToolProvider`] exposing `mac_compiler` on macOS Develop projects.
-pub struct MacCompilerToolProvider {
+/// Built-in Entropy [`ToolProvider`] exposing the active OS's native host compiler tool
+/// (`mac_compiler` on macOS, `windows_compiler` on Windows) on Develop projects.
+pub struct HostCompilerToolProvider {
     app: Arc<App>,
     project_name: String,
     project_root: PathBuf,
@@ -334,7 +423,7 @@ pub struct MacCompilerToolProvider {
     confirm: HostBuildConfirmFn,
 }
 
-impl MacCompilerToolProvider {
+impl HostCompilerToolProvider {
     pub fn new(
         app: Arc<App>,
         project_name: String,
@@ -354,7 +443,7 @@ impl MacCompilerToolProvider {
     }
 }
 
-fn user_approved_host_build(answer_json: &str) -> bool {
+fn user_approved_host_build(answer_json: &str, expected_label: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(answer_json) else {
         return false;
     };
@@ -370,23 +459,23 @@ fn user_approved_host_build(answer_json: &str) -> bool {
                 .is_some_and(|sel| {
                     sel.iter()
                         .filter_map(Value::as_str)
-                        .any(|s| s.eq_ignore_ascii_case("Run on macOS host"))
+                        .any(|s| s.eq_ignore_ascii_case(expected_label))
                 })
                 || item
                     .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("Run on macOS host"))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(expected_label))
         });
     }
     false
 }
 
-impl ToolProvider for MacCompilerToolProvider {
+impl ToolProvider for HostCompilerToolProvider {
     fn definitions(&self) -> Vec<Value> {
-        vec![mac_compiler_tool_definition()]
+        host_compiler_tool_definition().into_iter().collect()
     }
 
     fn handles(&self, name: &str) -> bool {
-        name == TOOL_MAC_COMPILER
+        host_compiler_tool_name().is_some_and(|active| name == active)
     }
 
     // Confirmation is enforced unconditionally inside `run()` via an explicit interactive Chat
@@ -397,25 +486,36 @@ impl ToolProvider for MacCompilerToolProvider {
 
     fn run(
         &self,
-        _name: &str,
+        name: &str,
         arguments: &str,
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        let called_name = name.to_string();
         let raw_args = arguments.to_string();
         Box::pin(async move {
+            let Some(active_tool) = host_compiler_tool_name() else {
+                return "Host compiler tool is unavailable on this platform.".into();
+            };
+            if called_name != active_tool {
+                return format!(
+                    "Tool `{called_name}` is not available on {}.",
+                    host_platform_label()
+                );
+            }
+            let platform = host_platform_label();
             let repaired = repair_tool_arguments(&raw_args);
-            let parsed: MacCompilerArgs = match serde_json::from_str(&repaired) {
+            let parsed: HostCompilerArgs = match serde_json::from_str(&repaired) {
                 Ok(v) => v,
-                Err(e) => return format!("Invalid mac_compiler arguments: {e}"),
+                Err(e) => return format!("Invalid {active_tool} arguments: {e}"),
             };
             let command = match validate_host_build_command(&parsed.command) {
                 Ok(c) => c,
-                Err(e) => return format!("Invalid mac_compiler command: {e}"),
+                Err(e) => return format!("Invalid {active_tool} command: {e}"),
             };
             let cwd = match resolve_host_build_cwd(&self.project_root, parsed.subdir.as_deref()) {
                 Ok(c) => c,
-                Err(e) => return format!("Invalid mac_compiler directory: {e}"),
+                Err(e) => return format!("Invalid {active_tool} directory: {e}"),
             };
             let timeout_secs = parsed
                 .timeout_secs
@@ -429,12 +529,13 @@ impl ToolProvider for MacCompilerToolProvider {
                 .map(|r| format!("\nReason: {r}"))
                 .unwrap_or_default();
 
+            let approve_label = approve_option_label();
             let question = UserQuestionItem {
                 question: format!(
-                    "Run macOS host build command?\nCommand: {command}\nFolder: {}{reason_line}",
+                    "Run {platform} host build command?\nCommand: {command}\nFolder: {}{reason_line}",
                     cwd.display()
                 ),
-                options: vec!["Run on macOS host".into(), "Deny".into()],
+                options: vec![approve_label.clone(), "Deny".into()],
                 multi_select: false,
             };
 
@@ -445,36 +546,38 @@ impl ToolProvider for MacCompilerToolProvider {
             )
             .await;
 
-            if !user_approved_host_build(&answer) {
+            if !user_approved_host_build(&answer, &approve_label) {
                 self.app.record_security_alert(
                     Verdict::Blocked,
-                    TOOL_MAC_COMPILER,
+                    active_tool,
                     command.clone(),
-                    "User declined macOS host build request".into(),
+                    format!("User declined {platform} host build request"),
                     Some(self.project_name.clone()),
                     "host-build",
                 );
-                return "User declined the macOS host build request. Command was not run.".into();
+                return format!(
+                    "User declined the {platform} host build request. Command was not run."
+                );
             }
 
             self.app.record_security_alert(
                 Verdict::Passed,
-                TOOL_MAC_COMPILER,
+                active_tool,
                 command.clone(),
-                format!("User approved macOS host build in {}", cwd.display()),
+                format!("User approved {platform} host build in {}", cwd.display()),
                 Some(self.project_name.clone()),
                 "host-build",
             );
             self.bus.emit(AppEvent::Chat(ChatEvent::Notice {
                 chat: self.chat_id.clone(),
-                text: format!("Running approved macOS host command: `{command}`"),
+                text: format!("Running approved {platform} host command: `{command}`"),
             }));
 
             match execute_host_build_command(&cwd, &command, timeout_secs, Some(cancel), on_output)
                 .await
             {
                 Ok(res) => format_host_build_output(&cwd, &command, &res),
-                Err(e) => format!("Failed to run macOS host command: {e:#}"),
+                Err(e) => format!("Failed to run {platform} host command: {e:#}"),
             }
         })
     }
@@ -482,8 +585,9 @@ impl ToolProvider for MacCompilerToolProvider {
 
 /// Handles stateless Streamable HTTP MCP JSON-RPC requests for `/projects/<id>/host-build/mcp`.
 ///
-/// Requires BOTH a valid host-issued `McpEndpointKind::HostBuild` capability token AND a
-/// single-use explicit user approval grant recorded when the user approves `mac_compiler` in Chat.
+/// Only advertises and accepts the current platform's tool (`mac_compiler` on macOS,
+/// `windows_compiler` on Windows) and requires BOTH a valid host-issued
+/// `McpEndpointKind::HostBuild` capability token AND a single-use explicit user approval grant.
 pub async fn handle_host_build_mcp_jsonrpc(
     app: &Arc<App>,
     project_id: Option<&str>,
@@ -507,6 +611,14 @@ pub async fn handle_host_build_mcp_jsonrpc(
         McpParseOutcome::Response(resp) => return resp,
     };
 
+    let Some(active_tool) = host_compiler_tool_name() else {
+        return mcp_err(
+            &req.id,
+            -32000,
+            "Host compiler tool is only available on macOS and Windows.",
+        );
+    };
+
     let Some(project) = app.project(&pid) else {
         return mcp_err(&req.id, -32000, "Project no longer exists.");
     };
@@ -514,7 +626,7 @@ pub async fn handle_host_build_mcp_jsonrpc(
         return mcp_err(
             &req.id,
             -32000,
-            "mac_compiler is unavailable in Office/Desk mode or when commands are disabled.",
+            format!("{active_tool} is unavailable in Office/Desk mode or when commands are disabled."),
         );
     }
 
@@ -535,17 +647,17 @@ pub async fn handle_host_build_mcp_jsonrpc(
         }
         "ping" => mcp_ok(&req.id, json!({})),
         "tools/list" => {
-            let schema = mac_compiler_tool_definition();
-            mcp_ok(
-                &req.id,
-                json!({
-                    "tools": [{
-                        "name": TOOL_MAC_COMPILER,
+            let tools: Vec<Value> = host_compiler_tool_definition()
+                .into_iter()
+                .map(|schema| {
+                    json!({
+                        "name": active_tool,
                         "description": schema["function"]["description"],
                         "inputSchema": schema["function"]["parameters"]
-                    }]
-                }),
-            )
+                    })
+                })
+                .collect();
+            mcp_ok(&req.id, json!({ "tools": tools }))
         }
         "tools/call" => {
             let tool_name = req
@@ -553,8 +665,15 @@ pub async fn handle_host_build_mcp_jsonrpc(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if tool_name != TOOL_MAC_COMPILER {
-                return mcp_err(&req.id, -32602, format!("Unknown tool `{tool_name}`"));
+            if tool_name != active_tool {
+                return mcp_err(
+                    &req.id,
+                    -32602,
+                    format!(
+                        "Tool `{tool_name}` is not available on {} (expected `{active_tool}`).",
+                        host_platform_label()
+                    ),
+                );
             }
 
             // Require an explicit user approval grant recorded by Chat's ACP permission prompt
@@ -563,29 +682,33 @@ pub async fn handle_host_build_mcp_jsonrpc(
             let approved = app.mcp_caps.consume_approval(
                 &pid,
                 &session_id,
-                TOOL_MAC_COMPILER,
+                active_tool,
                 Some(pid.as_str()),
                 true,
             );
             if !approved {
                 app.record_security_alert(
                     Verdict::Blocked,
-                    TOOL_MAC_COMPILER,
+                    active_tool,
                     "MCP call without explicit user approval".into(),
-                    "mac_compiler requires explicit user approval in Chat for every invocation"
-                        .into(),
+                    format!(
+                        "{active_tool} requires explicit user approval in Chat for every invocation"
+                    ),
                     Some(project.name.clone()),
                     "host-build-mcp",
                 );
                 return mcp_tool_text(
                     &req.id,
-                    "Blocked: mac_compiler requires explicit user approval in Chat before running on the macOS host.",
+                    format!(
+                        "Blocked: {active_tool} requires explicit user approval in Chat before running on the {} host.",
+                        host_platform_label()
+                    ),
                     true,
                 );
             }
 
             let args_val = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let parsed: MacCompilerArgs = match serde_json::from_value(args_val) {
+            let parsed: HostCompilerArgs = match serde_json::from_value(args_val) {
                 Ok(v) => v,
                 Err(e) => return mcp_tool_text(&req.id, format!("Invalid arguments: {e}"), true),
             };
@@ -607,11 +730,12 @@ pub async fn handle_host_build_mcp_jsonrpc(
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
                 .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
 
+            let platform = host_platform_label();
             app.record_security_alert(
                 Verdict::Passed,
-                TOOL_MAC_COMPILER,
+                active_tool,
                 command.clone(),
-                format!("User approved macOS host build via MCP in {}", cwd.display()),
+                format!("User approved {platform} host build via MCP in {}", cwd.display()),
                 Some(project.name.clone()),
                 "host-build-mcp",
             );
@@ -627,7 +751,7 @@ pub async fn handle_host_build_mcp_jsonrpc(
                 }
                 Err(e) => mcp_tool_text(
                     &req.id,
-                    format!("Failed to run macOS host command: {e:#}"),
+                    format!("Failed to run {platform} host command: {e:#}"),
                     true,
                 ),
             }
@@ -639,6 +763,31 @@ pub async fn handle_host_build_mcp_jsonrpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn platform_exposes_only_matching_host_compiler_tool() {
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(host_compiler_tool_name(), Some(TOOL_MAC_COMPILER));
+            assert_eq!(
+                host_compiler_tool_definition().unwrap()["function"]["name"],
+                TOOL_MAC_COMPILER
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(host_compiler_tool_name(), Some(TOOL_WINDOWS_COMPILER));
+            assert_eq!(
+                host_compiler_tool_definition().unwrap()["function"]["name"],
+                TOOL_WINDOWS_COMPILER
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(host_compiler_tool_name(), None);
+            assert!(host_compiler_tool_definition().is_none());
+        }
+    }
 
     #[test]
     fn resolves_subdir_strictly_within_project_root() {
@@ -674,14 +823,30 @@ mod tests {
     #[test]
     fn parses_user_approval_card_response_strictly() {
         assert!(user_approved_host_build(
-            r#"{"answers":[{"selected":["Run on macOS host"]}]}"#
+            r#"{"answers":[{"selected":["Run on macOS host"]}]}"#,
+            "Run on macOS host"
+        ));
+        assert!(user_approved_host_build(
+            r#"{"answers":[{"selected":["Run on Windows host"]}]}"#,
+            "Run on Windows host"
         ));
         assert!(!user_approved_host_build(
-            r#"{"answers":[{"selected":["Deny"]}]}"#
+            r#"{"answers":[{"selected":["Run on macOS host"]}]}"#,
+            "Run on Windows host"
         ));
-        assert!(!user_approved_host_build(r#"{"skipped":true}"#));
-        assert!(!user_approved_host_build(r#"{"cancelled":true}"#));
-        assert!(!user_approved_host_build("not json"));
+        assert!(!user_approved_host_build(
+            r#"{"answers":[{"selected":["Deny"]}]}"#,
+            "Run on macOS host"
+        ));
+        assert!(!user_approved_host_build(
+            r#"{"skipped":true}"#,
+            "Run on macOS host"
+        ));
+        assert!(!user_approved_host_build(
+            r#"{"cancelled":true}"#,
+            "Run on macOS host"
+        ));
+        assert!(!user_approved_host_build("not json", "Run on macOS host"));
     }
 
     #[test]

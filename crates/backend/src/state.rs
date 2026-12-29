@@ -4002,8 +4002,9 @@ impl App {
         Some(base_url.replacen("/pr/mcp", "/automations/mcp", 1))
     }
 
-    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for `mac_compiler`
-    /// (`/projects/<id>/host-build/mcp`), available on macOS Develop projects with commands enabled.
+    /// URL of the guard's built-in stateless Streamable HTTP MCP endpoint for the active OS's
+    /// native host compiler tool (`mac_compiler` on macOS, `windows_compiler` on Windows) at
+    /// `/projects/<id>/host-build/mcp`, available on Develop projects with commands enabled.
     pub fn host_build_mcp_url(
         &self,
         project_id: &str,
@@ -4011,9 +4012,7 @@ impl App {
         session_id: Option<&str>,
         in_linux_vm: bool,
     ) -> Option<String> {
-        if !cfg!(target_os = "macos") {
-            return None;
-        }
+        crate::host_build::host_compiler_tool_name()?;
         let proj = self.project(project_id)?;
         if proj.prefers_desk_mode() || !proj.allows("commands") {
             return None;

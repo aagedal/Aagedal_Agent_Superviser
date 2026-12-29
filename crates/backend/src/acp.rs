@@ -1371,6 +1371,8 @@ impl Launch {
                         "automation_run_now",
                         "superviser-host-build_mac_compiler",
                         "mac_compiler",
+                        "superviser-host-build_windows_compiler",
+                        "windows_compiler",
                     ] {
                         perm.insert(key.into(), json!("ask"));
                     }
@@ -3360,9 +3362,9 @@ fn extract_mcp_approval_target(
     {
         return Some((pr_tool.to_string(), Some(caller_project_id.to_string())));
     }
-    if is_superviser_host_build_tool(&lower) {
+    if let Some(host_build_tool) = match_superviser_host_build_tool(&lower) {
         return Some((
-            crate::host_build::TOOL_MAC_COMPILER.to_string(),
+            host_build_tool.to_string(),
             Some(caller_project_id.to_string()),
         ));
     }
@@ -4488,13 +4490,22 @@ fn is_superviser_pr_tool(tool_name: &str) -> bool {
         || is_prefixed_superviser_pr_write_tool(&lower)
 }
 
-fn is_superviser_host_build_tool(tool_name: &str) -> bool {
+fn match_superviser_host_build_tool(tool_name: &str) -> Option<&'static str> {
     let lower = tool_name.trim().to_ascii_lowercase();
-    lower == crate::host_build::TOOL_MAC_COMPILER
-        || lower.ends_with(&format!("_{}", crate::host_build::TOOL_MAC_COMPILER))
-        || lower.ends_with(&format!("/{}", crate::host_build::TOOL_MAC_COMPILER))
-        || lower.ends_with(&format!(":{}", crate::host_build::TOOL_MAC_COMPILER))
-        || lower.ends_with(&format!(".{}", crate::host_build::TOOL_MAC_COMPILER))
+    for &candidate in &[
+        crate::host_build::TOOL_MAC_COMPILER,
+        crate::host_build::TOOL_WINDOWS_COMPILER,
+    ] {
+        if lower == candidate
+            || lower.ends_with(&format!("_{candidate}"))
+            || lower.ends_with(&format!("/{candidate}"))
+            || lower.ends_with(&format!(":{candidate}"))
+            || lower.ends_with(&format!(".{candidate}"))
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -4537,13 +4548,23 @@ fn evaluate_external_permission_with_explicit_name(
             return ApprovalDecision::Allow;
         }
     }
-    if is_superviser_host_build_tool(tool_name) {
-        if project.prefers_desk_mode() || !project.allows("commands") {
+    if let Some(requested_tool) = match_superviser_host_build_tool(tool_name) {
+        if crate::host_build::host_compiler_tool_name() != Some(requested_tool) {
             return ApprovalDecision::Deny {
-                reason: "mac_compiler is unavailable in Office/Desk mode or when commands are disabled.".into(),
+                reason: format!(
+                    "{requested_tool} is not available on {}.",
+                    crate::host_build::host_platform_label()
+                ),
             };
         }
-        // Always prompt the user in Chat before running a command on the macOS host — even under
+        if project.prefers_desk_mode() || !project.allows("commands") {
+            return ApprovalDecision::Deny {
+                reason: format!(
+                    "{requested_tool} is unavailable in Office/Desk mode or when commands are disabled."
+                ),
+            };
+        }
+        // Always prompt the user in Chat before running a command on the host — even under
         // `ApprovalPolicy::Never`!
         return ApprovalDecision::Ask;
     }
@@ -6163,10 +6184,11 @@ mod tests {
     }
 
     #[test]
-    fn mac_compiler_always_requires_user_approval_and_is_denied_in_office_mode() {
+    fn host_compiler_tool_is_platform_exclusive_always_asks_and_denied_in_office_mode() {
         let mut dev_proj = Project::new(PathBuf::from("/tmp/dev-app"));
         dev_proj.approvals = Approvals::Never;
-        let decision = evaluate_external_permission_with_explicit_name(
+
+        let mac_decision = evaluate_external_permission_with_explicit_name(
             &dev_proj,
             "superviser-host-build_mac_compiler",
             r#"{"command":"swift build"}"#,
@@ -6174,21 +6196,46 @@ mod tests {
             ApprovalPolicy::Never,
             true,
         );
-        assert_eq!(decision, ApprovalDecision::Ask);
-
-        let office_proj = Project::new_with_kind(
-            PathBuf::from("/tmp/office-notes"),
-            superviser_core::project::ProjectKind::Office,
-            superviser_core::project::ProjectDefaults::default(),
-        );
-        let office_decision = evaluate_external_permission_with_explicit_name(
-            &office_proj,
-            "mac_compiler",
-            r#"{"command":"swift build"}"#,
+        let win_decision = evaluate_external_permission_with_explicit_name(
+            &dev_proj,
+            "superviser-host-build_windows_compiler",
+            r#"{"command":"cargo build"}"#,
             entropy::ApprovalRules::default(),
             ApprovalPolicy::Never,
             true,
         );
-        assert!(matches!(office_decision, ApprovalDecision::Deny { .. }));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mac_decision, ApprovalDecision::Ask);
+            assert!(matches!(win_decision, ApprovalDecision::Deny { .. }));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(matches!(mac_decision, ApprovalDecision::Deny { .. }));
+            assert_eq!(win_decision, ApprovalDecision::Ask);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert!(matches!(mac_decision, ApprovalDecision::Deny { .. }));
+            assert!(matches!(win_decision, ApprovalDecision::Deny { .. }));
+        }
+
+        if let Some(active_tool) = crate::host_build::host_compiler_tool_name() {
+            let office_proj = Project::new_with_kind(
+                PathBuf::from("/tmp/office-notes"),
+                superviser_core::project::ProjectKind::Office,
+                superviser_core::project::ProjectDefaults::default(),
+            );
+            let office_decision = evaluate_external_permission_with_explicit_name(
+                &office_proj,
+                active_tool,
+                r#"{"command":"cargo build"}"#,
+                entropy::ApprovalRules::default(),
+                ApprovalPolicy::Never,
+                true,
+            );
+            assert!(matches!(office_decision, ApprovalDecision::Deny { .. }));
+        }
     }
 }
