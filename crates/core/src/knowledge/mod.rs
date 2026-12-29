@@ -586,35 +586,39 @@ impl KnowledgeStore {
 
     /// Plans whether an update of `incoming_bytes` for `key` fits alongside the existing copy or
     /// requires removing old managed snapshots first.
+    ///
+    /// `needed_bytes` includes the same spare margin `download_zim` insists on, so a
+    /// delete-first plan never removes the old copy only for the download to refuse to start.
     pub fn plan_update_disk_space(
         &self,
         key: &str,
         incoming_bytes: u64,
         free_bytes: u64,
     ) -> DiskSwapPlan {
-        if incoming_bytes <= free_bytes {
+        let needed_bytes = incoming_bytes.saturating_add(download::SPARE_DISK_BYTES);
+        if needed_bytes <= free_bytes {
             return DiskSwapPlan::FitsAlongside {
                 free_bytes,
-                needed_bytes: incoming_bytes,
+                needed_bytes,
             };
         }
         if self.state.settings.keep_old_versions {
             return DiskSwapPlan::InsufficientSpace {
                 free_bytes,
-                needed_bytes: incoming_bytes,
+                needed_bytes,
             };
         }
         let old_bytes = self.library(key).map_or(0, InstalledLibrary::total_bytes);
-        if free_bytes.saturating_add(old_bytes) >= incoming_bytes && old_bytes > 0 {
+        if free_bytes.saturating_add(old_bytes) >= needed_bytes && old_bytes > 0 {
             DiskSwapPlan::NeedsDeleteFirst {
                 old_bytes,
                 free_bytes,
-                needed_bytes: incoming_bytes,
+                needed_bytes,
             }
         } else {
             DiskSwapPlan::InsufficientSpace {
                 free_bytes,
-                needed_bytes: incoming_bytes,
+                needed_bytes,
             }
         }
     }
@@ -1530,11 +1534,12 @@ mod tests {
             )
             .unwrap();
 
+        let needed = 55 * gb + download::SPARE_DISK_BYTES;
         assert_eq!(
             store.plan_update_disk_space("wiki_all", 55 * gb, 80 * gb),
             DiskSwapPlan::FitsAlongside {
                 free_bytes: 80 * gb,
-                needed_bytes: 55 * gb,
+                needed_bytes: needed,
             }
         );
         assert_eq!(
@@ -1542,7 +1547,25 @@ mod tests {
             DiskSwapPlan::NeedsDeleteFirst {
                 old_bytes: 52 * gb,
                 free_bytes: 20 * gb,
-                needed_bytes: 55 * gb,
+                needed_bytes: needed,
+            }
+        );
+        // Free space that covers the archive but not the download's spare margin is not enough
+        // to fit alongside, and deleting the old copy (52 GB + 3.2 GB free) would still fall short.
+        assert_eq!(
+            store.plan_update_disk_space("wiki_all", 55 * gb, 55 * gb + 1),
+            DiskSwapPlan::NeedsDeleteFirst {
+                old_bytes: 52 * gb,
+                free_bytes: 55 * gb + 1,
+                needed_bytes: needed,
+            }
+        );
+        let free = 3 * gb + gb / 5;
+        assert_eq!(
+            store.plan_update_disk_space("wiki_all", 55 * gb, free),
+            DiskSwapPlan::InsufficientSpace {
+                free_bytes: free,
+                needed_bytes: needed,
             }
         );
         // When keep_old_versions is true, we never suggest deleting the old copy.
@@ -1551,7 +1574,7 @@ mod tests {
             store.plan_update_disk_space("wiki_all", 55 * gb, 20 * gb),
             DiskSwapPlan::InsufficientSpace {
                 free_bytes: 20 * gb,
-                needed_bytes: 55 * gb,
+                needed_bytes: needed,
             }
         );
 

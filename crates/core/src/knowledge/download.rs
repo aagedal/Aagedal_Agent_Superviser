@@ -12,7 +12,8 @@ use super::opds::{self, Metalink};
 use crate::hub;
 use crate::installed;
 
-const SPARE_DISK_BYTES: u64 = 512 * 1024 * 1024;
+/// Free space a download must leave behind; `KnowledgeStore::plan_update_disk_space` uses it too.
+pub(crate) const SPARE_DISK_BYTES: u64 = 512 * 1024 * 1024;
 
 fn download_lock(dest: &Path) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
