@@ -2058,6 +2058,29 @@ impl ChatWindow {
                         cx.notify();
                         return true;
                     }
+                    "3" if !mods.shift => {
+                        if superviser_core::sandbox::backend(
+                            superviser_core::sandbox::Isolation::LinuxVm,
+                        )
+                        .available()
+                        .is_ok()
+                        {
+                            self.new_project_isolation =
+                                superviser_core::sandbox::Isolation::LinuxVm;
+                            self.new_project_name_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                    "4" if !mods.shift => {
+                        self.new_project_isolation =
+                            superviser_core::sandbox::Isolation::MacosSandbox;
+                        self.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                        return true;
+                    }
                     "o" => {
                         self.choose_existing_project_folder_in_modal(window, cx);
                         return true;
@@ -3283,6 +3306,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.new_project_kind = kind;
+        self.new_project_isolation = self.backend.app.project_defaults().isolation;
         self.close_all_header_popovers();
         self.active_modal = Some(ActiveModal::NewProject {
             error: None,
@@ -3318,7 +3342,11 @@ impl ChatWindow {
             return;
         }
         let app = self.backend.app.clone();
-        match app.create_project_for_kind(self.new_project_kind, &name) {
+        match app.create_project_for_kind_with_isolation(
+            self.new_project_kind,
+            &name,
+            Some(self.new_project_isolation),
+        ) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
                 self.active_modal = None;
@@ -3370,7 +3398,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let app = self.backend.app.clone();
-        match app.project_for_folder_with_kind(&folder, self.new_project_kind) {
+        match app.project_for_folder_with_kind_and_isolation(
+            &folder,
+            self.new_project_kind,
+            Some(self.new_project_isolation),
+        ) {
             Ok(project) => {
                 cx.global::<crate::windows::AppGlobals>().refresh_tray();
                 self.active_modal = None;

@@ -4727,6 +4727,191 @@ impl ChatWindow {
                                             ),
                                     ),
                             )
+                            // Isolation quick-select: Linux VM (default when available) vs macOS Sandbox
+                            .child({
+                                let iso = self.new_project_isolation;
+                                let vm_avail = superviser_core::sandbox::backend(
+                                    superviser_core::sandbox::Isolation::LinuxVm,
+                                )
+                                .available();
+                                let vm_ok = vm_avail.is_ok();
+                                let vm_unavail_hint = vm_avail.err();
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("Isolation"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.muted)
+                                                    .child(if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                        "Full container isolation · mac_compiler available for host builds"
+                                                    } else {
+                                                        "Hardened Seatbelt ($HOME read-allowlist) · native macOS tools"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .id("modal-proj-iso-linux")
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .gap_0p5()
+                                                    .rounded(px(8.0))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        },
+                                                    )
+                                                    .bg(
+                                                        if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.surface_subtle
+                                                        },
+                                                    )
+                                                    .when(!vm_ok, |d| d.opacity(0.55))
+                                                    .when(vm_ok, |d| {
+                                                        d.cursor_pointer().on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.new_project_isolation =
+                                                                    superviser_core::sandbox::Isolation::LinuxVm;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_1()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::Container)
+                                                                            .size(px(12.0))
+                                                                            .text_color(if iso == superviser_core::sandbox::Isolation::LinuxVm {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(p.text)
+                                                                            .child("Linux VM"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family(crate::design::font::MONO)
+                                                                    .text_color(p.muted)
+                                                                    .child("⌘3"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .child(
+                                                                vm_unavail_hint
+                                                                    .unwrap_or_else(|| "Strongest privacy (default)".into()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .id("modal-proj-iso-macos")
+                                                    .flex_1()
+                                                    .p_2()
+                                                    .gap_0p5()
+                                                    .cursor_pointer()
+                                                    .rounded(px(8.0))
+                                                    .border_1()
+                                                    .border_color(
+                                                        if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                            p.accent
+                                                        } else {
+                                                            p.line
+                                                        },
+                                                    )
+                                                    .bg(
+                                                        if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                            p.accent.opacity(0.10)
+                                                        } else {
+                                                            p.surface_subtle
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.new_project_isolation =
+                                                            superviser_core::sandbox::Isolation::MacosSandbox;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_1()
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_1()
+                                                                    .items_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::ShieldCheck)
+                                                                            .size(px(12.0))
+                                                                            .text_color(if iso == superviser_core::sandbox::Isolation::MacosSandbox {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                            .text_color(p.text)
+                                                                            .child("macOS Sandbox"),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family(crate::design::font::MONO)
+                                                                    .text_color(p.muted)
+                                                                    .child("⌘4"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.muted)
+                                                            .child("Xcode, Swift & macOS builds"),
+                                                    ),
+                                            ),
+                                    )
+                            })
                             // Primary option: create new folder in ~/Developer or ~/Documents
                             .child(
                                 v_flex()
