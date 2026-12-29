@@ -1240,8 +1240,8 @@ pub fn sanitize_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn decode_basic_html_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // `&amp;` goes last so an escaped entity (`&amp;lt;`) decodes once, to `&lt;`, not to `<`.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
@@ -1253,6 +1253,7 @@ fn decode_basic_html_entities(s: &str) -> String {
         .replace("&#8221;", "\"")
         .replace("&#8211;", "–")
         .replace("&#8212;", "—")
+        .replace("&amp;", "&")
 }
 
 fn parse_feed_timestamp(raw: &str) -> Option<i64> {
@@ -1385,6 +1386,13 @@ pub fn wmo_weather_description(code: u16) -> &'static str {
 mod tests {
     use super::*;
     use std::net::Ipv6Addr;
+
+    #[test]
+    fn html_entities_decode_exactly_once() {
+        assert_eq!(decode_basic_html_entities("a &lt;b&gt; &amp; c"), "a <b> & c");
+        assert_eq!(decode_basic_html_entities("literal &amp;lt;tag&amp;gt;"), "literal &lt;tag&gt;");
+        assert_eq!(decode_basic_html_entities("&amp;amp;"), "&amp;");
+    }
 
     #[test]
     fn parses_rss2_rdf_and_atom_feeds_and_strips_html() {
