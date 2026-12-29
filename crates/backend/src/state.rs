@@ -582,6 +582,10 @@ pub struct Settings {
     /// Optional per-role default agent targets (`Code`, `Review`, `Plan`) for advanced users.
     #[serde(default)]
     pub agent_roles: crate::threads::AgentRolesConfig,
+    /// Global master switch for MCP servers (`~/.config/entropy/config.toml` and trusted project
+    /// `.entropy/config.toml`). Off by default for privacy, security, and lean context windows.
+    #[serde(default)]
+    pub mcp_enabled: bool,
     /// Optional global custom instructions appended to the built-in agent's system prompt.
     #[serde(default)]
     pub custom_system_prompt: String,
@@ -674,6 +678,7 @@ impl Default for Settings {
             egress_allow_package_registries: true,
             alert_on_harness_binary_drift: true,
             agent_roles: crate::threads::AgentRolesConfig::default(),
+            mcp_enabled: false,
             custom_system_prompt: String::new(),
             global_scripts: Vec::new(),
             worktree_auto_cleanup_days: default_worktree_auto_cleanup_days(),
@@ -1397,6 +1402,8 @@ pub struct App {
     pub feeds: Arc<crate::feeds::FeedsManager>,
     /// Local speech-to-text models (Cohere Transcribe 2.0, Parakeet V3, Whisper, Miskal, Silero VAD), file transcription, and live meeting capture.
     pub speech: Arc<crate::speech::SpeechManager>,
+    /// Native full-duplex Omni-modal engine (`MiniCPM-o 5.5` via `llama-omni-server`, TTS off).
+    pub omni: Arc<crate::omni_duplex::OmniDuplexManager>,
     /// Background GitHub PR watcher, CI poller, and auto-fix / auto-merge coordinator.
     pub pr_watcher: Arc<crate::pr_watch::PrWatcher>,
     /// Scheduled automations store and background task scheduler.
@@ -1847,6 +1854,10 @@ impl App {
             paths.clone(),
             bus.clone(),
         ));
+        let omni = Arc::new(crate::omni_duplex::OmniDuplexManager::new(
+            paths.clone(),
+            bus.clone(),
+        ));
         let local_http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -1967,6 +1978,7 @@ impl App {
             knowledge,
             feeds,
             speech,
+            omni,
             pr_watcher,
             automations,
             threads: Arc::new(crate::threads::ThreadCoordinator::new()),
@@ -7992,6 +8004,46 @@ impl App {
         self.settings.lock().unwrap().custom_system_prompt.clone()
     }
 
+    /// Global master switch for MCP servers (off by default).
+    pub fn mcp_enabled(&self) -> bool {
+        self.settings.lock().unwrap().mcp_enabled
+    }
+
+    /// Enables or disables MCP servers globally across all projects and invalidates warm caches.
+    pub fn set_mcp_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.settings.lock().unwrap().mcp_enabled = enabled;
+        self.save_settings()?;
+        self.chats.invalidate_all_mcp();
+        self.bus.emit(AppEvent::Projects);
+        Ok(())
+    }
+
+    /// Toggles a named MCP server on or off for `project_id` (and enables the global MCP master
+    /// switch automatically when turning a server on from the Chat `+` quick menu).
+    pub fn toggle_project_mcp_server(
+        &self,
+        project_id: &str,
+        server_name: &str,
+        enable: bool,
+    ) -> anyhow::Result<()> {
+        {
+            let mut s = self.settings.lock().unwrap();
+            if enable {
+                s.mcp_enabled = true;
+            }
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == project_id) {
+                proj.mcp_off.retain(|m| m != server_name);
+                if !enable {
+                    proj.mcp_off.push(server_name.to_string());
+                }
+            }
+        }
+        self.save_settings()?;
+        self.chats.invalidate_mcp_project(project_id);
+        self.bus.emit(AppEvent::Projects);
+        Ok(())
+    }
+
     /// Saves global custom instructions for the built-in agent.
     pub fn set_custom_system_prompt(&self, prompt: String) -> anyhow::Result<()> {
         self.settings.lock().unwrap().custom_system_prompt = prompt.trim().to_string();
@@ -8118,24 +8170,43 @@ impl App {
     /// running model (matched by id or alias, or the first running model when `None`), falling
     /// back to `1`.
     pub fn running_parallel_slots(&self, model_id_or_alias: Option<&str>) -> usize {
-        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        let picked = match model_id_or_alias {
-            Some(target) => models
-                .iter()
-                .find(|m| {
-                    matches!(m.state, LoadState::Running { .. })
-                        && (m.id == target || m.alias.eq_ignore_ascii_case(target))
-                })
-                .or_else(|| {
-                    models
-                        .iter()
-                        .find(|m| matches!(m.state, LoadState::Running { .. }))
-                }),
-            None => models
-                .iter()
-                .find(|m| matches!(m.state, LoadState::Running { .. })),
+        self.model_concurrency_info(model_id_or_alias).1
+    }
+
+    /// Returns `(active_calls, parallel_slots)` for the specified running model (matched by id or
+    /// alias, or the first running model when `None`), falling back to `(0, 1)`.
+    pub fn model_concurrency_info(&self, model_id_or_alias: Option<&str>) -> (usize, usize) {
+        let picked = {
+            let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+            match model_id_or_alias {
+                Some(target) => models
+                    .iter()
+                    .find(|m| {
+                        matches!(m.state, LoadState::Running { .. })
+                            && (m.id == target || m.alias.eq_ignore_ascii_case(target))
+                    })
+                    .or_else(|| {
+                        models
+                            .iter()
+                            .find(|m| matches!(m.state, LoadState::Running { .. }))
+                    }),
+                None => models
+                    .iter()
+                    .find(|m| matches!(m.state, LoadState::Running { .. })),
+            }
+            .map(|m| (m.id.clone(), m.parallel.max(1) as usize))
         };
-        picked.map(|m| m.parallel.max(1) as usize).unwrap_or(1)
+        let Some((id, slots)) = picked else {
+            return (0, 1);
+        };
+        let active = self
+            .active_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        (active, slots)
     }
 
     fn is_tracked_worktree_or_ancestor(canon: &Path, tracked_canons: &HashSet<PathBuf>) -> bool {
@@ -8452,7 +8523,8 @@ impl App {
                     )
                     .with_api_key(r.server.api_key().map(str::to_string))
                     .with_qwen4_thinking(is_qwen4_model(&r.model))
-                    .with_no_vision_reason(r.no_vision_reason()),
+                    .with_no_vision_reason(r.no_vision_reason())
+                    .with_parallel_slots(r.server.parallel_slots()),
                 )
             })
             .collect();
@@ -8494,6 +8566,7 @@ impl App {
             .with_api_key(r.server.api_key().map(str::to_string))
             .with_qwen4_thinking(is_qwen4_model(&r.model))
             .with_no_vision_reason(r.no_vision_reason())
+            .with_parallel_slots(r.server.parallel_slots())
         })
     }
 
@@ -9793,6 +9866,8 @@ impl App {
         self.speech.cancel_dictation();
         self.speech.cancel_transcription();
         self.speech.stop_audio();
+        self.speech.stop_voice_assistant();
+        self.omni.stop();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.speech.stop_meeting()).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), self.speech.unload_model()).await;
         self.chats.stop_all();

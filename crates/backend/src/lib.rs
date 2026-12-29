@@ -20,6 +20,7 @@ pub mod knowledge;
 pub mod mcp_rpc;
 pub mod memory;
 pub mod notify;
+pub mod omni_duplex;
 pub mod pr_watch;
 pub mod project_apps;
 pub mod skills;
@@ -29,11 +30,15 @@ pub mod subagents;
 pub mod t3_import;
 pub mod threads;
 pub mod usage_history;
+pub mod voice;
 
 pub use acp::{AcpBackend, AcpModelOption};
 pub use agent::{
-    ApprovalScope, FreshReviewResult, PendingUserQuestionRequest, PromptContextBreakdown,
-    TurnOptions, TurnSecret, validate_secret_env_name,
+    ApprovalScope, FreshReviewResult, GlobalMcpServerEntry, PendingUserQuestionRequest,
+    PromptContextBreakdown, TurnOptions, TurnSecret, import_global_mcp_servers,
+    list_global_mcp_servers, parse_mcp_args_line, remove_global_mcp_server,
+    set_global_mcp_server_enabled, upsert_global_mcp_server, validate_mcp_server_name,
+    validate_secret_env_name,
 };
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport};
 pub use attachments::ImageAttachment;
@@ -46,6 +51,7 @@ pub use automations::{
 pub use checkpoints::{CheckpointStore, TurnCheckpoint};
 pub use docs::{
     DocsToolProvider, ProjectDocumentSummary, ProjectPresentationSummary,
+    TOOL_CREATE_PRESENTATION, TOOL_UPDATE_PRESENTATION,
     delete_project_presentation, delete_project_presentation_for_project,
     export_project_presentation_pdf, export_project_presentation_pdf_for_project,
     export_project_presentation_pdf_from_deck,
@@ -59,11 +65,13 @@ pub use feeds::{
 };
 pub use events::{
     AcpEvent, AppEvent, ChatEvent, DownloadEvent, EventBus, EventMask, UserQuestionItem,
+    VoiceAssistantEvent,
 };
 pub use knowledge::{
     CitationStore, KnowledgeCitation, KnowledgeManager, KnowledgeOpenTarget, KnowledgeToolProvider,
     TurnCitations,
 };
+pub use omni_duplex::{OmniDuplexManager, clean_omni_duplex_output, extract_omni_sse_token};
 pub use pr_watch::{
     PrFailureAction, PrFixTarget, PrSuccessAction, PrToolContext, PrWatchEvent, PrWatchHarness,
     PrWatchPolicy, PrWatchRecord, PrWatchStatus, PrWatchToolProvider, PrWatcher, StartWatchRequest,
@@ -100,6 +108,10 @@ pub use state::{
     selection_from_legacy_raw_id,
 };
 pub use subagents::{SubagentFollowUp, SubagentRecord, SubagentState, SubagentStep};
+pub use voice::{
+    Stage1Gate, VoiceGateContext, VoiceGateDecision, VoiceQuickAction, classify_voice_utterance,
+    evaluate_stage1,
+};
 pub use threads::{
     AgentRole, AgentRoleEngine, AgentRoleTarget, AgentRolesConfig, ReferencedThread,
     ThreadCoordinator, ThreadEvent, ThreadToolContext, ThreadToolProvider,

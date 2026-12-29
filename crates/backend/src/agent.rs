@@ -911,7 +911,11 @@ pub fn estimate_prompt_context_breakdown(
             }
         }
         if !options.plan_mode && effective_toolset.mcp {
-            let mcp_servers = effective_mcp_servers(&project, &entropy_cfg);
+            let mcp_servers = if app.mcp_enabled() {
+                effective_mcp_servers(&project, &entropy_cfg)
+            } else {
+                BTreeMap::new()
+            };
             if !mcp_servers.is_empty() {
                 if let Some(mgr) = app.chats.cached_mcp_manager(&project.id, &main) {
                     extra_tools.push(mgr as Arc<dyn ToolProvider>);
@@ -920,6 +924,14 @@ pub fn estimate_prompt_context_breakdown(
                 {
                     extra_tools.push(Arc::new(StaticDefsToolProvider { defs }));
                 }
+            }
+            if let Some(guidance) = build_mcp_prompt_guidance(
+                &project,
+                &entropy_cfg,
+                app.mcp_enabled(),
+                &mcp_servers,
+            ) {
+                system_prompt.push_str(&guidance);
             }
         }
         if attach_host_tools {
@@ -2335,14 +2347,16 @@ impl Chats {
         reaped
     }
 
-    /// Returns a [`ToolProvider`] for configured MCP servers without blocking turn startup:
+    /// Returns a [`ToolProvider`] for configured MCP servers:
     /// - Reuses a warm cached [`McpManager`] immediately when its config fingerprint matches.
     /// - When tool schemas are already cached for this config fingerprint (e.g. after an idle reap
     ///   or app restart), returns a [`LazyMcpProvider`] that starts MCP child processes strictly on
     ///   first tool use (zero idle RAM).
-    /// - Otherwise returns a [`PendingMcpProvider`] immediately and discovers tools in the
-    ///   background so the first LLM request starts with zero startup latency.
-    pub(crate) fn mcp_provider_or_pending(
+    /// - When an MCP server is cold (no cached schemas yet), briefly awaits the handshake (up to
+    ///   3 seconds) so Step 1 immediately exposes the real `mcp__<server>__*` tool definitions
+    ///   rather than confusing the model with an empty tool list; falls back to
+    ///   [`PendingMcpProvider`] if the handshake takes longer.
+    pub(crate) async fn mcp_provider_or_pending_async(
         &self,
         app: &Arc<App>,
         project_id: &str,
@@ -2382,8 +2396,11 @@ impl Chats {
                 )) as Arc<dyn ToolProvider>);
             }
         }
+
+        // Cold server with no cached schemas: give it a brief 3s window to finish connecting so
+        // its tools are immediately advertised on Step 1; if slower, hand off to PendingMcpProvider.
         let server_names: Vec<String> = servers.keys().cloned().collect();
-        let (tx, rx) = watch::channel(None);
+        let (tx, mut rx) = watch::channel(None);
         let app_c = Arc::clone(app);
         let pid = project_id.to_string();
         let root_c = root.to_path_buf();
@@ -2397,12 +2414,29 @@ impl Chats {
                 let _ = tx.send(Some(mgr));
             }
         });
+        if tokio::time::timeout(Duration::from_secs(3), rx.changed())
+            .await
+            .is_ok()
+            && let Some(mgr) = rx.borrow().clone()
+        {
+            return Some(Arc::new(TouchMcpProvider {
+                app: Arc::clone(app),
+                key,
+                manager: mgr,
+            }) as Arc<dyn ToolProvider>);
+        }
         Some(Arc::new(PendingMcpProvider::new(server_names, rx)) as Arc<dyn ToolProvider>)
     }
 
     /// Drops any cached [`McpManager`] for `project_id` so the next turn or `/mcp` check reconnects.
     pub fn invalidate_mcp_project(&self, project_id: &str) {
         self.mcp_managers.lock().unwrap().bump_project(project_id);
+    }
+
+    /// Drops all cached [`McpManager`] instances across every project (used when global MCP
+    /// settings or `~/.config/entropy/config.toml` servers change).
+    pub fn invalidate_all_mcp(&self) {
+        self.mcp_managers.lock().unwrap().bump_all();
     }
 
     /// Stops every active turn for `project` and clears its chats' session approvals.
@@ -3260,6 +3294,77 @@ pub fn export_chat(
     Ok((dest, written))
 }
 
+/// Builds concise MCP prompt guidance so models know:
+/// 1. Which external MCP servers are attached and that they are NOT limited to workspace files
+///    (they can combine web info + external app MCP tools freely).
+/// 2. Why any configured MCP servers are currently unavailable (off globally, offline project,
+///    or host stdio blocked under Linux VM isolation) instead of getting confused.
+pub(crate) fn build_mcp_prompt_guidance(
+    project: &Project,
+    cfg: &EntropyConfig,
+    global_mcp_enabled: bool,
+    active_servers: &BTreeMap<String, McpServerConfig>,
+) -> Option<String> {
+    if cfg.mcp.is_empty() {
+        return None;
+    }
+
+    let mut out = String::from("\n\n## External MCP Servers\n");
+    if !active_servers.is_empty() {
+        let names: Vec<String> = active_servers.keys().map(|n| format!("`{n}`")).collect();
+        out.push_str(&format!(
+            "- Connected MCP servers: {} (tools are prefixed `mcp__<server>__<tool>`).\n\
+             - You are NOT restricted to editing files in the current project. When the user asks to gather information (for example via web search/fetch) or read/write data in an external app or service through an MCP server, call the relevant `mcp__*` tools directly even if the task has nothing to do with the project's workspace files.\n",
+            names.join(", ")
+        ));
+    }
+
+    let mut blocked_notes: Vec<String> = Vec::new();
+    if !global_mcp_enabled {
+        let configured: Vec<String> = cfg
+            .mcp
+            .iter()
+            .filter(|(_, s)| s.enabled)
+            .map(|(n, _)| format!("`{n}`"))
+            .collect();
+        if !configured.is_empty() {
+            blocked_notes.push(format!(
+                "Configured MCP servers ({}) are currently disabled globally — if the user asks to use one, let them know they can enable MCP in Settings → MCP or the chat `+` menu.",
+                configured.join(", ")
+            ));
+        }
+    } else {
+        for (name, srv) in &cfg.mcp {
+            if !srv.enabled || active_servers.contains_key(name) {
+                continue;
+            }
+            if project.mcp_off.iter().any(|off| off == name) {
+                blocked_notes.push(format!(
+                    "`{name}` is disabled for this project (can be toggled on in the chat `+` menu)."
+                ));
+            } else if srv.is_http() && project.network != Network::Internet {
+                blocked_notes.push(format!(
+                    "`{name}` is a remote HTTP MCP server and requires Internet access on this project."
+                ));
+            } else if !srv.is_http() && project.isolation != Isolation::MacosSandbox {
+                blocked_notes.push(format!(
+                    "`{name}` is a local host stdio MCP server and is blocked under Linux VM isolation (switch this project to macOS Sandbox in Settings → Projects to use it)."
+                ));
+            }
+        }
+    }
+
+    for note in &blocked_notes {
+        out.push_str(&format!("- {note}\n"));
+    }
+
+    if active_servers.is_empty() && blocked_notes.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 /// Filters configured MCP servers against a project's isolation, network, and `mcp_off` rules.
 pub(crate) fn effective_mcp_servers(
     project: &Project,
@@ -3289,6 +3394,10 @@ pub async fn mcp_statuses(
     project_id: &str,
     reconnect: bool,
 ) -> anyhow::Result<Vec<McpServerStatus>> {
+    if !app.mcp_enabled() {
+        app.chats.invalidate_mcp_project(project_id);
+        return Ok(Vec::new());
+    }
     let project = app.project(project_id).context("that project no longer exists")?;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
@@ -3324,6 +3433,9 @@ pub async fn mcp_server_tools(
     project_id: &str,
     server_name: &str,
 ) -> anyhow::Result<Vec<McpServerToolItem>> {
+    if !app.mcp_enabled() {
+        anyhow::bail!("MCP servers are currently disabled in Settings → MCP.");
+    }
     let project = app.project(project_id).context("that project no longer exists")?;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
@@ -3366,6 +3478,9 @@ pub async fn set_mcp_tool_enabled(
     tool_name: &str,
     enabled: bool,
 ) -> anyhow::Result<bool> {
+    if !app.mcp_enabled() {
+        anyhow::bail!("MCP servers are currently disabled in Settings → MCP.");
+    }
     let project = app.project(project_id).context("that project no longer exists")?;
     let main = std::fs::canonicalize(project.main())
         .with_context(|| format!("{} is gone", project.main().display()))?;
@@ -3440,6 +3555,265 @@ pub async fn authorize_mcp_server(
     let outcome = authorize_mcp_oauth(server_name, cfg, None, true, None).await?;
     app.chats.invalidate_mcp_project(&project.id);
     Ok(outcome)
+}
+
+/// Summary of one user-global MCP server stored in `~/.config/entropy/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalMcpServerEntry {
+    pub name: String,
+    pub enabled: bool,
+    pub is_http: bool,
+    pub target_display: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+}
+
+/// Validates and normalizes an MCP server table key for `~/.config/entropy/config.toml`.
+pub fn validate_mcp_server_name(raw: &str) -> anyhow::Result<String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        anyhow::bail!("Enter a server name (e.g. `github` or `filesystem`).");
+    }
+    if name.len() > 64 {
+        anyhow::bail!("Server name is too long (max 64 characters).");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        anyhow::bail!(
+            "Server name may only contain letters, digits, hyphens (`-`), and underscores (`_`)."
+        );
+    }
+    Ok(name.to_string())
+}
+
+/// Quote-aware argument splitter for the Settings → MCP stdio arguments field.
+pub fn parse_mcp_args_line(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if escape {
+        cur.push('\\');
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn entry_from_mcp_config(name: &str, cfg: &McpServerConfig) -> GlobalMcpServerEntry {
+    let is_http = cfg.is_http();
+    let target_display = if is_http {
+        cfg.target_display()
+    } else if cfg.args.is_empty() {
+        cfg.command.clone()
+    } else {
+        format!("{} {}", cfg.command, redact_mcp_cli_args(&cfg.args))
+    };
+    GlobalMcpServerEntry {
+        name: name.to_string(),
+        enabled: cfg.enabled,
+        is_http,
+        target_display,
+        command: cfg.command.clone(),
+        args: cfg.args.clone(),
+        url: cfg.url.clone(),
+    }
+}
+
+/// Lists all globally configured MCP servers from `~/.config/entropy/config.toml`.
+pub fn list_global_mcp_servers() -> Vec<GlobalMcpServerEntry> {
+    let Some(path) = EntropyConfig::global_path() else {
+        return Vec::new();
+    };
+    list_global_mcp_servers_in(&path)
+}
+
+pub(crate) fn list_global_mcp_servers_in(path: &Path) -> Vec<GlobalMcpServerEntry> {
+    let Ok(cfg) = EntropyConfig::load_file(path) else {
+        return Vec::new();
+    };
+    cfg.mcp
+        .iter()
+        .map(|(name, srv)| entry_from_mcp_config(name, srv))
+        .collect()
+}
+
+/// Adds or updates a global MCP server entry in `~/.config/entropy/config.toml`.
+pub fn upsert_global_mcp_server(
+    app: &App,
+    name: &str,
+    is_http: bool,
+    command: &str,
+    args_line: &str,
+    url: &str,
+    enabled: bool,
+) -> anyhow::Result<GlobalMcpServerEntry> {
+    let path = EntropyConfig::global_path()
+        .context("Could not locate `~/.config/entropy/config.toml`.")?;
+    let entry =
+        upsert_global_mcp_server_in(&path, name, is_http, command, args_line, url, enabled)?;
+    app.chats.invalidate_all_mcp();
+    app.bus.emit(AppEvent::Projects);
+    Ok(entry)
+}
+
+pub(crate) fn upsert_global_mcp_server_in(
+    path: &Path,
+    raw_name: &str,
+    is_http: bool,
+    command: &str,
+    args_line: &str,
+    url: &str,
+    enabled: bool,
+) -> anyhow::Result<GlobalMcpServerEntry> {
+    let name = validate_mcp_server_name(raw_name)?;
+    let cfg_entry = if is_http {
+        let trimmed_url = url.trim();
+        let parsed = reqwest::Url::parse(trimmed_url)
+            .context("Enter a valid `http://` or `https://` MCP endpoint URL.")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("MCP URL must use `http://` or `https://`.");
+        }
+        McpServerConfig {
+            url: Some(trimmed_url.to_string()),
+            enabled,
+            ..Default::default()
+        }
+    } else {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            anyhow::bail!("Enter a command to run (e.g. `npx`, `uvx`, or `/path/to/server`).");
+        }
+        McpServerConfig {
+            command: cmd.to_string(),
+            args: parse_mcp_args_line(args_line),
+            enabled,
+            ..Default::default()
+        }
+    };
+
+    let mut cfg = if path.exists() {
+        EntropyConfig::load_file(path)
+            .with_context(|| format!("reading {}", path.display()))?
+    } else {
+        EntropyConfig::default()
+    };
+    let entry = entry_from_mcp_config(&name, &cfg_entry);
+    cfg.mcp.insert(name, cfg_entry);
+    cfg.save_file(path)
+        .with_context(|| format!("saving {}", path.display()))?;
+    Ok(entry)
+}
+
+/// Toggles an individual global MCP server's `enabled` flag in `~/.config/entropy/config.toml`.
+pub fn set_global_mcp_server_enabled(
+    app: &App,
+    name: &str,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    let path = EntropyConfig::global_path()
+        .context("Could not locate `~/.config/entropy/config.toml`.")?;
+    set_global_mcp_server_enabled_in(&path, name, enabled)?;
+    app.chats.invalidate_all_mcp();
+    app.bus.emit(AppEvent::Projects);
+    Ok(())
+}
+
+pub(crate) fn set_global_mcp_server_enabled_in(
+    path: &Path,
+    name: &str,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    let mut cfg = EntropyConfig::load_file(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let srv = cfg
+        .mcp
+        .get_mut(name)
+        .with_context(|| format!("MCP server `{name}` not found."))?;
+    srv.enabled = enabled;
+    cfg.save_file(path)
+        .with_context(|| format!("saving {}", path.display()))?;
+    Ok(())
+}
+
+/// Removes a global MCP server entry from `~/.config/entropy/config.toml`.
+pub fn remove_global_mcp_server(app: &App, name: &str) -> anyhow::Result<bool> {
+    let path = EntropyConfig::global_path()
+        .context("Could not locate `~/.config/entropy/config.toml`.")?;
+    let removed = remove_global_mcp_server_in(&path, name)?;
+    if removed {
+        app.chats.invalidate_all_mcp();
+        app.bus.emit(AppEvent::Projects);
+    }
+    Ok(removed)
+}
+
+pub(crate) fn remove_global_mcp_server_in(path: &Path, name: &str) -> anyhow::Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut cfg = EntropyConfig::load_file(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let removed = cfg.mcp.remove(name).is_some();
+    if removed {
+        cfg.save_file(path)
+            .with_context(|| format!("saving {}", path.display()))?;
+    }
+    Ok(removed)
+}
+
+/// Scans user-home configs from Claude, Codex, Pi, and OpenCode and imports discovered MCP
+/// servers into `~/.config/entropy/config.toml` (never auto-importing workspace-local files).
+pub fn import_global_mcp_servers(app: &App) -> ImportCommandOutcome {
+    let global_path = EntropyConfig::global_path();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let tmp_root = app.paths.data.clone();
+    let outcome = run_import_command_in(
+        &tmp_root,
+        home.as_deref(),
+        global_path.as_deref(),
+        &WorkspaceTrustStatus::NoProjectConfig,
+        "--apply",
+    );
+    if outcome.applied_count > 0 {
+        app.chats.invalidate_all_mcp();
+        app.bus.emit(AppEvent::Projects);
+    }
+    outcome
 }
 
 /// Result of running Entropy's cross-harness `/import` command (MCP servers or skills).
@@ -4542,17 +4916,22 @@ async fn run_project_turn(
     }
 
     // Configured Entropy MCP servers (global or SHA-256-trusted project `.entropy/config.toml`),
-    // gated by Plan mode, toolset `mcp`, project `mcp_off`, network policy, and isolation.
-    // Uses `PendingMcpProvider` when cold so turns start streaming immediately without waiting on
-    // slow MCP server handshakes.
-    if !options.plan_mode && extra_tools_active && effective_toolset.mcp {
-        let mcp_servers = effective_mcp_servers(project, &entropy_cfg);
-        if let Some(mcp_provider) =
-            app.chats
-                .mcp_provider_or_pending(app, &project.id, &main, &mcp_servers)
-        {
-            extra_tools.push(mcp_provider);
-        }
+    // gated by global `mcp_enabled`, Plan mode, toolset `mcp`, project `mcp_off`, network policy,
+    // and isolation. Briefly awaits cold MCP handshakes (up to 3s) so Step 1 immediately sees all
+    // real `mcp__<server>__*` tool definitions.
+    let active_mcp_servers: BTreeMap<String, McpServerConfig> =
+        if !options.plan_mode && extra_tools_active && effective_toolset.mcp && app.mcp_enabled() {
+            effective_mcp_servers(project, &entropy_cfg)
+        } else {
+            BTreeMap::new()
+        };
+    if !active_mcp_servers.is_empty()
+        && let Some(mcp_provider) = app
+            .chats
+            .mcp_provider_or_pending_async(app, &project.id, &main, &active_mcp_servers)
+            .await
+    {
+        extra_tools.push(mcp_provider);
     }
 
     let citation_counter = Arc::new(std::sync::atomic::AtomicU32::new(1));
@@ -4809,6 +5188,18 @@ async fn run_project_turn(
     }
     if attach_host_tools {
         system_prompt.push_str(VISUALS_SYSTEM_PROMPT);
+    }
+    if !options.plan_mode
+        && extra_tools_active
+        && effective_toolset.mcp
+        && let Some(mcp_guidance) = build_mcp_prompt_guidance(
+            project,
+            &entropy_cfg,
+            app.mcp_enabled(),
+            &active_mcp_servers,
+        )
+    {
+        system_prompt.push_str(&mcp_guidance);
     }
     if let Some(kp) = &knowledge_provider {
         system_prompt.push_str(&kp.prompt_guidance());
@@ -7419,6 +7810,116 @@ mod tests {
         // Project `mcp_off` disables named servers.
         proj.mcp_off.push("remote-docs".into());
         assert!(effective_mcp_servers(&proj, &cfg).is_empty());
+    }
+
+    #[test]
+    fn global_mcp_crud_and_default_off_switch_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-global-mcp-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        // Global MCP master switch defaults to off.
+        let app = App::new_with_paths(superviser_core::paths::Paths::at(&dir), false).unwrap();
+        assert!(!app.mcp_enabled());
+        app.set_mcp_enabled(true).unwrap();
+        assert!(app.mcp_enabled());
+
+        // Add stdio & HTTP servers, toggle, and remove cleanly.
+        let stdio = upsert_global_mcp_server_in(
+            &cfg_path,
+            "filesystem",
+            false,
+            "npx",
+            r#"-y "@modelcontextprotocol/server-filesystem" /tmp"#,
+            "",
+            true,
+        )
+        .unwrap();
+        assert_eq!(stdio.name, "filesystem");
+        assert!(!stdio.is_http);
+        assert_eq!(
+            stdio.args,
+            vec!["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+        );
+
+        let http = upsert_global_mcp_server_in(
+            &cfg_path,
+            "remote-docs",
+            true,
+            "",
+            "",
+            "https://mcp.example.com/mcp",
+            true,
+        )
+        .unwrap();
+        assert!(http.is_http);
+
+        set_global_mcp_server_enabled_in(&cfg_path, "filesystem", false).unwrap();
+        let list = list_global_mcp_servers_in(&cfg_path);
+        assert_eq!(list.len(), 2);
+        assert!(!list.iter().find(|s| s.name == "filesystem").unwrap().enabled);
+        assert!(list.iter().find(|s| s.name == "remote-docs").unwrap().enabled);
+
+        assert!(remove_global_mcp_server_in(&cfg_path, "filesystem").unwrap());
+        assert_eq!(list_global_mcp_servers_in(&cfg_path).len(), 1);
+
+        // Invalid names / URLs are rejected.
+        assert!(validate_mcp_server_name("bad name!").is_err());
+        assert!(
+            upsert_global_mcp_server_in(&cfg_path, "bad", true, "", "", "ftp://nope", true)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_prompt_guidance_explains_active_and_blocked_servers() {
+        let mut cfg = EntropyConfig::default();
+        cfg.mcp.insert(
+            "notes".into(),
+            McpServerConfig {
+                command: "npx".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "linear".into(),
+            McpServerConfig {
+                url: Some("https://mcp.linear.app/mcp".into()),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+
+        let mut proj = Project::new(PathBuf::from("/tmp/demo"));
+        proj.isolation = Isolation::LinuxVm;
+        proj.network = Network::LocalOnly;
+
+        // Off globally -> explains Settings -> MCP / chat + menu.
+        let off_msg = build_mcp_prompt_guidance(&proj, &cfg, false, &BTreeMap::new()).unwrap();
+        assert!(off_msg.contains("disabled globally"));
+
+        // Enabled globally, but LinuxVm blocks stdio `notes` and LocalOnly blocks HTTP `linear`.
+        let blocked_msg = build_mcp_prompt_guidance(&proj, &cfg, true, &BTreeMap::new()).unwrap();
+        assert!(blocked_msg.contains("`notes`") && blocked_msg.contains("Linux VM"));
+        assert!(blocked_msg.contains("`linear`") && blocked_msg.contains("Internet"));
+
+        // Active -> explicitly permits non-workspace MCP tasks.
+        proj.isolation = Isolation::MacosSandbox;
+        proj.network = Network::Internet;
+        let active = effective_mcp_servers(&proj, &cfg);
+        let active_msg = build_mcp_prompt_guidance(&proj, &cfg, true, &active).unwrap();
+        assert!(active_msg.contains("NOT restricted to editing files"));
+        assert!(active_msg.contains("`notes`") && active_msg.contains("`linear`"));
     }
 
     #[test]

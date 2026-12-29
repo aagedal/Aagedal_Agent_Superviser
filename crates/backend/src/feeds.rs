@@ -718,7 +718,8 @@ impl FeedsToolProvider {
                 format!(
                     "\n\n## Live News & Weather\n\
                      Use `news_headlines` to read recent headlines from the user's configured neutral RSS news feeds, \
-                     and `get_weather`{loc_note} for up-to-date weather and forecasts."
+                     and `get_weather`{loc_note} for up-to-date weather and forecasts. \
+                     When `get_weather` succeeds, the app automatically renders a visual weather card below your reply, so keep your text concise and focus on key takeaways."
                 )
             }
             (true, false) => "\n\n## Live News\n\
@@ -732,7 +733,8 @@ impl FeedsToolProvider {
                 };
                 format!(
                     "\n\n## Live Weather\n\
-                     Use `get_weather`{loc_note} for up-to-date weather and forecasts."
+                     Use `get_weather`{loc_note} for up-to-date weather and forecasts. \
+                     When `get_weather` succeeds, the app automatically renders a visual weather card below your reply, so keep your text concise and focus on key takeaways."
                 )
             }
             (false, false) => String::new(),

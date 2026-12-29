@@ -19,18 +19,18 @@ use superviser_core::paths::{Paths, write_private};
 use superviser_core::project::{Project, ProjectKind, ensure_git_exclude_meetings};
 use superviser_core::secrets;
 use superviser_speech::{
-    AcousticEchoCanceller, AudioPlayer, CaptureMeters, CaptureSource, CapturedChunk,
+    AcousticEchoCanceller, AudioPlayer, CaptureMeters, CaptureSource, CapturedChunk, ChimeKind,
     DiarizationConfig, DiscoveredSpeechModel, FileTranscription, LiveCapture, LoadedSpeechModel,
     PlaybackState, ResolvedSpeechModel, SILERO_VAD_ID, SPEECH_MODELS, SpeakerChannel,
     SpeechModelLoadTarget, SpeechModelSource, StreamingWavWriter, TranscriptSegment,
     TranscriptionConfig, decode_audio_file_to_16k_mono, decode_wav_stereo_16k,
     delete_model as delete_speech_files, diarize_segments, discover_external_speech_models,
     download_model as download_speech_files, find_model, format_timestamp, is_supported_audio_file,
-    language_label, models_for_language, normalize_speech_chunk,
+    language_label, models_for_language, normalize_speech_chunk, play_chime as play_speech_chime,
 };
 use tokio::sync::mpsc;
 
-use crate::events::{AppEvent, DownloadEvent, EventBus};
+use crate::events::{AppEvent, DownloadEvent, EventBus, VoiceAssistantEvent};
 use crate::state::App;
 
 pub const TOOL_TRANSCRIBE_AUDIO: &str = "transcribe_audio";
@@ -398,8 +398,18 @@ struct DictationRuntime {
     collector: Option<tokio::task::JoinHandle<()>>,
 }
 
+struct VoiceAssistantRuntime {
+    capture: Option<LiveCapture>,
+    meters: Arc<CaptureMeters>,
+    stop_flag: Arc<AtomicBool>,
+    hearing_speech: Arc<AtomicBool>,
+    model_name: String,
+    worker: Option<tokio::task::JoinHandle<()>>,
+}
+
 /// Manages local speech models (Whisper + Parakeet V3 + bundled Silero VAD), external Handy
-/// discovery, file transcription, quick composer voice dictation, and live meeting recording.
+/// discovery, file transcription, quick composer voice dictation, live meeting recording,
+/// and hands-free Voice Live listening.
 pub struct SpeechManager {
     paths: Paths,
     bus: EventBus,
@@ -413,6 +423,10 @@ pub struct SpeechManager {
     meeting_starting: AtomicBool,
     dictation_starting: AtomicBool,
     dictation: Mutex<Option<DictationRuntime>>,
+    voice_assistant_starting: AtomicBool,
+    voice_assistant: Mutex<Option<VoiceAssistantRuntime>>,
+    /// Epoch-millis deadline while an earcon chime is playing so the live mic ignores our own chime.
+    chime_mute_until_ms: Arc<AtomicU64>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
     /// Serializes post-meeting markdown finalization against concurrent `delete_meeting` calls so
     /// a deleted meeting is never resurrected on disk or in `last_completed`.
@@ -441,6 +455,9 @@ impl SpeechManager {
             meeting_starting: AtomicBool::new(false),
             dictation_starting: AtomicBool::new(false),
             dictation: Mutex::new(None),
+            voice_assistant_starting: AtomicBool::new(false),
+            voice_assistant: Mutex::new(None),
+            chime_mute_until_ms: Arc::new(AtomicU64::new(0)),
             last_completed: Mutex::new(None),
             meeting_io_lock: Arc::new(Mutex::new(())),
             transcribing: Arc::new(Mutex::new(None)),
@@ -1468,6 +1485,10 @@ impl SpeechManager {
         {
             bail!("Stop active voice dictation before starting a meeting recording.");
         }
+        // Automatically stop hands-free Voice Live so the meeting recorder owns the mic cleanly.
+        if self.is_voice_assistant_active() {
+            self.stop_voice_assistant();
+        }
 
         let settings = self.settings();
         let lang = language_override
@@ -1520,6 +1541,10 @@ impl SpeechManager {
             || self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         {
             bail!("Stop active voice dictation before starting a meeting recording.");
+        }
+        // Automatically stop hands-free Voice Live so the meeting recorder owns the mic cleanly.
+        if self.is_voice_assistant_active() {
+            self.stop_voice_assistant();
         }
         let capture = LiveCapture::start(source, settings.mic_device.as_deref(), tx)?;
         let effective_source = capture.effective_source();
@@ -2382,6 +2407,9 @@ impl SpeechManager {
         if self.dictation.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return Ok(());
         }
+        if self.is_voice_assistant_active() {
+            self.stop_voice_assistant();
+        }
         if self.meeting_starting.load(Ordering::Acquire)
             || self.live_meeting.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         {
@@ -2705,6 +2733,457 @@ impl SpeechManager {
         drop(taken);
         self.bus.emit(AppEvent::Speech);
     }
+
+    /// Plays a subtle non-blocking earcon chime and briefly gates Voice Live mic ingestion (~280 ms)
+    /// so the local speech model never mistakes our own chime for user speech.
+    pub fn play_chime(&self, kind: ChimeKind) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.chime_mute_until_ms
+            .store(now_ms.saturating_add(280), Ordering::Release);
+        play_speech_chime(kind);
+    }
+
+    /// Returns `true` while hands-free Voice Live listening is actively capturing from the mic.
+    pub fn is_voice_assistant_active(&self) -> bool {
+        self.voice_assistant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Live microphone RMS level (`0.0..=1.0`) while Voice Live is active.
+    pub fn voice_assistant_mic_level(&self) -> f32 {
+        self.voice_assistant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|va| va.meters.mic_level())
+            .unwrap_or(0.0)
+    }
+
+    /// Returns `true` when Voice Live is currently detecting speech energy above the floor.
+    pub fn voice_assistant_hearing_speech(&self) -> bool {
+        self.voice_assistant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|va| va.hearing_speech.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// Display name of the local speech model driving the active Voice Live session.
+    pub fn voice_assistant_model_name(&self) -> Option<String> {
+        self.voice_assistant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|va| va.model_name.clone())
+    }
+
+    /// Starts continuous local microphone listening for hands-free Voice Live mode.
+    ///
+    /// Audio stays strictly in memory (nothing is written to disk) and is segmented via
+    /// Silero VAD + the active local speech model, emitting [`VoiceAssistantEvent::Utterance`]
+    /// on the event bus whenever the user finishes speaking a phrase.
+    pub async fn start_voice_assistant(
+        &self,
+        vocab_scope: Option<VocabularyScope>,
+    ) -> anyhow::Result<String> {
+        self.pause_audio();
+        if self
+            .voice_assistant_starting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            if let Some(name) = self.voice_assistant_model_name() {
+                return Ok(name);
+            }
+            bail!("Voice Live is already starting.");
+        }
+        struct VaStartGuard<'a>(&'a AtomicBool);
+        impl Drop for VaStartGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _start_guard = VaStartGuard(&self.voice_assistant_starting);
+
+        if let Some(name) = self.voice_assistant_model_name() {
+            return Ok(name);
+        }
+        if self.meeting_starting.load(Ordering::Acquire)
+            || self
+                .live_meeting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            bail!("Stop the active meeting recording before starting Voice Live.");
+        }
+        if self.dictation_starting.load(Ordering::Acquire)
+            || self
+                .dictation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            self.cancel_dictation();
+        }
+
+        let settings = self.settings();
+        let target = self
+            .resolve_active_target(Some(&settings.language))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No local speech model installed yet. Open Settings → Speech to download Parakeet V3 or Whisper."
+                )
+            })?;
+
+        let loaded_arc = self.loaded_model.clone();
+        let load_target = target.clone();
+        let model_name = target.name.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut guard = loaded_arc.blocking_lock();
+            if guard.as_ref().map(|m| m.id != load_target.id).unwrap_or(true) {
+                *guard = None;
+                *guard = Some(LoadedSpeechModel::load_target(&load_target)?);
+            }
+            Ok(())
+        })
+        .await
+        .context("loading speech model for Voice Live")??;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<CapturedChunk>();
+        let capture = LiveCapture::start(
+            CaptureSource::MicOnly,
+            settings.mic_device.as_deref(),
+            tx,
+        )?;
+        let meters = capture.meters();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let hearing_speech = Arc::new(AtomicBool::new(false));
+
+        let vocab_hint = self.compose_context_hint(vocab_scope, None);
+        let cfg = TranscriptionConfig {
+            language: settings.language.clone(),
+            use_vad: settings.use_vad,
+            context_hint: vocab_hint,
+            ..Default::default()
+        };
+
+        let worker_loaded = self.loaded_model.clone();
+        let worker_models_dir = self.paths.speech_models();
+        let worker_bus = self.bus.clone();
+        let worker_stop = stop_flag.clone();
+        let worker_hearing = hearing_speech.clone();
+        let worker_chime_mute = self.chime_mute_until_ms.clone();
+
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut stream = {
+                let guard = worker_loaded.blocking_lock();
+                let Some(model) = guard.as_ref() else {
+                    return;
+                };
+                model.new_voice_assistant_stream(&worker_models_dir, &cfg)
+            };
+
+            let (stt_tx, stt_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(48);
+            let stt_loaded = worker_loaded.clone();
+            let stt_bus = worker_bus.clone();
+            let stt_stop = worker_stop.clone();
+            let stt_hearing = worker_hearing.clone();
+
+            let stt_handle = std::thread::Builder::new()
+                .name("superviser-voice-live-stt".into())
+                .spawn(move || {
+                    let mut pending_text = String::new();
+                    let mut pending_duration = 0.0f32;
+                    let mut last_voice_activity = std::time::Instant::now();
+                    let mut pending_started_at = std::time::Instant::now();
+
+                    let flush_pending = |text: &mut String, dur: &mut f32| {
+                        let out = text.trim().to_string();
+                        text.clear();
+                        let d = (*dur).max(0.2);
+                        *dur = 0.0;
+                        if !out.is_empty() {
+                            stt_bus.emit(AppEvent::VoiceAssistant(
+                                VoiceAssistantEvent::Utterance {
+                                    text: out,
+                                    duration_secs: d,
+                                },
+                            ));
+                        }
+                    };
+
+                    loop {
+                        if stt_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match stt_rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                            Ok(samples) => {
+                                if stt_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if stt_hearing.load(Ordering::Relaxed) {
+                                    last_voice_activity = std::time::Instant::now();
+                                }
+                                let feed_res = {
+                                    let mut guard = stt_loaded.blocking_lock();
+                                    let Some(model) = guard.as_mut() else {
+                                        continue;
+                                    };
+                                    model.feed_live(&mut stream, &samples)
+                                };
+                                match feed_res {
+                                    Ok(segs) if !segs.is_empty() => {
+                                        if stt_stop.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let merged = segs
+                                            .iter()
+                                            .map(|s| s.text.trim())
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join(" ");
+                                        if !merged.is_empty() {
+                                            let seg_dur = segs
+                                                .last()
+                                                .zip(segs.first())
+                                                .map(|(l, f)| (l.end_secs - f.start_secs).max(0.2))
+                                                .unwrap_or(0.5);
+                                            if pending_text.is_empty() {
+                                                pending_started_at = std::time::Instant::now();
+                                            } else {
+                                                pending_text.push(' ');
+                                            }
+                                            pending_text.push_str(&merged);
+                                            pending_duration += seg_dur;
+                                            last_voice_activity = std::time::Instant::now();
+                                            stt_bus.emit(AppEvent::VoiceAssistant(
+                                                VoiceAssistantEvent::Partial {
+                                                    text: pending_text.clone(),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        tracing::warn!("voice live transcription chunk failed: {e:#}");
+                                        stt_bus.emit(AppEvent::VoiceAssistant(
+                                            VoiceAssistantEvent::Error {
+                                                message: format!("Voice Live transcription error: {e:#}"),
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                flush_pending(&mut pending_text, &mut pending_duration);
+                                break;
+                            }
+                        }
+
+                        if !pending_text.is_empty() {
+                            if stt_hearing.load(Ordering::Relaxed) {
+                                last_voice_activity = std::time::Instant::now();
+                            } else {
+                                let wait = voice_live_pause_window(&pending_text);
+                                let timed_out = pending_started_at.elapsed()
+                                    >= std::time::Duration::from_secs(24);
+                                if last_voice_activity.elapsed() >= wait || timed_out {
+                                    flush_pending(&mut pending_text, &mut pending_duration);
+                                }
+                            }
+                        }
+                    }
+                });
+
+            let mut active_speech_hold = 0u8;
+            while let Some(chunk) = rx.blocking_recv() {
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if chunk.samples_16k.is_empty() {
+                    continue;
+                }
+                // Briefly mute mic frames while our own chime is playing so we never self-trigger.
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let muted_for_chime = now_ms < worker_chime_mute.load(Ordering::Acquire);
+                let samples = if muted_for_chime {
+                    vec![0.0f32; chunk.samples_16k.len()]
+                } else {
+                    chunk.samples_16k
+                };
+                // Quick energy check for responsive UI "hearing speech" indicator.
+                let rms = (samples.iter().map(|s| s * s).sum::<f32>()
+                    / samples.len().max(1) as f32)
+                    .sqrt();
+                if rms > 0.014 {
+                    active_speech_hold = 6;
+                    worker_hearing.store(true, Ordering::Relaxed);
+                } else if active_speech_hold > 0 {
+                    active_speech_hold -= 1;
+                    if active_speech_hold == 0 {
+                        worker_hearing.store(false, Ordering::Relaxed);
+                    }
+                }
+                if stt_tx.try_send(samples).is_err() {
+                    tracing::debug!("voice live STT queue full; dropping frame");
+                }
+            }
+            worker_hearing.store(false, Ordering::Relaxed);
+            drop(stt_tx);
+            if let Ok(h) = stt_handle {
+                let _ = h.join();
+            }
+        });
+
+        let mut guard = self
+            .voice_assistant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.meeting_starting.load(Ordering::Acquire)
+            || self
+                .live_meeting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            stop_flag.store(true, Ordering::Release);
+            capture.stop();
+            worker.abort();
+            bail!("Stop the active meeting recording before starting Voice Live.");
+        }
+        *guard = Some(VoiceAssistantRuntime {
+            capture: Some(capture),
+            meters,
+            stop_flag,
+            hearing_speech,
+            model_name: model_name.clone(),
+            worker: Some(worker),
+        });
+        drop(guard);
+
+        self.bus
+            .emit(AppEvent::VoiceAssistant(VoiceAssistantEvent::StateChanged {
+                active: true,
+            }));
+        self.bus.emit(AppEvent::Speech);
+        Ok(model_name)
+    }
+
+    /// Stops continuous hands-free Voice Live listening immediately and releases the microphone.
+    pub fn stop_voice_assistant(&self) {
+        let mut taken = {
+            let mut guard = self
+                .voice_assistant
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(rt) = guard.take() else {
+                return;
+            };
+            rt
+        };
+        taken.stop_flag.store(true, Ordering::Release);
+        taken.hearing_speech.store(false, Ordering::Relaxed);
+        if let Some(cap) = taken.capture.take() {
+            cap.stop();
+        }
+        if let Some(handle) = taken.worker.take() {
+            handle.abort();
+        }
+        drop(taken);
+        self.bus
+            .emit(AppEvent::VoiceAssistant(VoiceAssistantEvent::StateChanged {
+                active: false,
+            }));
+        self.bus.emit(AppEvent::Speech);
+    }
+}
+
+/// Computes how long Voice Live waits in silence after a VAD chunk before finalizing the
+/// utterance so slow or thoughtful speakers aren't cut off mid-sentence.
+fn voice_live_pause_window(accumulated: &str) -> std::time::Duration {
+    let trimmed = accumulated.trim();
+    if trimmed.is_empty() {
+        return std::time::Duration::from_millis(1_250);
+    }
+    let lower = trimmed.to_lowercase();
+    let norm = lower
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Instant short confirmations / stop commands shouldn't feel sluggish.
+    if matches!(
+        norm.as_str(),
+        "yes"
+            | "yeah"
+            | "yep"
+            | "no"
+            | "nope"
+            | "stop"
+            | "cancel"
+            | "undo that"
+            | "send it"
+            | "yes send it"
+            | "that was for you"
+    ) {
+        return std::time::Duration::from_millis(550);
+    }
+    // Trailing comma or dangling connector/preposition strongly signals the speaker paused to think.
+    if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return std::time::Duration::from_millis(2_100);
+    }
+    let last_word = lower
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    if matches!(
+        last_word,
+        "and"
+            | "or"
+            | "but"
+            | "to"
+            | "for"
+            | "in"
+            | "on"
+            | "into"
+            | "with"
+            | "of"
+            | "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "which"
+            | "because"
+            | "so"
+            | "if"
+            | "when"
+            | "my"
+            | "our"
+            | "from"
+            | "at"
+            | "by"
+            | "about"
+            | "then"
+    ) {
+        return std::time::Duration::from_millis(2_100);
+    }
+    // Standard patient pause window (~1.3s on top of ~1.0s VAD hangover).
+    std::time::Duration::from_millis(1_300)
 }
 
 fn scan_managed_ids(models_dir: &Path) -> HashSet<String> {
@@ -5076,5 +5555,17 @@ mod tests {
         assert!(exec_search_meetings(&project, &json!({ "query": "roadmap" })).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn voice_live_pause_window_gives_slow_and_dangling_speech_more_time() {
+        let short_confirm = voice_live_pause_window("Yes, send it.");
+        let normal_sentence = voice_live_pause_window("Put this into the presentation");
+        let dangling_thought = voice_live_pause_window("Put this into the");
+        let trailing_comma = voice_live_pause_window("Put this into the presentation,");
+
+        assert!(short_confirm < normal_sentence);
+        assert!(normal_sentence < dangling_thought);
+        assert_eq!(dangling_thought, trailing_comma);
     }
 }
