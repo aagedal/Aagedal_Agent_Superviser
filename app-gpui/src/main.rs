@@ -85,6 +85,7 @@ gpui_kit::actions!(
         AttachImage,
         ToggleDictation,
         ToggleVoiceLive,
+        ConfirmVoiceUtterance,
         ToggleSidebar,
         ToggleInfoPanel,
         ToggleFilesViewer,
@@ -545,7 +546,8 @@ fn main() {
                             false
                         }
                         AppEvent::VoiceAssistant(
-                            superviser_backend::VoiceAssistantEvent::StateChanged { .. },
+                            superviser_backend::VoiceAssistantEvent::StateChanged { .. }
+                            | superviser_backend::VoiceAssistantEvent::Starting { .. },
                         ) => true,
                         AppEvent::VoiceAssistant(_) => false,
                         AppEvent::LoadProgress { .. }
@@ -737,6 +739,8 @@ fn app_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-v", ToggleDictation, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-shift-l", ToggleVoiceLive, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-l", ToggleVoiceLive, Some("ChatWindow > Input")),
+        KeyBinding::new("cmd-y", ConfirmVoiceUtterance, Some("ChatWindow")),
+        KeyBinding::new("cmd-y", ConfirmVoiceUtterance, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow")),
         KeyBinding::new("cmd-f", FocusChatSearch, Some("ChatWindow > Input")),
         KeyBinding::new("cmd-l", FocusComposer, Some("ChatWindow")),

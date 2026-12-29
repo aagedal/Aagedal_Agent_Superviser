@@ -174,6 +174,9 @@ impl SpeechModelLoadTarget {
     }
 }
 
+/// Silero/energy VAD hangover (30 ms frames) used by Voice Live before a speech chunk is closed.
+const VOICE_ASSISTANT_VAD_HANGOVER_FRAMES: usize = 20;
+
 /// Loaded local speech model (`WhisperEngine`, `ParakeetModel`, `SenseVoiceModel`, `CanaryModel`,
 /// `MoonshineModel`, or `CohereModel`) kept in memory for reuse.
 pub struct LoadedSpeechModel {
@@ -611,6 +614,31 @@ impl LoadedSpeechModel {
         })
     }
 
+    /// Runs one throw-away inference on a short burst of faint noise so lazy initialization
+    /// (CoreML / Neural Engine graph compilation, ONNX session setup, allocator warm-up) happens
+    /// while the UI still shows a loading state instead of delaying the user's first utterance.
+    /// Errors are ignored: warming is best-effort and never blocks listening.
+    pub fn warm_up(&mut self, config: &TranscriptionConfig) {
+        // ~1.5 s of low-amplitude deterministic noise: long enough to exercise the full encoder
+        // path, quiet enough that no real text is produced.
+        let mut seed = 0x9E37_79B9u32;
+        let samples: Vec<f32> = (0..24_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((seed >> 16) as f32 / 32_768.0 - 1.0) * 0.004
+            })
+            .collect();
+        let opts = config.to_transcribe_options(self.supports_language_hint);
+        let started = std::time::Instant::now();
+        let res = self.model.transcribe_raw(&samples, &opts);
+        tracing::debug!(
+            "speech model '{}' warm-up finished in {} ms (ok={})",
+            self.name,
+            started.elapsed().as_millis(),
+            res.is_ok()
+        );
+    }
+
     /// Updates the dynamic transcription context hint (meeting title, attendee names, acronyms,
     /// and notes) forwarded to prompting/vocabulary-capable models (such as Whisper and Handy
     /// GGUF models) on subsequent chunks.
@@ -896,12 +924,18 @@ impl LoadedSpeechModel {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = config.context_hint.clone();
         }
         let (vad, vad_label) = if config.use_vad {
-            // Patient ~1.0s hangover (34 frames × 30 ms) so slow speakers and mid-sentence
-            // thinking pauses don't split a single command into fragments.
-            build_vad_with_hangover(speech_models_dir, config.vad_threshold, 34)
+            // ~0.6s hangover (20 frames × 30 ms). Slow speakers are still protected by the
+            // backend's adaptive pause window (which waits longer after dangling words), so the
+            // VAD itself can end a chunk quickly and keep turnaround snappy.
+            build_vad_with_hangover(speech_models_dir, config.vad_threshold, VOICE_ASSISTANT_VAD_HANGOVER_FRAMES)
         } else {
             (
-                Box::new(SmoothedVad::new(Box::new(EnergyVad::new(480, 0.008)), 15, 34, 2))
+                Box::new(SmoothedVad::new(
+                    Box::new(EnergyVad::new(480, 0.008)),
+                    15,
+                    VOICE_ASSISTANT_VAD_HANGOVER_FRAMES,
+                    2,
+                ))
                     as Box<dyn Vad>,
                 "energy-vad".to_string(),
             )

@@ -65,7 +65,7 @@ use crate::windows::{
     open_settings_subscriptions,
 };
 use crate::{
-    AddProject, ArchiveActiveChat, AttachImage, CopyLastReply, Dismiss, FocusChatSearch,
+    AddProject, ArchiveActiveChat, AttachImage, ConfirmVoiceUtterance, CopyLastReply, Dismiss, FocusChatSearch,
     FocusComposer, FocusModelPicker, FocusProjectPicker, FocusReasoningPicker, JumpToThread1,
     JumpToThread2, JumpToThread3, JumpToThread4, JumpToThread5, JumpToThread6, JumpToThread7,
     JumpToThread8, JumpToThread9, NewChat, NewChatInCurrentProject, NextChat, OpenCommandPalette,
@@ -254,6 +254,8 @@ pub struct ChatWindow {
     dictating_busy: bool,
     dictating_starting: bool,
     voice_live_starting: bool,
+    /// Progress label shown while Voice Live prepares ("Loading…", "Warming up…").
+    voice_live_start_stage: Option<String>,
     voice_live_engine: voice_live::VoiceLiveEngine,
     voice_live_omni_setup_open: bool,
     voice_live_omni_notice: Option<String>,
@@ -1651,6 +1653,7 @@ impl ChatWindow {
             dictating_busy: false,
             dictating_starting: false,
             voice_live_starting: false,
+            voice_live_start_stage: None,
             voice_live_engine: voice_live::VoiceLiveEngine::LocalStt,
             voice_live_omni_setup_open: false,
             voice_live_omni_notice: None,
@@ -9138,6 +9141,12 @@ impl Render for ChatWindow {
                     return;
                 }
                 this.toggle_composer_dictation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmVoiceUtterance, window, cx| {
+                if this.has_blocking_modal() {
+                    return;
+                }
+                this.confirm_pending_voice_utterance(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleVoiceLive, window, cx| {
                 if this.has_blocking_modal() {

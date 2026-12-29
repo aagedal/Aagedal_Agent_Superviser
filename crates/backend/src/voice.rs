@@ -187,6 +187,19 @@ pub fn evaluate_stage1(raw_text: &str, ctx: &VoiceGateContext) -> Stage1Gate {
                 | "yes that was for you"
                 | "for you"
                 | "yes for you"
+                | "sure"
+                | "correct"
+                | "right"
+                | "go ahead"
+                | "yes go ahead"
+                | "send"
+                | "yes send"
+                | "yes it was"
+                | "it was for you"
+                | "yes it was for you"
+                | "i was talking to you"
+                | "yes i was talking to you"
+                | "talking to you"
         ) {
             return Stage1Gate::QuickAction {
                 action: VoiceQuickAction::ConfirmUncertain,
@@ -194,7 +207,7 @@ pub fn evaluate_stage1(raw_text: &str, ctx: &VoiceGateContext) -> Stage1Gate {
         }
         if matches!(
             norm.as_str(),
-            "no" | "nope" | "nah" | "not for you" | "no not for you" | "ignore" | "dismiss" | "never mind" | "nevermind"
+            "no" | "nope" | "nah" | "not for you" | "no not for you" | "not you" | "no not you" | "ignore" | "dismiss" | "never mind" | "nevermind"
         ) {
             return Stage1Gate::QuickAction {
                 action: VoiceQuickAction::DismissUncertain,
@@ -594,6 +607,38 @@ mod tests {
                 action: VoiceQuickAction::DismissUncertain
             }
         );
+    }
+
+    #[test]
+    fn stage1_accepts_extra_confirm_phrases_only_while_prompt_is_pending() {
+        let pending = VoiceGateContext {
+            smart_listen: true,
+            pending_uncertain_prompt: true,
+            ..Default::default()
+        };
+        for phrase in ["Sure", "Go ahead", "Yes, it was for you", "I was talking to you"] {
+            assert_eq!(
+                evaluate_stage1(phrase, &pending),
+                Stage1Gate::QuickAction {
+                    action: VoiceQuickAction::ConfirmUncertain
+                },
+                "{phrase}"
+            );
+        }
+        assert_eq!(
+            evaluate_stage1("Not you", &pending),
+            Stage1Gate::QuickAction {
+                action: VoiceQuickAction::DismissUncertain
+            }
+        );
+        let idle = VoiceGateContext {
+            smart_listen: true,
+            ..Default::default()
+        };
+        assert!(!matches!(
+            evaluate_stage1("Go ahead", &idle),
+            Stage1Gate::QuickAction { .. }
+        ));
     }
 
     #[test]

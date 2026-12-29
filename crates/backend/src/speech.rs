@@ -427,6 +427,9 @@ pub struct SpeechManager {
     voice_assistant: Mutex<Option<VoiceAssistantRuntime>>,
     /// Epoch-millis deadline while an earcon chime is playing so the live mic ignores our own chime.
     chime_mute_until_ms: Arc<AtomicU64>,
+    /// `true` while the app itself is playing audio through the speakers (Read Aloud / voice-memo
+    /// playback) so Voice Live never transcribes its own output.
+    speaker_active: Arc<AtomicBool>,
     last_completed: Mutex<Option<ActiveMeetingSnapshot>>,
     /// Serializes post-meeting markdown finalization against concurrent `delete_meeting` calls so
     /// a deleted meeting is never resurrected on disk or in `last_completed`.
@@ -458,6 +461,7 @@ impl SpeechManager {
             voice_assistant_starting: AtomicBool::new(false),
             voice_assistant: Mutex::new(None),
             chime_mute_until_ms: Arc::new(AtomicU64::new(0)),
+            speaker_active: Arc::new(AtomicBool::new(false)),
             last_completed: Mutex::new(None),
             meeting_io_lock: Arc::new(Mutex::new(())),
             transcribing: Arc::new(Mutex::new(None)),
@@ -2746,6 +2750,21 @@ impl SpeechManager {
         play_speech_chime(kind);
     }
 
+    /// Tells Voice Live whether the app is currently playing audio (text-to-speech, voice-memo
+    /// playback). While `true` the live mic is gated so the speaker output is never transcribed
+    /// as user speech; after playback ends the gate stays closed for a short room-reverb tail.
+    pub fn set_speaker_active(&self, active: bool) {
+        let was = self.speaker_active.swap(active, Ordering::AcqRel);
+        if was && !active {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.chime_mute_until_ms
+                .fetch_max(now_ms.saturating_add(600), Ordering::AcqRel);
+        }
+    }
+
     /// Returns `true` while hands-free Voice Live listening is actively capturing from the mic.
     pub fn is_voice_assistant_active(&self) -> bool {
         self.voice_assistant
@@ -2842,19 +2861,46 @@ impl SpeechManager {
                 )
             })?;
 
+        let emit_stage = |bus: &EventBus, stage: &str| {
+            bus.emit(AppEvent::VoiceAssistant(VoiceAssistantEvent::Starting {
+                stage: stage.to_string(),
+            }));
+        };
         let loaded_arc = self.loaded_model.clone();
         let load_target = target.clone();
         let model_name = target.name.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let vocab_hint = self.compose_context_hint(vocab_scope, None);
+        let cfg = TranscriptionConfig {
+            language: settings.language.clone(),
+            use_vad: settings.use_vad,
+            context_hint: vocab_hint,
+            ..Default::default()
+        };
+        let prep_cfg = cfg.clone();
+        let prep_models_dir = self.paths.speech_models();
+        let prep_bus = self.bus.clone();
+        emit_stage(&self.bus, &format!("Loading {model_name}…"));
+        // Load the model, build the VAD, and run a throw-away warm-up inference *before*
+        // reporting "listening", so the first real utterance doesn't pay for lazy CoreML /
+        // ONNX initialization while the UI claims it is already live.
+        let mut stream = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let mut guard = loaded_arc.blocking_lock();
             if guard.as_ref().map(|m| m.id != load_target.id).unwrap_or(true) {
                 *guard = None;
                 *guard = Some(LoadedSpeechModel::load_target(&load_target)?);
             }
-            Ok(())
+            let model = guard
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("speech model unavailable"))?;
+            prep_bus.emit(AppEvent::VoiceAssistant(VoiceAssistantEvent::Starting {
+                stage: "Warming up speech model…".to_string(),
+            }));
+            model.warm_up(&prep_cfg);
+            Ok(model.new_voice_assistant_stream(&prep_models_dir, &prep_cfg))
         })
         .await
         .context("loading speech model for Voice Live")??;
+        emit_stage(&self.bus, "Starting microphone…");
 
         let (tx, mut rx) = mpsc::unbounded_channel::<CapturedChunk>();
         let capture = LiveCapture::start(
@@ -2866,30 +2912,14 @@ impl SpeechManager {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let hearing_speech = Arc::new(AtomicBool::new(false));
 
-        let vocab_hint = self.compose_context_hint(vocab_scope, None);
-        let cfg = TranscriptionConfig {
-            language: settings.language.clone(),
-            use_vad: settings.use_vad,
-            context_hint: vocab_hint,
-            ..Default::default()
-        };
-
         let worker_loaded = self.loaded_model.clone();
-        let worker_models_dir = self.paths.speech_models();
         let worker_bus = self.bus.clone();
         let worker_stop = stop_flag.clone();
         let worker_hearing = hearing_speech.clone();
         let worker_chime_mute = self.chime_mute_until_ms.clone();
+        let worker_speaker_active = self.speaker_active.clone();
 
         let worker = tokio::task::spawn_blocking(move || {
-            let mut stream = {
-                let guard = worker_loaded.blocking_lock();
-                let Some(model) = guard.as_ref() else {
-                    return;
-                };
-                model.new_voice_assistant_stream(&worker_models_dir, &cfg)
-            };
-
             let (stt_tx, stt_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(48);
             let stt_loaded = worker_loaded.clone();
             let stt_bus = worker_bus.clone();
@@ -3011,12 +3041,14 @@ impl SpeechManager {
                 if chunk.samples_16k.is_empty() {
                     continue;
                 }
-                // Briefly mute mic frames while our own chime is playing so we never self-trigger.
+                // Mute mic frames while our own chime / TTS / playback is audible so we never
+                // self-trigger.
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                let muted_for_chime = now_ms < worker_chime_mute.load(Ordering::Acquire);
+                let muted_for_chime = now_ms < worker_chime_mute.load(Ordering::Acquire)
+                    || worker_speaker_active.load(Ordering::Acquire);
                 let samples = if muted_for_chime {
                     vec![0.0f32; chunk.samples_16k.len()]
                 } else {
@@ -3114,7 +3146,7 @@ impl SpeechManager {
 fn voice_live_pause_window(accumulated: &str) -> std::time::Duration {
     let trimmed = accumulated.trim();
     if trimmed.is_empty() {
-        return std::time::Duration::from_millis(1_250);
+        return std::time::Duration::from_millis(800);
     }
     let lower = trimmed.to_lowercase();
     let norm = lower
@@ -3139,11 +3171,11 @@ fn voice_live_pause_window(accumulated: &str) -> std::time::Duration {
             | "yes send it"
             | "that was for you"
     ) {
-        return std::time::Duration::from_millis(550);
+        return std::time::Duration::from_millis(300);
     }
     // Trailing comma or dangling connector/preposition strongly signals the speaker paused to think.
     if trimmed.ends_with(',') || trimmed.ends_with("...") || trimmed.ends_with('…') {
-        return std::time::Duration::from_millis(2_100);
+        return std::time::Duration::from_millis(1_600);
     }
     let last_word = lower
         .split_whitespace()
@@ -3180,10 +3212,10 @@ fn voice_live_pause_window(accumulated: &str) -> std::time::Duration {
             | "about"
             | "then"
     ) {
-        return std::time::Duration::from_millis(2_100);
+        return std::time::Duration::from_millis(1_600);
     }
-    // Standard patient pause window (~1.3s on top of ~1.0s VAD hangover).
-    std::time::Duration::from_millis(1_300)
+    // Standard pause window (~0.8s on top of the ~0.6s VAD hangover ≈ 1.4s end-of-speech to send).
+    std::time::Duration::from_millis(800)
 }
 
 fn scan_managed_ids(models_dir: &Path) -> HashSet<String> {

@@ -5203,6 +5203,7 @@ impl ChatWindow {
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
                     ("⌘⇧V", "Toggle voice dictation into composer"),
                     ("⌘⇧L", "Toggle hands-free Voice Live assistant"),
+                    ("⌘Y", "Voice Live: confirm \"Was this for me?\" and send the held utterance"),
                     ("⌘↵ / ⌘⇧↵", "Allow once / Allow always pending tool approval"),
                     ("⌘⇧⌫", "Deny pending tool approval"),
                     ("⌘.  or  Esc ×2", "Stop active generation"),
