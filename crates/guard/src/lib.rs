@@ -8,6 +8,7 @@
 //! `superviser-scan`, and suspicious calls go to a judge model. Calls a model wrote into its
 //! reply text instead of making them are healed into real ones first, and checked the same.
 
+pub mod egress;
 pub mod guard;
 mod heal;
 pub mod journal;
@@ -20,6 +21,10 @@ pub mod rewrite;
 pub mod selfprotect;
 pub mod stats;
 
+pub use egress::{
+    DEFAULT_TELEMETRY_HOSTS, EgressEvent, EgressHook, EgressMode, EgressPolicy, EgressServer,
+    PACKAGE_REGISTRY_HOSTS, provider_allowed_hosts,
+};
 pub use guard::{CallEvent, Config, Guard, Review, Verdict};
 pub use judge::{Judge, JudgeOptions};
 pub use project::ProjectRules;
