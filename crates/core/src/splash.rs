@@ -740,7 +740,7 @@ pub fn looks_like_unknown_flag(text: &str) -> bool {
 }
 
 /// Extracts a suggested maximum token context from a Splash 1.9.2+ memory-plan refusal log
-/// (e.g. `"largest context that fits: 196608"` or `"fits up to 128K"`), if present.
+/// (e.g. `"largest that fits is 196,608 tokens"` or `"fits up to 128K"`), if present.
 pub fn parse_max_context_hint(text: &str) -> Option<u64> {
     let lower = text.to_ascii_lowercase();
     for marker in [

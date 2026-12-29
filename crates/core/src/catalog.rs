@@ -610,7 +610,8 @@ impl Catalog {
         self.offers_with_options(hardware, FitOptions::default())
     }
 
-    /// The models that fit `hardware` under `policy` (with default KV offload and 64k target).
+    /// The models that fit `hardware` under `policy` (with the default KV offload and
+    /// [`ContextTarget::MaxNative`] context target).
     pub fn offers_with_policy(&self, hardware: &Hardware, policy: KvCachePolicy) -> Vec<Offer> {
         self.offers_with_options(hardware, FitOptions { kv_policy: policy, ..FitOptions::default() })
     }
@@ -1771,7 +1772,7 @@ pub fn fit_tiers(weights: u64, kv_per_token: Option<u64>, model_context: Option<
     })
 }
 
-/// `unsloth/Qwen3.5-9B-GGUF` → `Qwen3.5 9B`, `mlx-community/Qwen3-8B-MLX-4bit` → `Qwen3 8B 4bit`.
+/// `unsloth/Qwen3.5-9B-GGUF` → `Qwen3.5 9B`, `mlx-community/Qwen3-8B-MLX-4bit` → `Qwen3 8B MLX 4bit`.
 pub fn display_name(repo: &str) -> String {
     let name = repo.rsplit('/').next().unwrap_or(repo);
     let name = name
@@ -2231,6 +2232,7 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(display_name("unsloth/Qwen3.5-9B-GGUF"), "Qwen3.5 9B");
+        assert_eq!(display_name("mlx-community/Qwen3-8B-MLX-4bit"), "Qwen3 8B MLX 4bit");
     }
 
     #[test]

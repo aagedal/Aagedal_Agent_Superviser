@@ -18,7 +18,7 @@ use crate::quant;
 
 pub const ENDPOINT: &str = "https://huggingface.co";
 
-/// First header read; doubled until the architecture keys fit, up to `HEADER_MAX`.
+/// First header read; quadrupled until the architecture keys fit, up to `HEADER_MAX`.
 const HEADER_FIRST: usize = 1 << 20;
 const HEADER_MAX: usize = 64 << 20;
 

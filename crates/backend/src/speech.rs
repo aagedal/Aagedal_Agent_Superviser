@@ -5074,7 +5074,7 @@ fn now_unix_secs() -> u64 {
 
 fn timestamp_file_prefix() -> String {
     let secs = now_unix_secs();
-    // Deterministic compact UTC timestamp `YYYYMMDD-HHMMSS` without extra timezone deps.
+    // Deterministic UTC timestamp `YYYY-MM-DD-HHMMSS` without extra timezone deps.
     let days = secs / 86_400;
     let sod = secs % 86_400;
     let (year, month, day) = civil_from_days(days as i64);
