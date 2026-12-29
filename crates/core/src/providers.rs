@@ -1172,7 +1172,35 @@ pub fn cli_binary(provider: SubscriptionProvider) -> Option<PathBuf> {
     }
 }
 
-/// Resolves the stdio ACP command for `provider` (native binary or official ACP npm adapter).
+/// Pinned upstream package versions so `npx` and Linux VM builds never silently pull an
+/// unreviewed harness or ACP adapter release. Override via `SUPERVISER_*_ACP_PKG` if needed.
+pub const PINNED_CLAUDE_CODE_VERSION: &str = "2.1.358";
+pub const PINNED_CLAUDE_ACP_VERSION: &str = "0.120.1";
+pub const PINNED_CODEX_CLI_VERSION: &str = "0.180.0";
+pub const PINNED_CODEX_ACP_VERSION: &str = "2.16.1";
+
+/// Privacy / telemetry / auto-updater opt-out environment variables applied to external
+/// harnesses whenever telemetry opt-out is enabled in Safety settings.
+pub const PRIVACY_OPT_OUT_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
+    ("DISABLE_AUTOUPDATER", "1"),
+    ("DO_NOT_TRACK", "1"),
+    ("OTEL_SDK_DISABLED", "1"),
+    ("CODEX_DISABLE_TELEMETRY", "1"),
+    ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+];
+
+fn pinned_acp_package(env_var: &str, default_pkg: &str) -> String {
+    std::env::var(env_var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+        .unwrap_or_else(|| default_pkg.to_string())
+}
+
+/// Resolves the stdio ACP command for `provider` (native binary or pinned official ACP npm adapter).
 pub fn acp_command(provider: SubscriptionProvider) -> Option<AcpCommandSpec> {
     match provider {
         SubscriptionProvider::Antigravity => {
@@ -1201,13 +1229,17 @@ pub fn acp_command(provider: SubscriptionProvider) -> Option<AcpCommandSpec> {
                     via_npx: false,
                 });
             }
-            // Fall back to the official ACP adapter via `npx` when Claude CLI is installed.
+            // Fall back to a pinned official ACP adapter via `npx` when Claude CLI is installed.
             cli_binary(provider)?;
             let npx = seatbelt::find_binary("npx")?;
+            let pkg = pinned_acp_package(
+                "SUPERVISER_CLAUDE_ACP_PKG",
+                &format!("@agentclientprotocol/claude-agent-acp@{PINNED_CLAUDE_ACP_VERSION}"),
+            );
             Some(AcpCommandSpec {
                 program: npx,
-                args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp".into()],
-                display: "npx -y @agentclientprotocol/claude-agent-acp".into(),
+                args: vec!["--yes".into(), pkg.clone()],
+                display: format!("npx --yes {pkg}"),
                 via_npx: true,
             })
         }
@@ -1227,13 +1259,17 @@ pub fn acp_command(provider: SubscriptionProvider) -> Option<AcpCommandSpec> {
                     via_npx: false,
                 });
             }
-            // Fall back to the official ACP adapter via `npx` when Codex CLI is installed.
+            // Fall back to a pinned official ACP adapter via `npx` when Codex CLI is installed.
             cli_binary(provider)?;
             let npx = seatbelt::find_binary("npx")?;
+            let pkg = pinned_acp_package(
+                "SUPERVISER_CODEX_ACP_PKG",
+                &format!("@agentclientprotocol/codex-acp@{PINNED_CODEX_ACP_VERSION}"),
+            );
             Some(AcpCommandSpec {
                 program: npx,
-                args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()],
-                display: "npx -y @agentclientprotocol/codex-acp".into(),
+                args: vec!["--yes".into(), pkg.clone()],
+                display: format!("npx --yes {pkg}"),
                 via_npx: true,
             })
         }
@@ -1272,9 +1308,57 @@ pub(crate) fn is_localhost_url(url: &str) -> bool {
     )
 }
 
+/// Applies privacy/telemetry/auto-updater opt-out environment variables onto `cmd`.
+pub fn apply_privacy_env(cmd: &mut Command, disable_telemetry: bool) {
+    if disable_telemetry {
+        for &(k, v) in PRIVACY_OPT_OUT_ENV {
+            cmd.env(k, v);
+        }
+    }
+}
+
+/// Routes outbound HTTP/HTTPS requests from `cmd` through Agent Superviser's zero-MITM
+/// CONNECT egress proxy (`proxy_url`, e.g. `http://127.0.0.1:<port>`), keeping loopback direct.
+pub fn apply_egress_proxy_env(cmd: &mut Command, proxy_url: &str) {
+    cmd.env("HTTP_PROXY", proxy_url)
+        .env("HTTPS_PROXY", proxy_url)
+        .env("http_proxy", proxy_url)
+        .env("https_proxy", proxy_url)
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1");
+}
+
 /// Prepares environment variables for running `provider` as a supervised cloud/subscription harness
-/// (stripping host IDE isolation vars and any local Superviser Server Mode env overrides).
+/// with telemetry opt-out enabled by default.
 pub fn sanitize_command_env(provider: SubscriptionProvider, cmd: &mut Command) {
+    sanitize_command_env_with_options(provider, cmd, true, false);
+}
+
+/// Prepares environment variables for running `provider` as a supervised cloud/subscription harness.
+///
+/// When `clear_ambient_env` is `true` (used for Model 1.5 Seatbelt launches), clears the parent
+/// process environment first and restores only [`seatbelt::KEPT_ENVIRONMENT`] so unrelated host
+/// secrets (`AWS_*`, `GITHUB_TOKEN`, etc.) never leak into the external harness.
+pub fn sanitize_command_env_with_options(
+    provider: SubscriptionProvider,
+    cmd: &mut Command,
+    disable_telemetry: bool,
+    clear_ambient_env: bool,
+) {
+    if clear_ambient_env {
+        cmd.env_clear();
+        for key in seatbelt::KEPT_ENVIRONMENT {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        // Preserve explicit `CODEX_HOME` if the user configured a non-default Codex dir.
+        if provider == SubscriptionProvider::Codex
+            && let Some(v) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty())
+        {
+            cmd.env("CODEX_HOME", v);
+        }
+    }
     match provider {
         SubscriptionProvider::Antigravity => {
             antigravity::sanitize_command_env(cmd);
@@ -1284,9 +1368,11 @@ pub fn sanitize_command_env(provider: SubscriptionProvider, cmd: &mut Command) {
                 "CLAUDECODE",
                 "CLAUDE_CODE_ENTRYPOINT",
                 "CLAUDE_CODE_SSE_PORT",
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             ] {
                 cmd.env_remove(key);
+            }
+            if !disable_telemetry {
+                cmd.env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
             }
             if std::env::var("ANTHROPIC_BASE_URL")
                 .ok()
@@ -1315,6 +1401,130 @@ pub fn sanitize_command_env(provider: SubscriptionProvider, cmd: &mut Command) {
             cmd.env("PATH", seatbelt::login_path());
         }
     }
+    apply_privacy_env(cmd, disable_telemetry);
+}
+
+/// Returns the host-home auth/config paths that must be carved out for `provider` when running
+/// under macOS Seatbelt ("Model 1.5") so the harness can authenticate without seeing any other
+/// agent's credentials, `~/Documents`, `~/Desktop`, `~/.ssh`, or `~/.aws`.
+pub fn provider_seatbelt_rw_paths(provider: SubscriptionProvider) -> Vec<PathBuf> {
+    let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) else {
+        return Vec::new();
+    };
+    match provider {
+        SubscriptionProvider::Claude => vec![home.join(".claude"), home.join(".claude.json")],
+        SubscriptionProvider::Codex => vec![codex_home_dir().unwrap_or_else(|| home.join(".codex"))],
+        SubscriptionProvider::Antigravity => vec![
+            home.join(".gemini"),
+            home.join(".config/antigravity"),
+            home.join("Library/Application Support/Antigravity"),
+        ],
+        SubscriptionProvider::OpenCodeGo => vec![
+            home.join(".config/opencode"),
+            home.join(".local/share/opencode"),
+            home.join(".local/state/opencode"),
+        ],
+    }
+}
+
+/// Whether `provider` requires macOS Keychain Mach services for OAuth on macOS Seatbelt fallback.
+pub fn provider_requires_keychain(provider: SubscriptionProvider) -> bool {
+    matches!(
+        provider,
+        SubscriptionProvider::Claude | SubscriptionProvider::Antigravity
+    )
+}
+
+/// Recorded SHA-256 fingerprint for a host harness binary (persisted to detect silent updates or
+/// tampering between runs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryDigestRecord {
+    pub path: String,
+    pub sha256: String,
+    pub first_seen_unix: i64,
+    pub last_seen_unix: i64,
+}
+
+/// Alert emitted when a host external harness binary's SHA-256 digest changes unexpectedly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryDriftAlert {
+    pub provider: SubscriptionProvider,
+    pub binary_path: PathBuf,
+    pub previous_sha256: String,
+    pub current_sha256: String,
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Computes the SHA-256 of `binary` (following symlinks) and compares it against the last seen
+/// digest stored in `<paths.data>/harness-digests.json`. Returns `Some(BinaryDriftAlert)` when
+/// the binary has changed since the previous launch so the app can warn the user in Safety.
+pub fn check_and_record_binary_digest(
+    paths: &Paths,
+    provider: SubscriptionProvider,
+    binary: &Path,
+) -> Option<BinaryDriftAlert> {
+    let resolved = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let current_sha = sha256_file_hex(&resolved)?;
+    let store_path = paths.data.join("harness-digests.json");
+    let mut records: std::collections::BTreeMap<String, BinaryDigestRecord> =
+        std::fs::read(&store_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+
+    let key = provider.id().to_string();
+    let now = now_unix_secs();
+    let resolved_str = resolved.display().to_string();
+    let alert = match records.get_mut(&key) {
+        Some(prev) if prev.sha256 != current_sha => {
+            let alert = BinaryDriftAlert {
+                provider,
+                binary_path: resolved,
+                previous_sha256: prev.sha256.clone(),
+                current_sha256: current_sha.clone(),
+            };
+            prev.path = resolved_str;
+            prev.sha256 = current_sha;
+            prev.last_seen_unix = now;
+            Some(alert)
+        }
+        Some(prev) => {
+            prev.path = resolved_str;
+            prev.last_seen_unix = now;
+            None
+        }
+        None => {
+            records.insert(
+                key,
+                BinaryDigestRecord {
+                    path: resolved_str,
+                    sha256: current_sha,
+                    first_seen_unix: now,
+                    last_seen_unix: now,
+                },
+            );
+            None
+        }
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&records) {
+        let _ = write_private(&store_path, &json);
+    }
+    alert
 }
 
 pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<std::process::Output> {
@@ -1825,6 +2035,40 @@ pub fn launch_login(provider: SubscriptionProvider, paths: &Paths) -> anyhow::Re
     Ok(())
 }
 
+/// Opens macOS Terminal running `provider`'s official login flow *inside* the isolated Linux VM
+/// container so OAuth tokens stay strictly in `provider-auth/<provider>` (never touching macOS
+/// Keychain or `$HOME`).
+pub fn launch_container_login(
+    provider: SubscriptionProvider,
+    paths: &Paths,
+    workspace: &Path,
+) -> anyhow::Result<()> {
+    let vm = crate::sandbox::container::ExternalHarnessVm::new(
+        paths,
+        provider,
+        workspace,
+        &[],
+        &[],
+        &[],
+        None,
+        true,
+        "login",
+    )?;
+    let script = paths
+        .data
+        .join("sandbox")
+        .join(format!("{}-vm-login.command", provider.id()));
+    write_private(&script, vm.login_script().as_bytes())?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    let status = Command::new("/usr/bin/open")
+        .args(["-a", "Terminal"])
+        .arg(&script)
+        .status()?;
+    anyhow::ensure!(status.success(), "Terminal didn't open");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2282,5 +2526,37 @@ mod tests {
             classify_opencode_go_auth(true, "opencode-go  active", ""),
             AuthState::SignedIn
         );
+    }
+
+    #[test]
+    fn binary_digest_check_detects_drift_between_runs() {
+        let dir = std::env::temp_dir().join(format!("superviser-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::at(dir.join("data"));
+        let bin = dir.join("claude");
+        std::fs::write(&bin, b"version-1-binary").unwrap();
+
+        // First launch records baseline digest (no alert).
+        assert!(check_and_record_binary_digest(&paths, SubscriptionProvider::Claude, &bin).is_none());
+        // Second launch with same binary produces no alert.
+        assert!(check_and_record_binary_digest(&paths, SubscriptionProvider::Claude, &bin).is_none());
+        // Modified binary triggers a drift alert with old & new SHA-256.
+        std::fs::write(&bin, b"version-2-binary").unwrap();
+        let alert = check_and_record_binary_digest(&paths, SubscriptionProvider::Claude, &bin)
+            .expect("expected binary drift alert");
+        assert_eq!(alert.provider, SubscriptionProvider::Claude);
+        assert_ne!(alert.previous_sha256, alert.current_sha256);
+        assert_eq!(alert.current_sha256.len(), 64);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_acp_packages_include_explicit_versions() {
+        assert!(PINNED_CLAUDE_ACP_VERSION.contains('.'));
+        assert!(PINNED_CODEX_ACP_VERSION.contains('.'));
+        assert!(PRIVACY_OPT_OUT_ENV.iter().any(|&(k, v)| k == "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" && v == "1"));
+        assert!(PRIVACY_OPT_OUT_ENV.iter().any(|&(k, v)| k == "DISABLE_AUTOUPDATER" && v == "1"));
     }
 }

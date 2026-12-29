@@ -39,6 +39,19 @@ pub enum Isolation {
     LinuxVm,
 }
 
+impl Isolation {
+    /// Recommended default isolation for newly created projects on this host:
+    /// prefers `LinuxVm` whenever Apple's `container` runtime is available (strongest
+    /// filesystem/process/network isolation), falling back to `MacosSandbox` otherwise.
+    pub fn default_for_host() -> Self {
+        if backend(Self::LinuxVm).available().is_ok() {
+            Self::LinuxVm
+        } else {
+            Self::MacosSandbox
+        }
+    }
+}
+
 /// Which external harness (or interactive shell) to open inside a project's sandbox.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
