@@ -24,9 +24,9 @@ pub use seatbelt::Policy;
 #[serde(rename_all = "kebab-case")]
 pub enum Network {
     /// Package installs and git work; the guard still checks where calls send data.
-    #[default]
     Internet,
     /// Only this machine (the guard, local servers). Installs and clones fail.
+    #[default]
     LocalOnly,
 }
 

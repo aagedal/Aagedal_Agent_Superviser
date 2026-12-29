@@ -4559,13 +4559,16 @@ impl ChatWindow {
             .child(
                 v_flex()
                     .id("new-project-card")
-                    .w(px(460.0))
+                    .w(px(520.0))
                     .max_w_full()
                     .rounded(crate::design::radius::XL)
                     .bg(p.panel)
                     .shadow(crate::design::shadow::dialog(is_dark))
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
@@ -4573,12 +4576,15 @@ impl ChatWindow {
                             .w_full()
                             .px_4()
                             .py_3()
+                            .gap_3()
                             .justify_between()
-                            .items_center()
+                            .items_start()
                             .border_b_1()
                             .border_color(p.line)
                             .child(
                                 v_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(
                                         div()
@@ -4595,13 +4601,15 @@ impl ChatWindow {
                                     ),
                             )
                             .child(
-                                Button::new("new-project-close")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_new_project_modal(window, cx);
-                                    })),
+                                div().flex_shrink_0().child(
+                                    Button::new("new-project-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_new_project_modal(window, cx);
+                                        })),
+                                ),
                             ),
                     )
                     // Body
@@ -4637,9 +4645,11 @@ impl ChatWindow {
                                                     p.surface_subtle
                                                 },
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.new_project_kind =
                                                     superviser_core::project::ProjectKind::Develop;
+                                                this.new_project_name_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }))
                                             .child(
@@ -4693,9 +4703,11 @@ impl ChatWindow {
                                                     p.surface_subtle
                                                 },
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.new_project_kind =
                                                     superviser_core::project::ProjectKind::Office;
+                                                this.new_project_name_input
+                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                 cx.notify();
                                             }))
                                             .child(
@@ -4751,10 +4763,13 @@ impl ChatWindow {
                                     .gap_1()
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .gap_2()
                                             .justify_between()
                                             .items_center()
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_xs()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(p.text)
@@ -4762,10 +4777,14 @@ impl ChatWindow {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_right()
                                                     .text_size(px(11.0))
                                                     .text_color(p.muted)
+                                                    .truncate()
                                                     .child(if iso == superviser_core::sandbox::Isolation::LinuxVm {
-                                                        "Full container isolation · mac_compiler available for host builds"
+                                                        "Container isolation · mac_compiler available for host builds"
                                                     } else {
                                                         "Hardened Seatbelt ($HOME read-allowlist) · native macOS tools"
                                                     }),
@@ -4799,9 +4818,11 @@ impl ChatWindow {
                                                     .when(!vm_ok && !can_auto_install, |d| d.opacity(0.55))
                                                     .when(vm_ok, |d| {
                                                         d.cursor_pointer().on_click(cx.listener(
-                                                            |this, _, _, cx| {
+                                                            |this, _, window, cx| {
                                                                 this.new_project_isolation =
                                                                     superviser_core::sandbox::Isolation::LinuxVm;
+                                                                this.new_project_name_input
+                                                                    .update(cx, |s, cx| s.focus(window, cx));
                                                                 cx.notify();
                                                             },
                                                         ))
@@ -4902,9 +4923,11 @@ impl ChatWindow {
                                                             p.surface_subtle
                                                         },
                                                     )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         this.new_project_isolation =
                                                             superviser_core::sandbox::Isolation::MacosSandbox;
+                                                        this.new_project_name_input
+                                                            .update(cx, |s, cx| s.focus(window, cx));
                                                         cx.notify();
                                                     }))
                                                     .child(
@@ -5124,7 +5147,9 @@ impl ChatWindow {
                             .w_full()
                             .px_4()
                             .py_2()
-                            .gap_3()
+                            .gap_x_3()
+                            .gap_y_1()
+                            .flex_wrap()
                             .items_center()
                             .bg(p.bg)
                             .border_t_1()

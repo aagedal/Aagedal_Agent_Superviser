@@ -9609,12 +9609,14 @@ impl App {
 
     /// Default isolation, network, approvals, judge, and sandbox folder rules for newly created projects.
     /// Until explicitly customized, defaults isolation to `Isolation::default_for_host()`
-    /// (`LinuxVm` when Apple's `container` runtime is available, else `MacosSandbox`).
+    /// (`LinuxVm` when Apple's `container` runtime is available, else `MacosSandbox`) and
+    /// network to `Network::LocalOnly` (offline by default).
     pub fn project_defaults(&self) -> superviser_core::project::ProjectDefaults {
         let s = self.settings.lock().unwrap();
         let mut defaults = s.project_defaults;
         if !s.project_defaults_configured {
             defaults.isolation = Isolation::default_for_host();
+            defaults.network = Network::LocalOnly;
         }
         defaults
     }
@@ -10210,12 +10212,12 @@ mod tests {
         let existing = app.project_for_folder(&existing_dir).unwrap();
         let expected_default_iso = Isolation::default_for_host();
         assert_eq!(existing.isolation, expected_default_iso);
-        assert_eq!(existing.network, Network::Internet);
+        assert_eq!(existing.network, Network::LocalOnly);
         assert!(existing.allow_common_dirs);
 
         let custom = superviser_core::project::ProjectDefaults {
             isolation: Isolation::MacosSandbox,
-            network: Network::LocalOnly,
+            network: Network::Internet,
             approvals: superviser_core::project::Approvals::Never,
             judge: superviser_core::project::ProjectJudge::On,
             allow_common_dirs: false,
@@ -10225,7 +10227,7 @@ mod tests {
         // Existing project must remain untouched when defaults change.
         let existing_after = app.project(&existing.id).unwrap();
         assert_eq!(existing_after.isolation, expected_default_iso);
-        assert_eq!(existing_after.network, Network::Internet);
+        assert_eq!(existing_after.network, Network::LocalOnly);
         assert_eq!(
             existing_after.approvals,
             superviser_core::project::Approvals::Commands

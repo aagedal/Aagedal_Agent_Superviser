@@ -2039,7 +2039,17 @@ impl ChatWindow {
                         self.submit_new_project_in_developer(window, cx);
                         return true;
                     }
-                    _ => {}
+                    _ => {
+                        if !self
+                            .new_project_name_input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            self.new_project_name_input
+                                .update(cx, |s, cx| s.focus(window, cx));
+                        }
+                    }
                 }
             }
             if (mods.platform || mods.control) && !mods.alt {
@@ -3316,6 +3326,26 @@ impl ChatWindow {
         self.new_project_name_input.update(cx, |s, cx| {
             s.set_value(prefill, window, cx);
             s.focus(window, cx);
+        });
+        // Re-focus after the modal mounts its `Input` element and any triggering popover/button
+        // finishes its click lifecycle so typing always lands inside `InputState` (not the outer
+        // input frame).
+        let ent = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            if let Some(view) = ent.upgrade() {
+                view.update(cx, |this, cx| {
+                    if matches!(
+                        this.active_modal,
+                        Some(ActiveModal::NewProject {
+                            pending_core_folder_warning: None,
+                            ..
+                        })
+                    ) {
+                        this.new_project_name_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    }
+                });
+            }
         });
         cx.notify();
     }
