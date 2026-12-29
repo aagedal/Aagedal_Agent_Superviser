@@ -226,17 +226,17 @@ pub fn parse_command(input: &str) -> Vec<ExplainedToken> {
     out
 }
 
-struct LocalChatRequest<'a> {
-    preferred_model_id: Option<&'a str>,
-    missing_model_msg: &'a str,
-    messages: Vec<Value>,
-    temperature: f64,
-    max_tokens: u32,
-    timeout: std::time::Duration,
-    empty_reply_msg: &'a str,
+pub(crate) struct LocalChatRequest<'a> {
+    pub(crate) preferred_model_id: Option<&'a str>,
+    pub(crate) missing_model_msg: &'a str,
+    pub(crate) messages: Vec<Value>,
+    pub(crate) temperature: f64,
+    pub(crate) max_tokens: u32,
+    pub(crate) timeout: std::time::Duration,
+    pub(crate) empty_reply_msg: &'a str,
 }
 
-async fn complete_local_chat(app: &App, req: LocalChatRequest<'_>) -> anyhow::Result<String> {
+pub(crate) async fn complete_local_chat(app: &App, req: LocalChatRequest<'_>) -> anyhow::Result<String> {
     let guard_url = app
         .guard_url()
         .ok_or_else(|| anyhow::anyhow!("The guard isn't running."))?;

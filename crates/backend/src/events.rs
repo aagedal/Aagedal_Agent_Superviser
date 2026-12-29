@@ -125,6 +125,22 @@ pub struct DownloadEvent {
     pub error: Option<String>,
 }
 
+/// Live hands-free Voice Live assistant events emitted by `SpeechManager`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VoiceAssistantEvent {
+    /// Voice Live listening started or stopped.
+    StateChanged { active: bool },
+    /// Partial in-progress transcript being buffered while waiting for the speaker to finish.
+    Partial { text: String },
+    /// A completed spoken utterance transcribed locally from the live microphone stream.
+    Utterance { text: String, duration_secs: f32 },
+    /// A text/action response emitted natively by the Phase 2 MiniCPM-o full-duplex engine.
+    OmniResponse { text: String },
+    /// A non-fatal microphone or speech-model error while Voice Live was running.
+    Error { message: String },
+}
+
 /// Every event emitted by the shared backend runtime.
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -142,6 +158,8 @@ pub enum AppEvent {
     Knowledge,
     /// Speech models, settings, or live meeting recording/transcript state changed.
     Speech,
+    /// Hands-free Voice Live assistant state or transcribed utterance.
+    VoiceAssistant(VoiceAssistantEvent),
     /// Project documents or presentation decks changed.
     Docs,
     Mode(AppMode),
@@ -231,7 +249,7 @@ impl AppEvent {
             Self::Judge => EventMask::JUDGE,
             Self::Reasoning => EventMask::REASONING,
             Self::Knowledge => EventMask::KNOWLEDGE,
-            Self::Speech => EventMask::SPEECH,
+            Self::Speech | Self::VoiceAssistant(_) => EventMask::SPEECH,
             Self::Docs => EventMask::DOCS,
             Self::Mode(_) => EventMask::MODE,
             Self::Download(_) => EventMask::DOWNLOAD,

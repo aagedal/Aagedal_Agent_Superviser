@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superviser_core::project::Project;
 use superviser_docs::{
-    DeckTheme, DocumentKind, PresentationDeck, detect_document_kind, export_deck_to_pdf_with_base,
+    DeckImage, DeckImageFit, DeckTheme, DocumentKind, PresentationDeck, SlideCanvasElement,
+    SlideLayout, SlideRect, SlideSpec, detect_document_kind, export_deck_to_pdf_with_base,
     export_markdown_to_docx, extract_document_image, format_image_metadata, inspect_document,
     inspect_image_bytes, inspect_image_file, is_supported_document_file, is_supported_image_file,
     load_deck, read_document, save_deck, search_document, transcode_image_to_png,
@@ -32,6 +33,7 @@ pub const TOOL_READ_DOCUMENT_IMAGE: &str = "read_document_image";
 pub const TOOL_SEARCH_DOCUMENT: &str = "search_document";
 pub const TOOL_INSPECT_IMAGE: &str = "inspect_image";
 pub const TOOL_CREATE_PRESENTATION: &str = "create_presentation";
+pub const TOOL_UPDATE_PRESENTATION: &str = "update_presentation";
 pub const TOOL_EXPORT_DOCX: &str = "export_docx";
 
 const DEFAULT_READ_MAX_CHARS: usize = 16_000;
@@ -790,7 +792,8 @@ impl DocsToolProvider {
             ""
         } else {
             "\n- You may also pass `save_as` to `read_document_image` to extract an embedded document figure into `presentations/assets/<slug>.<ext>` for reuse in a slide deck.\n\
-             - Use `create_presentation` when asked to make a slide deck or presentation. Pick a fitting visual style (`dark`, `light`, `slate`, `forest`, `editorial`, `swiss`, `terminal`, or `warm`) and mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), `image` (or attach `image: { path, alt, caption, fit }` to `title`, `bullets`, `two_column`, or `visual` slides using relative project image paths), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF with style-matched typography and embedded images.\n\
+             - Use `create_presentation` when asked to make a brand-new slide deck or presentation. Pick a fitting visual style (`dark`, `light`, `slate`, `forest`, `editorial`, `swiss`, `terminal`, or `warm`) and mix crisp `title`, `bullets`, `two_column`, `visual` (native KPIs, charts, and tables), `image` (or attach `image: { path, alt, caption, fit }` to `title`, `bullets`, `two_column`, or `visual` slides using relative project image paths), and `quote` layouts—keep slides scannable (3–5 short bullets, never walls of text) and populate each slide's `citations` field when grounded in project documents. It automatically saves an interactive in-app GPUI presentation AND exports a 16:9 vector PDF with style-matched typography and embedded images.\n\
+             - Use `update_presentation` for incremental edits to an existing `presentations/*.deck.json` deck—such as inserting an image (`action: \"add_image\"`), adding a new slide (`\"add_slide\"`), updating a single slide's title/bullets/notes/image (`\"update_slide\"`), removing/reordering slides (`\"remove_slide\"`, `\"move_slide\"`), or switching theme (`\"set_theme\"`)—without rewriting the entire deck. Open Presentation Mode reloads automatically in place.\n\
              - Use `export_docx` when the user specifically wants a Word `.docx` document generated from Markdown."
         };
         format!(
@@ -1108,10 +1111,88 @@ impl ToolProvider for DocsToolProvider {
                             "slides": {
                                 "type": "array",
                                 "description": "Ordered list of slides.",
-                                "items": slide_schema
+                                "items": slide_schema.clone()
                             }
                         },
                         "required": ["title", "slides"]
+                    }
+                }
+            }));
+
+            defs.push(json!({
+                "type": "function",
+                "function": {
+                    "name": TOOL_UPDATE_PRESENTATION,
+                    "description": "Surgically update an existing presentation deck (presentations/<slug>.deck.json) without rewriting the whole deck: insert an image onto a slide or as a new slide, add/update/remove/move a slide, change theme, or update metadata. Automatically re-exports the paired 16:9 PDF and live-reloads any open Presentation Mode window.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Deck path or filename slug (e.g. 'presentations/q4-review.deck.json' or 'q4-review'). Optional when the project has only one presentation."
+                            },
+                            "action": {
+                                "type": "string",
+                                "enum": ["add_image", "add_slide", "update_slide", "remove_slide", "move_slide", "set_theme", "set_meta"],
+                                "description": "Edit operation to apply."
+                            },
+                            "slide_number": {
+                                "type": "integer",
+                                "description": "1-based target slide number (for update_slide, remove_slide, or add_image onto an existing slide)."
+                            },
+                            "at_index": {
+                                "type": "integer",
+                                "description": "Optional 1-based insertion index (for add_slide or add_image with new_slide: true; defaults to appending at the end)."
+                            },
+                            "from_slide": {
+                                "type": "integer",
+                                "description": "1-based source slide number (for move_slide)."
+                            },
+                            "to_slide": {
+                                "type": "integer",
+                                "description": "1-based destination slide number (for move_slide)."
+                            },
+                            "new_slide": {
+                                "type": "boolean",
+                                "description": "For add_image: when true (or when slide_number is omitted), appends/inserts a dedicated image slide."
+                            },
+                            "replace_image": {
+                                "type": "boolean",
+                                "description": "For add_image on an existing slide: when true, replaces the slide's primary image instead of adding an overlay image."
+                            },
+                            "image_path": {
+                                "type": "string",
+                                "description": "For add_image: project-relative image path (e.g. 'assets/chart.png')."
+                            },
+                            "caption": {
+                                "type": "string",
+                                "description": "Optional image caption (for add_image)."
+                            },
+                            "alt": {
+                                "type": "string",
+                                "description": "Optional image alt text (for add_image)."
+                            },
+                            "fit": {
+                                "type": "string",
+                                "enum": ["contain", "cover"],
+                                "description": "Optional image fit mode (for add_image, default 'contain')."
+                            },
+                            "slide": slide_schema,
+                            "title": { "type": "string", "description": "Deck title (set_meta) or slide title (add_image with new_slide)." },
+                            "subtitle": { "type": "string", "description": "Deck subtitle (set_meta)." },
+                            "author": { "type": "string", "description": "Deck author (set_meta)." },
+                            "date": { "type": "string", "description": "Deck date (set_meta)." },
+                            "theme": {
+                                "type": "string",
+                                "enum": ["dark", "light", "slate", "forest", "editorial", "swiss", "terminal", "warm"],
+                                "description": "Target theme (for set_theme)."
+                            },
+                            "export_pdf": {
+                                "type": "boolean",
+                                "description": "When true (default), re-exports the paired 16:9 vector PDF."
+                            }
+                        },
+                        "required": ["action"]
                     }
                 }
             }));
@@ -1153,14 +1234,18 @@ impl ToolProvider for DocsToolProvider {
             | TOOL_READ_DOCUMENT_IMAGE
             | TOOL_SEARCH_DOCUMENT
             | TOOL_INSPECT_IMAGE => true,
-            TOOL_CREATE_PRESENTATION | TOOL_EXPORT_DOCX => !self.read_only,
+            TOOL_CREATE_PRESENTATION | TOOL_UPDATE_PRESENTATION | TOOL_EXPORT_DOCX => {
+                !self.read_only
+            }
             _ => false,
         }
     }
 
     fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
-        matches!(name, TOOL_CREATE_PRESENTATION | TOOL_EXPORT_DOCX)
-            && policy == ApprovalPolicy::Everything
+        matches!(
+            name,
+            TOOL_CREATE_PRESENTATION | TOOL_UPDATE_PRESENTATION | TOOL_EXPORT_DOCX
+        ) && policy == ApprovalPolicy::Everything
     }
 
     fn replay_policy(&self, name: &str) -> entropy::ReplayPolicy {
@@ -1229,6 +1314,9 @@ impl ToolProvider for DocsToolProvider {
                 TOOL_INSPECT_IMAGE => exec_inspect_image(&helper, &args),
                 TOOL_CREATE_PRESENTATION if !helper.read_only => {
                     exec_create_presentation(&helper, &args)
+                }
+                TOOL_UPDATE_PRESENTATION if !helper.read_only => {
+                    exec_update_presentation(&helper, &args)
                 }
                 TOOL_EXPORT_DOCX if !helper.read_only => exec_export_docx(&helper, &args),
                 other => Err(anyhow::anyhow!("unknown document tool: {other}")),
@@ -1710,6 +1798,388 @@ fn exec_create_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow
     Ok(out)
 }
 
+fn resolve_presentation_deck_path(
+    project: &Project,
+    raw_path: Option<&str>,
+) -> anyhow::Result<PathBuf> {
+    let raw = raw_path.map(str::trim).filter(|s| !s.is_empty());
+    let candidate = if let Some(spec) = raw {
+        let p = Path::new(spec);
+        if p.is_absolute() || spec.ends_with(".deck.json") {
+            let direct = project_candidate_path(project, spec);
+            if direct.is_file() {
+                direct
+            } else {
+                project
+                    .main()
+                    .join("presentations")
+                    .join(Path::new(spec).file_name().unwrap_or_default())
+            }
+        } else {
+            let slug = slugify_name(spec);
+            let by_slug = project
+                .main()
+                .join("presentations")
+                .join(format!("{slug}.deck.json"));
+            if by_slug.is_file() {
+                by_slug
+            } else {
+                project_candidate_path(project, spec)
+            }
+        }
+    } else {
+        let decks = list_project_presentations_for_project(project);
+        match decks.len() {
+            0 => bail!("No presentations exist in `presentations/` yet. Use `create_presentation` first."),
+            1 => decks[0].path.clone(),
+            _ => {
+                let names: Vec<String> = decks
+                    .iter()
+                    .map(|d| format!("`presentations/{}`", d.filename))
+                    .collect();
+                bail!(
+                    "Multiple presentations exist ({}). Pass `path` to pick one.",
+                    names.join(", ")
+                );
+            }
+        }
+    };
+
+    reject_symlinks_under_project(project, &candidate)?;
+    check_project_write_path(project, &candidate)?;
+    if !candidate.is_file() {
+        bail!(
+            "Presentation deck `{}` not found.",
+            rel_to_project_main(project, &candidate)
+        );
+    }
+    Ok(candidate)
+}
+
+fn parse_one_based_slide_index(val: Option<&Value>, len: usize, field: &str) -> anyhow::Result<usize> {
+    let n = val
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow::anyhow!("Missing required 1-based `{field}`."))?;
+    if n == 0 || (n as usize) > len {
+        bail!("`{field}` ({n}) is out of range for a {len}-slide presentation.");
+    }
+    Ok((n as usize) - 1)
+}
+
+fn next_canvas_image_element_id(slide: &SlideSpec) -> String {
+    let mut seq = slide.elements.len() + 1;
+    loop {
+        let cand = format!("img-{seq}");
+        if !slide.elements.iter().any(|e| e.id() == cand) {
+            return cand;
+        }
+        seq += 1;
+    }
+}
+
+fn merge_slide_patch(target: &mut SlideSpec, patch: &Value) -> anyhow::Result<()> {
+    let Some(obj) = patch.as_object() else {
+        bail!("`slide` must be a JSON object.");
+    };
+    if let Some(v) = obj.get("layout") {
+        target.layout = serde_json::from_value(v.clone()).context("invalid slide `layout`")?;
+    }
+    if let Some(v) = obj.get("kicker") {
+        target.kicker = serde_json::from_value(v.clone()).context("invalid slide `kicker`")?;
+    }
+    if let Some(v) = obj.get("title") {
+        target.title = serde_json::from_value(v.clone()).context("invalid slide `title`")?;
+    }
+    if let Some(v) = obj.get("subtitle") {
+        target.subtitle = serde_json::from_value(v.clone()).context("invalid slide `subtitle`")?;
+    }
+    if let Some(v) = obj.get("bullets") {
+        target.bullets = serde_json::from_value(v.clone()).context("invalid slide `bullets`")?;
+    }
+    if let Some(v) = obj.get("left_title") {
+        target.left_title =
+            serde_json::from_value(v.clone()).context("invalid slide `left_title`")?;
+    }
+    if let Some(v) = obj.get("left_bullets") {
+        target.left_bullets =
+            serde_json::from_value(v.clone()).context("invalid slide `left_bullets`")?;
+    }
+    if let Some(v) = obj.get("right_title") {
+        target.right_title =
+            serde_json::from_value(v.clone()).context("invalid slide `right_title`")?;
+    }
+    if let Some(v) = obj.get("right_bullets") {
+        target.right_bullets =
+            serde_json::from_value(v.clone()).context("invalid slide `right_bullets`")?;
+    }
+    if let Some(v) = obj.get("quote") {
+        target.quote = serde_json::from_value(v.clone()).context("invalid slide `quote`")?;
+    }
+    if let Some(v) = obj.get("quote_author") {
+        target.quote_author =
+            serde_json::from_value(v.clone()).context("invalid slide `quote_author`")?;
+    }
+    if let Some(v) = obj.get("kpis") {
+        target.kpis = serde_json::from_value(v.clone()).context("invalid slide `kpis`")?;
+    }
+    if let Some(v) = obj.get("charts") {
+        target.charts = serde_json::from_value(v.clone()).context("invalid slide `charts`")?;
+    }
+    if let Some(v) = obj.get("table") {
+        target.table = serde_json::from_value(v.clone()).context("invalid slide `table`")?;
+    }
+    if let Some(v) = obj.get("image") {
+        target.image = serde_json::from_value(v.clone()).context("invalid slide `image`")?;
+    }
+    if let Some(v) = obj.get("callout") {
+        target.callout = serde_json::from_value(v.clone()).context("invalid slide `callout`")?;
+    }
+    if let Some(v) = obj.get("speaker_notes") {
+        target.speaker_notes =
+            serde_json::from_value(v.clone()).context("invalid slide `speaker_notes`")?;
+    }
+    if let Some(v) = obj.get("citations") {
+        target.citations =
+            serde_json::from_value(v.clone()).context("invalid slide `citations`")?;
+    }
+    Ok(())
+}
+
+fn exec_update_presentation(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
+    let action = args
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing required `action` argument."))?;
+
+    let deck_path = resolve_presentation_deck_path(
+        &provider.project,
+        args.get("path").and_then(|v| v.as_str()),
+    )?;
+    let mut deck = load_deck(&deck_path)?;
+
+    let summary = match action {
+        "add_image" => {
+            let img_path = args
+                .get("image_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("`add_image` requires a non-empty `image_path`."))?
+                .to_string();
+            let caption = args
+                .get("caption")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let alt = args
+                .get("alt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let fit: DeckImageFit = args
+                .get("fit")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .context("invalid `fit` value")?
+                .unwrap_or_default();
+            let deck_image = DeckImage {
+                path: img_path.clone(),
+                alt,
+                caption: caption.clone(),
+                fit,
+                rect: None,
+            };
+            let new_slide = args
+                .get("new_slide")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || args.get("slide_number").is_none();
+
+            if new_slide {
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| caption.clone())
+                    .unwrap_or_else(|| {
+                        Path::new(&img_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.replace(['-', '_'], " "))
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "Visual".to_string())
+                    });
+                let slide = SlideSpec {
+                    layout: SlideLayout::Image,
+                    title,
+                    image: Some(deck_image),
+                    ..Default::default()
+                };
+                let insert_idx = args
+                    .get("at_index")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| (n as usize).saturating_sub(1).min(deck.slides.len()))
+                    .unwrap_or(deck.slides.len());
+                deck.slides.insert(insert_idx, slide);
+                format!(
+                    "Inserted new image slide #{} with `{img_path}`.",
+                    insert_idx + 1
+                )
+            } else {
+                let idx = parse_one_based_slide_index(
+                    args.get("slide_number"),
+                    deck.slides.len(),
+                    "slide_number",
+                )?;
+                let replace = args
+                    .get("replace_image")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let slide = &mut deck.slides[idx];
+                if slide.image.is_none() || replace {
+                    slide.image = Some(deck_image);
+                    format!("Placed `{img_path}` on slide #{}.", idx + 1)
+                } else {
+                    if slide.elements.len() >= superviser_docs::MAX_SLIDE_CANVAS_ELEMENTS {
+                        bail!("Slide #{} already has the maximum number of overlay elements.", idx + 1);
+                    }
+                    let id = next_canvas_image_element_id(slide);
+                    let offset = (slide.elements.len() as f32 * 0.03).min(0.15);
+                    slide.elements.push(SlideCanvasElement::Image {
+                        id,
+                        image: deck_image,
+                        rect: SlideRect::new(0.54 + offset * 0.4, 0.24 + offset * 0.4, 0.38, 0.46),
+                    });
+                    format!("Added `{img_path}` as an overlay image on slide #{}.", idx + 1)
+                }
+            }
+        }
+        "add_slide" => {
+            let slide_val = args
+                .get("slide")
+                .ok_or_else(|| anyhow::anyhow!("`add_slide` requires a `slide` object."))?;
+            let slide: SlideSpec =
+                serde_json::from_value(slide_val.clone()).context("parsing `slide` object")?;
+            let insert_idx = args
+                .get("at_index")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).saturating_sub(1).min(deck.slides.len()))
+                .unwrap_or(deck.slides.len());
+            let title = slide.title.clone();
+            deck.slides.insert(insert_idx, slide);
+            format!("Inserted slide #{} (\"{}\").", insert_idx + 1, title)
+        }
+        "update_slide" => {
+            let idx = parse_one_based_slide_index(
+                args.get("slide_number"),
+                deck.slides.len(),
+                "slide_number",
+            )?;
+            let patch = args.get("slide").unwrap_or(args);
+            merge_slide_patch(&mut deck.slides[idx], patch)?;
+            format!(
+                "Updated slide #{} (\"{}\").",
+                idx + 1,
+                deck.slides[idx].title
+            )
+        }
+        "remove_slide" => {
+            if deck.slides.len() <= 1 {
+                bail!("Cannot remove the only remaining slide in the presentation.");
+            }
+            let idx = parse_one_based_slide_index(
+                args.get("slide_number"),
+                deck.slides.len(),
+                "slide_number",
+            )?;
+            let removed = deck.slides.remove(idx);
+            format!("Removed slide #{} (\"{}\").", idx + 1, removed.title)
+        }
+        "move_slide" => {
+            let from = parse_one_based_slide_index(
+                args.get("from_slide"),
+                deck.slides.len(),
+                "from_slide",
+            )?;
+            let to = parse_one_based_slide_index(
+                args.get("to_slide"),
+                deck.slides.len(),
+                "to_slide",
+            )?;
+            let slide = deck.slides.remove(from);
+            let title = slide.title.clone();
+            deck.slides.insert(to, slide);
+            format!("Moved slide \"{title}\" from #{} to #{}.", from + 1, to + 1)
+        }
+        "set_theme" => {
+            let theme_val = args
+                .get("theme")
+                .ok_or_else(|| anyhow::anyhow!("`set_theme` requires a `theme` value."))?;
+            let theme: DeckTheme =
+                serde_json::from_value(theme_val.clone()).context("invalid `theme` value")?;
+            deck.theme = theme;
+            format!("Changed presentation theme to {}.", theme.label())
+        }
+        "set_meta" => {
+            if let Some(t) = args.get("title").and_then(|v| v.as_str()) {
+                deck.title = t.trim().to_string();
+            }
+            if let Some(s) = args.get("subtitle") {
+                deck.subtitle = serde_json::from_value(s.clone()).context("invalid `subtitle`")?;
+            }
+            if let Some(a) = args.get("author") {
+                deck.author = serde_json::from_value(a.clone()).context("invalid `author`")?;
+            }
+            if let Some(d) = args.get("date") {
+                deck.date = serde_json::from_value(d.clone()).context("invalid `date`")?;
+            }
+            format!("Updated presentation metadata for **{}**.", deck.title)
+        }
+        other => bail!("Unknown `update_presentation` action: `{other}`."),
+    };
+
+    superviser_docs::validate_deck(&deck)?;
+    validate_deck_slide_images(&provider.project, &deck)?;
+    atomic_write_file_with(&deck_path, |tmp| save_deck(tmp, &deck))?;
+
+    let export_pdf = args
+        .get("export_pdf")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mut pdf_note = String::new();
+    if export_pdf {
+        let stem = deck_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|s| s.strip_suffix(".deck.json"))
+            .unwrap_or("presentation");
+        let pdf_path = deck_path
+            .parent()
+            .unwrap_or_else(|| provider.project.main())
+            .join(format!("{stem}.pdf"));
+        check_project_write_path(&provider.project, &pdf_path)?;
+        atomic_write_file_with(&pdf_path, |tmp| {
+            export_deck_to_pdf_with_base(tmp, &deck, Some(provider.project.main()))
+        })?;
+        pdf_note = format!("\n- Updated PDF: `{}`", rel_to_project_main(&provider.project, &pdf_path));
+    }
+
+    provider.bus.emit(AppEvent::Docs);
+
+    let deck_rel = rel_to_project_main(&provider.project, &deck_path);
+    Ok(format!(
+        "{summary}\n- Deck: `{deck_rel}` ({} slides, theme: {}){pdf_note}",
+        deck.slides.len(),
+        deck.theme.label()
+    ))
+}
+
 fn exec_export_docx(provider: &DocsToolProvider, args: &Value) -> anyhow::Result<String> {
     let raw_name = args
         .get("filename")
@@ -2007,5 +2477,129 @@ mod tests {
         assert!(validate_deck_slide_images(&project, &deck_with_sym_parent).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_presentation_surgically_adds_images_and_edits_slides() {
+        let dir = std::env::temp_dir().join(format!(
+            "superviser-backend-update-pres-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        // Minimal valid 1x1 PNG
+        let png_1x1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(dir.join("assets/chart.png"), png_1x1).unwrap();
+        std::fs::write(dir.join("assets/extra.png"), png_1x1).unwrap();
+
+        let project = Project::new(dir.clone());
+        let provider = DocsToolProvider::new(
+            project,
+            EventBus::new(),
+            false,
+            Arc::new(AtomicU32::new(1)),
+        );
+        assert!(provider.handles(TOOL_UPDATE_PRESENTATION));
+
+        // 1. Create a starter 2-slide deck
+        exec_create_presentation(
+            &provider,
+            &json!({
+                "title": "Q4 Review",
+                "theme": "dark",
+                "export_pdf": false,
+                "slides": [
+                    { "layout": "title", "title": "Q4 Review" },
+                    { "layout": "bullets", "title": "Highlights", "bullets": ["Shipped v1"] }
+                ]
+            }),
+        )
+        .unwrap();
+
+        // 2. Add image onto existing slide #2 (omitting `path` auto-resolves the single deck)
+        let res = exec_update_presentation(
+            &provider,
+            &json!({
+                "action": "add_image",
+                "slide_number": 2,
+                "image_path": "assets/chart.png",
+                "caption": "Q4 growth",
+                "export_pdf": false
+            }),
+        )
+        .unwrap();
+        assert!(res.contains("slide #2"));
+
+        // 3. Adding a second image to slide #2 without replace_image appends an overlay element
+        exec_update_presentation(
+            &provider,
+            &json!({
+                "action": "add_image",
+                "slide_number": 2,
+                "image_path": "assets/extra.png",
+                "export_pdf": false
+            }),
+        )
+        .unwrap();
+
+        // 4. Add a dedicated image slide at the end
+        exec_update_presentation(
+            &provider,
+            &json!({
+                "action": "add_image",
+                "image_path": "assets/chart.png",
+                "title": "Full Chart",
+                "new_slide": true,
+                "export_pdf": false
+            }),
+        )
+        .unwrap();
+
+        // 5. Surgically update slide #2 title without wiping bullets or image
+        exec_update_presentation(
+            &provider,
+            &json!({
+                "action": "update_slide",
+                "slide_number": 2,
+                "slide": { "title": "Key Highlights" },
+                "export_pdf": false
+            }),
+        )
+        .unwrap();
+
+        // 6. Switch theme
+        exec_update_presentation(
+            &provider,
+            &json!({
+                "action": "set_theme",
+                "theme": "editorial",
+                "export_pdf": false
+            }),
+        )
+        .unwrap();
+
+        let loaded = load_deck(&dir.join("presentations/q4-review.deck.json")).unwrap();
+        assert_eq!(loaded.theme, DeckTheme::Editorial);
+        assert_eq!(loaded.slides.len(), 3);
+        assert_eq!(loaded.slides[1].title, "Key Highlights");
+        assert_eq!(loaded.slides[1].bullets, vec!["Shipped v1"]);
+        assert_eq!(
+            loaded.slides[1].image.as_ref().map(|i| i.path.as_str()),
+            Some("assets/chart.png")
+        );
+        assert_eq!(loaded.slides[1].elements.len(), 1);
+        assert_eq!(loaded.slides[2].layout, SlideLayout::Image);
+        assert_eq!(loaded.slides[2].title, "Full Chart");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

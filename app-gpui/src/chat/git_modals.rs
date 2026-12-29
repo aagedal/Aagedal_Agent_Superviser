@@ -5202,6 +5202,7 @@ impl ChatWindow {
                     ("⌥↵ / ⌥↑  (while busy)", "Queue follow-up / pop last queued follow-up to composer"),
                     ("⌘V / ⌘⇧I", "Paste or attach screenshots & images"),
                     ("⌘⇧V", "Toggle voice dictation into composer"),
+                    ("⌘⇧L", "Toggle hands-free Voice Live assistant"),
                     ("⌘↵ / ⌘⇧↵", "Allow once / Allow always pending tool approval"),
                     ("⌘⇧⌫", "Deny pending tool approval"),
                     ("⌘.  or  Esc ×2", "Stop active generation"),

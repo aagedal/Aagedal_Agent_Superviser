@@ -885,6 +885,46 @@ impl LoadedSpeechModel {
         }
     }
 
+    /// Creates a low-latency conversational VAD-chunked stream tuned for hands-free Voice Live
+    /// commands (snappier end-of-utterance turnaround than long-form meeting recording).
+    pub fn new_voice_assistant_stream(
+        &self,
+        speech_models_dir: &Path,
+        config: &TranscriptionConfig,
+    ) -> LiveChannelStream {
+        if let Some(slot) = &self.context_hint {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = config.context_hint.clone();
+        }
+        let (vad, vad_label) = if config.use_vad {
+            // Patient ~1.0s hangover (34 frames × 30 ms) so slow speakers and mid-sentence
+            // thinking pauses don't split a single command into fragments.
+            build_vad_with_hangover(speech_models_dir, config.vad_threshold, 34)
+        } else {
+            (
+                Box::new(SmoothedVad::new(Box::new(EnergyVad::new(480, 0.008)), 15, 34, 2))
+                    as Box<dyn Vad>,
+                "energy-vad".to_string(),
+            )
+        };
+        let chunk_cfg = VadChunkedConfig {
+            min_chunk_secs: 1.0,
+            max_chunk_secs: 18.0,
+            padding_secs: 0.24,
+            smart_split_search_secs: Some(1.6),
+            merge_separator: " ".to_string(),
+        };
+        let opts = config.to_transcribe_options(self.supports_language_hint);
+        LiveChannelStream {
+            speaker: SpeakerChannel::You,
+            vad_label,
+            chunker: VadChunked::new(vad, chunk_cfg, opts),
+            emitted_segments: 0,
+            emitted_text_chunks: Vec::new(),
+            processed_samples: 0,
+            last_emitted_end_secs: 0.0,
+        }
+    }
+
     /// Feeds live 16 kHz mono samples into a [`LiveChannelStream`], returning any completed
     /// speech chunks immediately.
     pub fn feed_live(
@@ -1080,11 +1120,19 @@ fn extract_unemitted_live_tail_with_span(
 /// them into `speech_models_dir` on first use), falling back to smoothed energy VAD only if
 /// disk write or ONNX initialization fails.
 pub fn build_vad(speech_models_dir: &Path, threshold: f32) -> (Box<dyn Vad>, String) {
+    // Handy's recommended Silero smoothing: 15 prefill (450ms), 15 hangover (450ms), 2 onset (60ms).
+    build_vad_with_hangover(speech_models_dir, threshold, 15)
+}
+
+pub fn build_vad_with_hangover(
+    speech_models_dir: &Path,
+    threshold: f32,
+    hangover_frames: usize,
+) -> (Box<dyn Vad>, String) {
     if let Ok(silero_path) = ensure_bundled_silero_vad(speech_models_dir) {
         match SileroVad::new(&silero_path, threshold.clamp(0.05, 0.95)) {
             Ok(silero) => {
-                // Handy's recommended Silero smoothing: 15 prefill (450ms), 15 hangover (450ms), 2 onset (60ms).
-                let smoothed = SmoothedVad::new(Box::new(silero), 15, 15, 2);
+                let smoothed = SmoothedVad::new(Box::new(silero), 15, hangover_frames, 2);
                 return (Box::new(smoothed), "silero-v4".to_string());
             }
             Err(err) => {
@@ -1096,7 +1144,7 @@ pub fn build_vad(speech_models_dir: &Path, threshold: f32) -> (Box<dyn Vad>, Str
         }
     }
     let energy = EnergyVad::new(480, 0.012);
-    let smoothed = SmoothedVad::new(Box::new(energy), 15, 15, 2);
+    let smoothed = SmoothedVad::new(Box::new(energy), 15, hangover_frames, 2);
     (Box::new(smoothed), "energy-vad".to_string())
 }
 

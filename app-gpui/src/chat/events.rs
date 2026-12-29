@@ -129,10 +129,14 @@ impl ChatWindow {
                 }
                 cx.notify();
             }
+            AppEvent::VoiceAssistant(ev) => {
+                self.handle_voice_assistant_event(ev, window, cx);
+            }
             AppEvent::Docs => {
                 if self.chat_mode.is_desk() {
                     self.refresh_desk_files(cx);
                 }
+                self.reload_active_presentation_from_disk_if_changed(window, cx);
                 cx.notify();
             }
             AppEvent::ProjectApp(ev) => {
@@ -169,6 +173,7 @@ impl ChatWindow {
             }
             AppEvent::Projects => {
                 self.cached_discovered_scripts.clear();
+                self.cached_global_mcp_servers = superviser_backend::list_global_mcp_servers();
                 self.rebuild_project_select(window, cx);
                 self.refresh_project_config_async(cx);
                 self.refresh_project_scripts(cx);
@@ -1634,6 +1639,12 @@ impl ChatWindow {
             });
         }
         let had_error = error.is_some();
+        if self.voice_live_turn_pending_chime {
+            self.voice_live_turn_pending_chime = false;
+            if !cancelled && !had_error {
+                self.maybe_play_voice_chime(superviser_speech::ChimeKind::Done);
+            }
+        }
         if let Some(err) = error {
             if !self.queued_followups.is_empty() {
                 self.queue_paused = true;
@@ -1657,6 +1668,7 @@ impl ChatWindow {
         if self.show_desk_drawer || self.chat_mode.is_desk() {
             self.refresh_desk_files(cx);
         }
+        self.maybe_auto_refresh_preview_after_agent_pause(cx);
         self.scroll_if_following();
         if self.auto_scroll {
             let ent = cx.entity().downgrade();

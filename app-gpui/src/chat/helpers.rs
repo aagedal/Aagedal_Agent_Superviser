@@ -1535,6 +1535,56 @@ pub(super) fn thought_preview(text: &str) -> String {
     }
 }
 
+/// Rough token estimate for live reasoning progress indicators (`~4 chars/token`).
+pub(super) fn approx_thought_tokens(text: &str) -> usize {
+    let chars = text.trim().chars().count();
+    if chars == 0 {
+        0
+    } else {
+        chars.div_ceil(4)
+    }
+}
+
+/// Returns a rolling single-line tail of an actively streaming thought so the user sees live
+/// forward progress rather than a frozen opening snippet.
+pub(super) fn thought_live_tail(text: &str, max_chars: usize) -> String {
+    let mut collapsed = String::new();
+    let mut prev_ws = false;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let total = collapsed.chars().count();
+    if total <= max_chars {
+        return collapsed;
+    }
+    let skip = total.saturating_sub(max_chars);
+    let byte_start = collapsed
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let mut tail = &collapsed[byte_start..];
+    // Snap forward to the next word boundary if one is nearby so we don't chop a word in half.
+    if let Some(space_rel) = tail.find(' ')
+        && space_rel < 20
+        && space_rel + 1 < tail.len()
+    {
+        tail = &tail[space_rel + 1..];
+    }
+    format!("…{tail}")
+}
+
 /// Extracts the leading CLI executable name from a shell command string (e.g. `"gh"`, `"git"`,
 /// `"cargo"`), skipping leading `KEY=VAL` environment assignments and `cd <dir> &&` prefixes.
 pub(super) fn extract_command_cli(command: &str) -> Option<String> {
@@ -1738,7 +1788,17 @@ pub(super) fn work_group_live_hint<B: std::borrow::Borrow<ChatBlock>>(
 ) -> Option<String> {
     let last = blocks.last()?.borrow();
     match last {
-        ChatBlock::Thinking { .. } => Some("Thinking…".into()),
+        ChatBlock::Thinking { text, .. } => {
+            let toks = approx_thought_tokens(text);
+            let tail = thought_live_tail(text, 88);
+            if toks > 0 && !tail.is_empty() {
+                Some(format!("Thinking (~{} tok): {tail}", format_tokens(toks as u64)))
+            } else if toks > 0 {
+                Some(format!("Thinking… (~{} tok)", format_tokens(toks as u64)))
+            } else {
+                Some("Thinking…".into())
+            }
+        }
         ChatBlock::ToolCall(tc) => {
             if let Some(sub) = subagents.iter().find(|s| s.id == tc.call_id) {
                 return Some(format!("Sub-agent: {}", sub.title));
@@ -2064,6 +2124,13 @@ mod work_group_tests {
         assert_eq!(format_elapsed(45), "45s");
         assert_eq!(format_elapsed(125), "2m 5s");
         assert_eq!(format_working_compact(3_660), "1h 1m");
+        assert_eq!(approx_thought_tokens(""), 0);
+        assert_eq!(approx_thought_tokens("abcd efgh"), 3);
+        let long_thought = "First sentence that stays the same forever while the model thinks deeply about the problem and then arrives at the final routing plan.";
+        let tail = thought_live_tail(long_thought, 42);
+        assert!(tail.starts_with('…'));
+        assert!(tail.ends_with("final routing plan."));
+        assert_eq!(thought_live_tail("short note", 42), "short note");
         assert_eq!(format_duration_ms(420), "420ms");
         assert_eq!(format_duration_ms(3_450), "3.5s");
         assert_eq!(format_duration_ms(75_000), "1m 15s");

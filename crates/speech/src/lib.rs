@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod catalog;
+pub mod chimes;
 pub mod coreml_parakeet;
 pub mod coreml_whisper;
 pub mod decode;
@@ -17,6 +18,7 @@ pub use capture::{
     system_audio_supported,
 };
 pub use playback::{AudioPlayer, PlaybackState};
+pub use chimes::{ChimeKind, play_chime, synthesize_chime};
 pub use catalog::{
     BUNDLED_SILERO_VAD_V4, COHERE_TRANSCRIBE_2_ID, COHERE_TRANSCRIBE_2_LANGUAGES,
     COHERE_TRANSCRIBE_2_NANO_ID, DiscoveredSpeechModel, KB_WHISPER_LANGUAGES,

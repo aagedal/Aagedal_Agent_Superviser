@@ -1027,6 +1027,7 @@ pub(super) enum SlashMenuItem {
     Skill(Skill),
     Plan,
     Desk,
+    Voice,
     Goal,
     Tools,
     Minimal,

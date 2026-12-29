@@ -21,6 +21,7 @@ pub(crate) mod managed;
 pub mod mlx;
 pub mod model_families;
 pub mod moeshift;
+pub mod omni;
 pub mod opencode;
 pub mod paths;
 pub mod project;

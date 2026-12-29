@@ -16,6 +16,7 @@ mod about_tab;
 mod connect_tab;
 mod knowledge_tab;
 mod logs_tab;
+mod mcp_tab;
 mod memory_tab;
 mod models_tab;
 mod projects_tab;
@@ -99,6 +100,7 @@ pub enum SettingsTab {
     Status,
     Models,
     Projects,
+    Mcp,
     Knowledge,
     Memory,
     Speech,
@@ -114,6 +116,7 @@ impl SettingsTab {
             Self::Status | Self::Connect => SettingsSurface::Server,
             Self::Models
             | Self::Projects
+            | Self::Mcp
             | Self::Knowledge
             | Self::Memory
             | Self::Speech
@@ -129,6 +132,7 @@ impl SettingsTab {
             SettingsSurface::Settings => &[
                 Self::Models,
                 Self::Projects,
+                Self::Mcp,
                 Self::Knowledge,
                 Self::Memory,
                 Self::Speech,
@@ -144,6 +148,7 @@ impl SettingsTab {
             Self::Status => "Status",
             Self::Models => "Models",
             Self::Projects => "Projects",
+            Self::Mcp => "MCP",
             Self::Knowledge => "Knowledge",
             Self::Memory => "Memory",
             Self::Speech => "Speech",
@@ -557,6 +562,13 @@ pub struct SettingsWindow {
     global_memory_edit_input: Entity<InputState>,
     global_memory_raw_input: Entity<TextareaState>,
     confirm_clear_global_memory: bool,
+    global_mcp_servers: Vec<superviser_backend::GlobalMcpServerEntry>,
+    global_mcp_loaded: bool,
+    mcp_add_is_http: bool,
+    mcp_add_name_input: Entity<InputState>,
+    mcp_add_cmd_input: Entity<InputState>,
+    mcp_add_args_input: Entity<InputState>,
+    mcp_add_url_input: Entity<InputState>,
     logs_files: Vec<logs_tab::LogFileEntry>,
     logs_selected: Option<std::path::PathBuf>,
     logs_view: Option<logs_tab::LogFileView>,
@@ -896,6 +908,51 @@ impl SettingsWindow {
                 }
             },
         );
+        let mcp_add_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. github, filesystem, linear"));
+        let mcp_add_cmd_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("e.g. npx or uvx"));
+        let mcp_add_args_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. -y @modelcontextprotocol/server-github")
+        });
+        let mcp_add_url_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://mcp.example.com/mcp"));
+        let mcp_name_sub = cx.subscribe_in(
+            &mcp_add_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_global_mcp_server_from_form(window, cx),
+                _ => {}
+            },
+        );
+        let mcp_cmd_sub = cx.subscribe_in(
+            &mcp_add_cmd_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_global_mcp_server_from_form(window, cx),
+                _ => {}
+            },
+        );
+        let mcp_args_sub = cx.subscribe_in(
+            &mcp_add_args_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_global_mcp_server_from_form(window, cx),
+                _ => {}
+            },
+        );
+        let mcp_url_sub = cx.subscribe_in(
+            &mcp_add_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_global_mcp_server_from_form(window, cx),
+                _ => {}
+            },
+        );
 
         let curated_skill_selection: HashMap<&'static str, HashSet<String>> =
             superviser_backend::skills::CURATED_SKILL_COLLECTIONS
@@ -986,6 +1043,9 @@ impl SettingsWindow {
                     }
                     AppEvent::Projects => {
                         this.sync_projects_editor(window, cx);
+                        if this.global_mcp_loaded {
+                            this.refresh_global_mcp_servers(cx);
+                        }
                         cx.notify();
                     }
                     AppEvent::GuardCall(_)
@@ -1004,6 +1064,7 @@ impl SettingsWindow {
                     | AppEvent::Docs
                     | AppEvent::ProjectApp(_)
                     | AppEvent::Thread(_)
+                    | AppEvent::VoiceAssistant(_)
                     | AppEvent::Automations => {}
                 })
                 .is_err()
@@ -1224,6 +1285,13 @@ impl SettingsWindow {
             global_memory_edit_input,
             global_memory_raw_input,
             confirm_clear_global_memory: false,
+            global_mcp_servers: Vec::new(),
+            global_mcp_loaded: false,
+            mcp_add_is_http: false,
+            mcp_add_name_input,
+            mcp_add_cmd_input,
+            mcp_add_args_input,
+            mcp_add_url_input,
             logs_files: Vec::new(),
             logs_selected: None,
             logs_view: None,
@@ -1258,6 +1326,10 @@ impl SettingsWindow {
                 global_memory_add_sub,
                 global_memory_edit_sub,
                 global_memory_raw_sub,
+                mcp_name_sub,
+                mcp_cmd_sub,
+                mcp_args_sub,
+                mcp_url_sub,
             ],
         };
         if eager_init {
@@ -1329,6 +1401,9 @@ impl SettingsWindow {
         }
         if !self.global_skills_loaded {
             self.refresh_global_skills(cx);
+        }
+        if !self.global_mcp_loaded {
+            self.refresh_global_mcp_servers(cx);
         }
         if self.backend.app.knowledge.settings().auto_check_updates
             && (!self.backend.app.knowledge.libraries().is_empty()
@@ -1869,6 +1944,9 @@ impl SettingsWindow {
         }
         if next == SettingsTab::Memory {
             self.refresh_global_memory_in(window, cx);
+        }
+        if next == SettingsTab::Mcp {
+            self.refresh_global_mcp_servers(cx);
         }
         if next == SettingsTab::Logs {
             self.refresh_logs_tab(None, cx);
@@ -5739,6 +5817,7 @@ impl Render for SettingsWindow {
                             .update(cx, |s, cx| s.focus(window, cx));
                     }
                     SettingsTab::Projects
+                    | SettingsTab::Mcp
                     | SettingsTab::Memory
                     | SettingsTab::Speech
                     | SettingsTab::About
@@ -5922,6 +6001,9 @@ impl Render for SettingsWindow {
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
                                         }
+                                        SettingsTab::Mcp => {
+                                            self.render_mcp_tab(cx).into_any_element()
+                                        }
                                         SettingsTab::Memory => {
                                             self.render_memory_tab(cx).into_any_element()
                                         }
@@ -6083,6 +6165,7 @@ mod tests {
             &[
                 SettingsTab::Models,
                 SettingsTab::Projects,
+                SettingsTab::Mcp,
                 SettingsTab::Knowledge,
                 SettingsTab::Memory,
                 SettingsTab::Speech,
@@ -6123,6 +6206,7 @@ mod tests {
         assert_eq!(SettingsTab::Connect.surface(), SettingsSurface::Server);
         assert_eq!(SettingsTab::Models.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Projects.surface(), SettingsSurface::Settings);
+        assert_eq!(SettingsTab::Mcp.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Knowledge.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Memory.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Speech.surface(), SettingsSurface::Settings);
