@@ -1939,7 +1939,7 @@ impl ChatWindow {
         let thinking_suffix: Option<SharedString> = if is_subscription {
             active_sub_usage
                 .as_ref()
-                .and_then(ProviderUsageLimits::compact_toolbar_summary)
+                .and_then(|u| u.compact_toolbar_summary_at(now_unix))
                 .map(|summary| format!("· {summary}").into())
         } else {
             None

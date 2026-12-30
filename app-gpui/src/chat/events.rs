@@ -295,6 +295,7 @@ impl ChatWindow {
                 self.sync_selected_model();
                 cx.notify();
             }
+            AppEvent::LimitPause(ev) => self.handle_limit_pause_event(ev, cx),
             AppEvent::GuardCall(_)
             | AppEvent::ProxyStats
             | AppEvent::Download(_)

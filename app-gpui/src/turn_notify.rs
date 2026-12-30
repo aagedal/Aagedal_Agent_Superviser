@@ -146,6 +146,9 @@ fn question_body(questions: &[UserQuestionItem]) -> String {
 }
 
 fn failed_body(error: &str) -> String {
+    if superviser_backend::usage_limit::detect_from_text(error, chrono::Local::now()).is_some() {
+        return format!("Paused by a usage limit: {}", quote(error));
+    }
     let first = error.lines().map(str::trim).find(|l| !l.is_empty());
     match first {
         Some(line) => format!("Turn failed: {}", quote(line)),
@@ -369,6 +372,17 @@ mod tests {
                 error: None,
             })
         };
+        let limited = AppEvent::Acp(AcpEvent::State {
+            project: "p".into(),
+            session: "s".into(),
+            busy: false,
+            stop_reason: None,
+            error: Some("You've hit your 5-hour limit · resets 10:20pm (Europe/Oslo)".into()),
+        });
+        assert_eq!(
+            alert_for(&limited).unwrap().body,
+            "Paused by a usage limit: You've hit your 5-hour limit · resets 10:20pm (Europe/Oslo)"
+        );
         assert!(alert_for(&acp_state(Some("cancelled"))).is_none(), "Stop stays quiet");
         let done = alert_for(&acp_state(Some("end_turn"))).unwrap();
         assert_eq!(done.kind, TurnAlertKind::Finished);

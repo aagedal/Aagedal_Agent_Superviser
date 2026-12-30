@@ -161,6 +161,11 @@ impl SettingsWindow {
                         .chain(self.notification_permission_row(pr_on, p, cx)),
                     p,
                 ))
+                .child(kit::section(
+                    "Subscription limits",
+                    [self.limit_reset_row(p, cx)],
+                    p,
+                ))
             })
             .when(is_chat_mode, |col| col.child(self.render_storage_section(p, cx)))
             .child(kit::section("Downloads", [self.download_connections_row(p, cx)], p))
@@ -492,6 +497,49 @@ impl SettingsWindow {
                                 if level != TurnNotifications::Off {
                                     crate::native_notify::request_permission();
                                 }
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                p,
+            ),
+            p,
+        )
+    }
+
+    /// What a Claude / Codex / Antigravity / OpenCode Go thread does when it hits a 5-hour or
+    /// weekly usage limit.
+    fn limit_reset_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        use superviser_backend::LimitResetAction;
+        let current = self.backend.app.limit_reset_action();
+        let description = match current {
+            LimitResetAction::AutoResume => {
+                "When a subscription hits its 5-hour or weekly limit, the thread waits with a countdown and continues by itself once the limit resets."
+            }
+            LimitResetAction::SnoozeAndResume => {
+                "When a subscription hits its 5-hour or weekly limit, the thread is snoozed until the limit resets, then continues by itself."
+            }
+            LimitResetAction::Wait => {
+                "When a subscription hits its 5-hour or weekly limit, the thread shows a countdown and waits for you to resume it."
+            }
+        };
+        kit::row(
+            "When a usage limit is reached",
+            Some(description.into()),
+            kit::segmented(
+                "general-limit-reset-action",
+                LimitResetAction::ALL
+                    .iter()
+                    .map(|&action| (action, action.short_label().into(), None)),
+                current,
+                {
+                    let view = cx.entity().downgrade();
+                    move |action, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Err(e) = this.backend.app.set_limit_reset_action(action) {
+                                this.set_notice(format!("{e:#}"), true, cx);
+                            } else {
                                 cx.notify();
                             }
                         });

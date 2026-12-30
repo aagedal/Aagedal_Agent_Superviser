@@ -272,6 +272,7 @@ pub(super) fn render_shared_session_row(
         is_errored,
         is_pinned,
         snooze_until_label,
+        limit_paused,
         has_unsent_draft,
         search_hit,
         existing_focus_handle,
@@ -323,6 +324,19 @@ pub(super) fn render_shared_session_row(
             chat.is_pinned(&s.project_id, &s.id),
             chat.snooze_wake_at(&s.project_id, &s.id)
                 .map(|ts| format_snooze_until(ts, now_unix_secs())),
+            chat.limit_pause_badge(&s.project_id, &s.id).map(|badge| {
+                let tip = chat
+                    .limit_pause(&s.project_id, &s.id)
+                    .map(|p| {
+                        format!(
+                            "{}. {}",
+                            p.headline(),
+                            ChatWindow::limit_pause_status(p, now_unix_secs() as i64)
+                        )
+                    })
+                    .unwrap_or_default();
+                (badge, tip)
+            }),
             chat.session_has_unsent_draft(&s.project_id, &s.id),
             hit,
             chat.session_focus_handles
@@ -569,6 +583,9 @@ pub(super) fn render_shared_session_row(
                 "Unsent draft".into(),
                 "This thread has an unsent prompt waiting in its composer.".into(),
             ));
+        }
+        if let Some((_, tip)) = limit_paused.as_ref() {
+            points.push(("Usage limit".into(), tip.clone().into()));
         }
         if let Some(ref until) = snooze_until_label {
             points.push(("Snoozed".into(), format!("Wakes in / at {until}").into()));
@@ -892,6 +909,13 @@ pub(super) fn render_shared_session_row(
                 .rounded_full()
                 .bg(p.accent)
                 .into_any_element()
+        } else if limit_paused.is_some() {
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .text_color(p.warn)
+                .child("⏸")
+                .into_any_element()
         } else if is_errored {
             div()
                 .size(px(6.5))
@@ -1168,6 +1192,14 @@ pub(super) fn render_shared_session_row(
                             elapsed
                         }),
                 )
+                .into_any_element()
+        } else if let Some((badge, _)) = limit_paused.clone() {
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(p.warn)
+                .child(badge)
                 .into_any_element()
         } else if is_errored {
             div()

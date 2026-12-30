@@ -36,6 +36,7 @@ pub mod threads;
 pub mod tool_output_retention;
 pub mod turn_stats;
 pub mod usage_history;
+pub mod usage_limit;
 pub mod voice;
 
 pub use acp::{AcpBackend, AcpModelOption};
@@ -132,6 +133,7 @@ pub use usage_history::{
     DailyModelUsage, DailyUsage, ExternalUsageBucket, ImportedUsageSummary, ModelUsageTotal,
     UsageHistoryStore, UsagePeriod, UsageSummary, estimate_cloud_savings_usd,
 };
+pub use usage_limit::{LimitPause, LimitPauseEvent, LimitResetAction, LimitWindow};
 pub use superviser_core::hardware::{ThermalLevel, ThermalMode, ThermalStatus};
 pub use entropy::{
     AgentScope, Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, CustomAgent, EditMode,
