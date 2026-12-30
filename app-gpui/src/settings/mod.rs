@@ -2378,11 +2378,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self
-            .backend
-            .app
-            .project_for_folder_with_kind(&folder, self.new_project_kind)
-        {
+        // An existing folder's location and contents decide its kind before the new-folder toggle.
+        let kind = superviser_core::project::suggested_kind_for_folder(&folder)
+            .unwrap_or(self.new_project_kind);
+        match self.backend.app.project_for_folder_with_kind(&folder, kind) {
             Ok(project) => {
                 cx.global::<AppGlobals>().refresh_tray();
                 self.pending_core_folder_warning = None;

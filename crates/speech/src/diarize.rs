@@ -34,14 +34,19 @@ const NUM_MEL_FILTERS: usize = 26;
 const NUM_MFCC: usize = 13; // c1..=c13 (excluding c0 energy)
 const EMBED_DIM: usize = NUM_MFCC * 2 + 4; // 13 mean + 13 std + pitch_mean + pitch_std + centroid + rolloff
 
+/// Absolute floor on the mean silhouette of a speaker split, on top of beating the shuffled
+/// baseline by [`NULL_SILHOUETTE_MARGIN`]; distinct voices form tight, separated clusters.
+const DEFAULT_MIN_SILHOUETTE: f32 = 0.2;
+
 /// Configuration for acoustic speaker diarization.
 #[derive(Debug, Clone)]
 pub struct DiarizationConfig {
     /// Optional upper bound on distinct speakers (`None` = automatic up to 6).
     pub max_speakers: Option<usize>,
-    /// Minimum average-linkage cosine similarity (on CMVN-normalized embeddings) to merge two
-    /// speaker clusters. Higher values split more aggressively; lower values merge more readily.
-    pub merge_threshold: f32,
+    /// Minimum mean silhouette score (cosine distance on CMVN-normalized embeddings) a split into
+    /// two or more speakers must reach; below it the recording counts as a single speaker.
+    /// Higher values need more distinct voices before splitting.
+    pub min_silhouette: f32,
     /// Prefix used for generated speaker labels (e.g. `"Speaker"` -> `"Speaker 1"` or
     /// `"Other"` -> `"Other 1"`).
     pub label_prefix: String,
@@ -54,7 +59,7 @@ impl Default for DiarizationConfig {
     fn default() -> Self {
         Self {
             max_speakers: None,
-            merge_threshold: 0.25,
+            min_silhouette: DEFAULT_MIN_SILHOUETTE,
             label_prefix: "Speaker".to_string(),
             preserve_single_speaker: false,
         }
@@ -162,126 +167,43 @@ pub fn diarize_segments(
         return apply_single_or_none(segments, &indices, config);
     }
 
-    // Agglomerative hierarchical clustering (exact average-linkage cosine similarity) via a
-    // precomputed pairwise similarity matrix and Lance-Williams updates:
-    //   sim(A ∪ B, C) = (|A| * sim(A, C) + |B| * sim(B, C)) / (|A| + |B|)
-    // This eliminates repeated 30-dim dot products inside the merge loop, keeping clustering
-    // fast even on multi-hour meetings with thousands of speech segments.
-    let n = core_positions.len();
-    let mut active: Vec<bool> = vec![true; n];
-    let mut active_count = n;
-    let mut members: Vec<Vec<usize>> = core_positions.iter().map(|&p| vec![p]).collect();
-    let mut counts: Vec<usize> = core_positions
+    let core_norm: Vec<[f32; EMBED_DIM]> = core_positions
         .iter()
-        .map(|&p| usize::from(norm_embeddings[p].is_some()))
+        .filter_map(|&p| norm_embeddings[p])
         .collect();
-    let mut sim_mat = vec![f32::NEG_INFINITY; n * n];
-    for i in 0..n {
-        let Some(ei) = norm_embeddings[core_positions[i]] else {
-            continue;
-        };
-        for j in (i + 1)..n {
-            let Some(ej) = norm_embeddings[core_positions[j]] else {
-                continue;
-            };
-            let s = cosine_dot(&ei, &ej);
-            sim_mat[i * n + j] = s;
-            sim_mat[j * n + i] = s;
-        }
-    }
-    // Track each active cluster's current best partner so each merge scans O(N) instead of O(N^2).
-    let mut best_partner: Vec<(usize, f32)> = vec![(usize::MAX, f32::NEG_INFINITY); n];
-    let recompute_best = |idx: usize,
-                          active: &[bool],
-                          sim_mat: &[f32],
-                          best_partner: &mut [(usize, f32)]| {
-        let row = &sim_mat[idx * n..(idx + 1) * n];
-        let mut best_j = usize::MAX;
-        let mut best_s = f32::NEG_INFINITY;
-        for (j, &is_act) in active.iter().enumerate() {
-            if is_act && j != idx && row[j] > best_s {
-                best_s = row[j];
-                best_j = j;
-            }
-        }
-        best_partner[idx] = (best_j, best_s);
-    };
-    for i in 0..n {
-        recompute_best(i, &active, &sim_mat, &mut best_partner);
-    }
-
-    let merge_threshold = config.merge_threshold.clamp(-0.5, 0.95);
-
-    while active_count > 1 {
-        let mut best_a = usize::MAX;
-        let mut best_b = usize::MAX;
-        let mut best_sim = f32::NEG_INFINITY;
-        for i in 0..n {
-            if !active[i] {
-                continue;
-            }
-            let (j, s) = best_partner[i];
-            if j != usize::MAX && active[j] && s > best_sim {
-                best_sim = s;
-                best_a = i.min(j);
-                best_b = i.max(j);
-            }
-        }
-
-        let must_merge = active_count > max_k;
-        if best_a == usize::MAX {
-            if !must_merge {
-                break;
-            }
-            // Fallback when remaining clusters have zero valid embeddings: merge first two active.
-            let mut it = (0..n).filter(|&i| active[i]);
-            let Some(a) = it.next() else { break };
-            let Some(b) = it.next() else { break };
-            best_a = a;
-            best_b = b;
-        } else if !must_merge && best_sim < merge_threshold {
-            break;
-        }
-
-        let ca = counts[best_a] as f32;
-        let cb = counts[best_b] as f32;
-        let combined_c = ca + cb;
-
-        let moved = std::mem::take(&mut members[best_b]);
-        members[best_a].extend(moved);
-        counts[best_a] += counts[best_b];
-        counts[best_b] = 0;
-        active[best_b] = false;
-        active_count -= 1;
-
-        for c in 0..n {
-            if !active[c] || c == best_a {
-                continue;
-            }
-            let new_sim = if combined_c > 0.0 && counts[c] > 0 {
-                let sa = if ca > 0.0 { sim_mat[best_a * n + c] } else { 0.0 };
-                let sb = if cb > 0.0 { sim_mat[best_b * n + c] } else { 0.0 };
-                (ca * sa + cb * sb) / combined_c
-            } else {
-                f32::NEG_INFINITY
-            };
-            sim_mat[best_a * n + c] = new_sim;
-            sim_mat[c * n + best_a] = new_sim;
-
-            let (partner_c, partner_sim) = best_partner[c];
-            if partner_c == best_a || partner_c == best_b {
-                recompute_best(c, &active, &sim_mat, &mut best_partner);
-            } else if new_sim > partner_sim {
-                best_partner[c] = (best_a, new_sim);
-            }
-        }
-        recompute_best(best_a, &active, &sim_mat, &mut best_partner);
-    }
-
-    let mut clusters: Vec<Vec<usize>> = members
+    let cuts = agglomerative_cuts(&core_norm, max_k);
+    // Any cut of a merge tree finds some structure even in one voice, and more so with more
+    // clusters and fewer segments, so score each cut against the same clustering of embeddings
+    // whose dimensions were shuffled independently across segments. That keeps each feature's
+    // spread but removes the correlated shifts (pitch, formants, timbre moving together) that a
+    // second voice produces. Pick the cut that beats its own baseline by the most.
+    let core_raw: Vec<[f32; EMBED_DIM]> = core_positions
+        .iter()
+        .filter_map(|&p| raw_embeddings[p])
+        .collect();
+    let null = permutation_null_silhouettes(&core_raw, &mean, &std, max_k);
+    let min_silhouette = config.min_silhouette.clamp(-1.0, 1.0);
+    let best = cuts
         .into_iter()
-        .enumerate()
-        .filter_map(|(i, m)| active[i].then_some(m))
+        .filter(|cut| cut.score >= min_silhouette)
+        .map(|cut| {
+            let excess = cut.score - null.get(cut.clusters.len()).copied().unwrap_or(0.0);
+            (excess, cut)
+        })
+        .filter(|(excess, _)| *excess >= NULL_SILHOUETTE_MARGIN)
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((excess, best)) = best else {
+        return apply_single_or_none(segments, &indices, config);
+    };
+    tracing::debug!(
+        "diarization: {} speakers, silhouette {:.3} ({excess:.3} over shuffled baseline)",
+        best.clusters.len(),
+        best.score
+    );
+    let local_clusters = best.clusters;
+    let mut clusters: Vec<Vec<usize>> = local_clusters
+        .into_iter()
+        .map(|c| c.into_iter().map(|i| core_positions[i]).collect())
         .collect();
 
     // Order clusters chronologically by earliest segment start time.
@@ -353,6 +275,203 @@ pub fn diarize_segments(
 
     DiarizationSummary {
         speaker_count: clusters.len(),
+    }
+}
+
+/// One cut of the merge tree: its clusters (indices into the clustered embeddings) and their
+/// mean silhouette.
+struct ClusterCut {
+    score: f32,
+    clusters: Vec<Vec<usize>>,
+}
+
+/// Average-linkage agglomerative clustering of L2-normalized `embs` by cosine similarity,
+/// returning every cut with 2..=`max_k` clusters scored by mean silhouette (empty with fewer
+/// than three points).
+fn agglomerative_cuts(embs: &[[f32; EMBED_DIM]], max_k: usize) -> Vec<ClusterCut> {
+    let n = embs.len();
+    if n < 3 || max_k < 2 {
+        return Vec::new();
+    }
+    // Precomputed pairwise similarities with Lance-Williams updates:
+    //   sim(A ∪ B, C) = (|A| * sim(A, C) + |B| * sim(B, C)) / (|A| + |B|)
+    let mut point_sim = vec![1.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let s = cosine_dot(&embs[i], &embs[j]);
+            point_sim[i * n + j] = s;
+            point_sim[j * n + i] = s;
+        }
+    }
+    let mut sim_mat = point_sim.clone();
+    let mut active = vec![true; n];
+    let mut active_count = n;
+    let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+    // Track each active cluster's current best partner so each merge scans O(N) instead of O(N^2).
+    let mut best_partner: Vec<(usize, f32)> = vec![(usize::MAX, f32::NEG_INFINITY); n];
+    let recompute_best = |idx: usize, active: &[bool], sim_mat: &[f32], best_partner: &mut [(usize, f32)]| {
+        let row = &sim_mat[idx * n..(idx + 1) * n];
+        let mut best = (usize::MAX, f32::NEG_INFINITY);
+        for (j, &is_act) in active.iter().enumerate() {
+            if is_act && j != idx && row[j] > best.1 {
+                best = (j, row[j]);
+            }
+        }
+        best_partner[idx] = best;
+    };
+    for i in 0..n {
+        recompute_best(i, &active, &sim_mat, &mut best_partner);
+    }
+
+    let mut cuts = Vec::new();
+    while active_count > 2 {
+        let mut best_a = usize::MAX;
+        let mut best_b = usize::MAX;
+        let mut best_sim = f32::NEG_INFINITY;
+        for i in 0..n {
+            if !active[i] {
+                continue;
+            }
+            let (j, s) = best_partner[i];
+            if j != usize::MAX && active[j] && s > best_sim {
+                best_sim = s;
+                best_a = i.min(j);
+                best_b = i.max(j);
+            }
+        }
+        if best_a == usize::MAX {
+            break;
+        }
+        let ca = members[best_a].len() as f32;
+        let cb = members[best_b].len() as f32;
+        let moved = std::mem::take(&mut members[best_b]);
+        members[best_a].extend(moved);
+        active[best_b] = false;
+        active_count -= 1;
+        for c in 0..n {
+            if !active[c] || c == best_a {
+                continue;
+            }
+            let new_sim = (ca * sim_mat[best_a * n + c] + cb * sim_mat[best_b * n + c]) / (ca + cb);
+            sim_mat[best_a * n + c] = new_sim;
+            sim_mat[c * n + best_a] = new_sim;
+            let (partner_c, partner_sim) = best_partner[c];
+            if partner_c == best_a || partner_c == best_b {
+                recompute_best(c, &active, &sim_mat, &mut best_partner);
+            } else if new_sim > partner_sim {
+                best_partner[c] = (best_a, new_sim);
+            }
+        }
+        recompute_best(best_a, &active, &sim_mat, &mut best_partner);
+
+        if active_count <= max_k {
+            let clusters: Vec<Vec<usize>> = members
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| active[i])
+                .map(|(_, m)| m.clone())
+                .collect();
+            let score = mean_silhouette(&clusters, &point_sim, n);
+            cuts.push(ClusterCut { score, clusters });
+        }
+    }
+    cuts
+}
+
+/// Mean silhouette of `clusters` (indices into the `n`×`n` similarity matrix `point_sim`), with
+/// cosine distance `1 - sim`. Singletons score 0, so one odd segment never reads as a speaker.
+fn mean_silhouette(clusters: &[Vec<usize>], point_sim: &[f32], n: usize) -> f32 {
+    let dist = |i: usize, j: usize| 1.0 - point_sim[i * n + j];
+    let mut total = 0.0f32;
+    let mut count = 0usize;
+    for (ci, own) in clusters.iter().enumerate() {
+        for &i in own {
+            count += 1;
+            if own.len() < 2 {
+                continue;
+            }
+            let a = own.iter().filter(|&&j| j != i).map(|&j| dist(i, j)).sum::<f32>()
+                / (own.len() - 1) as f32;
+            let b = clusters
+                .iter()
+                .enumerate()
+                .filter(|(cj, other)| *cj != ci && !other.is_empty())
+                .map(|(_, other)| other.iter().map(|&j| dist(i, j)).sum::<f32>() / other.len() as f32)
+                .fold(f32::INFINITY, f32::min);
+            let denom = a.max(b);
+            if denom > 0.0 && b.is_finite() {
+                total += (b - a) / denom;
+            }
+        }
+    }
+    if count == 0 { 0.0 } else { total / count as f32 }
+}
+
+/// Permutation rounds used to estimate the silhouette that structureless embeddings reach.
+const NULL_PERMUTATIONS: usize = 12;
+/// Largest segment count the permutation null runs on; bigger recordings use a sample, which
+/// overstates the null slightly (fewer points overfit more) and so errs toward fewer speakers.
+const NULL_MAX_POINTS: usize = 320;
+/// How far above the shuffled baseline for the same cluster count a real split must score.
+/// Calibrated on a real one-voice mic recording (best cut 0.14 above baseline) against copies
+/// with alternate turns pitch/formant-shifted into other voices (0.18–0.29 above baseline).
+const NULL_SILHOUETTE_MARGIN: f32 = 0.15;
+
+/// Mean silhouette per cluster count (index = k) over embeddings with each dimension shuffled
+/// independently across segments (deterministic seed): what [`agglomerative_cuts`] scores when
+/// there are no speakers to find.
+fn permutation_null_silhouettes(
+    raw: &[[f32; EMBED_DIM]],
+    mean: &[f32; EMBED_DIM],
+    std: &[f32; EMBED_DIM],
+    max_k: usize,
+) -> Vec<f32> {
+    let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+    let sample: Vec<[f32; EMBED_DIM]> = if raw.len() > NULL_MAX_POINTS {
+        let step = raw.len() as f32 / NULL_MAX_POINTS as f32;
+        (0..NULL_MAX_POINTS).map(|i| raw[(i as f32 * step) as usize]).collect()
+    } else {
+        raw.to_vec()
+    };
+    let mut totals = vec![0.0f32; max_k + 1];
+    let mut runs = vec![0usize; max_k + 1];
+    for _ in 0..NULL_PERMUTATIONS {
+        let mut shuffled = sample.clone();
+        for d in 0..EMBED_DIM {
+            for i in (1..shuffled.len()).rev() {
+                let j = rng.below(i + 1);
+                let tmp = shuffled[i][d];
+                shuffled[i][d] = shuffled[j][d];
+                shuffled[j][d] = tmp;
+            }
+        }
+        let normed: Vec<[f32; EMBED_DIM]> = shuffled
+            .iter()
+            .map(|v| standardize_and_l2_normalize(v, mean, std))
+            .collect();
+        for cut in agglomerative_cuts(&normed, max_k) {
+            let k = cut.clusters.len();
+            if k <= max_k {
+                totals[k] += cut.score;
+                runs[k] += 1;
+            }
+        }
+    }
+    totals
+        .iter()
+        .zip(&runs)
+        .map(|(&t, &r)| if r == 0 { 0.0 } else { t / r as f32 })
+        .collect()
+}
+
+struct XorShift(u64);
+
+impl XorShift {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
     }
 }
 

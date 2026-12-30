@@ -8,7 +8,7 @@ use gpui_kit::{
     ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, Entity, Global, PathPromptOptions,
     WindowBounds, WindowId, WindowOptions, point, px, size,
 };
-use superviser_backend::AppMode;
+use superviser_backend::{AppMode, WindowFrame, WindowFrameState};
 use superviser_core::providers::SubscriptionProvider;
 
 use crate::backend::Backend;
@@ -422,15 +422,62 @@ fn centered_options(title: &str, width: f32, height: f32, cx: &App) -> WindowOpt
     }
 }
 
-fn unified_main_options(mode: AppMode, cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(1080.0), px(740.0)), cx);
+const MAIN_WINDOW_MIN_WIDTH: f32 = 720.0;
+const MAIN_WINDOW_MIN_HEIGHT: f32 = 480.0;
+
+/// The main window's bounds from its last session, if that frame still overlaps a connected
+/// display (a monitor may have been unplugged since).
+fn remembered_main_window_bounds(frame: Option<WindowFrame>, cx: &App) -> Option<WindowBounds> {
+    let frame = frame?;
+    let bounds = Bounds {
+        origin: point(px(frame.x), px(frame.y)),
+        size: size(
+            px(frame.width.max(MAIN_WINDOW_MIN_WIDTH)),
+            px(frame.height.max(MAIN_WINDOW_MIN_HEIGHT)),
+        ),
+    };
+    // Require a grabbable piece of the window (title bar included) on some screen.
+    let visible = cx.displays().iter().any(|d| {
+        let overlap = d.bounds().intersect(&bounds);
+        overlap.size.width >= px(120.0) && overlap.size.height >= px(60.0)
+    });
+    if !visible {
+        return None;
+    }
+    Some(match frame.state {
+        WindowFrameState::Windowed => WindowBounds::Windowed(bounds),
+        WindowFrameState::Maximized => WindowBounds::Maximized(bounds),
+        WindowFrameState::Fullscreen => WindowBounds::Fullscreen(bounds),
+    })
+}
+
+/// Converts the main window's current bounds into the frame remembered for the next launch.
+pub fn main_window_frame(bounds: WindowBounds) -> WindowFrame {
+    let (b, state) = match bounds {
+        WindowBounds::Windowed(b) => (b, WindowFrameState::Windowed),
+        WindowBounds::Maximized(b) => (b, WindowFrameState::Maximized),
+        WindowBounds::Fullscreen(b) => (b, WindowFrameState::Fullscreen),
+    };
+    WindowFrame {
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        width: f32::from(b.size.width),
+        height: f32::from(b.size.height),
+        state,
+    }
+}
+
+fn unified_main_options(mode: AppMode, frame: Option<WindowFrame>, cx: &App) -> WindowOptions {
+    let window_bounds = remembered_main_window_bounds(frame, cx).unwrap_or_else(|| {
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1080.0), px(740.0)), cx))
+    });
     let mut titlebar = TitleBar::title_bar_options();
     titlebar.title = Some(main_window_title(mode).to_string().into());
     titlebar.traffic_light_position = Some(point(px(14.0), px(16.0)));
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         titlebar: Some(titlebar),
-        window_min_size: Some(size(px(720.0), px(480.0))),
+        window_min_size: Some(size(px(MAIN_WINDOW_MIN_WIDTH), px(MAIN_WINDOW_MIN_HEIGHT))),
         focus: true,
         show: true,
         ..TitleBar::window_options()
@@ -470,7 +517,7 @@ fn spawn_main_window_then(
 
     let backend = cx.global::<AppGlobals>().backend.clone();
     let mode = backend.app.mode();
-    let options = unified_main_options(mode, cx);
+    let options = unified_main_options(mode, backend.app.main_window_frame(), cx);
     let surface = if open_settings_view {
         crate::settings::SettingsSurface::Settings
     } else if mode == AppMode::Server {

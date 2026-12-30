@@ -1097,6 +1097,68 @@ pub fn default_office_projects_root() -> Option<PathBuf> {
     user_home_dir().map(|h| h.join("Documents"))
 }
 
+/// Files whose presence marks a folder as a code project, whatever folder it lives in.
+const CODE_PROJECT_MARKERS: &[&str] = &[
+    ".git",
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "go.mod",
+    "Package.swift",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+    "Makefile",
+    "composer.json",
+    "deno.json",
+];
+
+/// The [`ProjectKind`] an existing folder most likely is, or `None` when nothing points either way.
+///
+/// A git repository or build manifest means `Develop` wherever it lives (plenty of people keep
+/// repositories under `~/Documents`). Otherwise a folder under `~/Developer` is `Develop`, and one
+/// under `~/Documents`, `~/Desktop`, iCloud Drive or a cloud-storage provider is `Office`.
+pub fn suggested_kind_for_folder(folder: &Path) -> Option<ProjectKind> {
+    let has_code_marker = CODE_PROJECT_MARKERS.iter().any(|m| folder.join(m).exists())
+        || std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace") || name.ends_with(".sln")
+            })
+        });
+    suggested_kind_for_folder_in(folder, user_home_dir().as_deref(), has_code_marker)
+}
+
+/// Deterministic core of [`suggested_kind_for_folder`] (lexical path checks only).
+pub fn suggested_kind_for_folder_in(
+    folder: &Path,
+    home: Option<&Path>,
+    has_code_marker: bool,
+) -> Option<ProjectKind> {
+    if has_code_marker {
+        return Some(ProjectKind::Develop);
+    }
+    let home = normalize_lexical(home?);
+    let folder = normalize_lexical(folder);
+    let under = |rel: &str| folder.starts_with(home.join(rel)) && folder != home.join(rel);
+    if under("Developer") {
+        return Some(ProjectKind::Develop);
+    }
+    if under("Documents")
+        || under("Desktop")
+        || under("Library/Mobile Documents")
+        || under("Library/CloudStorage")
+    {
+        return Some(ProjectKind::Office);
+    }
+    None
+}
+
 /// Default parent directory for a newly created project of the given [`ProjectKind`].
 pub fn default_projects_root_for_kind(kind: ProjectKind) -> Option<PathBuf> {
     match kind {
@@ -1412,6 +1474,24 @@ fn tidy(items: impl Iterator<Item = String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggests_project_kind_from_folder_location_and_contents() {
+        let home = Path::new("/Users/a");
+        let kind = |p: &str, code: bool| suggested_kind_for_folder_in(Path::new(p), Some(home), code);
+        assert_eq!(kind("/Users/a/Documents/AgenticDocuments", false), Some(ProjectKind::Office));
+        assert_eq!(kind("/Users/a/Desktop/Notes", false), Some(ProjectKind::Office));
+        assert_eq!(
+            kind("/Users/a/Library/Mobile Documents/com~apple~CloudDocs/Plans", false),
+            Some(ProjectKind::Office)
+        );
+        assert_eq!(kind("/Users/a/Developer/app", false), Some(ProjectKind::Develop));
+        // A repository in Documents is still code.
+        assert_eq!(kind("/Users/a/Documents/GitHub/app", true), Some(ProjectKind::Develop));
+        assert_eq!(kind("/Users/a/Documents", false), None);
+        assert_eq!(kind("/Users/a/Projects/thing", false), None);
+        assert_eq!(kind("/Users/a/Documents/../Developer/x", false), Some(ProjectKind::Develop));
+    }
 
     #[test]
     fn new_projects_are_named_after_their_folder() {

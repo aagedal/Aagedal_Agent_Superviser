@@ -4836,6 +4836,77 @@ impl ChatWindow {
     /// Renders the unified composer card (plus any attached autocomplete menus, drawers,
     /// active skill pill, image strip, and shared task checklist). Used both centered in an
     /// empty thread (T3 Code / Unsloth Desktop style) and docked at the bottom of active chats.
+    /// Harness start-up progress and errors, shown above the composer of the thread they belong
+    /// to instead of at the top of the thread list: progress with a spinner, errors dismissible.
+    fn render_harness_status(
+        &self,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        if let Some(err) = self.sessions_error.clone() {
+            return Some(
+                h_flex()
+                    .id("harness-status-error")
+                    .w_full()
+                    .mb_2()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_start()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.bad.opacity(0.35))
+                    .bg(p.bad.opacity(0.08))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(p.bad)
+                            .child(err),
+                    )
+                    .child(
+                        Button::new("harness-status-dismiss")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sessions_error = None;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let note = self.starting_note.clone()?;
+        Some(
+            h_flex()
+                .w_full()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .rounded_md()
+                .bg(p.surface_subtle)
+                .child(
+                    gpui_kit::component::spinner::Spinner::new()
+                        .xsmall()
+                        .color(p.muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child(note),
+                )
+                .into_any_element(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_composer_dock(
         &self,
@@ -9987,26 +10058,6 @@ impl Render for ChatWindow {
                                 .w_full()
                                 .mt_1()
                                 .gap_1()
-                                .when_some(self.starting_note.clone(), |col, note| {
-                                    col.child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .text_color(p.muted)
-                                            .child(note),
-                                    )
-                                })
-                                .when_some(self.sessions_error.clone(), |col, err| {
-                                    col.child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .text_xs()
-                                            .text_color(p.bad)
-                                            .child(err),
-                                    )
-                                })
                                 .when(
                                     self.active_session.is_none()
                                         && self.draft_open
@@ -10253,26 +10304,6 @@ impl Render for ChatWindow {
                                     v_flex()
                                         .w_full()
                                         .gap_1()
-                                        .when_some(self.starting_note.clone(), |col, note| {
-                                            col.child(
-                                                div()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child(note),
-                                            )
-                                        })
-                                        .when_some(self.sessions_error.clone(), |col, err| {
-                                            col.child(
-                                                div()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .text_xs()
-                                                    .text_color(p.bad)
-                                                    .child(err),
-                                            )
-                                        })
                                         // Highlighted draft card when not grouped (grouped mode places it inside its project)
                                         .when(
                                             !group_by_project
@@ -11978,32 +12009,38 @@ impl Render for ChatWindow {
                     // - Optional Split Sub-Agent Inspector / Diff Review Drawer on the far right.
                     .child({
                         let empty_composer_dock = centered_empty.then(|| {
-                            self.render_composer_dock(
-                                true,
-                                false,
-                                can_send,
-                                &slash_query,
-                                &pending_images_snapshot,
-                                p,
-                                is_dark,
-                                window,
-                                cx,
-                            )
+                            v_flex()
+                                .w_full()
+                                .children(self.render_harness_status(p, cx))
+                                .child(self.render_composer_dock(
+                                    true,
+                                    false,
+                                    can_send,
+                                    &slash_query,
+                                    &pending_images_snapshot,
+                                    p,
+                                    is_dark,
+                                    window,
+                                    cx,
+                                ))
                         });
                         let docked_composer_dock = (!centered_empty
                             && (has_open_chat || proj.is_some()))
                         .then(|| {
-                            self.render_composer_dock(
-                                false,
-                                !show_floating_info_panel,
-                                can_send,
-                                &slash_query,
-                                &pending_images_snapshot,
-                                p,
-                                is_dark,
-                                window,
-                                cx,
-                            )
+                            v_flex()
+                                .w_full()
+                                .children(self.render_harness_status(p, cx))
+                                .child(self.render_composer_dock(
+                                    false,
+                                    !show_floating_info_panel,
+                                    can_send,
+                                    &slash_query,
+                                    &pending_images_snapshot,
+                                    p,
+                                    is_dark,
+                                    window,
+                                    cx,
+                                ))
                         });
                         let centered_project = proj.clone();
                         let centered_git = (!self.chat_mode.is_desk())

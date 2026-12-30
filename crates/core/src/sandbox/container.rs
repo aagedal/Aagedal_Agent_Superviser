@@ -37,7 +37,7 @@ const GIT_GUARD_C: &str = include_str!("git_guard.c");
 /// Bumped whenever `Containerfile` or `git_guard.c` changes, so images are rebuilt.
 const RECIPE: u32 = 7;
 const SANDBOX_RECIPE: u32 = 4;
-const EXTERNAL_HARNESS_RECIPE: u32 = 1;
+const EXTERNAL_HARNESS_RECIPE: u32 = 2;
 const IMAGE: &str = "agent-superviser/opencode";
 const SANDBOX_IMAGE: &str = "agent-superviser/sandbox";
 const EXTERNAL_HARNESS_IMAGE: &str = "agent-superviser/external-harness";
@@ -2020,6 +2020,7 @@ Package \"container-0.4.0-installer-signed.pkg\":
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}"));
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@openai/codex@${CODEX_CLI_VERSION}"));
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("@agentclientprotocol/codex-acp@${CODEX_ACP_VERSION}"));
+        assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("FROM docker.io/library/node:22-"));
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("superviser-git-guard"));
         assert!(EXTERNAL_HARNESS_CONTAINERFILE.contains("HTTPS_PROXY=http://127.0.0.1:8788"));
     }

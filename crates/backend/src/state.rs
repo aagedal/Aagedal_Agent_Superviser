@@ -431,6 +431,28 @@ impl ModelRunConfig {
     }
 }
 
+/// How a remembered window was shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowFrameState {
+    #[default]
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+/// A remembered window position and size in logical pixels (for maximized and fullscreen
+/// windows, the size they return to).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowFrame {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub state: WindowFrameState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -626,6 +648,13 @@ pub struct Settings {
     /// stored chats (see `tool_output_retention`). Off by default.
     #[serde(default)]
     pub delete_old_tool_output: bool,
+    /// Whether existing projects have had their kind inferred from their folder once. Projects
+    /// were created as `Develop` before kinds were inferred, so a docs folder opened in Build mode.
+    #[serde(default)]
+    pub project_kinds_inferred: bool,
+    /// Where the main window was and how big, restored on the next launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_window_frame: Option<WindowFrame>,
     /// Before projects: internet access for every folder, the folders opened, and how each
     /// was isolated. Read once to make projects of them, never written.
     #[serde(skip_serializing)]
@@ -698,6 +727,8 @@ impl Default for Settings {
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
             delete_old_tool_output: false,
+            project_kinds_inferred: false,
+            main_window_frame: None,
             sandbox_network: Network::default(),
             recent_projects: Vec::new(),
             project_isolation: HashMap::new(),
@@ -718,6 +749,20 @@ impl Settings {
             self.projects.push(project);
         }
         self.project_isolation.clear();
+        if !self.project_kinds_inferred {
+            // Before kinds were inferred every opened folder became `Develop`, so a project still
+            // marked `Develop` was not necessarily chosen as one. Settle those once; after this a
+            // kind changed in Settings stays as chosen.
+            for project in &mut self.projects {
+                if project.kind == superviser_core::project::ProjectKind::Develop
+                    && superviser_core::project::suggested_kind_for_folder(project.main())
+                        == Some(superviser_core::project::ProjectKind::Office)
+                {
+                    project.kind = superviser_core::project::ProjectKind::Office;
+                }
+            }
+            self.project_kinds_inferred = true;
+        }
     }
 }
 
@@ -2446,6 +2491,33 @@ impl App {
             self.save_settings()?;
         }
         Ok(())
+    }
+
+    /// The main window's last remembered frame.
+    pub fn main_window_frame(&self) -> Option<WindowFrame> {
+        self.settings.lock().unwrap().main_window_frame
+    }
+
+    /// Remembers the main window's frame in memory; returns whether it changed. Call
+    /// [`Self::save_main_window_frame`] once resizing settles to write it to disk.
+    pub fn remember_main_window_frame(&self, frame: WindowFrame) -> bool {
+        let valid = [frame.x, frame.y, frame.width, frame.height]
+            .iter()
+            .all(|v| v.is_finite())
+            && frame.width >= 1.0
+            && frame.height >= 1.0;
+        if !valid {
+            return false;
+        }
+        let mut settings = self.settings.lock().unwrap();
+        let changed = settings.main_window_frame != Some(frame);
+        settings.main_window_frame = Some(frame);
+        changed
+    }
+
+    /// Persists the frame stored by [`Self::remember_main_window_frame`].
+    pub fn save_main_window_frame(&self) -> anyhow::Result<()> {
+        self.save_settings()
     }
 
     /// Sets and persists the UI mode (marking mode as chosen) and notifies all open windows
@@ -9762,9 +9834,12 @@ impl App {
         Ok(())
     }
 
-    /// The project whose main folder is `folder`, made if there is none.
+    /// The project whose main folder is `folder`, made if there is none, as the kind its location
+    /// and contents suggest (`Develop` when nothing does).
     pub fn project_for_folder(&self, folder: &std::path::Path) -> anyhow::Result<Project> {
-        self.project_for_folder_with_kind(folder, superviser_core::project::ProjectKind::Develop)
+        let kind = superviser_core::project::suggested_kind_for_folder(folder)
+            .unwrap_or(superviser_core::project::ProjectKind::Develop);
+        self.project_for_folder_with_kind(folder, kind)
     }
 
     /// The project whose main folder is `folder`, created with `kind` (`Develop` or `Office`) if none exists.
