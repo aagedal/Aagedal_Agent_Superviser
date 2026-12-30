@@ -187,6 +187,7 @@ impl SettingsWindow {
         let app = self.backend.app.clone();
         self.backend.tokio.spawn(async move {
             let _ = app.check_app_update(true).await;
+            app.download_app_update_in_background().await;
         });
         cx.notify();
     }
@@ -556,7 +557,7 @@ impl SettingsWindow {
                                             .text_color(p.good)
                                             .child(if in_place {
                                                 format!(
-                                                    "v{} verified and ready to install.",
+                                                    "v{} is downloaded and verified.",
                                                     staged.version()
                                                 )
                                             } else {
@@ -580,7 +581,7 @@ impl SettingsWindow {
                                                 if self.about_applying_update {
                                                     "Restarting…"
                                                 } else {
-                                                    "Restart & Update Now"
+                                                    "Restart to update"
                                                 }
                                             } else {
                                                 "Open Installer"
@@ -642,7 +643,7 @@ impl SettingsWindow {
                     .items_center()
                     .child(
                         Checkbox::new("about-auto-check-updates")
-                            .label("Automatically check for updates")
+                            .label("Check for and download updates automatically")
                             .checked(auto_check)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 if let Err(e) =

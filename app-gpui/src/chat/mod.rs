@@ -75,6 +75,7 @@ use crate::{
 };
 
 
+mod alerts;
 mod ask_user_card;
 mod command_palette;
 mod composer_ux;
@@ -11354,6 +11355,7 @@ impl Render for ChatWindow {
                     .when_some(self.git_panel.as_ref(), |col, panel| {
                         col.child(self.render_git_panel(panel, self.git_status.as_ref(), p, cx))
                     })
+                    .children(self.render_memory_alert(p, cx))
                     .when_some(self.git_notice.clone(), |col, notice| {
                         let copy_text = notice.text.clone();
                         let escaped = escape_markdown_literal(&notice.text);

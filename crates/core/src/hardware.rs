@@ -496,7 +496,7 @@ impl BackgroundLoadBlock {
     }
 }
 
-fn format_bytes_human(bytes: u64) -> String {
+pub(crate) fn format_bytes_human(bytes: u64) -> String {
     if bytes >= GIB {
         format!("{:.1} GB", bytes as f64 / GIB as f64)
     } else if bytes >= (1 << 20) {
@@ -566,13 +566,7 @@ impl SystemMemorySnapshot {
             return None;
         };
 
-        let pressure_level = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "kern.memorystatus_vm_pressure_level"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
-            .unwrap_or(1);
+        let pressure_level = crate::memory_pressure::pressure_level_raw().unwrap_or(1);
 
         Some(Self { total, app_memory, wired, compressed, swap_used, pressure_level })
     }

@@ -1434,9 +1434,58 @@ fi
     }
 }
 
+/// Least free disk space a background update download leaves room for.
+const BACKGROUND_DOWNLOAD_MIN_FREE: u64 = 2 * 1024 * 1024 * 1024;
+/// Assumed download size when a release doesn't say.
+const BACKGROUND_DOWNLOAD_ASSUMED_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Whether `free` bytes leave room for a background download of `asset_size` bytes: the
+/// download, its unpacked copy and some slack (at least 2 GB). Unknown free space doesn't block.
+pub fn has_room_for_background_download(free: Option<u64>, asset_size: Option<u64>) -> bool {
+    let Some(free) = free else {
+        return true;
+    };
+    let need = asset_size
+        .unwrap_or(BACKGROUND_DOWNLOAD_ASSUMED_SIZE)
+        .saturating_mul(3)
+        .max(BACKGROUND_DOWNLOAD_MIN_FREE);
+    free >= need
+}
+
+/// Why an available update shouldn't download in the background, if it shouldn't: this copy
+/// can't replace itself (a `cargo run` build or a read-only location, where the user installs by
+/// hand anyway), the release has no verified installer, or the disk is nearly full.
+pub fn background_download_blocker(paths: &Paths, release: &AppReleaseInfo) -> Option<String> {
+    if !can_self_replace_bundle() {
+        return Some("this copy can't update itself in place".into());
+    }
+    if !release.has_verified_installer() {
+        return Some("the release has no verified installer".into());
+    }
+    let free = crate::installed::available_space(&paths.app_update_cache_dir());
+    if !has_room_for_background_download(free, release.asset_size) {
+        return Some(format!(
+            "only {} of disk space is free",
+            crate::memory_pressure::format_memory(free.unwrap_or(0))
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_download_needs_room_for_the_download_and_slack() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert!(has_room_for_background_download(None, Some(GB)), "unknown free space");
+        assert!(!has_room_for_background_download(Some(GB), Some(100 * 1024 * 1024)));
+        assert!(has_room_for_background_download(Some(2 * GB), Some(100 * 1024 * 1024)));
+        assert!(!has_room_for_background_download(Some(2 * GB), Some(GB)), "needs 3x");
+        assert!(has_room_for_background_download(Some(3 * GB), Some(GB)));
+        assert!(has_room_for_background_download(Some(2 * GB), None));
+    }
 
     #[test]
     fn semver_ordering_handles_stable_and_prerelease() {

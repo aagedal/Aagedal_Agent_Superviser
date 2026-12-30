@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use muda::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use superviser_backend::memory_watch::MemoryAction;
 use superviser_backend::{App, AppMode, LoadState, ServerStatus};
+use superviser_core::memory_pressure::format_memory;
 use superviser_core::installed::Source;
 use tokio::sync::mpsc;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -25,11 +27,15 @@ pub enum TrayAction {
     ChooseProjectFolder,
     SwitchMode(AppMode),
     ToggleModel(String),
+    /// Unload one model from the low-memory list (never loads, unlike `ToggleModel`).
+    UnloadForMemory(String),
     UnloadAll,
     StopServer,
     StartServer,
     StopMeeting,
     StopVoiceLive,
+    /// Install the downloaded update and relaunch.
+    RestartToUpdate,
     Quit,
 }
 
@@ -123,9 +129,12 @@ fn parse_menu_id(id: &str) -> Option<TrayAction> {
         "start-server" => Some(TrayAction::StartServer),
         "stop-meeting" => Some(TrayAction::StopMeeting),
         "stop-voice-live" => Some(TrayAction::StopVoiceLive),
+        "restart-to-update" => Some(TrayAction::RestartToUpdate),
         _ => {
             if let Some(proj) = id.strip_prefix("chat:") {
                 Some(TrayAction::OpenChat(Some(proj.to_string())))
+            } else if let Some(model) = id.strip_prefix("memory-unload:") {
+                Some(TrayAction::UnloadForMemory(model.to_string()))
             } else {
                 id.strip_prefix("load:")
                     .map(|model| TrayAction::ToggleModel(model.to_string()))
@@ -154,6 +163,53 @@ fn status_line(status: &ServerStatus) -> String {
             }
         }
     }
+}
+
+/// The version of a downloaded update that can be installed by relaunching, if there is one.
+pub fn staged_update_version(app: &App) -> Option<String> {
+    match app.app_update_status() {
+        superviser_core::app_update::AppUpdateStatus::ReadyToInstall(staged)
+            if staged.can_relaunch_in_place() =>
+        {
+            Some(staged.version().to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Models the tray offers to unload while macOS reports memory pressure.
+const MAX_TRAY_MEMORY_ITEMS: usize = 3;
+
+/// While memory is low: a line with what Superviser uses, then its largest models to unload.
+fn memory_menu_items(app: &App) -> Vec<MenuItem> {
+    let Some(snapshot) = app.memory_watch.pressure_snapshot() else {
+        return Vec::new();
+    };
+    let mut items = vec![MenuItem::with_id(
+        "memory-status",
+        format!(
+            "Low Memory · Superviser Uses {}",
+            format_memory(snapshot.total)
+        ),
+        false,
+        None,
+    )];
+    items.extend(
+        snapshot
+            .items
+            .iter()
+            .filter_map(|item| match &item.action {
+                Some(MemoryAction::Unload { model_id }) => Some(MenuItem::with_id(
+                    format!("memory-unload:{model_id}"),
+                    format!("Unload {} ({})", item.label, format_memory(item.bytes)),
+                    true,
+                    None,
+                )),
+                _ => None,
+            })
+            .take(MAX_TRAY_MEMORY_ITEMS),
+    );
+    items
 }
 
 fn build_menu(app: &App) -> Result<Menu> {
@@ -271,9 +327,26 @@ fn build_menu(app: &App) -> Result<Menu> {
         None => format!("About Agent Superviser (v{})", env!("CARGO_PKG_VERSION")),
     };
     let about_item = MenuItem::with_id("about", about_label, true, None);
+    let restart_item = staged_update_version(app).map(|version| {
+        MenuItem::with_id(
+            "restart-to-update",
+            format!("Restart to Update (v{version})"),
+            true,
+            None,
+        )
+    });
     let quit_item = MenuItem::with_id("quit", "Quit Agent Superviser", true, None);
 
+    let memory_items = memory_menu_items(app);
+
     let menu = Menu::new();
+    if !memory_items.is_empty() {
+        let mut refs: Vec<&dyn IsMenuItem> =
+            memory_items.iter().map(|i| i as &dyn IsMenuItem).collect();
+        let sep = PredefinedMenuItem::separator();
+        refs.push(&sep);
+        menu.append_items(&refs)?;
+    }
     if let Some(setup) = &setup_item {
         menu.append_items(&[setup as &dyn IsMenuItem, &PredefinedMenuItem::separator()])?;
     }
@@ -396,9 +469,11 @@ fn build_menu(app: &App) -> Result<Menu> {
         &PredefinedMenuItem::separator(),
         &switch_mode_item,
         &PredefinedMenuItem::separator(),
-        &about_item,
-        &quit_item,
     ])?;
+    if let Some(restart) = &restart_item {
+        menu.append(restart)?;
+    }
+    menu.append_items(&[&about_item, &quit_item])?;
     Ok(menu)
 }
 
@@ -413,6 +488,14 @@ mod tests {
             Some(TrayAction::OpenSettings(Some(SettingsTab::Models)))
         ));
         assert!(matches!(parse_menu_id("about"), Some(TrayAction::OpenAbout)));
+        assert!(matches!(
+            parse_menu_id("memory-unload:qwen/q4"),
+            Some(TrayAction::UnloadForMemory(id)) if id == "qwen/q4"
+        ));
+        assert!(matches!(
+            parse_menu_id("restart-to-update"),
+            Some(TrayAction::RestartToUpdate)
+        ));
         assert!(parse_menu_id("server-models").is_none());
         assert!(parse_menu_id("logs").is_none());
     }

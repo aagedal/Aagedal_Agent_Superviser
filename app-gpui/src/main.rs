@@ -17,11 +17,13 @@ mod format;
 mod learn;
 mod learn_view;
 mod main_window;
+mod memory_alert;
 mod prompt_link;
 mod settings;
 mod setup;
 mod theme;
 mod tray;
+mod turn_notify;
 mod ui;
 mod windows;
 
@@ -379,6 +381,8 @@ fn main() {
                 setup_opening: false,
                 icon_refresh_gen: 0,
             });
+            crate::memory_alert::start(&backend, cx);
+            crate::turn_notify::start(&backend, cx);
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
             cx.on_window_closed(|cx, window_id| {
@@ -427,8 +431,13 @@ fn main() {
                 )));
                 let mut active_downloads: std::collections::HashMap<String, (u64, u64)> =
                     std::collections::HashMap::new();
-                let mut last_tray_update_version: Option<String> =
-                    tray_app.available_app_update().map(|r| r.version);
+                let tray_update_key = |app: &superviser_backend::App| {
+                    (
+                        app.available_app_update().map(|r| r.version),
+                        crate::tray::staged_update_version(app),
+                    )
+                };
+                let mut last_tray_update_version = tray_update_key(&tray_app);
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Download(dl) = event.as_ref() {
                         if dl.finished || dl.error.is_some() {
@@ -464,8 +473,9 @@ fn main() {
                         | AppEvent::Mode(_) => true,
                         AppEvent::AppUpdate => {
                             // Only rebuild the native tray menu when the tray-visible available
-                            // update version changes, not on every 120 ms download progress tick.
-                            let next = tray_app.available_app_update().map(|r| r.version);
+                            // or downloaded update version changes, not on every 120 ms download
+                            // progress tick.
+                            let next = tray_update_key(&tray_app);
                             if next != last_tray_update_version {
                                 last_tray_update_version = next;
                                 true
@@ -637,6 +647,16 @@ fn main() {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_unload_model(None);
                             }
+                            TrayAction::UnloadForMemory(model_id) => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                crate::memory_alert::free_memory(
+                                    &backend,
+                                    superviser_backend::memory_watch::MemoryAction::Unload {
+                                        model_id,
+                                    },
+                                    cx,
+                                );
+                            }
                             TrayAction::StopServer => {
                                 let backend = cx.global::<AppGlobals>().backend.clone();
                                 backend.spawn_stop_server();
@@ -677,6 +697,25 @@ fn main() {
                                     }
                                 })
                                 .detach();
+                            }
+                            TrayAction::RestartToUpdate => {
+                                let backend = cx.global::<AppGlobals>().backend.clone();
+                                let staged = match backend.app.app_update_status() {
+                                    superviser_core::app_update::AppUpdateStatus::ReadyToInstall(
+                                        staged,
+                                    ) => Some(staged),
+                                    _ => None,
+                                };
+                                match staged.map(|s| {
+                                    superviser_core::app_update::launch_staged_update_and_relaunch(&s)
+                                }) {
+                                    Some(Ok(())) => cx.quit(),
+                                    Some(Err(e)) => {
+                                        tracing::warn!("installing update from tray failed: {e:#}");
+                                        open_about(cx);
+                                    }
+                                    None => open_about(cx),
+                                }
                             }
                             TrayAction::Quit => {
                                 cx.quit();

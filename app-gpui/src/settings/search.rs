@@ -67,6 +67,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("Restore appearance defaults", "reset theme default", T::General, R::GeneralMoreAppearance, S::Always),
     item("Share image file paths", "images exif attachments drag drop path", T::General, R::None, S::ChatOnly),
     item("Shrink large images", "resize screenshots image size downscale", T::General, R::None, S::ChatOnly),
+    item("Turn notifications", "notifications notify desktop alert approval question failed finished done only when a thread needs you", T::General, R::None, S::ChatOnly),
     item("Pull request alerts", "notifications notify pr ci github merge", T::General, R::None, S::ChatOnly),
     item("Open at login", "startup launch boot autostart login menu bar", T::General, R::None, S::AutostartOnly),
     item("Setup guide", "onboarding getting started wizard first run help", T::General, R::None, S::Always),
@@ -110,7 +111,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("MCP servers", "mcp tools servers integrations plugins connect", T::Mcp, R::None, S::Always),
     // Help
     item("Logs", "logs troubleshooting errors debug llama-server crash", T::Logs, R::None, S::Always),
-    item("Version and updates", "version update about check for updates release", T::About, R::None, S::Always),
+    item("Version and updates", "version update about check for updates release download restart automatic", T::About, R::None, S::Always),
 ];
 
 /// Items matching `query`, best first: every typed word must start a word in the title,

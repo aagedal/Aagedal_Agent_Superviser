@@ -9106,6 +9106,7 @@ dependencies = [
  "html5ever 0.27.0",
  "jsonc-parser",
  "keyring",
+ "libc",
  "markup5ever_rcdom",
  "objc2-foundation 0.3.2",
  "regex",

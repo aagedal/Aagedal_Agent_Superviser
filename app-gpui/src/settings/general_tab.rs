@@ -93,7 +93,9 @@ impl SettingsWindow {
                 ))
                 .child(kit::section(
                     "Notifications",
-                    self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx),
+                    std::iter::once(self.turn_notification_row(p, cx)).chain(
+                        self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx),
+                    ),
                     p,
                 ))
             })
@@ -383,6 +385,49 @@ impl SettingsWindow {
         )
     }
 
+    /// Desktop notifications for chat turns (approvals, questions, failures, finished turns).
+    fn turn_notification_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        use superviser_backend::notify::TurnNotifications;
+        let current = self.backend.app.turn_notifications();
+        let what = match current {
+            TurnNotifications::Off => "No notifications for chat turns.",
+            TurnNotifications::NeedsYou => {
+                "Approvals, questions and failures. Finished turns stay quiet."
+            }
+            TurnNotifications::AlsoFinished => "Approvals, questions, failures and finished turns.",
+        };
+        let description = if current == TurnNotifications::Off {
+            what.to_string()
+        } else {
+            format!("{what} Never for the chat you're looking at.")
+        };
+        kit::row(
+            "Turn notifications",
+            Some(description.into()),
+            kit::segmented(
+                "general-turn-notifications",
+                TurnNotifications::ALL
+                    .iter()
+                    .map(|&level| (level, short_turn_notification_label(level).into(), None)),
+                current,
+                {
+                    let view = cx.entity().downgrade();
+                    move |level, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Err(e) = this.backend.app.set_turn_notifications(level) {
+                                this.set_notice(format!("{e:#}"), true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                p,
+            ),
+            p,
+        )
+    }
+
     fn pr_notification_rows(
         &self,
         pr_on: bool,
@@ -474,6 +519,16 @@ impl SettingsWindow {
             ));
         }
         rows
+    }
+}
+
+/// Short labels for the segmented control; the row's description spells each one out.
+fn short_turn_notification_label(level: superviser_backend::notify::TurnNotifications) -> &'static str {
+    use superviser_backend::notify::TurnNotifications;
+    match level {
+        TurnNotifications::Off => "Off",
+        TurnNotifications::NeedsYou => "When needed",
+        TurnNotifications::AlsoFinished => "Also finished",
     }
 }
 
