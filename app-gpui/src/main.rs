@@ -684,7 +684,10 @@ fn main() {
                 .detach();
             }
 
-            match startup {
+            // Open the first window from a task rather than inline: on Linux, a `cx.defer` queued
+            // from the launch callback (as `open_setup` and friends do) never ran, so no window
+            // ever opened.
+            cx.spawn(async move |cx| cx.update(|cx| match startup {
                 LaunchAction::Setup => open_setup(cx),
                 LaunchAction::Chat => open_chat_now(None, cx),
                 LaunchAction::TrayOnly => {
@@ -696,7 +699,8 @@ fn main() {
                         }
                     }
                 }
-            }
+            }))
+            .detach();
         });
 }
 

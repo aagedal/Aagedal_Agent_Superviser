@@ -139,6 +139,36 @@ impl MonoFont {
     }
 }
 
+/// Light or dark appearance: follow the system (default) or pin one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorScheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn icon(self) -> gpui_kit::assets::IconName {
+        match self {
+            Self::System => gpui_kit::assets::IconName::Monitor,
+            Self::Light => gpui_kit::assets::IconName::Sun,
+            Self::Dark => gpui_kit::assets::IconName::Moon,
+        }
+    }
+}
+
 /// Thread row layout density in the chat sidebar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,6 +238,9 @@ impl Default for SidebarRowOptions {
 #[serde(default)]
 pub struct ThemeConfig {
     pub preset: ThemePreset,
+    /// Light, dark, or follow the system.
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
     /// Optional custom hex accent override for dark mode (e.g. `"#46b376"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent_dark: Option<String>,
@@ -474,7 +507,11 @@ pub fn palette_for_config(cfg: &ThemeConfig, is_dark: bool) -> Palette {
 
 /// Syncs with the system appearance (light/dark) and applies our green brand palette.
 pub fn apply_theme(window: Option<&mut Window>, cx: &mut App) {
-    Theme::sync_system_appearance(window, cx);
+    match current_theme_config().color_scheme {
+        ColorScheme::System => Theme::sync_system_appearance(window, cx),
+        ColorScheme::Light => Theme::change(ThemeMode::Light, window, cx),
+        ColorScheme::Dark => Theme::change(ThemeMode::Dark, window, cx),
+    }
     let is_dark = Theme::global(cx).mode == ThemeMode::Dark;
     let p = palette(is_dark);
 
@@ -595,6 +632,7 @@ mod tests {
     fn theme_json_roundtrips_and_validates_hex() {
         let cfg = ThemeConfig {
             preset: ThemePreset::Ocean,
+            color_scheme: ColorScheme::System,
             accent_dark: Some("#56a3f5".into()),
             accent_light: None,
             mono_font: MonoFont::JetBrainsMono,
@@ -615,9 +653,23 @@ mod tests {
         assert_eq!(legacy.preset, ThemePreset::Amber);
         assert_eq!(legacy.mono_font, MonoFont::System);
         assert_eq!(legacy.sidebar_density, SidebarDensity::Comfortable);
+        assert_eq!(legacy.color_scheme, ColorScheme::System);
         assert!(legacy.sidebar_rows.show_time);
         assert!(legacy.sidebar_rows.show_model);
         assert!(ThemeConfig::from_shareable_json(r#"{"accent_dark":"not-hex"}"#).is_err());
+    }
+
+    #[test]
+    fn color_scheme_persists_in_theme_file_but_not_in_shared_json() {
+        let cfg = ThemeConfig {
+            color_scheme: ColorScheme::Dark,
+            ..ThemeConfig::default()
+        };
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let loaded: ThemeConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.color_scheme, ColorScheme::Dark);
+        // Sharing a theme passes on colors and fonts, not the sharer's light/dark choice.
+        assert!(!cfg.to_shareable_json().contains("color_scheme"));
     }
 
     #[test]

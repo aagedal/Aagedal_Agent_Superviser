@@ -3331,7 +3331,7 @@ pub(crate) fn build_mcp_prompt_guidance(
             .collect();
         if !configured.is_empty() {
             blocked_notes.push(format!(
-                "Configured MCP servers ({}) are currently disabled globally — if the user asks to use one, let them know they can enable MCP in Settings → MCP or the chat `+` menu.",
+                "Configured MCP servers ({}) are currently disabled globally — if the user asks to use one, let them know they can enable MCP in Settings → MCP tools or the chat `+` menu.",
                 configured.join(", ")
             ));
         }
@@ -3436,7 +3436,7 @@ pub async fn mcp_server_tools(
     server_name: &str,
 ) -> anyhow::Result<Vec<McpServerToolItem>> {
     if !app.mcp_enabled() {
-        anyhow::bail!("MCP servers are currently disabled in Settings → MCP.");
+        anyhow::bail!("MCP servers are currently disabled in Settings → MCP tools.");
     }
     let project = app.project(project_id).context("that project no longer exists")?;
     let main = std::fs::canonicalize(project.main())
@@ -3481,7 +3481,7 @@ pub async fn set_mcp_tool_enabled(
     enabled: bool,
 ) -> anyhow::Result<bool> {
     if !app.mcp_enabled() {
-        anyhow::bail!("MCP servers are currently disabled in Settings → MCP.");
+        anyhow::bail!("MCP servers are currently disabled in Settings → MCP tools.");
     }
     let project = app.project(project_id).context("that project no longer exists")?;
     let main = std::fs::canonicalize(project.main())

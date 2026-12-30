@@ -1,5 +1,10 @@
-//! Settings → Safety tab (decision judge, image attachment paths, filterable guard call feed).
+//! Settings → Safety tab (decision judge, folded external-harness privacy options,
+//! filterable guard call feed).
 
+use gpui_kit::AnyElement;
+use gpui_kit::component::switch::Switch;
+
+use super::kit;
 use super::*;
 
 impl SettingsWindow {
@@ -18,11 +23,6 @@ impl SettingsWindow {
         let (
             judge_on,
             judge_fail_closed,
-            include_image_paths,
-            image_resize_policy,
-            pr_sys_notif,
-            pr_notif_unfocused,
-            pr_notif_other_thread,
             disable_harness_telemetry,
             egress_proxy_enabled,
             egress_strict_allowlist,
@@ -33,11 +33,6 @@ impl SettingsWindow {
             (
                 s.judge,
                 s.judge_fail_closed,
-                s.include_image_paths,
-                s.image_resize_policy,
-                s.pr_system_notifications,
-                s.pr_notify_when_unfocused,
-                s.pr_notify_in_other_thread,
                 s.disable_harness_telemetry,
                 s.egress_proxy_enabled,
                 s.egress_strict_allowlist,
@@ -73,59 +68,82 @@ impl SettingsWindow {
         };
 
         v_flex()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child("Safety"),
-            )
-            .child(div().text_sm().text_color(p.muted).child(
-                "The guard checks every tool call the model makes before the agent runs it. High-risk calls are blocked immediately; suspicious (WARN) calls can optionally be reviewed by the local d3-mini decision judge.",
+            .gap_5()
+            .child(kit::page_header(
+                "Safety",
+                "The guard checks every tool call the model makes before the agent runs it, and blocks risky ones right away. The defaults are safe: you don't need to change anything here.",
+                p,
             ))
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Decision judge (d3-mini)"),
-                                    )
-                                    .child(crate::learn::inline_explainer_popover(
-                                        "safety-judge-exp",
-                                        "How it works",
-                                        &crate::learn::DECISION_JUDGE_CONCEPT,
-                                        None,
-                                        px(11.0),
-                                        gpui_kit::FontWeight::NORMAL,
-                                        p.muted,
-                                        p.muted.opacity(0.55),
-                                        p,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(judge_status_color)
-                                    .child(judge_status_label),
-                            ),
+            .child({
+                let memory_note = if judge_fits {
+                    format!(
+                        "Uses about {} of memory beside your chat model.",
+                        gib(judge_mem)
                     )
-                    .when_some(judge_failed_error, |card, err| {
+                } else {
+                    "This Mac doesn't have enough memory to run it beside a chat model.".to_string()
+                };
+                let control = if judge_fits && !judge_installed {
+                    let dl_size = judge_model.as_ref().map_or(0, |m| m.quant.size);
+                    Button::new("dl-judge")
+                        .primary()
+                        .small()
+                        .disabled(judge_downloading)
+                        .icon(IconName::Download)
+                        .label(if judge_downloading {
+                            "Downloading…".to_string()
+                        } else {
+                            format!("Download ({})", gib(dl_size))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(e) = this.backend.start_download_judge() {
+                                this.set_notice(e, true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(judge_status_color)
+                                .child(if self.judge_saving {
+                                    "Saving…".to_string()
+                                } else {
+                                    judge_status_label
+                                }),
+                        )
+                        .child(
+                            Switch::new("judge-enabled")
+                                .checked(judge_on)
+                                .disabled(!judge_fits || !judge_installed || self.judge_saving)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.update_judge_async(Some(*checked), None, cx);
+                                })),
+                        )
+                        .into_any_element()
+                };
+
+                let mut rows: Vec<AnyElement> = vec![kit::row(
+                    "Second opinion on borderline calls",
+                    Some(
+                        format!(
+                            "A small local model (d3-mini) reviews calls the guard is unsure about and blocks those that don't fit the task. Off by default. {memory_note}"
+                        )
+                        .into(),
+                    ),
+                    control,
+                    p,
+                )];
+                if judge_failed_error.is_some() {
+                    rows.push(kit::row_body(
+                        v_flex()
+                            .w_full()
+                            .when_some(judge_failed_error, |card, err| {
                         let (primary_text, log_path) = split_notice_log_path(&err);
                         let has_log = log_path.is_some();
                         let log_path_for_btn = log_path.clone();
@@ -222,441 +240,61 @@ impl SettingsWindow {
                                 }),
                         )
                     })
-                    .child(div().text_xs().text_color(p.muted).child(if judge_fits {
-                        format!(
-                            "Uses about {} of memory beside your chat model when running.",
-                            gib(judge_mem)
-                        )
-                    } else {
-                        "This Mac does not have enough memory to run the judge beside a chat model."
-                            .into()
-                    }))
-                    .when(judge_fits && !judge_installed, |card| {
-                        let dl_size = judge_model
-                            .as_ref()
-                            .map_or(0, |m| m.quant.size);
-                        card.child(
-                            h_flex().gap_2().child(
-                                Button::new("dl-judge")
-                                    .primary()
-                                    .small()
-                                    .disabled(judge_downloading)
-                                    .label(if judge_downloading {
-                                        "Downloading safety check model…"
-                                    } else {
-                                        "Download safety check model"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Err(e) = this.backend.start_download_judge() {
-                                            this.set_notice(e, true, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(p.muted).child(gib(dl_size))),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Checkbox::new("judge-enabled")
-                                    .checked(judge_on)
-                                    .disabled(!judge_fits || !judge_installed || self.judge_saving)
-                                    .label("Check WARN calls with the decision judge")
-                                    .on_click(cx.listener(move |this, checked, _, cx| {
-                                        let enable = *checked;
-                                        this.judge_saving = true;
-                                        cx.notify();
-                                        let (tx, rx) = tokio::sync::oneshot::channel();
-                                        let app = this.backend.app.clone();
-                                        this.backend.tokio.spawn(async move {
-                                            let res = app
-                                                .update_judge(Some(enable), None)
-                                                .await
-                                                .map_err(|e| format!("{e:#}"));
-                                            let _ = tx.send(res);
-                                        });
-                                        cx.spawn(async move |this, cx| {
-                                            let res = rx.await;
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.judge_saving = false;
-                                                if let Ok(Err(e)) = res {
-                                                    this.set_notice(e, true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    })),
-                            )
-                            .when(self.judge_saving, |row| {
-                                row.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .child("Saving…"),
-                                )
-                            }),
-                    )
-                    .child(
-                        Checkbox::new("judge-fail-closed")
+                    ));
+                }
+                if judge_on {
+                    rows.push(kit::row(
+                        "Block if it doesn't answer within 30 seconds",
+                        Some("Safer, but a slow judge can hold up the agent.".into()),
+                        Switch::new("judge-fail-closed")
+                            .small()
                             .checked(judge_fail_closed)
-                            .disabled(!judge_on || self.judge_saving)
-                            .label("Block the call if the judge doesn't answer within 30 seconds")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                let fc = *checked;
-                                this.judge_saving = true;
-                                cx.notify();
-                                let (tx, rx) = tokio::sync::oneshot::channel();
-                                let app = this.backend.app.clone();
-                                this.backend.tokio.spawn(async move {
-                                    let res = app
-                                        .update_judge(None, Some(fc))
-                                        .await
-                                        .map_err(|e| format!("{e:#}"));
-                                    let _ = tx.send(res);
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let res = rx.await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.judge_saving = false;
-                                        if let Ok(Err(e)) = res {
-                                            this.set_notice(e, true, cx);
-                                        } else {
-                                            cx.notify();
-                                        }
-                                    });
-                                })
-                                .detach();
+                            .disabled(self.judge_saving)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.update_judge_async(None, Some(*checked), cx);
                             })),
-                    ),
-            )
-            .child(
+                        p,
+                    ));
+                }
+
                 v_flex()
-                    .p_3()
                     .gap_2()
-                    .rounded(px(10.0))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.line)
                     .child(
                         h_flex()
-                            .justify_between()
+                            .px_1()
+                            .gap_2()
                             .items_center()
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child("External harness privacy & egress"),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
                                     .text_xs()
-                                    .text_color(if egress_proxy_url.is_some() {
-                                        p.good
-                                    } else {
-                                        p.muted
-                                    })
-                                    .child(match &egress_proxy_url {
-                                        Some(url) => format!("Egress proxy · {url}"),
-                                        None if egress_proxy_enabled => "Starts with guard".into(),
-                                        None => "Egress proxy off".into(),
-                                    }),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(p.muted).child(
-                        "Protects your Mac even against over-collecting or compromised external harness updates. Linux VM projects run external CLIs in a read-only container with isolated auth and zero-MITM CONNECT egress filtering; macOS Sandbox projects wrap them in a $HOME read-allowlist Seatbelt profile.",
-                    ))
-                    .child(
-                        Checkbox::new("harness-disable-telemetry")
-                            .checked(disable_harness_telemetry)
-                            .label("Disable telemetry, crash reporting, and auto-updaters in external harnesses")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
-                                    *checked,
-                                    egress_proxy_enabled,
-                                    egress_strict_allowlist,
-                                    egress_allow_package_registries,
-                                    alert_on_harness_binary_drift,
-                                ) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Checkbox::new("harness-egress-proxy")
-                            .checked(egress_proxy_enabled)
-                            .label("Route external harnesses through zero-MITM HTTP CONNECT egress proxy")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
-                                    disable_harness_telemetry,
-                                    *checked,
-                                    egress_strict_allowlist,
-                                    egress_allow_package_registries,
-                                    alert_on_harness_binary_drift,
-                                ) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Checkbox::new("harness-egress-strict")
-                            .checked(egress_strict_allowlist)
-                            .disabled(!egress_proxy_enabled)
-                            .label("Strict domain allowlist (allow only provider APIs, package registries, and project allowed hosts)")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
-                                    disable_harness_telemetry,
-                                    egress_proxy_enabled,
-                                    *checked,
-                                    egress_allow_package_registries,
-                                    alert_on_harness_binary_drift,
-                                ) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Checkbox::new("harness-egress-registries")
-                            .checked(egress_allow_package_registries)
-                            .disabled(!egress_proxy_enabled || !egress_strict_allowlist)
-                            .label("Allow standard developer package registries (GitHub, crates.io, npm, PyPI, Go proxy)")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
-                                    disable_harness_telemetry,
-                                    egress_proxy_enabled,
-                                    egress_strict_allowlist,
-                                    *checked,
-                                    alert_on_harness_binary_drift,
-                                ) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        Checkbox::new("harness-binary-drift")
-                            .checked(alert_on_harness_binary_drift)
-                            .label("Alert in Safety feed if a host harness binary's SHA-256 changes between runs")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Err(e) = this.backend.app.set_harness_privacy_settings(
-                                    disable_harness_telemetry,
-                                    egress_proxy_enabled,
-                                    egress_strict_allowlist,
-                                    egress_allow_package_registries,
-                                    *checked,
-                                ) {
-                                    this.set_notice(format!("{e:#}"), true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .when(mode == AppMode::Chat, |col| {
-                col.child(
-                    v_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(10.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child("Image attachments"),
-                        )
-                        .child(
-                            Checkbox::new("include-image-paths")
-                                .checked(include_image_paths)
-                                .label("Share local file paths for dragged & dropped images")
-                                .on_click(cx.listener(|this, checked, _, cx| {
-                                    if let Err(e) =
-                                        this.backend.app.set_include_image_paths(*checked)
-                                    {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(div().text_xs().text_color(p.muted).child(
-                            "Includes the file path alongside dragged-and-dropped images so the agent can inspect metadata (EXIF, dimensions) or run local image tools inside the sandbox. Turn off to send only image pixels.",
-                        ))
-                        .child(
-                            v_flex()
-                                .pt_2()
-                                .gap_1p5()
-                                .border_t_1()
-                                .border_color(p.line)
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_wrap()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .child("Oversized image resizing"),
-                                        )
-                                        .child(h_flex().gap_1().children(
-                                            superviser_backend::ImageResizePolicy::ALL
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(idx, &policy)| {
-                                                    let active = image_resize_policy == policy;
-                                                    let btn = Button::new((
-                                                        "img-resize-policy",
-                                                        idx,
-                                                    ))
-                                                    .xsmall()
-                                                    .label(policy.label())
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if let Err(e) = this
-                                                                .backend
-                                                                .app
-                                                                .set_image_resize_policy(policy)
-                                                            {
-                                                                this.set_notice(
-                                                                    format!("{e:#}"),
-                                                                    true,
-                                                                    cx,
-                                                                );
-                                                            } else {
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ));
-                                                    if active {
-                                                        btn.primary()
-                                                    } else {
-                                                        btn.ghost()
-                                                    }
-                                                },
-                                            ),
-                                        )),
-                                )
-                                .child(div().text_xs().text_color(p.muted).child(
-                                    "Automatically downscales large screenshots (applying EXIF orientation) before sending to local and ACP vision models. Smaller images pass through untouched; Auto (2048px) also honors `.entropy/config.toml`.",
-                                )),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(10.0))
-                        .bg(p.panel)
-                        .border_1()
-                        .border_color(p.line)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child("PR watch system notifications"),
-                                )
-                                .child(
-                                    Button::new("pr-notif-test-btn")
-                                        .xsmall()
-                                        .ghost()
-                                        .disabled(!pr_sys_notif)
-                                        .label("Send test")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            superviser_backend::notify::send_system_notification(
-                                                "PR Watch notifications enabled",
-                                                Some("Agent Superviser"),
-                                                "You will be alerted on failing CI checks, ready PRs, and merges.",
-                                                false,
-                                            );
-                                            this.set_notice("Sent test system notification.", false, cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            Checkbox::new("pr-sys-notif-enabled")
-                                .checked(pr_sys_notif)
-                                .label("Notify on failing CI, ready PRs, and merges (off by default)")
-                                .on_click(cx.listener(move |this, checked, _, cx| {
-                                    if let Err(e) = this.backend.app.set_pr_notification_settings(
-                                        *checked,
-                                        pr_notif_unfocused,
-                                        pr_notif_other_thread,
-                                    ) {
-                                        this.set_notice(format!("{e:#}"), true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .when(pr_sys_notif, |card| {
-                            card.child(
-                                v_flex()
-                                    .pl_5()
-                                    .gap_1p5()
-                                    .child(
-                                        Checkbox::new("pr-sys-notif-unfocused")
-                                            .checked(pr_notif_unfocused)
-                                            .label("When Agent Superviser is not focused")
-                                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                                if let Err(e) =
-                                                    this.backend.app.set_pr_notification_settings(
-                                                        pr_sys_notif,
-                                                        *checked,
-                                                        pr_notif_other_thread,
-                                                    )
-                                                {
-                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new("pr-sys-notif-other-thread")
-                                            .checked(pr_notif_other_thread)
-                                            .label("When viewing a different thread or project")
-                                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                                if let Err(e) =
-                                                    this.backend.app.set_pr_notification_settings(
-                                                        pr_sys_notif,
-                                                        pr_notif_unfocused,
-                                                        *checked,
-                                                    )
-                                                {
-                                                    this.set_notice(format!("{e:#}"), true, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    ),
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("Decision judge"),
                             )
-                        })
-                        .child(div().text_xs().text_color(p.muted).child(
-                            "Alerts are suppressed while you are actively viewing the watched PR's own thread so you never get duplicate OS popups.",
-                        )),
-                )
+                            .child(crate::learn::inline_explainer_popover(
+                                "safety-judge-exp",
+                                "How it works",
+                                &crate::learn::DECISION_JUDGE_CONCEPT,
+                                None,
+                                px(11.0),
+                                gpui_kit::FontWeight::NORMAL,
+                                p.muted,
+                                p.muted.opacity(0.55),
+                                p,
+                            )),
+                    )
+                    .child(kit::card(rows, p))
             })
+            .child(self.render_harness_privacy_section(
+                disable_harness_telemetry,
+                egress_proxy_enabled,
+                egress_strict_allowlist,
+                egress_allow_package_registries,
+                alert_on_harness_binary_drift,
+                egress_proxy_url,
+                p,
+                cx,
+            ))
             .child({
                 let total_count = events.len();
                 let blocked_count = events
@@ -1018,4 +656,150 @@ impl SettingsWindow {
             })
     }
 
+    /// External-harness privacy options, folded by default: the defaults suit nearly
+    /// everyone and the built-in agent doesn't use them.
+    #[allow(clippy::too_many_arguments)]
+    fn render_harness_privacy_section(
+        &self,
+        telemetry_off: bool,
+        proxy_on: bool,
+        strict: bool,
+        registries: bool,
+        drift_alert: bool,
+        proxy_url: Option<String>,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // Every switch saves all five values; each closure swaps in its own.
+        let save = move |this: &mut Self,
+                         values: (bool, bool, bool, bool, bool),
+                         cx: &mut Context<Self>| {
+            let (t, e, s, r, d) = values;
+            if let Err(err) = this.backend.app.set_harness_privacy_settings(t, e, s, r, d) {
+                this.set_notice(format!("{err:#}"), true, cx);
+            } else {
+                cx.notify();
+            }
+        };
+        let summary = match (telemetry_off, proxy_on, strict) {
+            (true, true, true) => "Telemetry off · traffic filtered to known sites".to_string(),
+            (true, true, false) => "Telemetry off · traffic filtered".to_string(),
+            (true, false, _) => "Telemetry off · traffic not filtered".to_string(),
+            (false, true, _) => "Telemetry allowed · traffic filtered".to_string(),
+            (false, false, _) => "Telemetry allowed · traffic not filtered".to_string(),
+        };
+        let proxy_status = match (&proxy_url, proxy_on) {
+            (Some(url), _) => format!(" Running at {url}."),
+            (None, true) => " Starts with the guard.".to_string(),
+            (None, false) => String::new(),
+        };
+
+        let rows: Vec<AnyElement> = vec![
+            kit::row_body(div().text_xs().text_color(p.muted).child(
+                "For external harnesses like Pi, OpenCode or Codex CLI running in your projects. Linux VM projects run them in a read-only container; macOS Sandbox projects limit what they can read in your home folder.",
+            )),
+            kit::row(
+                "Turn off their telemetry and auto-updates",
+                Some("Stops external harnesses from sending usage data, crash reports, or updating themselves.".into()),
+                Switch::new("harness-disable-telemetry")
+                    .checked(telemetry_off)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        save(this, (*checked, proxy_on, strict, registries, drift_alert), cx);
+                    })),
+                p,
+            ),
+            kit::row(
+                "Filter their network traffic",
+                Some(
+                    format!(
+                        "Routes them through a local proxy that sees which sites they connect to, never what they send.{proxy_status}"
+                    )
+                    .into(),
+                ),
+                Switch::new("harness-egress-proxy")
+                    .checked(proxy_on)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        save(this, (telemetry_off, *checked, strict, registries, drift_alert), cx);
+                    })),
+                p,
+            ),
+            kit::row(
+                "Only allow known sites",
+                Some("Blocks everything except model providers, package registries, and each project's allowed hosts.".into()),
+                Switch::new("harness-egress-strict")
+                    .checked(strict)
+                    .disabled(!proxy_on)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        save(this, (telemetry_off, proxy_on, *checked, registries, drift_alert), cx);
+                    })),
+                p,
+            ),
+            kit::row(
+                "Allow package registries",
+                Some("GitHub, crates.io, npm, PyPI and the Go proxy.".into()),
+                Switch::new("harness-egress-registries")
+                    .checked(registries)
+                    .disabled(!proxy_on || !strict)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        save(this, (telemetry_off, proxy_on, strict, *checked, drift_alert), cx);
+                    })),
+                p,
+            ),
+            kit::row(
+                "Warn when a harness program changes",
+                Some("Adds an entry to the tool call log below if an external harness's program file changes between runs.".into()),
+                Switch::new("harness-binary-drift")
+                    .checked(drift_alert)
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        save(this, (telemetry_off, proxy_on, strict, registries, *checked), cx);
+                    })),
+                p,
+            ),
+        ];
+
+        kit::folded_section(
+            "safety-advanced",
+            "Advanced: external harnesses",
+            summary,
+            self.safety_advanced_open,
+            cx.listener(|this, _, _, cx| {
+                this.safety_advanced_open = !this.safety_advanced_open;
+                cx.notify();
+            }),
+            rows,
+            p,
+        )
+    }
+
+    /// Saves the judge on/off and fail-closed choices off the UI thread.
+    fn update_judge_async(
+        &mut self,
+        enable: Option<bool>,
+        fail_closed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.judge_saving = true;
+        cx.notify();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let app = self.backend.app.clone();
+        self.backend.tokio.spawn(async move {
+            let res = app
+                .update_judge(enable, fail_closed)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = rx.await;
+            let _ = this.update(cx, |this, cx| {
+                this.judge_saving = false;
+                if let Ok(Err(e)) = res {
+                    this.set_notice(e, true, cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 }

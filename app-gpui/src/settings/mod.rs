@@ -14,13 +14,17 @@
 use std::collections::{HashMap, HashSet};
 mod about_tab;
 mod connect_tab;
+mod general_tab;
+mod kit;
 mod knowledge_tab;
 mod logs_tab;
 mod mcp_tab;
 mod memory_tab;
 mod models_tab;
+mod nav;
 mod projects_tab;
 mod safety_tab;
+mod search;
 mod skills_tab;
 mod speech_tab;
 mod status_tab;
@@ -98,6 +102,7 @@ pub enum SettingsSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Status,
+    General,
     Models,
     Projects,
     Mcp,
@@ -114,7 +119,8 @@ impl SettingsTab {
     pub fn surface(self) -> SettingsSurface {
         match self {
             Self::Status | Self::Connect => SettingsSurface::Server,
-            Self::Models
+            Self::General
+            | Self::Models
             | Self::Projects
             | Self::Mcp
             | Self::Knowledge
@@ -130,25 +136,75 @@ impl SettingsTab {
         match surface {
             SettingsSurface::Server => &[Self::Status, Self::Connect],
             SettingsSurface::Settings => &[
+                Self::General,
                 Self::Models,
                 Self::Projects,
-                Self::Mcp,
+                Self::Safety,
                 Self::Knowledge,
                 Self::Memory,
                 Self::Speech,
-                Self::Safety,
+                Self::Mcp,
                 Self::Logs,
                 Self::About,
             ],
         }
     }
 
+    /// The sidebar's groups, in order: what most people need first, then the extras that give
+    /// the agent more to work with, then help. The first group has no heading.
+    pub fn nav_groups() -> &'static [(Option<&'static str>, &'static [Self])] {
+        &[
+            (None, &[Self::General, Self::Models, Self::Projects, Self::Safety]),
+            (
+                Some("Agent extras"),
+                &[Self::Knowledge, Self::Memory, Self::Speech, Self::Mcp],
+            ),
+            (Some("Help"), &[Self::Logs, Self::About]),
+        ]
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Status => IconName::Activity,
+            Self::General => IconName::Settings2,
+            Self::Models => IconName::Box,
+            Self::Projects => IconName::FolderOpen,
+            Self::Mcp => IconName::Plug,
+            Self::Knowledge => IconName::BookOpen,
+            Self::Memory => IconName::Brain,
+            Self::Speech => IconName::Mic,
+            Self::Safety => IconName::ShieldCheck,
+            Self::Logs => IconName::ScrollText,
+            Self::About => IconName::Info,
+            Self::Connect => IconName::Cable,
+        }
+    }
+
+    /// What the page is for, shown as the sidebar item's tooltip.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Status => "Server and guard status",
+            Self::General => "Appearance, notifications and startup",
+            Self::Models => "Download, load and pick the AI models the agent uses",
+            Self::Projects => "Project folders and what the agent may do in them",
+            Self::Mcp => "Connect extra tools through MCP servers",
+            Self::Knowledge => "Offline docs, skills and live data the agent can look up",
+            Self::Memory => "Notes the agent remembers between chats",
+            Self::Speech => "Dictation, read-aloud and voice chat",
+            Self::Safety => "The guard that checks every tool call, and its log",
+            Self::Logs => "App and model server logs for troubleshooting",
+            Self::About => "Version, updates and this machine",
+            Self::Connect => "Connect external harnesses to the guarded API",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Status => "Status",
+            Self::General => "General",
             Self::Models => "Models",
             Self::Projects => "Projects",
-            Self::Mcp => "MCP",
+            Self::Mcp => "MCP tools",
             Self::Knowledge => "Knowledge",
             Self::Memory => "Memory",
             Self::Speech => "Speech",
@@ -473,6 +529,16 @@ pub struct SettingsWindow {
     server_transitioning: bool,
     launch_at_login: bool,
     launch_at_login_saving: bool,
+    /// General → "More appearance options" is unfolded.
+    general_more_appearance_open: bool,
+    /// Safety → "Advanced: external harnesses" is unfolded.
+    safety_advanced_open: bool,
+    /// Models → Engine & roles → "Advanced" is unfolded.
+    engine_advanced_open: bool,
+    /// Speech → "Advanced: transcription & meetings" is unfolded.
+    speech_advanced_open: bool,
+    /// Knowledge catalog sections (by heading) showing every archive, not only the featured ones.
+    knowledge_expanded_sections: HashSet<&'static str>,
     save_convs_saving: bool,
     projects_selection: ProjectsSelection,
     all_projects_draft: ProjectDefaults,
@@ -578,6 +644,9 @@ pub struct SettingsWindow {
     logs_loaded: bool,
     logs_refresh_gen: u64,
     logs_search_input: Entity<InputState>,
+    /// The sidebar's settings search box, and the highlighted result.
+    nav_search_input: Entity<InputState>,
+    nav_search_ix: usize,
     logs_list_scroll: ScrollHandle,
     logs_detail_scroll: ScrollHandle,
     about_runtimes: about_tab::AboutRuntimeProbe,
@@ -678,6 +747,26 @@ impl SettingsWindow {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+        let nav_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search settings…")
+        });
+        let nav_search_sub = cx.subscribe_in(
+            &nav_search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.nav_search_ix = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let results = this.nav_search_results(cx);
+                    if let Some(item) = results.get(this.nav_search_ix).or(results.first()) {
+                        this.open_search_result(**item, window, cx);
+                    }
+                }
+                _ => {}
             },
         );
         let logs_search_sub = cx.subscribe_in(
@@ -1195,6 +1284,11 @@ impl SettingsWindow {
             server_transitioning: false,
             launch_at_login: initial_launch_at_login,
             launch_at_login_saving: false,
+            general_more_appearance_open: false,
+            safety_advanced_open: false,
+            speech_advanced_open: false,
+            engine_advanced_open: false,
+            knowledge_expanded_sections: HashSet::new(),
             save_convs_saving: false,
             projects_selection: initial_projects_selection,
             all_projects_draft: initial_project_defaults,
@@ -1303,6 +1397,8 @@ impl SettingsWindow {
             logs_loaded: false,
             logs_refresh_gen: 0,
             logs_search_input,
+            nav_search_input,
+            nav_search_ix: 0,
             logs_list_scroll: ScrollHandle::new(),
             logs_detail_scroll: ScrollHandle::new(),
             about_runtimes: about_tab::AboutRuntimeProbe::default(),
@@ -1315,6 +1411,7 @@ impl SettingsWindow {
                 hf_sub,
                 safety_sub,
                 logs_search_sub,
+                nav_search_sub,
                 knowledge_sub,
                 weather_loc_sub,
                 custom_feed_name_sub,
@@ -2873,7 +2970,56 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Settings search results for what's typed in the sidebar, best first.
+    fn nav_search_results(&self, cx: &App) -> Vec<&'static search::SearchItem> {
+        search::search(
+            &self.nav_search_input.read(cx).value(),
+            self.backend.app.mode() == AppMode::Chat,
+            superviser_core::autostart::is_supported(),
+        )
+    }
+
+    /// Opens a search result's page, unfolds the group it sits in, and clears the search.
+    fn open_search_result(
+        &mut self,
+        item: search::SearchItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(item.tab, window, cx);
+        match item.reveal {
+            search::Reveal::None => {}
+            search::Reveal::GeneralMoreAppearance => self.general_more_appearance_open = true,
+            search::Reveal::SafetyAdvanced => self.safety_advanced_open = true,
+            search::Reveal::SpeechAdvanced => {
+                self.speech_view = SpeechView::Available;
+                self.speech_advanced_open = true;
+            }
+            search::Reveal::Engine | search::Reveal::EngineAdvanced => {
+                self.models_show_engine = true;
+                self.models_detail_scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                if item.reveal == search::Reveal::EngineAdvanced {
+                    self.engine_advanced_open = true;
+                }
+            }
+        }
+        self.nav_search_ix = 0;
+        self.nav_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Esc in the settings search clears it before anything else.
+        if !self.nav_search_input.read(cx).value().is_empty() {
+            self.nav_search_ix = 0;
+            self.nav_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         // Cancel active inline memory edits / clear confirmations before double-Esc project discard.
         if self.active_tab == SettingsTab::Projects
             && self.editing_project.as_mut().is_some_and(|ed| {
@@ -5719,7 +5865,7 @@ impl SettingsWindow {
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
         let surface = self.surface;
@@ -5826,13 +5972,17 @@ impl Render for SettingsWindow {
                         this.logs_search_input
                             .update(cx, |s, cx| s.focus(window, cx));
                     }
-                    SettingsTab::Projects
+                    // Pages without a search of their own search the settings instead.
+                    SettingsTab::General
+                    | SettingsTab::Projects
                     | SettingsTab::Mcp
                     | SettingsTab::Memory
                     | SettingsTab::Speech
-                    | SettingsTab::About
-                    | SettingsTab::Status
-                    | SettingsTab::Connect => {
+                    | SettingsTab::About => {
+                        this.nav_search_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    SettingsTab::Status | SettingsTab::Connect => {
                         return;
                     }
                 }
@@ -5851,9 +6001,10 @@ impl Render for SettingsWindow {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.handle_key_down(ev, window, cx);
             }))
-            // Unified underline navigation strip flush below the native macOS TitleBar
-            // for both Server (`Status` | `Connect`) and Settings (`Models` | `Projects` | `Knowledge` | `Safety`).
-            .child(
+            // Server mode keeps its two tabs (`Status` | `Connect`) in an underline strip flush
+            // below the native TitleBar; Settings uses the sidebar beside the content instead.
+            .when(surface == SettingsSurface::Server, |col| {
+                col.child(
                 h_flex()
                     .flex_shrink_0()
                     .px_4()
@@ -5871,9 +6022,6 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .pb_1()
                             .items_center()
-                            .when(active_tab == SettingsTab::Models, |row| {
-                                row.child(self.render_memory_reserve_popover(cx))
-                            })
                             .when(self.backend.app.needs_setup(), |row| {
                                 row.child(
                                     Button::new("nav-setup")
@@ -5884,7 +6032,8 @@ impl Render for SettingsWindow {
                                 )
                             }),
                     ),
-            )
+                )
+            })
             .when_some(self.render_download_bar(cx), |col, bar| col.child(bar))
             .when_some(self.render_loading_bar(cx), |col, bar| col.child(bar))
             .when_some(self.pending_load.as_ref(), |col, pending| {
@@ -5976,10 +6125,19 @@ impl Render for SettingsWindow {
                 )
             })
             .child(
-                div()
+                h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .items_start()
+                    .when(surface == SettingsSurface::Settings, |row| {
+                        row.child(self.render_settings_nav(active_tab, window, cx))
+                    })
+                    .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .child(if active_tab == SettingsTab::Projects {
                         self.render_projects_tab(cx).into_any_element()
                     } else if active_tab == SettingsTab::Models {
@@ -6008,6 +6166,9 @@ impl Render for SettingsWindow {
                                         | SettingsTab::Logs => {
                                             unreachable!("handled by split layout branch")
                                         }
+                                        SettingsTab::General => {
+                                            self.render_general_tab(cx).into_any_element()
+                                        }
                                         SettingsTab::Knowledge => {
                                             self.render_knowledge_tab(cx).into_any_element()
                                         }
@@ -6033,6 +6194,7 @@ impl Render for SettingsWindow {
                             )
                             .into_any_element()
                     }),
+                    ),
             )
             .when_some(self.render_notice_overlay(cx), |root, overlay| {
                 root.child(overlay)
@@ -6173,13 +6335,14 @@ mod tests {
         assert_eq!(
             SettingsTab::for_surface(SettingsSurface::Settings),
             &[
+                SettingsTab::General,
                 SettingsTab::Models,
                 SettingsTab::Projects,
-                SettingsTab::Mcp,
+                SettingsTab::Safety,
                 SettingsTab::Knowledge,
                 SettingsTab::Memory,
                 SettingsTab::Speech,
-                SettingsTab::Safety,
+                SettingsTab::Mcp,
                 SettingsTab::Logs,
                 SettingsTab::About,
             ]
@@ -6188,6 +6351,15 @@ mod tests {
             SettingsTab::for_surface(SettingsSurface::Server),
             &[SettingsTab::Status, SettingsTab::Connect]
         );
+    }
+
+    #[test]
+    fn nav_groups_list_every_settings_tab_once_in_order() {
+        let grouped: Vec<SettingsTab> = SettingsTab::nav_groups()
+            .iter()
+            .flat_map(|(_, tabs)| tabs.iter().copied())
+            .collect();
+        assert_eq!(grouped, SettingsTab::for_surface(SettingsSurface::Settings));
     }
 
     #[test]
@@ -6214,6 +6386,7 @@ mod tests {
         );
         assert_eq!(SettingsTab::Status.surface(), SettingsSurface::Server);
         assert_eq!(SettingsTab::Connect.surface(), SettingsSurface::Server);
+        assert_eq!(SettingsTab::General.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Models.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Projects.surface(), SettingsSurface::Settings);
         assert_eq!(SettingsTab::Mcp.surface(), SettingsSurface::Settings);

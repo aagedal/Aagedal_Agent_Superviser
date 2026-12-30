@@ -12,6 +12,7 @@ use superviser_speech::{
     resolve_whisper_server, system_audio_supported,
 };
 
+use super::kit;
 use super::*;
 
 struct SpeechDropdownTrigger {
@@ -1353,7 +1354,6 @@ impl SettingsWindow {
                     }))
             });
 
-        let handy_path_hint = "~/.cache/huggingface/hub (Handy GGUF) and com.pais.handy/models";
 
         // Speaker diarization max-speaker pills
         let max_speaker_choices: &[(Option<u8>, &str)] = &[
@@ -1554,11 +1554,11 @@ impl SettingsWindow {
                                     .text_lg()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(p.text)
-                                    .child("Local Speech & Meetings"),
+                                    .child("Speech"),
                             )
                             .child(
                                 div().text_sm().text_color(p.muted).child(
-                                    "Transcribe audio files, chat voice input, and live meetings 100% locally with Whisper, NB-Whisper (Norwegian), KB-Whisper (Swedish), Parakeet, Cohere, or Miskal.",
+                                    "Talk to the agent, dictate, and transcribe meetings, all on this Mac. Pick your language, then download a model from Discover to get started.",
                                 ),
                             ),
                     )
@@ -1569,8 +1569,9 @@ impl SettingsWindow {
                             .label(if self.speech_rescanning {
                                 "Rescanning…"
                             } else {
-                                "Rescan Handy & Mics"
+                                "Rescan"
                             })
+                            .tooltip("Look again for microphones and for speech models other apps (like Handy) downloaded")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_speech_tab_data(true, cx);
                             })),
@@ -1656,9 +1657,9 @@ impl SettingsWindow {
                                     div()
                                         .text_xs()
                                         .text_color(p.muted)
-                                        .child(format!(
-                                            "No local speech models installed yet. Models from Handy ({handy_path_hint}) are detected automatically, or download one from Discover."
-                                        )),
+                                        .child(
+                                            "No speech models yet. Download one from Discover. Models other apps like Handy already downloaded show up here on their own.",
+                                        ),
                                 )
                                 .child(
                                     Button::new("speech-empty-discover")
@@ -1789,6 +1790,18 @@ impl SettingsWindow {
             // Bundled Silero VAD v4, Speaker Diarization, Custom Vocabulary & Audio Capture
             // (shown in the Available view so Discover stays focused on browsing & downloading)
             .when(speech_view == SpeechView::Available, |col| {
+                col.child(kit::fold_header(
+                    "speech-advanced",
+                    "Advanced: transcription & meetings",
+                    "Silence removal, speaker labels, custom words, meeting capture",
+                    self.speech_advanced_open,
+                    cx.listener(|this, _, _, cx| {
+                        this.speech_advanced_open = !this.speech_advanced_open;
+                        cx.notify();
+                    }),
+                    p,
+                ))
+                .when(self.speech_advanced_open, |col| {
                 col.child(
                 v_flex()
                     .p_4()
@@ -2249,6 +2262,7 @@ impl SettingsWindow {
                         ),
                     ),
             )
+            })
             })
     }
 }
