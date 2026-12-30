@@ -149,7 +149,7 @@ fn local_file_dest(dir: &Path, model: &CatalogModel, rel_path: &str) -> PathBuf 
     }
 }
 
-fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
+pub fn model_dir(paths: &Paths, model: &CatalogModel) -> anyhow::Result<PathBuf> {
     validate_model(model)?;
     let root = paths.models();
     let mut dir = root.clone();
@@ -279,10 +279,19 @@ fn prune_empty_ancestors(mut dir: Option<&Path>, stop_at: &Path) {
 /// Removes stale `.part` download files older than `max_age` (and any empty directories left
 /// behind) under `paths.models()` and `paths.judge_model()`. Returns bytes freed.
 pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u64 {
+    cleanup_stale_partials_keeping(paths, max_age, &[])
+}
+
+/// Like [`cleanup_stale_partials`], keeping partial files under `keep` (paused downloads).
+pub fn cleanup_stale_partials_keeping(
+    paths: &Paths,
+    max_age: std::time::Duration,
+    keep: &[PathBuf],
+) -> u64 {
     let mut freed = 0u64;
     for root in [paths.models(), paths.judge_model(), paths.knowledge()] {
-        if root.is_dir() {
-            freed += cleanup_partials_in(&root, &root, max_age, 0);
+        if root.is_dir() && !keep.iter().any(|k| root.starts_with(k)) {
+            freed += cleanup_partials_in(&root, &root, max_age, 0, keep);
         }
     }
     // Also clean up abandoned updater/bootstrap temp directories in `paths.cache`.
@@ -317,8 +326,14 @@ pub fn cleanup_stale_partials(paths: &Paths, max_age: std::time::Duration) -> u6
     freed
 }
 
-fn cleanup_partials_in(dir: &Path, root: &Path, max_age: std::time::Duration, depth: usize) -> u64 {
-    if depth > 16 {
+fn cleanup_partials_in(
+    dir: &Path,
+    root: &Path,
+    max_age: std::time::Duration,
+    depth: usize,
+    keep: &[PathBuf],
+) -> u64 {
+    if depth > 16 || keep.iter().any(|k| dir.starts_with(k)) {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
@@ -327,7 +342,7 @@ fn cleanup_partials_in(dir: &Path, root: &Path, max_age: std::time::Duration, de
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            freed += cleanup_partials_in(&path, root, max_age, depth + 1);
+            freed += cleanup_partials_in(&path, root, max_age, depth + 1, keep);
         } else if ft.is_file() && path.extension().is_some_and(|e| e == "part") {
             let stale = entry
                 .metadata()
@@ -1346,6 +1361,22 @@ mod tests {
         assert_eq!(freed, 256);
         assert!(!stale_dir.exists());
         assert!(!paths.models().join("org").exists());
+
+        // Paused downloads keep their partial files.
+        let paused = paths.models().join("org").join("paused").join("Q8_0");
+        let other = paths.models().join("org").join("other").join("Q8_0");
+        for dir in [&paused, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("model.gguf.part"), vec![0u8; 64]).unwrap();
+        }
+        let freed = cleanup_stale_partials_keeping(
+            &paths,
+            std::time::Duration::ZERO,
+            std::slice::from_ref(&paused),
+        );
+        assert_eq!(freed, 64);
+        assert!(paused.join("model.gguf.part").exists());
+        assert!(!other.exists());
         let _ = std::fs::remove_dir_all(tmp);
     }
 

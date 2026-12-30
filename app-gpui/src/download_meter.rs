@@ -93,6 +93,20 @@ impl DownloadMeter {
     }
 }
 
+/// `Paused — Qwen 7B — 3.2 GB / 18.5 GB (17%)`.
+pub fn paused_status(name: &str, done: u64, total: u64) -> String {
+    if total > 0 {
+        let pct = (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+        format!(
+            "Paused — {name} — {} / {} ({pct:.0}%)",
+            crate::format::format_bytes_compact(done),
+            crate::format::format_bytes_compact(total)
+        )
+    } else {
+        format!("Paused — {name}")
+    }
+}
+
 /// `850 kB/s`, `42.3 MB/s`, `1.2 GB/s` (decimal units, like the sizes shown beside them).
 pub fn format_rate(bytes_per_sec: f64) -> String {
     let b = bytes_per_sec.max(0.0);

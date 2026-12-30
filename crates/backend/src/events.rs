@@ -125,6 +125,8 @@ pub struct DownloadEvent {
     pub total: u64,
     pub finished: bool,
     pub error: Option<String>,
+    /// Paused by the user: partial files are kept and Resume continues where it stopped.
+    pub paused: bool,
 }
 
 /// Live hands-free Voice Live assistant events emitted by `SpeechManager`.

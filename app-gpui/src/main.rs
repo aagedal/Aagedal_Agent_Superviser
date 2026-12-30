@@ -443,7 +443,7 @@ fn main() {
                 let mut last_tray_update_version = tray_update_key(&tray_app);
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Download(dl) = event.as_ref() {
-                        if dl.finished || dl.error.is_some() {
+                        if dl.finished || dl.error.is_some() || dl.paused {
                             active_downloads.remove(&dl.id);
                         } else if dl.total > 0 {
                             active_downloads.insert(dl.id.clone(), (dl.done, dl.total));

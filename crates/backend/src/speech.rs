@@ -970,6 +970,7 @@ impl SpeechManager {
                     total: total.max(done).max(1),
                     finished,
                     error,
+                    paused: false,
                 };
                 app_clone.record_external_download(ev.clone());
                 bus.emit(AppEvent::Download(ev));

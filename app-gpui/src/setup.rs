@@ -111,6 +111,8 @@ pub struct SetupWindow {
     _project_name_sub: Subscription,
     downloads: HashMap<String, (DownloadEvent, DownloadMeter)>,
     cancelling_downloads: HashSet<String>,
+    /// Downloads asked to pause whose paused event hasn't arrived yet.
+    pausing_downloads: HashSet<String>,
     last_progress_notify: Instant,
     progress_notify_pending: bool,
     error: Option<String>,
@@ -205,6 +207,9 @@ impl SetupWindow {
                     AppEvent::Download(dl) => {
                         let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
+                        if dl.paused || terminal {
+                            this.pausing_downloads.remove(&dl.id);
+                        }
                         if terminal {
                             this.downloads.remove(&dl.id);
                             this.cancelling_downloads.remove(&dl.id);
@@ -266,6 +271,7 @@ impl SetupWindow {
             _project_name_sub: project_name_sub,
             downloads,
             cancelling_downloads: HashSet::new(),
+            pausing_downloads: HashSet::new(),
             last_progress_notify: Instant::now(),
             progress_notify_pending: false,
             error: None,
@@ -647,7 +653,9 @@ impl SetupWindow {
                         0.0
                     };
                     let eta = meter.summary(dl.done, dl.total);
-                    let progress_text = if dl.total > 0 {
+                    let progress_text = if dl.paused {
+                        crate::download_meter::paused_status(&dl.name, dl.done, dl.total)
+                    } else if dl.total > 0 {
                         format!(
                             "Downloading {} — {} / {} ({:.0}%){eta}",
                             dl.name,
@@ -665,6 +673,10 @@ impl SetupWindow {
                         format!("Starting download of {}…", dl.name)
                     };
                     let dl_id = dl.id.clone();
+                    let pause_id = dl.id.clone();
+                    let pausing = self.pausing_downloads.contains(&dl.id);
+                    let can_pause = dl.paused || self.backend.app.can_pause_download(&dl.id);
+                    let paused = dl.paused;
                     v_flex()
                         .p_3()
                         .gap_2()
@@ -689,6 +701,34 @@ impl SetupWindow {
                                             el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                         }),
                                 )
+                                .when(can_pause, |row| {
+                                    row.child(
+                                        Button::new(("setup-pause-dl", i))
+                                            .flex_shrink_0()
+                                            .small()
+                                            .disabled(pausing)
+                                            .label(if paused {
+                                                "Resume"
+                                            } else if pausing {
+                                                "Pausing…"
+                                            } else {
+                                                "Pause"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if paused {
+                                                    if let Err(e) =
+                                                        this.backend.app.resume_download(&pause_id)
+                                                    {
+                                                        this.error = Some(format!("{e:#}"));
+                                                    }
+                                                } else {
+                                                    this.pausing_downloads.insert(pause_id.clone());
+                                                    this.backend.app.pause_download(&pause_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child({
                                     let is_cancelling = self.cancelling_downloads.contains(&dl_id);
                                     Button::new(("setup-cancel-dl", i))

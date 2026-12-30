@@ -491,6 +491,8 @@ pub struct SettingsWindow {
     installed_companions: HashMap<String, InstalledCompanions>,
     downloads: HashMap<String, (DownloadEvent, DownloadMeter)>,
     cancelling_downloads: HashSet<String>,
+    /// Downloads asked to pause whose paused event hasn't arrived yet.
+    pausing_downloads: HashSet<String>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
     deleting_models: HashSet<String>,
@@ -1090,6 +1092,9 @@ impl SettingsWindow {
                     AppEvent::Download(dl) => {
                         let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
+                        if dl.paused || terminal {
+                            this.pausing_downloads.remove(&dl.id);
+                        }
                         if terminal {
                             this.downloads.remove(&dl.id);
                             this.cancelling_downloads.remove(&dl.id);
@@ -1248,6 +1253,7 @@ impl SettingsWindow {
             installed_companions: HashMap::new(),
             downloads,
             cancelling_downloads: HashSet::new(),
+            pausing_downloads: HashSet::new(),
             pending_load: None,
             confirm_delete_model: None,
             deleting_models: HashSet::new(),
@@ -5503,8 +5509,13 @@ impl SettingsWindow {
                     };
                     let eta = meter.summary(dl.done, dl.total);
                     let dl_id = dl.id.clone();
+                    let pause_id = dl.id.clone();
                     let cancelling = self.cancelling_downloads.contains(&dl.id);
-                    let status_text = if dl.total == 0 {
+                    let pausing = self.pausing_downloads.contains(&dl.id);
+                    let can_pause = dl.paused || self.backend.app.can_pause_download(&dl.id);
+                    let status_text = if dl.paused {
+                        crate::download_meter::paused_status(&dl.name, dl.done, dl.total)
+                    } else if dl.total == 0 {
                         if dl.done > 0 {
                             format!(
                                 "Downloading {} — {}…",
@@ -5543,6 +5554,34 @@ impl SettingsWindow {
                                             el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                                         }),
                                 )
+                                .when(can_pause, |row| {
+                                    row.child(
+                                        Button::new(("pause-dl", i))
+                                            .small()
+                                            .flex_shrink_0()
+                                            .disabled(cancelling || pausing)
+                                            .label(if dl.paused {
+                                                "Resume"
+                                            } else if pausing {
+                                                "Pausing…"
+                                            } else {
+                                                "Pause"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if dl.paused {
+                                                    if let Err(e) =
+                                                        this.backend.app.resume_download(&pause_id)
+                                                    {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    }
+                                                } else {
+                                                    this.pausing_downloads.insert(pause_id.clone());
+                                                    this.backend.app.pause_download(&pause_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div().flex_shrink_0().child(
                                         Button::new(("cancel-dl", i))
