@@ -36,5 +36,7 @@ gtk = "0.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSGeometry", "NSString"] }
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSCell", "NSControl", "NSDockTile", "NSImage", "NSImageView", "NSProgressIndicator", "NSResponder", "NSView"] }

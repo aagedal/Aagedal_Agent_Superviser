@@ -433,11 +433,18 @@ impl ChatWindow {
                     window.is_window_active(),
                     viewing_same_thread,
                 ) {
-                    superviser_backend::notify::send_system_notification(
+                    superviser_backend::notify::send_system_notification_to(
                         &title,
                         Some(&format!("PR #{pr_number}")),
                         &body,
                         is_error,
+                        Some(superviser_backend::notify::NotifyTarget {
+                            project_id: Some(project_id.clone()),
+                            session_id: target_session_id
+                                .clone()
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| session_id.clone()),
+                        }),
                     );
                 }
 

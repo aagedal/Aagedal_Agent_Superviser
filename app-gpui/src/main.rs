@@ -19,6 +19,7 @@ mod learn;
 mod learn_view;
 mod main_window;
 mod memory_alert;
+mod native_notify;
 mod prompt_link;
 mod settings;
 mod setup;
@@ -383,6 +384,7 @@ fn main() {
                 icon_refresh_gen: 0,
             });
             crate::memory_alert::start(&backend, cx);
+            crate::native_notify::install(cx);
             crate::turn_notify::start(&backend, cx);
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
@@ -529,6 +531,9 @@ fn main() {
                             }
                         }
                         AppEvent::PrWatch(superviser_backend::PrWatchEvent::Notification {
+                            project_id,
+                            session_id,
+                            target_session_id,
                             pr_number,
                             title,
                             body,
@@ -547,13 +552,21 @@ fn main() {
                                 let body = body.clone();
                                 let pr_number = *pr_number;
                                 let is_error = *is_error;
+                                let target = superviser_backend::notify::NotifyTarget {
+                                    project_id: Some(project_id.clone()),
+                                    session_id: target_session_id
+                                        .clone()
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or_else(|| session_id.clone()),
+                                };
                                 cx.update(|cx| {
                                     if cx.windows().is_empty() {
-                                        superviser_backend::notify::send_system_notification(
+                                        superviser_backend::notify::send_system_notification_to(
                                             &title,
                                             Some(&format!("PR #{pr_number}")),
                                             &body,
                                             is_error,
+                                            Some(target),
                                         );
                                     }
                                 });

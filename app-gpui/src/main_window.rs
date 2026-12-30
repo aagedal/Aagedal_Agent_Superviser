@@ -599,6 +599,22 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Opens the thread a clicked desktop notification was about.
+    pub fn open_thread_from_notification(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary_nav = None;
+        self.show_server_model_popover = false;
+        self.chat.update(cx, |view, cx| {
+            view.ensure_initialized(cx);
+            view.open_thread_from_notification(thread_id, window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn open_chat_subscription(
         &mut self,
         provider: superviser_core::providers::SubscriptionProvider,

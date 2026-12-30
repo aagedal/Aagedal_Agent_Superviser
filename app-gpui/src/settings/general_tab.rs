@@ -93,9 +93,9 @@ impl SettingsWindow {
                 ))
                 .child(kit::section(
                     "Notifications",
-                    std::iter::once(self.turn_notification_row(p, cx)).chain(
-                        self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx),
-                    ),
+                    std::iter::once(self.turn_notification_row(p, cx))
+                        .chain(self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx))
+                        .chain(self.notification_permission_row(pr_on, p, cx)),
                     p,
                 ))
             })
@@ -422,6 +422,9 @@ impl SettingsWindow {
                             if let Err(e) = this.backend.app.set_turn_notifications(level) {
                                 this.set_notice(format!("{e:#}"), true, cx);
                             } else {
+                                if level != TurnNotifications::Off {
+                                    crate::native_notify::request_permission();
+                                }
                                 cx.notify();
                             }
                         });
@@ -431,6 +434,34 @@ impl SettingsWindow {
             ),
             p,
         )
+    }
+
+    /// When macOS has notifications turned off for the app while some are switched on here.
+    fn notification_permission_row(
+        &self,
+        pr_on: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use superviser_backend::notify::TurnNotifications;
+        let any_on = pr_on || self.backend.app.turn_notifications() != TurnNotifications::Off;
+        if !any_on || !crate::native_notify::permission_denied() {
+            return None;
+        }
+        Some(kit::row(
+            "Notifications are turned off",
+            Some(
+                "macOS has notifications turned off for Agent Superviser, so none of these will show. Allow them in System Settings → Notifications."
+                    .into(),
+            ),
+            Button::new("open-notification-settings")
+                .xsmall()
+                .label("Open System Settings")
+                .on_click(cx.listener(|_, _, _, cx| {
+                    crate::native_notify::open_system_settings(cx);
+                })),
+            p,
+        ))
     }
 
     fn pr_notification_rows(
@@ -477,6 +508,9 @@ impl SettingsWindow {
                             ) {
                                 this.set_notice(format!("{e:#}"), true, cx);
                             } else {
+                                if *checked {
+                                    crate::native_notify::request_permission();
+                                }
                                 cx.notify();
                             }
                         })),
