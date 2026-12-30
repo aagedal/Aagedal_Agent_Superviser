@@ -898,9 +898,7 @@ pub(crate) fn format_log_tail_snippet(log_file: &Path) -> Option<String> {
 }
 
 /// `SIGTERM` / `SIGKILL` (the same numbers on macOS and Linux).
-#[cfg(unix)]
 pub const SIGTERM: i32 = 15;
-#[cfg(unix)]
 pub const SIGKILL: i32 = 9;
 
 /// Sends `sig` to process group `pgid` with `kill(2)` directly — no `/bin/kill` subprocess, so it
@@ -921,6 +919,18 @@ pub fn signal_pid(pid: u32, sig: i32) -> bool {
         Ok(p) if p > 0 => unsafe { kill(p, sig) == 0 },
         _ => false,
     }
+}
+
+/// No POSIX signals off Unix: nothing is sent (callers have their own Windows paths).
+#[cfg(not(unix))]
+pub fn signal_group(_pgid: u32, _sig: i32) -> bool {
+    false
+}
+
+/// No POSIX signals off Unix: nothing is sent (callers have their own Windows paths).
+#[cfg(not(unix))]
+pub fn signal_pid(_pid: u32, _sig: i32) -> bool {
+    false
 }
 
 #[cfg(unix)]
