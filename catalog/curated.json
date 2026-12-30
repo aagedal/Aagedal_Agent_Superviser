@@ -1665,7 +1665,7 @@
       "active_params": 6.7,
       "arch": "mistral5",
       "context_length": 1048576,
-      "kv_bytes_per_token": 101376,
+      "kv_bytes_per_token": 12288,
       "kv_fixed_bytes": 0,
       "sampling": {
         "temperature": 1.0,

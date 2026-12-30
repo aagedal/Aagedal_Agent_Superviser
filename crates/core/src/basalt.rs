@@ -39,6 +39,8 @@ const SECTION_ENTRY_LEN: usize = 128;
 const PART_ENTRY_LEN: usize = 40;
 const MAX_SECTIONS: usize = (BASALT_HEADER_BYTES - FILE_HEADER_LEN) / SECTION_ENTRY_LEN;
 const MAX_META_SECTION_BYTES: u64 = 64 << 20;
+/// Longest `meta.gguf_kv` string value kept for architecture rules (layer patterns are ~100 bytes).
+const MAX_META_STRING_LEN: usize = 4096;
 
 /// Default VRAM headroom reserved for CUDA graphs, scratch buffers, and desktop compositor.
 const DEFAULT_VRAM_RESERVE_MIB: u64 = 512;
@@ -510,6 +512,7 @@ pub fn gguf_info_from_meta(meta: &Value) -> anyhow::Result<GgufInfo> {
     let prefix = format!("{arch}.");
     let mut ints = HashMap::new();
     let mut int_arrays = HashMap::new();
+    let mut strings = HashMap::new();
 
     for (key, val) in kv {
         let Some(rest) = key.strip_prefix(&prefix) else {
@@ -517,6 +520,13 @@ pub fn gguf_info_from_meta(meta: &Value) -> anyhow::Result<GgufInfo> {
         };
         if let Some(n) = json_u64(val) {
             ints.insert(rest.to_string(), n);
+        } else if let Some(s) = val.as_str() {
+            // Keeps `{arch}.layer_pattern` and the like, which mark which layers hold a KV cache in
+            // hybrid models (Mistral 5 Nano has 8 attention layers among 72). Long strings such as
+            // tokenizer regexes are skipped.
+            if s.len() <= MAX_META_STRING_LEN {
+                strings.insert(rest.to_string(), s.to_string());
+            }
         } else if let Some(arr) = val.as_array()
             && !arr.is_empty()
             && arr.len() <= 4096
@@ -532,6 +542,16 @@ pub fn gguf_info_from_meta(meta: &Value) -> anyhow::Result<GgufInfo> {
         }
     }
 
+    // Basalt's Mistral 5 Nano packs omit `attention.value_length`, which would otherwise fall back to
+    // `embedding_length / head_count` (192). The model's values are as wide as its keys (256), as
+    // the GGUF conversion of the same checkpoint states.
+    if arch == "mistral5"
+        && !ints.contains_key("attention.value_length")
+        && let Some(&key_len) = ints.get("attention.key_length")
+    {
+        ints.insert("attention.value_length".to_string(), key_len);
+    }
+
     Ok(GgufInfo {
         arch,
         name,
@@ -539,7 +559,7 @@ pub fn gguf_info_from_meta(meta: &Value) -> anyhow::Result<GgufInfo> {
         file_type,
         ints,
         int_arrays,
-        strings: HashMap::new(),
+        strings,
     })
 }
 
@@ -1925,6 +1945,43 @@ mod tests {
         .unwrap();
         assert!(integrated.has_vision);
         assert!(integrated.has_drafter);
+    }
+
+    #[test]
+    fn mistral5_kv_counts_only_attention_layers() {
+        // Metadata as published in jesdga/Mistral-5-Nano-Basalt (rev 3a56834): 72 blocks, of which
+        // the 8 `*` entries in `layer_pattern` are sparse-attention layers with a KV cache; the
+        // rest are Gated DeltaProduct (`M`), MoE (`E`) or MLP (`-`) blocks.
+        let hdr = BasaltHeader::parse(&build_fake_basalt_header(
+            2,
+            0,
+            0,
+            59_214_119_810,
+            &[("experts", 0, 18 << 20, 49_627_004_928), ("meta", 0, 59_204_698_112, 1024)],
+            &[],
+        ))
+        .unwrap();
+        let meta = serde_json::json!({
+            "format": "basalt",
+            "version": 2,
+            "gguf_kv": {
+                "general.architecture": "mistral5",
+                "mistral5.block_count": 72,
+                "mistral5.layer_pattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+                "mistral5.context_length": 1048576,
+                "mistral5.embedding_length": 3072,
+                "mistral5.attention.head_count": 16,
+                "mistral5.attention.head_count_kv": 1,
+                "mistral5.attention.key_length": 256,
+                "mistral5.attention.indexer.head_count": 4,
+                "mistral5.attention.indexer.key_length": 128,
+                "mistral5.tokenizer.pattern": "x".repeat(MAX_META_STRING_LEN + 1)
+            }
+        });
+        let info = parse_file_info(hdr, &serde_json::to_vec(&meta).unwrap()).unwrap();
+        // 8 layers x (1 KV head x (256 + 256) x 2 bytes + 1 indexer head x 128 x 2 x 2 bytes),
+        // the same 12,288 bytes per token as the Unsloth GGUF of this model.
+        assert_eq!(info.kv.unwrap().per_token, 12_288);
     }
 
     #[test]
