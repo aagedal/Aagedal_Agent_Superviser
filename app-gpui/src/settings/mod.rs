@@ -24,6 +24,7 @@ mod models_tab;
 mod nav;
 mod projects_tab;
 mod safety_tab;
+mod search;
 mod skills_tab;
 mod speech_tab;
 mod status_tab;
@@ -643,6 +644,9 @@ pub struct SettingsWindow {
     logs_loaded: bool,
     logs_refresh_gen: u64,
     logs_search_input: Entity<InputState>,
+    /// The sidebar's settings search box, and the highlighted result.
+    nav_search_input: Entity<InputState>,
+    nav_search_ix: usize,
     logs_list_scroll: ScrollHandle,
     logs_detail_scroll: ScrollHandle,
     about_runtimes: about_tab::AboutRuntimeProbe,
@@ -743,6 +747,26 @@ impl SettingsWindow {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        );
+        let nav_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search settings…")
+        });
+        let nav_search_sub = cx.subscribe_in(
+            &nav_search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.nav_search_ix = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let results = this.nav_search_results(cx);
+                    if let Some(item) = results.get(this.nav_search_ix).or(results.first()) {
+                        this.open_search_result(**item, window, cx);
+                    }
+                }
+                _ => {}
             },
         );
         let logs_search_sub = cx.subscribe_in(
@@ -1373,6 +1397,8 @@ impl SettingsWindow {
             logs_loaded: false,
             logs_refresh_gen: 0,
             logs_search_input,
+            nav_search_input,
+            nav_search_ix: 0,
             logs_list_scroll: ScrollHandle::new(),
             logs_detail_scroll: ScrollHandle::new(),
             about_runtimes: about_tab::AboutRuntimeProbe::default(),
@@ -1385,6 +1411,7 @@ impl SettingsWindow {
                 hf_sub,
                 safety_sub,
                 logs_search_sub,
+                nav_search_sub,
                 knowledge_sub,
                 weather_loc_sub,
                 custom_feed_name_sub,
@@ -2943,7 +2970,56 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Settings search results for what's typed in the sidebar, best first.
+    fn nav_search_results(&self, cx: &App) -> Vec<&'static search::SearchItem> {
+        search::search(
+            &self.nav_search_input.read(cx).value(),
+            self.backend.app.mode() == AppMode::Chat,
+            superviser_core::autostart::is_supported(),
+        )
+    }
+
+    /// Opens a search result's page, unfolds the group it sits in, and clears the search.
+    fn open_search_result(
+        &mut self,
+        item: search::SearchItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(item.tab, window, cx);
+        match item.reveal {
+            search::Reveal::None => {}
+            search::Reveal::GeneralMoreAppearance => self.general_more_appearance_open = true,
+            search::Reveal::SafetyAdvanced => self.safety_advanced_open = true,
+            search::Reveal::SpeechAdvanced => {
+                self.speech_view = SpeechView::Available;
+                self.speech_advanced_open = true;
+            }
+            search::Reveal::Engine | search::Reveal::EngineAdvanced => {
+                self.models_show_engine = true;
+                self.models_detail_scroll
+                    .set_offset(gpui_kit::point(px(0.0), px(0.0)));
+                if item.reveal == search::Reveal::EngineAdvanced {
+                    self.engine_advanced_open = true;
+                }
+            }
+        }
+        self.nav_search_ix = 0;
+        self.nav_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     fn handle_dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Esc in the settings search clears it before anything else.
+        if !self.nav_search_input.read(cx).value().is_empty() {
+            self.nav_search_ix = 0;
+            self.nav_search_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+            return;
+        }
         // Cancel active inline memory edits / clear confirmations before double-Esc project discard.
         if self.active_tab == SettingsTab::Projects
             && self.editing_project.as_mut().is_some_and(|ed| {
@@ -5896,14 +5972,17 @@ impl Render for SettingsWindow {
                         this.logs_search_input
                             .update(cx, |s, cx| s.focus(window, cx));
                     }
+                    // Pages without a search of their own search the settings instead.
                     SettingsTab::General
                     | SettingsTab::Projects
                     | SettingsTab::Mcp
                     | SettingsTab::Memory
                     | SettingsTab::Speech
-                    | SettingsTab::About
-                    | SettingsTab::Status
-                    | SettingsTab::Connect => {
+                    | SettingsTab::About => {
+                        this.nav_search_input
+                            .update(cx, |s, cx| s.focus(window, cx));
+                    }
+                    SettingsTab::Status | SettingsTab::Connect => {
                         return;
                     }
                 }
