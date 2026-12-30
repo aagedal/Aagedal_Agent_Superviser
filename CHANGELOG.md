@@ -2,6 +2,31 @@
 
 All notable changes to **Agent Superviser** are documented in this file.
 
+## [1.2.0] - 2026-12-30
+
+### Voice Live & MiniCPM-o Full-Duplex
+- **Hands-free Voice Live assistant**: Continuous local VAD listening with live partial transcripts, synthesized earcons, Smart Listen addressee gating (`YES` / `UNSURE` / `NO`) with a "Was this for me?" confirmation card (spoken confirm/dismiss or `⌘Y`), mic-reactive privacy indicators in the composer, chat header, Presentation Mode, and menu bar, and an `update_presentation` tool with live deck reload (#131).
+- **Native MiniCPM-o 5.5 full-duplex (TTS off)**: `llama-omni-server` discovery and installer, local MiniCPM-o GGUF discovery (including the Hugging Face cache), a pure-Rust HTTP+SSE duplex client with barge-in, and a `Local STT` / `Omni Duplex` switcher (#131, #134).
+- **Faster, steadier voice turns**: Model load and warm-up happen before listening starts, with staged loading messages; end-of-speech to send drops from ~2.3s to ~1.4s; and the mic is muted while Read Aloud or voice-memo playback runs (#132).
+
+### Containerized Harnesses, Egress Proxy & Host Builds
+- **Containerized external harnesses (Claude, Codex, OpenCode Go)**: Pinned official CLIs and ACP adapters run inside read-only Apple `container` Linux VMs with dropped capabilities, isolated auth volumes, and native in-VM OAuth sign-in. New projects default to Linux VM isolation when available, with a quick Isolation selector in the New Project overlay (#130).
+- **Zero-MITM egress proxy**: TLS pass-through `CONNECT` proxy with per-provider allowlists, default telemetry-domain blocking, SSRF protection, and blocked-attempt logging to the Safety feed (#130).
+- **Hardened Seatbelt**: `$HOME` reads switch from a denylist to an allowlist, host process enumeration is blocked, and macOS-hosted subscription harnesses are sandboxed with a cleared environment (#130).
+- **Privacy defaults & drift alerts**: Pinned ACP adapter versions, telemetry/auto-updater opt-out flags on by default, and SHA-256 harness binary drift alerts in Settings → Safety (#130).
+- **`mac_compiler` host build tool**: A user-approved host build tool for built-in and containerized harnesses that always asks for confirmation and logs every call (#130).
+
+### MCP, Concurrency, Files & UI
+- **Centralized MCP settings**: A new Settings → MCP tab (off by default), per-project quick toggles in the Chat `+` menu, cold-start handshake waiting, and clearer guidance when a server is unavailable (#131).
+- **Multi-thread slot routing & live thinking**: The guard routes concurrent threads to free `llama-server` slots while keeping per-thread KV affinity. Live thinking cards, status bar, and sidebar show the current phase, token count, and slot sharing, and Server Status shows `Prefilling` (#131).
+- **Weather cards & preview auto-refresh**: Native weather cards for `get_weather` results, and an optional `Auto` website preview refresh when a turn finishes (#131).
+- **Right-click file menu**: View in Files, Open in Default App / editor, Show in Finder (or Explorer / File Manager), and Copy Path in the Files tree, viewer header, and diff list (#133).
+- **macOS app icon**: Resized to Apple HIG proportions so it matches native apps in the Dock and `⌘Tab` (#130).
+
+### Entropy `v0.21.0` & Bug Fixes
+- **Upgraded Entropy harness (`v0.20.1` → `v0.21.0`)**, with its new Guardian and persistent modes left off (#134).
+- **Bug fixes**: Hidden files no longer leak into the commit-message prompt; CONNECT requests no longer drop pipelined bytes; the Linux VM login script quoting is fixed; Daily/Weekly automations fire once across DST fall-back; Kiwix lists all books and the disk planner keeps the download margin; HTML entities decode once; "mini" no longer matches Gemini/MiniMax for reasoning defaults; compact formatters no longer show `1000k` / `60.0s`; Omni Duplex no longer garbles non-ASCII text split across network chunks; and speech judged "not for me" no longer plays the uncertain chime (#134).
+
 ## [1.1.1] - 2026-12-28
 
 ### Smaller macOS Releases & In-App Updates
