@@ -885,10 +885,12 @@ impl SettingsWindow {
                             .flex_wrap()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .font_family(crate::design::font::MONO)
                                     .text_color(p.muted)
-                                    .child(mem_path.display().to_string()),
+                                    .child(soft_break_long_tokens(&home_relative(&mem_path))),
                             )
                             .child(render_memory_budget_pill(char_count, token_est, over_budget, p)),
                     )
@@ -1567,4 +1569,15 @@ fn render_memory_budget_pill(
         .child(format!(
             "{char_count} / {MAX_MEMORY_CHARS} chars · ~{token_est} tokens"
         ))
+}
+
+/// `path` with the home folder shown as `~`, for display.
+fn home_relative(path: &Path) -> String {
+    match std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        Some(home) if !home.as_os_str().is_empty() => match path.strip_prefix(&home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        },
+        _ => path.display().to_string(),
+    }
 }
