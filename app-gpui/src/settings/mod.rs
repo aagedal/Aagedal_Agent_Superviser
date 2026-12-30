@@ -1164,6 +1164,7 @@ impl SettingsWindow {
                     | AppEvent::ProjectApp(_)
                     | AppEvent::Thread(_)
                     | AppEvent::VoiceAssistant(_)
+                    | AppEvent::LimitPause(_)
                     | AppEvent::Automations => {}
                 })
                 .is_err()

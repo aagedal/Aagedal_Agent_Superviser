@@ -182,6 +182,8 @@ pub enum AppEvent {
     ProjectApp(crate::project_apps::ProjectAppEvent),
     /// App self-update check, download progress, or staged install status changed.
     AppUpdate,
+    /// A subscription thread was paused by a usage limit, its pause changed, or it resumed.
+    LimitPause(crate::usage_limit::LimitPauseEvent),
 }
 
 /// Bitmask of [`AppEvent`] categories for filtered [`EventBus`] subscriptions.
@@ -214,6 +216,7 @@ impl EventMask {
     pub const AUTOMATIONS: Self = Self(1 << 19);
     pub const APP_UPDATE: Self = Self(1 << 20);
     pub const PROJECT_APPS: Self = Self(1 << 21);
+    pub const LIMIT_PAUSE: Self = Self(1 << 22);
     pub const ALL: Self = Self(u32::MAX);
 
     #[inline]
@@ -268,6 +271,7 @@ impl AppEvent {
             Self::Automations => EventMask::AUTOMATIONS,
             Self::ProjectApp(_) => EventMask::PROJECT_APPS,
             Self::AppUpdate => EventMask::APP_UPDATE,
+            Self::LimitPause(_) => EventMask::LIMIT_PAUSE,
         }
     }
 }

@@ -105,6 +105,8 @@ fn cached_global_entropy_permissions() -> entropy::ApprovalRules {
 
 /// How long requests other than prompts may take (first start takes a few seconds).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// A turn whose streamed reply is longer than this is real work, not a usage-limit notice.
+const LIMIT_NOTICE_MAX_BYTES: usize = 2_000;
 const PROTOCOL_VERSION: u64 = 1;
 
 /// Which ACP stdio harness backs an [`Engine`].
@@ -211,6 +213,53 @@ pub fn is_auth_required_error(err: &str) -> bool {
         || lower.contains("no active login")
 }
 
+/// A JSON-RPC error answered by an ACP server, kept whole so callers can read its `code` and
+/// `data` (e.g. a usage limit's `resetsAt`; see [`crate::usage_limit`]) through `anyhow`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcError {
+    pub message: String,
+    pub code: Option<i64>,
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    /// An error made here (the server stopped, a timeout), with no code or data.
+    fn local(message: String) -> Self {
+        Self { message, code: None, data: None }
+    }
+
+    fn from_response(error: &Value) -> Self {
+        Self {
+            message: error["message"]
+                .as_str()
+                .unwrap_or("ACP server reported an error")
+                .to_string(),
+            code: error["code"].as_i64(),
+            data: error.get("data").filter(|d| !d.is_null()).cloned(),
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        // Codex reports a used-up quota as a bare "Internal error" with the reason in `data`.
+        if let Some(detail) = self
+            .data
+            .as_ref()
+            .and_then(|d| d["message"].as_str())
+            .map(str::trim)
+            .filter(|d| !d.is_empty() && !self.message.contains(d))
+            && self.message.trim().eq_ignore_ascii_case("internal error")
+        {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RpcError {}
+
 fn is_method_not_supported_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("method not found")
@@ -286,7 +335,7 @@ pub struct Engines {
 #[derive(Default)]
 struct PendingRequests {
     closed: bool,
-    waiters: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+    waiters: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
 }
 
 pub struct Engine {
@@ -314,6 +363,9 @@ pub struct Engine {
     session_models: Mutex<HashMap<String, String>>,
     /// Most recent user prompt text per session (for scanner & decision judge context).
     session_tasks: Mutex<HashMap<String, String>>,
+    /// Agent text streamed during each session's current turn, to spot a usage limit the
+    /// harness reported as a reply instead of an error; `None` once it grew too long for that.
+    turn_text: Mutex<HashMap<String, Option<String>>>,
     /// Per-session working directory override when a thread runs in a linked Git worktree.
     session_cwds: Mutex<HashMap<String, String>>,
     /// Available models advertised by this ACP server (populated from `session/new`, `session/load`,
@@ -1874,6 +1926,7 @@ impl Engine {
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
             session_cwds: Mutex::new(HashMap::new()),
+            turn_text: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
             reasoning_config: Mutex::new(None),
             mcp_http_supported: AtomicBool::new(false),
@@ -1952,7 +2005,7 @@ impl Engine {
                 std::mem::take(&mut pending.waiters)
             };
             for (_, waiting) in drained {
-                let _ = waiting.send(Err(format!("{label} stopped; see {log_name}")));
+                let _ = waiting.send(Err(RpcError::local(format!("{label} stopped; see {log_name}"))));
             }
             reader.asks.lock().unwrap().clear();
             let _ = child.wait().await;
@@ -2049,7 +2102,7 @@ impl Engine {
             std::mem::take(&mut pending.waiters)
         };
         for (_, waiting) in drained {
-            let _ = waiting.send(Err(format!("{label} stopped")));
+            let _ = waiting.send(Err(RpcError::local(format!("{label} stopped"))));
         }
         self.asks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
@@ -2149,13 +2202,13 @@ impl Engine {
         match answer.map_err(|_| anyhow::anyhow!("{label} stopped"))? {
             Ok(val) => Ok(Some(val)),
             Err(e) => {
-                if self.backend.is_subscription() && is_auth_required_error(&e) {
+                if self.backend.is_subscription() && is_auth_required_error(&e.message) {
                     self.alive.store(false, Ordering::SeqCst);
                     if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
                         app.engines.stop_backend(self.backend);
                     }
                 }
-                Err(anyhow::anyhow!("{e}"))
+                Err(anyhow::Error::new(e))
             }
         }
     }
@@ -2189,7 +2242,7 @@ impl Engine {
         match answer.map_err(|_| anyhow::anyhow!("{label} stopped"))? {
             Ok(val) => Ok(val),
             Err(e) => {
-                if self.backend.is_subscription() && is_auth_required_error(&e) {
+                if self.backend.is_subscription() && is_auth_required_error(&e.message) {
                     // Never keep an unauthenticated subscription harness process cached: once the
                     // user finishes signing in, the next call should start a fresh process.
                     self.alive.store(false, Ordering::SeqCst);
@@ -2197,7 +2250,7 @@ impl Engine {
                         app.engines.stop_backend(self.backend);
                     }
                 }
-                Err(anyhow::anyhow!("{e}"))
+                Err(anyhow::Error::new(e))
             }
         }
     }
@@ -2214,10 +2267,7 @@ impl Engine {
             (None, Some(id)) => {
                 if let Some(waiting) = id.as_u64().and_then(|id| self.pending.lock().unwrap().waiters.remove(&id)) {
                     let result = match message.get("error").filter(|e| !e.is_null()) {
-                        Some(error) => Err(error["message"]
-                            .as_str()
-                            .unwrap_or("ACP server reported an error")
-                            .to_string()),
+                        Some(error) => Err(RpcError::from_response(error)),
                         None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                     };
                     let _ = waiting.send(result);
@@ -2234,6 +2284,21 @@ impl Engine {
                 // `ensure_open` replays never duplicate prior assistant turns.
                 if self.quiet.lock().unwrap_or_else(|e| e.into_inner()).contains(session) {
                     return;
+                }
+                if self.backend.is_subscription()
+                    && update["sessionUpdate"].as_str() == Some("agent_message_chunk")
+                    && let Some(chunk) = update["content"]["text"].as_str()
+                    && let Some(slot) = self
+                        .turn_text
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(session)
+                    && let Some(buf) = slot
+                {
+                    buf.push_str(chunk);
+                    if buf.len() > LIMIT_NOTICE_MAX_BYTES {
+                        *slot = None;
+                    }
                 }
                 if update["sessionUpdate"].as_str() == Some("agent_message_chunk")
                     && let Some(chunk) = update["content"]["text"].as_str()
@@ -3044,6 +3109,15 @@ impl Engine {
             busy.insert(session.to_string(), Instant::now());
             turn_gen
         };
+        if self.backend.is_subscription() {
+            self.turn_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session.to_string(), Some(String::new()));
+            if let Some(app) = self.app.as_ref().and_then(Weak::upgrade) {
+                crate::usage_limit::on_prompt_started(&app, &self.project, session);
+            }
+        }
         bus.emit(AppEvent::Acp(AcpEvent::State {
             project: self.project.clone(),
             session: session.to_string(),
@@ -3117,6 +3191,20 @@ impl Engine {
             impl Drop for BusyGuard {
                 fn drop(&mut self) {
                     self.engine.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.session);
+                    if !self.finished
+                        && self.engine.backend.is_subscription()
+                        && let Some(app) = self.engine.app.as_ref().and_then(Weak::upgrade)
+                    {
+                        // A resume prompt that died mid-turn must not leave its pause stuck.
+                        crate::usage_limit::on_turn_finished(
+                            &app,
+                            &self.engine.project,
+                            &self.session,
+                            self.engine.backend,
+                            None,
+                            None,
+                        );
+                    }
                     if !self.finished {
                         self.bus.emit(AppEvent::Acp(AcpEvent::State {
                             project: self.engine.project.clone(),
@@ -3236,6 +3324,23 @@ impl Engine {
                 }
             }
             .await;
+            let turn_text = engine
+                .turn_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&session)
+                .flatten();
+            let limit_hit = if engine.backend.is_subscription() {
+                match &result {
+                    Err(e) => crate::usage_limit::detect_from_error(e, chrono::Local::now()),
+                    Ok(val) if val["stopReason"].as_str() != Some("cancelled") => turn_text
+                        .as_deref()
+                        .and_then(|t| crate::usage_limit::detect_from_reply(t, chrono::Local::now())),
+                    Ok(_) => None,
+                }
+            } else {
+                None
+            };
             let event = match result {
                 Ok(result) => {
                     if let Some(u) = extract_acp_usage(&result) {
@@ -3269,6 +3374,28 @@ impl Engine {
             // follow-ups reacting to the event never race against still-active state.
             busy_guard.finished = true;
             drop(busy_guard);
+            // Pause (or un-pause) the thread before `busy: false`, so Chat finishing the turn
+            // already sees the usage-limit countdown.
+            if engine.backend.is_subscription()
+                && let Some(app) = engine.app.as_ref().and_then(Weak::upgrade)
+                && let AcpEvent::State { project, session, .. } = &event
+            {
+                let model = engine
+                    .session_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(session)
+                    .cloned()
+                    .filter(|m| !m.is_empty());
+                crate::usage_limit::on_turn_finished(
+                    &app,
+                    project,
+                    session,
+                    engine.backend,
+                    limit_hit,
+                    model,
+                );
+            }
             bus.emit(AppEvent::Acp(event));
         });
         Ok(())
@@ -5410,6 +5537,7 @@ mod tests {
             session_models: Mutex::new(HashMap::new()),
             session_tasks: Mutex::new(HashMap::new()),
             session_cwds: Mutex::new(HashMap::new()),
+            turn_text: Mutex::new(HashMap::new()),
             available_models: Mutex::new((Vec::new(), None)),
             reasoning_config: Mutex::new(None),
             mcp_http_supported: AtomicBool::new(false),

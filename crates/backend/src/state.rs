@@ -644,6 +644,10 @@ pub struct Settings {
     /// Which chat turn events raise a desktop notification (default: off).
     #[serde(default)]
     pub turn_notifications: crate::notify::TurnNotifications,
+    /// What a subscription thread does when its turn hits a 5-hour or weekly usage limit
+    /// (default: resume automatically once the limit resets).
+    #[serde(default)]
+    pub limit_reset_action: crate::usage_limit::LimitResetAction,
     /// Whether finished replies show the per-turn token stats footer (default: on).
     #[serde(default = "default_true")]
     pub show_turn_stats: bool,
@@ -739,6 +743,7 @@ impl Default for Settings {
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
             turn_notifications: crate::notify::TurnNotifications::default(),
+            limit_reset_action: crate::usage_limit::LimitResetAction::default(),
             show_turn_stats: true,
             download_connections: default_download_connections(),
             pr_system_notifications: false,
@@ -1500,6 +1505,8 @@ pub struct App {
     /// collapsible Archived shelf. Timestamps drive optional automatic worktree cleanup.
     archived_chats: Mutex<BTreeMap<String, u64>>,
     snoozed_chats: Mutex<BTreeMap<String, u64>>,
+    /// Subscription threads paused by a usage limit until it resets (see [`crate::usage_limit`]).
+    pub limit_pauses: crate::usage_limit::LimitPauses,
     /// Pinned chats, as `project/chat`: kept at the top of the sidebar.
     pinned_chats: Mutex<BTreeSet<String>>,
     /// Per-chat linked Git worktree assignments, keyed by `project/chat`.
@@ -2082,6 +2089,7 @@ impl App {
             chat_models: Mutex::new(load_json_or_backup(&paths.chat_models(), "chat_models.json")),
             archived_chats: Mutex::new(archived_chats_initial),
             snoozed_chats: Mutex::new(snoozed_chats_initial),
+            limit_pauses: crate::usage_limit::LimitPauses::load(paths.limit_pauses()),
             pinned_chats: Mutex::new(load_json_or_backup(&paths.pinned_chats(), "pinned_chats.json")),
             chat_worktrees: Mutex::new(load_json_or_backup(&paths.chat_worktrees(), "chat_worktrees.json")),
             chat_titles: Mutex::new(Arc::new(load_json_or_backup(

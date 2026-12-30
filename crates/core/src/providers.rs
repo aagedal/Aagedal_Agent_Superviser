@@ -284,6 +284,24 @@ impl ProviderUsageLimits {
         }
     }
 
+    /// Like [`Self::compact_toolbar_summary`], but a used-up window shows how long until it
+    /// resets instead of `0%` (e.g. `"5h ⏸ 1h 23m · 7d 74%"`).
+    pub fn compact_toolbar_summary_at(&self, now_unix: i64) -> Option<String> {
+        let part = |prefix: &str, w: &UsageWindow| match w.format_reset(now_unix) {
+            Some(reset) if w.remaining_pct < 1.0 => {
+                let left = reset.strip_prefix("resets in ").unwrap_or("soon");
+                format!("{prefix} ⏸ {left}")
+            }
+            _ => format!("{prefix} {}%", w.remaining_rounded()),
+        };
+        match (&self.five_hour, &self.weekly) {
+            (Some(h), Some(w)) => Some(format!("{} · {}", part("5h", h), part("7d", w))),
+            (None, Some(w)) => Some(part("7d", w)),
+            (Some(h), None) => Some(part("5h", h)),
+            (None, None) => self.compact_toolbar_summary(),
+        }
+    }
+
     /// Multi-detail summary suitable for tooltips on provider switcher pills or the toolbar button.
     pub fn tooltip_summary(&self, now_unix: i64) -> Option<String> {
         if !self.has_limits() {
@@ -2465,6 +2483,21 @@ mod tests {
         assert_eq!(
             pro.compact_toolbar_summary().as_deref(),
             Some("5h 63% · 7d 74%")
+        );
+        assert_eq!(
+            pro.compact_toolbar_summary_at(now).as_deref(),
+            Some("5h 63% · 7d 74%")
+        );
+
+        // A used-up 5-hour window shows how long until it resets.
+        let spent_json: Value = serde_json::json!({
+            "five_hour": { "utilization": 100.0, "resets_at": "2026-12-05T01:23:00Z" },
+            "seven_day": { "utilization": 26.0, "resets_at": "2026-12-10T00:00:00Z" }
+        });
+        let spent = parse_claude_usage_json(&spent_json, Some("max"), now).unwrap();
+        assert_eq!(
+            spent.compact_toolbar_summary_at(now).as_deref(),
+            Some("5h ⏸ 1h 23m · 7d 74%")
         );
 
         // Claude Ultra: no 5-hour limit, only weekly — even if API sends a placeholder five_hour object.

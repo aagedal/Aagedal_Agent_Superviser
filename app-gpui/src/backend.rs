@@ -28,6 +28,7 @@ pub struct Backend {
     supervisor: tokio::task::AbortHandle,
     pr_poller: tokio::task::AbortHandle,
     automation_scheduler: tokio::task::AbortHandle,
+    limit_resume_scheduler: tokio::task::AbortHandle,
     shutdown_once: tokio::sync::OnceCell<()>,
 }
 
@@ -50,12 +51,14 @@ impl Backend {
 
         // Start the background watchdog (crash detection + idle auto-unload), PR watcher poller,
         // and scheduled automations loop.
-        let (supervisor, pr_poller, automation_scheduler) = {
+        let (supervisor, pr_poller, automation_scheduler, limit_resume_scheduler) = {
             let _enter = tokio.enter();
             (
                 app.start_supervisor().abort_handle(),
                 superviser_backend::PrWatcher::start_poller(app.clone()).abort_handle(),
                 superviser_backend::AutomationManager::start_scheduler(app.clone()).abort_handle(),
+                // Resumes subscription threads paused by a 5-hour or weekly limit once it resets.
+                superviser_backend::usage_limit::start_scheduler(app.clone()).abort_handle(),
             )
         };
         // Opt-in "Delete old tool-call output": checks after startup, then runs about daily.
@@ -86,6 +89,7 @@ impl Backend {
             supervisor,
             pr_poller,
             automation_scheduler,
+            limit_resume_scheduler,
             shutdown_once: tokio::sync::OnceCell::new(),
         }))
     }
@@ -106,6 +110,7 @@ impl Backend {
                 self.supervisor.abort();
                 self.pr_poller.abort();
                 self.automation_scheduler.abort();
+                self.limit_resume_scheduler.abort();
                 self.app.speech.stop_audio();
                 self.app.speech.stop_voice_assistant();
                 self.app.omni.stop();

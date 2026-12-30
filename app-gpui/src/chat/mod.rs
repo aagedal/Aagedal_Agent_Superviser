@@ -94,6 +94,7 @@ mod git_modals;
 mod helpers;
 mod info_panel;
 mod input;
+mod limit_pause_ui;
 mod messages;
 mod minimap;
 mod path_fallback;
@@ -176,6 +177,10 @@ pub struct ChatWindow {
     provider_usage: HashMap<SubscriptionProvider, ProviderUsageLimits>,
     provider_usage_last_failed: HashMap<SubscriptionProvider, i64>,
     provider_usage_loading: HashSet<SubscriptionProvider>,
+    /// Subscription threads paused by a usage limit, mirrored from `App::limit_pauses`.
+    limit_pauses: HashMap<(String, String), superviser_backend::LimitPause>,
+    /// Last 20-second bucket the sidebar's usage-limit countdowns were repainted in.
+    limit_pause_tick_bucket: i64,
     selected_project: Option<String>,
     filter_project: Option<String>,
     /// Unified mutually-exclusive top-level modal overlay (`CommandPalette`, `ShortcutsHelp`,
@@ -1381,7 +1386,8 @@ impl ChatWindow {
                 | superviser_backend::events::EventMask::SUBAGENT
                 | superviser_backend::events::EventMask::PR_WATCH
                 | superviser_backend::events::EventMask::THREAD
-                | superviser_backend::events::EventMask::PROJECT_APPS,
+                | superviser_backend::events::EventMask::PROJECT_APPS
+                | superviser_backend::events::EventMask::LIMIT_PAUSE,
         );
         cx.spawn_in(window, async move |this, cx| {
             const MAX_DRAIN_BATCH: usize = 256;
@@ -1449,8 +1455,13 @@ impl ChatWindow {
                         let reaped_audio = ux_enhancements::reap_finished_child(&mut this.tts_child)
                             | ux_enhancements::reap_finished_child(&mut this.voice_play_child);
                         let woke_snoozed = this.check_expired_snoozes(cx);
-                        let mut should_notify =
-                            this.busy || visible_bg_working || any_subagent_running || reaped_audio || woke_snoozed;
+                        let limit_countdown = this.limit_pause_tick_due();
+                        let mut should_notify = this.busy
+                            || visible_bg_working
+                            || any_subagent_running
+                            || reaped_audio
+                            || woke_snoozed
+                            || limit_countdown;
                         let idle_empty_chat = this.blocks.is_empty()
                             && this.active_session.is_none()
                             && !this.busy
@@ -1595,6 +1606,8 @@ impl ChatWindow {
             provider_usage: HashMap::new(),
             provider_usage_last_failed: HashMap::new(),
             provider_usage_loading: HashSet::new(),
+            limit_pauses: HashMap::new(),
+            limit_pause_tick_bucket: 0,
             selected_project: selected_project.clone(),
             filter_project: None,
             active_modal: None,
@@ -2087,6 +2100,7 @@ impl ChatWindow {
             _composer_sub: composer_sub,
             _keystroke_sub: keystroke_sub,
         };
+        this.refresh_limit_pauses();
 
         if eager_init {
             this.ensure_initialized(cx);
@@ -11853,6 +11867,7 @@ impl Render for ChatWindow {
                                 ),
                         )
                     })
+                    .children(self.render_limit_pause_banner(p, cx))
                     .children(self.render_prompt_link_banner(p, cx))
                     // Non-blocking warning when the user switches models mid-thread within the same harness
                     .when_some(self.mid_thread_model_warning.clone(), |col, warn| {

@@ -127,6 +127,11 @@ impl Paths {
         self.data.join("snoozed-chats.json")
     }
 
+    /// Subscription threads paused by a usage limit until it resets (`project/chat` → pause).
+    pub fn limit_pauses(&self) -> PathBuf {
+        self.data.join("limit-pauses.json")
+    }
+
     /// Chats pinned to the top of the sidebar.
     pub fn pinned_chats(&self) -> PathBuf {
         self.data.join("pinned-chats.json")
