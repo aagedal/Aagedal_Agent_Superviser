@@ -2533,6 +2533,9 @@ impl ChatWindow {
     }
 
     pub(super) fn send_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt_link_send_held() {
+            return;
+        }
         let raw = self.composer.read(cx).value().to_string();
         let text = raw.trim().to_string();
 

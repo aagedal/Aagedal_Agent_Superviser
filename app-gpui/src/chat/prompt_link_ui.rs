@@ -15,12 +15,17 @@ use gpui_kit::AnyElement;
 /// How long a thread link waits for the thread list to load (e.g. when the link launched the app).
 const THREAD_WAIT: Duration = Duration::from_secs(15);
 const THREAD_POLL: Duration = Duration::from_millis(300);
+/// Sending is refused this long after a link fills the composer, so an Enter typed in another
+/// app just as the link brings Chat to the front can't send the link's draft.
+const SEND_GRACE: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub(super) struct PromptLinkState {
     /// Bumped per incoming link so a slow thread lookup never applies over a newer link.
     generation: u64,
     notice: Option<PromptLinkNotice>,
+    /// When a link last put text in the composer (see [`SEND_GRACE`]).
+    prefilled_at: Option<std::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -278,8 +283,16 @@ impl ChatWindow {
     ) {
         self.prompt_history_idx = None;
         self.prompt_history_draft = None;
+        self.prompt_link.prefilled_at = Some(std::time::Instant::now());
         self.composer
             .update(cx, |s, cx| s.set_value(prompt, window, cx));
+    }
+
+    /// True right after a link filled the composer; `send_current` then ignores the send.
+    pub(super) fn prompt_link_send_held(&self) -> bool {
+        self.prompt_link
+            .prefilled_at
+            .is_some_and(|at| at.elapsed() < SEND_GRACE)
     }
 
     fn replace_draft_from_prompt_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
