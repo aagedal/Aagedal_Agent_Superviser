@@ -723,7 +723,10 @@ impl SettingsWindow {
             let loc = speech.model_location(spec.id);
             let is_active = active_id == Some(spec.id);
             let dl_key = format!("speech:{}", spec.id);
-            let active_dl = self.downloads.get(&dl_key).map(|(ev, _, _)| ev.clone());
+            let active_dl = self
+                .downloads
+                .get(&dl_key)
+                .map(|(ev, meter)| (ev.clone(), meter.summary(ev.done, ev.total)));
             let spec_id = spec.id.to_string();
             let spec_name = spec.name.to_string();
             let any_rec = variants.iter().any(|v| v.recommended);
@@ -768,7 +771,7 @@ impl SettingsWindow {
             }
 
             let mut actions = h_flex().gap_1p5().items_center();
-            if let Some(ev) = active_dl {
+            if let Some((ev, rate)) = active_dl {
                 let pct = if ev.total > 0 {
                     ((ev.done as f64 / ev.total as f64) * 100.0).min(100.0)
                 } else {
@@ -780,7 +783,7 @@ impl SettingsWindow {
                         div()
                             .text_xs()
                             .text_color(p.accent)
-                            .child(format!("Downloading {pct:.0}%…")),
+                            .child(format!("Downloading {pct:.0}%{rate}")),
                     )
                     .child(
                         Button::new(SharedString::from(format!("speech-cancel-{spec_id}")))

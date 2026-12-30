@@ -13,6 +13,7 @@ mod automations_view;
 mod backend;
 mod chat;
 mod design;
+mod download_meter;
 mod format;
 mod learn;
 mod learn_view;
