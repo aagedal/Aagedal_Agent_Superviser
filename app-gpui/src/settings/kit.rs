@@ -38,6 +38,58 @@ pub(super) fn page_header(
         )
 }
 
+/// A page header with buttons on the right of the title. The buttons wrap below the
+/// title when the page gets too narrow for both.
+pub(super) fn page_header_with_actions(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    actions: impl IntoElement,
+    p: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_1()
+        .pb_1()
+        .child(
+            h_flex()
+                .w_full()
+                .gap_x_4()
+                .gap_y_2()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(title.into()),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1p5()
+                        .items_center()
+                        .child(actions),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(p.muted)
+                .child(description.into()),
+        )
+}
+
+/// The small muted heading above a group's card.
+fn section_title(title: impl Into<SharedString>, p: Palette) -> impl IntoElement {
+    div()
+        .px_1()
+        .text_xs()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(p.muted)
+        .child(title.into())
+}
+
 /// A titled group: a small heading above one rounded card that holds `rows`, with a
 /// hairline between each row.
 pub(super) fn section(
@@ -47,15 +99,42 @@ pub(super) fn section(
 ) -> impl IntoElement {
     v_flex()
         .gap_2()
+        .child(section_title(title, p))
+        .child(card(rows, p))
+}
+
+/// A titled group with something small on the right of its heading, such as a file path
+/// or a "Show all" link.
+pub(super) fn section_with_trailing(
+    title: impl Into<SharedString>,
+    trailing: impl IntoElement,
+    rows: impl IntoIterator<Item = AnyElement>,
+    p: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_2()
         .child(
-            div()
-                .px_1()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(p.muted)
-                .child(title.into()),
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .child(section_title(title, p))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .pr_1()
+                        .gap_1p5()
+                        .items_center()
+                        .child(trailing),
+                ),
         )
         .child(card(rows, p))
+}
+
+/// A row with only a muted sentence, for empty states inside a card.
+pub(super) fn empty_row(text: impl Into<SharedString>, p: Palette) -> AnyElement {
+    row_body(div().text_xs().text_color(p.muted).child(text.into()))
 }
 
 /// One rounded card holding `rows`, a hairline between each.
