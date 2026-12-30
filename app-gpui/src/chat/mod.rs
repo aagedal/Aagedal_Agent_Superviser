@@ -8064,6 +8064,13 @@ impl Render for ChatWindow {
             cx.entity_id().as_u64(),
             self.active_session.as_deref(),
         );
+        // The split pane's thread is open too (keyed apart from the main pane).
+        superviser_backend::tool_output_retention::note_open_chat(
+            cx.entity_id().as_u64() | (1 << 63),
+            self.split_thread_pane
+                .as_ref()
+                .map(|split| split.session_id.as_str()),
+        );
         if self.loading_chat_gen.is_none() && self.pending_restore_scroll_y.is_none() {
             self.sync_scroll_state();
         }
