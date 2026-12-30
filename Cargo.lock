@@ -9130,7 +9130,9 @@ name = "superviser-docs"
 version = "1.2.1"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "calamine",
+ "encoding_rs",
  "flate2",
  "image",
  "jxl-oxide",

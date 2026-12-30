@@ -125,6 +125,8 @@ pub(super) enum ActiveModal {
     },
     FileViewer(FileModalTarget),
     ImageInspector(Box<AttachedImage>),
+    /// Rendered office-document preview (Desk Docs tab, file quick-view).
+    DocumentPreview(Box<super::doc_preview::DocPreviewModal>),
 }
 
 impl ActiveModal {
