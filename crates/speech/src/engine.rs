@@ -705,7 +705,9 @@ impl LoadedSpeechModel {
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
             on_progress(1.0);
             // Models without timestamps get one segment spanning the whole buffer, not 0.0–0.0 s.
-            let segments = convert_segments_with_fallback(&result, speaker, total_len as f32 / 16_000.0);
+            let mut segments =
+                convert_segments_with_fallback(&result, speaker, total_len as f32 / 16_000.0);
+            merge_continuation_segments(&mut segments);
             let text = clean_transcript_text(&result.text);
             return Ok((text, segments, vad_label));
         }
@@ -725,8 +727,9 @@ impl LoadedSpeechModel {
                 .map_err(|e| anyhow::anyhow!("transcription failed: {e}"))?;
             on_progress(1.0);
             // Same fallback as the multi-window path below: span the buffer, not 0.0–0.0 s.
-            let segments =
+            let mut segments =
                 convert_segments_with_fallback(&result, speaker, samples_16k.len() as f32 / 16_000.0);
+            merge_continuation_segments(&mut segments);
             let text = clean_transcript_text(&result.text);
             return Ok((text, segments, "disabled".to_string()));
         }
@@ -763,6 +766,7 @@ impl LoadedSpeechModel {
             on_progress((pos as f32 / total_len as f32).clamp(0.0, 1.0));
         }
         on_progress(1.0);
+        merge_continuation_segments(&mut all_segments);
         Ok((full_text, all_segments, "disabled".to_string()))
     }
 
@@ -1026,6 +1030,7 @@ impl LoadedSpeechModel {
                 stream.last_emitted_end_secs = chunk_end_secs;
             }
         }
+        merge_continuation_segments(&mut out);
         Ok(out)
     }
 
@@ -1043,14 +1048,16 @@ impl LoadedSpeechModel {
         let emitted_text_chunks = std::mem::take(&mut stream.emitted_text_chunks);
         let end_secs = stream.processed_samples as f32 / 16_000.0;
         let tail_start_secs = stream.last_emitted_end_secs.min(end_secs).max(0.0);
-        Ok(extract_unemitted_live_tail_with_span(
+        let mut tail = extract_unemitted_live_tail_with_span(
             &final_res,
             stream.speaker,
             emitted_segments,
             &emitted_text_chunks,
             tail_start_secs,
             end_secs,
-        ))
+        );
+        merge_continuation_segments(&mut tail);
+        Ok(tail)
     }
 }
 
@@ -1101,9 +1108,14 @@ fn extract_unemitted_live_tail_with_span(
     start_secs: f32,
     end_secs: f32,
 ) -> Vec<TranscriptSegment> {
-    if final_res.segments.as_ref().is_some_and(|s| !s.is_empty()) {
-        let all = convert_segments(final_res, speaker);
-        return all.into_iter().skip(emitted_segments).collect();
+    if let Some(segs) = final_res.segments.as_ref().filter(|s| !s.is_empty()) {
+        // `emitted_segments` counts raw non-empty segments (before mid-word glue), so skip in
+        // raw terms and only convert what was never emitted.
+        let unemitted = segs
+            .iter()
+            .filter(|s| !clean_transcript_text(&s.text).is_empty())
+            .skip(emitted_segments);
+        return convert_raw_segments(unemitted, speaker);
     }
     let raw_full = final_res.text.trim();
     if raw_full.is_empty() {
@@ -1198,20 +1210,7 @@ fn convert_segments_with_fallback(
     fallback_duration_secs: f32,
 ) -> Vec<TranscriptSegment> {
     if let Some(segs) = &result.segments {
-        let mut out = Vec::new();
-        for seg in segs {
-            let text = clean_transcript_text(&seg.text);
-            if text.is_empty() {
-                continue;
-            }
-            out.push(TranscriptSegment {
-                start_secs: seg.start.max(0.0),
-                end_secs: seg.end.max(seg.start.max(0.0)),
-                speaker,
-                speaker_label: None,
-                text,
-            });
-        }
+        let out = convert_raw_segments(segs.iter(), speaker);
         if !out.is_empty() {
             return out;
         }
@@ -1228,6 +1227,121 @@ fn convert_segments_with_fallback(
             text,
         }]
     }
+}
+
+/// Converts a model's raw timestamped segments, skipping empty ones and gluing mid-word
+/// continuations back onto the segment they were cut from.
+///
+/// Whisper-style tokenizers mark a word start with a leading space, so a raw segment that starts
+/// without one (`"oster dette?"` after `" Hvor mye k"`) continues the previous word. Whisper
+/// (notably NB-Whisper) places its timestamp tokens mid-word often enough that keeping such
+/// fragments as their own lines splits words across transcript rows. The glue only applies when
+/// the model follows that convention, i.e. some segment in the batch starts with whitespace.
+fn convert_raw_segments<'a>(
+    segs: impl Iterator<Item = &'a transcribe_rs::TranscriptionSegment> + Clone,
+    speaker: SpeakerChannel,
+) -> Vec<TranscriptSegment> {
+    let marks_word_starts = segs
+        .clone()
+        .any(|s| s.text.starts_with(char::is_whitespace));
+    let mut out: Vec<TranscriptSegment> = Vec::new();
+    let mut prev_raw: Option<&str> = None;
+    for seg in segs {
+        let text = clean_transcript_text(&seg.text);
+        if text.is_empty() {
+            continue;
+        }
+        let start_secs = seg.start.max(0.0);
+        let end_secs = seg.end.max(start_secs);
+        let continues_word = marks_word_starts
+            && prev_raw.is_some_and(|p| p.ends_with(char::is_alphanumeric))
+            && seg.text.starts_with(char::is_alphanumeric);
+        prev_raw = Some(seg.text.as_str());
+        if continues_word && let Some(last) = out.last_mut() {
+            last.text.push_str(&text);
+            last.end_secs = last.end_secs.max(end_secs);
+            continue;
+        }
+        out.push(TranscriptSegment {
+            start_secs,
+            end_secs,
+            speaker,
+            speaker_label: None,
+            text,
+        });
+    }
+    out
+}
+
+/// Longest pause bridged when a segment's sentence clearly continues into the next one.
+const CONTINUATION_MAX_GAP_SECS: f32 = 1.2;
+/// Longest pause between two finished sentences of one speaker that still reads as one paragraph.
+const PARAGRAPH_MAX_GAP_SECS: f32 = 1.0;
+/// Upper bound on a merged segment, so a long monologue still gets periodic timestamps.
+const MAX_MERGED_SEGMENT_SECS: f32 = 45.0;
+
+/// Whether `text` ends a sentence (`.`, `!`, `?`, `…`, ignoring closing quotes/brackets).
+fn ends_sentence(text: &str) -> bool {
+    text.trim_end()
+        .trim_end_matches(['"', '\'', '»', '”', '’', ')', ']'])
+        .ends_with(['.', '!', '?', '…', '。', '！', '？'])
+}
+
+fn same_speaker(a: &TranscriptSegment, b: &TranscriptSegment) -> bool {
+    a.speaker == b.speaker && a.speaker_label == b.speaker_label
+}
+
+fn merge_adjacent_segments(
+    segments: &mut Vec<TranscriptSegment>,
+    should_merge: impl Fn(&TranscriptSegment, &TranscriptSegment) -> bool,
+) -> bool {
+    if segments.len() < 2 {
+        return false;
+    }
+    let before = segments.len();
+    let mut merged: Vec<TranscriptSegment> = Vec::with_capacity(before);
+    for seg in segments.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && same_speaker(last, &seg)
+            && seg.end_secs.max(last.end_secs) - last.start_secs <= MAX_MERGED_SEGMENT_SECS
+            && should_merge(last, &seg)
+        {
+            if !last.text.is_empty() && !seg.text.is_empty() {
+                last.text.push(' ');
+            }
+            last.text.push_str(&seg.text);
+            last.end_secs = last.end_secs.max(seg.end_secs);
+            continue;
+        }
+        merged.push(seg);
+    }
+    *segments = merged;
+    segments.len() != before
+}
+
+/// Joins segments of one speaker channel whose sentence runs on into the next segment (no
+/// sentence-ending punctuation and at most a short pause between them).
+///
+/// Safe to run before diarization: a sentence that continues without a pause belongs to the same
+/// speaker, and longer segments give the diarizer steadier voiceprints than clause fragments.
+/// Segments must be in chronological order; returns whether anything was merged.
+pub fn merge_continuation_segments(segments: &mut Vec<TranscriptSegment>) -> bool {
+    merge_adjacent_segments(segments, |prev, next| {
+        !ends_sentence(&prev.text) && next.start_secs - prev.end_secs <= CONTINUATION_MAX_GAP_SECS
+    })
+}
+
+/// Groups consecutive segments of the same speaker (channel and diarized label) into paragraphs
+/// when the pause between them is short, on top of [`merge_continuation_segments`].
+///
+/// Run after diarization, since a merged segment carries a single speaker label. Segments must be
+/// in chronological order; returns whether anything was merged.
+pub fn merge_into_paragraphs(segments: &mut Vec<TranscriptSegment>) -> bool {
+    merge_adjacent_segments(segments, |prev, next| {
+        let gap = next.start_secs - prev.end_secs;
+        gap <= PARAGRAPH_MAX_GAP_SECS
+            || (!ends_sentence(&prev.text) && gap <= CONTINUATION_MAX_GAP_SECS)
+    })
 }
 
 /// Strips Whisper/Parakeet bracketed silence artifacts and collapses redundant whitespace.
@@ -1485,5 +1599,115 @@ mod tests {
             ..Default::default()
         };
         assert!(build_transcribe_cpp_result(empty, 32_000).segments.is_none());
+    }
+
+    fn raw(start: f32, end: f32, text: &str) -> transcribe_rs::TranscriptionSegment {
+        transcribe_rs::TranscriptionSegment {
+            start,
+            end,
+            text: text.to_string(),
+        }
+    }
+
+    fn seg(start: f32, end: f32, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            start_secs: start,
+            end_secs: end,
+            speaker: SpeakerChannel::You,
+            speaker_label: None,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn glues_whisper_mid_word_segment_splits() {
+        // Real NB-Whisper output: timestamp tokens placed inside "koster" and "fremtiden".
+        let segs = [
+            raw(0.0, 4.2, " Og det de må finne ut av, det er jo blant annet: Hvor mye k"),
+            raw(4.2, 5.6, "oster dette?"),
+            raw(5.6, 9.0, " Dette kan oppsummere møter for fremt"),
+            raw(9.0, 10.0, "iden."),
+            raw(10.0, 12.0, " Og det jeg lurer på, det er jo hvordan vi skal komme frem "),
+            raw(12.0, 14.0, "til et resultat."),
+        ];
+        let out = convert_raw_segments(segs.iter(), SpeakerChannel::You);
+        let texts: Vec<&str> = out.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Og det de må finne ut av, det er jo blant annet: Hvor mye koster dette?",
+                "Dette kan oppsummere møter for fremtiden.",
+                "Og det jeg lurer på, det er jo hvordan vi skal komme frem",
+                "til et resultat.",
+            ]
+        );
+        assert_eq!((out[0].start_secs, out[0].end_secs), (0.0, 5.6));
+    }
+
+    #[test]
+    fn leaves_segments_alone_when_model_does_not_mark_word_starts() {
+        let segs = [raw(0.0, 2.0, "Hello there"), raw(2.0, 4.0, "general Kenobi")];
+        let out = convert_raw_segments(segs.iter(), SpeakerChannel::You);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn merges_run_on_sentences_but_keeps_finished_ones_and_long_pauses_apart() {
+        let mut segs = vec![
+            seg(0.0, 5.7, "Ja, hei og velkommen til dagens møte."),
+            seg(5.8, 10.4, "Dette er en liten test av vårt verktøy, der"),
+            seg(10.4, 15.9, "vi skal se hvor bra dette er."),
+            seg(17.4, 23.0, "Og det jeg lurer på, det er jo hvordan vi skal komme frem"),
+            // Unfinished, but after a 3 s pause: a new thought, not a continuation.
+            seg(26.0, 28.0, "til slutt."),
+        ];
+        assert!(merge_continuation_segments(&mut segs));
+        let texts: Vec<&str> = segs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Ja, hei og velkommen til dagens møte.",
+                "Dette er en liten test av vårt verktøy, der vi skal se hvor bra dette er.",
+                "Og det jeg lurer på, det er jo hvordan vi skal komme frem",
+                "til slutt.",
+            ]
+        );
+        assert_eq!((segs[1].start_secs, segs[1].end_secs), (5.8, 15.9));
+    }
+
+    #[test]
+    fn never_merges_across_speakers_or_an_interleaved_turn() {
+        let mut other = seg(3.0, 4.0, "Ja");
+        other.speaker = SpeakerChannel::Other;
+        let mut labeled = seg(6.0, 7.0, "og så videre.");
+        labeled.speaker_label = Some("Speaker 2".to_string());
+        let mut segs = vec![
+            seg(0.0, 2.9, "Så det vi gjør er"),
+            other,
+            seg(4.1, 5.9, "at vi tester"),
+            labeled,
+        ];
+        assert!(!merge_continuation_segments(&mut segs));
+        assert!(!merge_into_paragraphs(&mut segs));
+        assert_eq!(segs.len(), 4);
+    }
+
+    #[test]
+    fn groups_same_speaker_sentences_into_paragraphs_up_to_a_cap() {
+        let mut segs = vec![
+            seg(0.0, 5.7, "Ja, hei og velkommen."),
+            seg(5.8, 15.9, "Dette er en test."),
+            seg(17.4, 30.0, "Ny tanke etter en pause."),
+        ];
+        assert!(merge_into_paragraphs(&mut segs));
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "Ja, hei og velkommen. Dette er en test.");
+
+        let mut long: Vec<TranscriptSegment> = (0..12)
+            .map(|i| seg(i as f32 * 5.0, i as f32 * 5.0 + 4.8, "Setning."))
+            .collect();
+        merge_into_paragraphs(&mut long);
+        assert!(long.len() >= 2);
+        assert!(long.iter().all(|s| s.end_secs - s.start_secs <= MAX_MERGED_SEGMENT_SECS));
     }
 }

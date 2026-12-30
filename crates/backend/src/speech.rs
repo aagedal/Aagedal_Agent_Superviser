@@ -26,7 +26,8 @@ use superviser_speech::{
     TranscriptionConfig, decode_audio_file_to_16k_mono, decode_wav_stereo_16k,
     delete_model as delete_speech_files, diarize_segments, discover_external_speech_models,
     download_model as download_speech_files, find_model, format_timestamp, is_supported_audio_file,
-    language_label, models_for_language, normalize_speech_chunk, play_chime as play_speech_chime,
+    language_label, merge_continuation_segments, merge_into_paragraphs, models_for_language,
+    normalize_speech_chunk, play_chime as play_speech_chime,
 };
 use tokio::sync::mpsc;
 
@@ -1277,7 +1278,9 @@ impl SpeechManager {
         .await
         .context("transcription worker panicked")?;
 
-        let transcription = transcribe_res?;
+        let mut transcription = transcribe_res?;
+        // Diarization has labeled each segment, so same-speaker sentences can now be grouped.
+        merge_into_paragraphs(&mut transcription.segments);
 
         let saved_path = if let Some(project_root) = save_in_project_root {
             let _ = ensure_git_exclude_meetings(project_root);
@@ -1678,6 +1681,8 @@ impl SpeechManager {
                                     st.segments.extend(new_segs);
                                     st.segments
                                         .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                                    // Rejoin a sentence that a chunk boundary cut in two.
+                                    merge_continuation_segments(&mut st.segments);
                                     rewrite_due.then(|| (st.title.clone(), st.notes.clone(), st.segments.clone()))
                                 };
                                 if let Some((title, notes, all_segs)) = snapshot {
@@ -1724,6 +1729,7 @@ impl SpeechManager {
                             st.segments.extend(tail);
                             st.segments
                                 .sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+                            merge_continuation_segments(&mut st.segments);
                         }
                         (st.title.clone(), st.notes.clone(), st.segments.clone())
                     };
@@ -2084,6 +2090,7 @@ impl SpeechManager {
         // meetings separate speakers (`Other 1`, `Other 2`, ... on dual-channel calls, or
         // `Speaker 1`, `Speaker 2`, ... on single-channel room recordings) immediately on Stop.
         let settings_after = self.settings();
+        let mut rewrite_transcript = false;
         if settings_after.enable_diarization
             && segments.len() >= 2
             && let Some(ref wav_path) = audio_path
@@ -2134,38 +2141,43 @@ impl SpeechManager {
 
             if let Some(updated_segs) = diarized {
                 segments = updated_segs;
-                let audio_filename = audio_path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(str::to_string);
-                let tp = transcript_path.clone();
-                let title_w = title.clone();
-                let lang_w = language.clone();
-                let model_w = model_name.clone();
-                let notes_w = notes.clone();
-                let segs_w = segments.clone();
-                let io_lock = Arc::clone(&self.meeting_io_lock);
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    // Only overwrite if the meeting transcript still exists (don't resurrect a
-                    // meeting the user deleted while diarization was running).
-                    if !tp.is_file() {
-                        return Ok(());
-                    }
-                    write_live_meeting_markdown(
-                        &tp,
-                        &title_w,
-                        &lang_w,
-                        &model_w,
-                        source,
-                        audio_filename.as_deref(),
-                        &notes_w,
-                        &segs_w,
-                    )
-                })
-                .await;
+                rewrite_transcript = true;
             }
+        }
+        // With speakers settled, group each speaker's consecutive sentences into paragraphs.
+        rewrite_transcript |= merge_into_paragraphs(&mut segments);
+        if rewrite_transcript {
+            let audio_filename = audio_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            let tp = transcript_path.clone();
+            let title_w = title.clone();
+            let lang_w = language.clone();
+            let model_w = model_name.clone();
+            let notes_w = notes.clone();
+            let segs_w = segments.clone();
+            let io_lock = Arc::clone(&self.meeting_io_lock);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                // Only overwrite if the meeting transcript still exists (don't resurrect a
+                // meeting the user deleted while diarization was running).
+                if !tp.is_file() {
+                    return Ok(());
+                }
+                write_live_meeting_markdown(
+                    &tp,
+                    &title_w,
+                    &lang_w,
+                    &model_w,
+                    source,
+                    audio_filename.as_deref(),
+                    &notes_w,
+                    &segs_w,
+                )
+            })
+            .await;
         }
         let _io_guard = self.meeting_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !transcript_path.is_file() {

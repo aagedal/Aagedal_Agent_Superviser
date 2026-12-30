@@ -310,6 +310,8 @@ pub struct MainWindow {
     show_server_model_popover: bool,
     copied_url: bool,
     copied_url_gen: u64,
+    /// Bumped on every resize/move so only the last one in a burst writes settings to disk.
+    window_frame_gen: u64,
 }
 
 impl MainWindow {
@@ -354,6 +356,31 @@ impl MainWindow {
         } else {
             settings.update(cx, |view, cx| view.focus(window, cx));
         }
+
+        // Remember the window's size and place (and whether it was maximized or fullscreen) for
+        // the next launch. Resizing fires this per frame, so write to disk once it settles.
+        cx.observe_window_bounds(window, |this, window, cx| {
+            let frame = crate::windows::main_window_frame(window.window_bounds());
+            if !this.backend.app.remember_main_window_frame(frame) {
+                return;
+            }
+            this.window_frame_gen = this.window_frame_gen.wrapping_add(1);
+            let frame_gen = this.window_frame_gen;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = this.update(cx, |this, _| {
+                    if this.window_frame_gen == frame_gen
+                        && let Err(e) = this.backend.app.save_main_window_frame()
+                    {
+                        tracing::warn!("saving main window frame: {e:#}");
+                    }
+                });
+            })
+            .detach();
+        })
+        .detach();
 
         // Keep the unified toolbar (model status, guard blocks, mode) live with backend events.
         // Uses trailing-edge coalescing so fast (<100ms) ProxyStats / LoadProgress completions
@@ -465,6 +492,7 @@ impl MainWindow {
             show_server_model_popover: false,
             copied_url: false,
             copied_url_gen: 0,
+            window_frame_gen: 0,
         }
     }
 
