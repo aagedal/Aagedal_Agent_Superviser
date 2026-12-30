@@ -42,6 +42,38 @@ impl SettingsWindow {
         )
     }
 
+    fn link_registration_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::link_registration::{self, Status};
+        let status = link_registration::cached_status();
+        let registered = status == Status::Registered;
+        let description = match &status {
+            Status::Registered => "Prompt links from browsers and other apps open a draft here.".to_string(),
+            Status::Elsewhere(other) => format!("Links currently open in {other}. Register to open them here instead."),
+            Status::NotRegistered => {
+                "Lets prompt links from browsers and other apps open a draft here. Nothing changes on your system until you click Register.".to_string()
+            }
+        };
+        kit::row(
+            "Open superviser:// links",
+            Some(description.into()),
+            Button::new("general-link-registration")
+                .small()
+                .label(if registered { "Unregister" } else { "Register" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match link_registration::set_registered(!registered) {
+                        Ok(()) => this.set_notice(
+                            if registered { "superviser:// links are no longer handled by this app." } else { "superviser:// links now open here." },
+                            false,
+                            cx,
+                        ),
+                        Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                    }
+                    cx.notify();
+                })),
+            p,
+        )
+    }
+
     pub(super) fn render_general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
@@ -132,6 +164,9 @@ impl SettingsWindow {
             })
             .when(is_chat_mode, |col| col.child(self.render_storage_section(p, cx)))
             .child(kit::section("Downloads", [self.download_connections_row(p, cx)], p))
+            .when(is_chat_mode && crate::link_registration::supported(), |col| {
+                col.child(kit::section("Prompt links", [self.link_registration_row(p, cx)], p))
+            })
             .when(autostart::is_supported(), |col| {
                 col.child(kit::section(
                     "Startup",

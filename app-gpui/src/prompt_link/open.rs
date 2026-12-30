@@ -9,30 +9,42 @@ use tokio::sync::mpsc;
 use crate::windows::AppGlobals;
 
 pub type LinkReceiver = mpsc::UnboundedReceiver<String>;
+pub type LinkSender = mpsc::UnboundedSender<String>;
+
+/// Sent instead of a link to bring up the main window (a second launch without links).
+pub const FOCUS: &str = "";
 
 /// Registers the OS open-URL handler and queues prompt links found among the command-line
-/// arguments. Call before `Application::run`, then hand the receiver to [`listen`].
-pub fn register(app: &gpui_kit::Application) -> LinkReceiver {
+/// arguments. Call before `Application::run`, then hand the receiver to [`listen`]. The sender
+/// also takes links forwarded by later launches (and [`FOCUS`]).
+pub fn register(app: &gpui_kit::Application) -> (LinkSender, LinkReceiver) {
     let (tx, rx) = mpsc::unbounded_channel();
     for link in super::links_in_args(std::env::args().skip(1)) {
         let _ = tx.send(link);
     }
+    let url_tx = tx.clone();
     app.on_open_urls(move |urls| {
         for url in urls {
             // Other URLs (e.g. files dropped on the Dock icon) aren't ours.
             if super::is_prompt_link(&url) {
-                let _ = tx.send(url);
+                let _ = url_tx.send(url);
             }
         }
     });
-    rx
+    (tx, rx)
 }
 
 /// Handles queued and future prompt links. Call once `AppGlobals` is set.
 pub fn listen(mut rx: LinkReceiver, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Some(url) = rx.recv().await {
-            cx.update(|cx| deliver(&url, cx));
+            cx.update(|cx| {
+                if url == FOCUS {
+                    crate::reopen_primary_window(cx);
+                } else if super::is_prompt_link(&url) {
+                    deliver(&url, cx);
+                }
+            });
         }
     })
     .detach();

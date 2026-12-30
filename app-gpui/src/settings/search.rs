@@ -24,6 +24,8 @@ pub(super) enum Shown {
     ChatOnly,
     /// Only where launch at login is supported.
     AutostartOnly,
+    /// Chat mode on Linux and Windows, where Settings registers the link handler.
+    LinkRegistrationOnly,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +73,7 @@ pub(super) const SEARCH_ITEMS: &[SearchItem] = &[
     item("Pull request alerts", "notifications notify pr ci github merge", T::General, R::None, S::ChatOnly),
     item("Delete old tool-call output", "storage disk space cleanup clean up free space shrink chats sessions transcripts tool output", T::General, R::None, S::ChatOnly),
     item("Parallel connections", "download speed faster model downloads connections segments slow", T::General, R::None, S::Always),
+    item("Open superviser:// links", "prompt links url scheme protocol handler register xdg browser", T::General, R::None, S::LinkRegistrationOnly),
     item("Open at login", "startup launch boot autostart login menu bar", T::General, R::None, S::AutostartOnly),
     item("Setup guide", "onboarding getting started wizard first run help", T::General, R::None, S::Always),
     // Models
@@ -131,6 +134,7 @@ pub(super) fn search(query: &str, chat_mode: bool, autostart: bool) -> Vec<&'sta
             Shown::Always => true,
             Shown::ChatOnly => chat_mode,
             Shown::AutostartOnly => autostart,
+            Shown::LinkRegistrationOnly => chat_mode && crate::link_registration::supported(),
         })
         .filter_map(|(ix, it)| {
             let title = it.title.to_lowercase();

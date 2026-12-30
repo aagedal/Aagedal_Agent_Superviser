@@ -32,5 +32,6 @@ pub mod quant;
 pub mod runtime;
 pub mod sandbox;
 pub mod secrets;
+pub mod single_instance;
 pub mod splash;
 pub mod updates;
