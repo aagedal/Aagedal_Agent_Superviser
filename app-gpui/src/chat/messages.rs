@@ -1805,7 +1805,8 @@ impl ChatWindow {
                                                                     cx.notify();
                                                                 }))
                                                                 .child(format!(
-                                                                    "… {omitted} more lines — Show all {total_lines} lines"
+                                                                    "… {omitted} more line{} — Show all {total_lines} lines",
+                                                                    if omitted == 1 { "" } else { "s" }
                                                                 )),
                                                         )
                                                         .when(can_open_diff_drawer, |row| {
@@ -2599,8 +2600,9 @@ impl ChatWindow {
                                                             .text_color(p.muted)
                                                             .truncate()
                                                             .child(format!(
-                                                                "{} slides  ·  {} theme  ·  presentations/{}",
+                                                                "{} slide{}  ·  {} theme  ·  presentations/{}",
                                                                 deck.slide_count,
+                                                                if deck.slide_count == 1 { "" } else { "s" },
                                                                 deck.theme.label(),
                                                                 deck.filename
                                                             )),

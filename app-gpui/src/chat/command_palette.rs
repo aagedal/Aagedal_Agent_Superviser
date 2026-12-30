@@ -314,7 +314,7 @@ impl ChatWindow {
             922,
         );
         push_action(
-            if self.show_info_panel { "Hide Workspace Inspector" } else { "Show Workspace Inspector" },
+            if self.show_info_panel { "Hide Workspace Dock" } else { "Show Workspace Dock" },
             Some("Toggle workspace status, Git, tasks & context inspector"),
             Some("⌘I"),
             IconName::PanelRight,

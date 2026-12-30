@@ -2499,7 +2499,7 @@ impl ChatWindow {
                                                 Button::new(("git-file-disc-no", fi))
                                                     .ghost()
                                                     .xsmall()
-                                                    .label("Keep")
+                                                    .label("Cancel")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         if let Some(GitPanel::Commit {
                                                             confirm_discard,
@@ -3283,7 +3283,7 @@ impl ChatWindow {
                                                 .xsmall()
                                                 .primary()
                                                 .disabled(self.pr_watch_busy)
-                                                .label("Start Watching")
+                                                .label("Start watching")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.start_pr_watch(None, true, cx);
                                                 })),
@@ -3589,7 +3589,7 @@ impl ChatWindow {
                                             Button::new("prw-open-fix-thread")
                                                 .xsmall()
                                                 .ghost()
-                                                .label("Open Fix Thread →")
+                                                .label("Open fix thread →")
                                                 .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.git_panel = None;
                                                     this.open_session(

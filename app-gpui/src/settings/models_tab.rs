@@ -4414,9 +4414,17 @@ impl SettingsWindow {
                             ),
                     )
                     .child(div().text_xs().text_color(p.muted).child(match idle_unload {
-                        Some(m) => format!(
-                            "Unloads any idle model after {m} minutes to free memory (saving its conversation first when enabled)."
-                        ),
+                        Some(m) => {
+                            let after = if m >= 60 && m % 60 == 0 {
+                                let h = m / 60;
+                                format!("{h} hour{}", if h == 1 { "" } else { "s" })
+                            } else {
+                                format!("{m} minute{}", if m == 1 { "" } else { "s" })
+                            };
+                            format!(
+                                "Unloads any idle model after {after} to free memory (saving its conversation first when enabled)."
+                            )
+                        }
                         None => "Models stay loaded until unloaded manually or another model needs room.".into(),
                     }))
                     .when(idle_unload.is_some(), |card| {
@@ -5151,7 +5159,13 @@ impl SettingsWindow {
 
         let right_meta: Option<(String, Hsla)> = if in_available_view {
             if discovered > 0 {
-                Some((format!("{visible_count} models"), p.muted))
+                Some((
+                    format!(
+                        "{visible_count} model{}",
+                        if visible_count == 1 { "" } else { "s" }
+                    ),
+                    p.muted,
+                ))
             } else {
                 Some(("Latest".into(), p.good))
             }
@@ -5551,7 +5565,7 @@ impl SettingsWindow {
                         row.child(
                             Button::new((id_prefix, 6usize))
                                 .small()
-                                .label("Use Latest")
+                                .label("Use latest")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Err(e) =
                                         this.backend.app.set_subscription_model(provider, None)
@@ -5848,7 +5862,7 @@ impl SettingsWindow {
                                                     .ghost()
                                                     .xsmall()
                                                     .disabled(!is_shown)
-                                                    .label("Use Latest")
+                                                    .label("Use latest")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         let sel = superviser_backend::CloudModelSelection::latest(
                                                             fid_latest.clone(),

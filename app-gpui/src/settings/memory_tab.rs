@@ -1167,7 +1167,7 @@ impl SettingsWindow {
                                 Button::new("proj-mem-open-global")
                                     .ghost()
                                     .small()
-                                    .label("Edit Global Memory →")
+                                    .label("Edit global memory →")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_tab(SettingsTab::Memory, window, cx);
                                     })),

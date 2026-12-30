@@ -1856,7 +1856,7 @@ impl ChatWindow {
                     })
                     .hover(move |d| d.bg(p.accent.opacity(0.14)))
                     .tooltip(|w, cx| {
-                        Tooltip::new("Drag to resize workspace panel (double-click to reset)")
+                        Tooltip::new("Drag to resize the Workspace Dock (double-click to reset)")
                             .build(w, cx)
                     })
                     .on_mouse_down(
@@ -1976,7 +1976,7 @@ impl ChatWindow {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
-                                            .tooltip("Close workspace panel (Esc)")
+                                            .tooltip("Close Workspace Dock (Esc)")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.close_right_dock(window, cx);
                                             })),

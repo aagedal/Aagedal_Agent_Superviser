@@ -5165,8 +5165,9 @@ impl ChatWindow {
                                         .text_color(p.muted)
                                         .flex_shrink_0()
                                         .child(format!(
-                                            "{} slides · {}",
+                                            "{} slide{} · {}",
                                             deck.slide_count,
+                                            if deck.slide_count == 1 { "" } else { "s" },
                                             deck.theme.label()
                                         )),
                                 ),

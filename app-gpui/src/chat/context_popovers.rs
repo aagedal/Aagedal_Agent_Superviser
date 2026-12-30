@@ -1091,7 +1091,11 @@ impl ChatWindow {
                                 let session_line = if session_metrics.steps > m.steps {
                                     let mut s_parts = vec![
                                         format!("{} steps", session_metrics.steps),
-                                        format!("{} tools", session_metrics.tool_calls),
+                                        format!(
+                                            "{} tool{}",
+                                            session_metrics.tool_calls,
+                                            if session_metrics.tool_calls == 1 { "" } else { "s" }
+                                        ),
                                         format!(
                                             "{} total",
                                             format_duration_ms(session_metrics.elapsed_ms)

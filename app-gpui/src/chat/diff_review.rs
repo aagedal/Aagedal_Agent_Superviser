@@ -1054,7 +1054,7 @@ impl DiffListView {
                                             Button::new(("diff-file-revert-yes", fi))
                                                 .xsmall()
                                                 .danger()
-                                                .label("Discard file?")
+                                                .label("Discard file")
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
                                                     chat_rev_yes.update(cx, |this, cx| {

@@ -618,7 +618,7 @@ impl SettingsWindow {
                                     Button::new("about-open-release")
                                         .primary()
                                         .small()
-                                        .label("Open Release Page ↗")
+                                        .label("Open release page ↗")
                                         .on_click(move |_, _, _| {
                                             if let Err(e) = files::open_url(&html_url_fallback) {
                                                 tracing::warn!("opening release URL failed: {e:#}");

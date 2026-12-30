@@ -1772,7 +1772,7 @@ impl ChatWindow {
                                                     .child({
                                                         let btn = Button::new("diff-scope-chat")
                                                             .xsmall()
-                                                            .label("This Chat");
+                                                            .label("This chat");
                                                         let btn = if scope == DiffScope::ThisChat {
                                                             btn.primary()
                                                         } else {

@@ -459,7 +459,7 @@ impl ChatWindow {
                         } else {
                             None
                         },
-                        thread_link_label: Some("Open Fix Thread →".into()),
+                        thread_link_label: Some("Open fix thread →".into()),
                     });
                     let active_matches = self.active_session.as_deref() == Some(session_id.as_str());
                     if active_matches {

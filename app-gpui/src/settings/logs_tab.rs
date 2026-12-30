@@ -400,7 +400,7 @@ impl SettingsWindow {
                             .ghost()
                             .small()
                             .icon(IconName::FolderOpen)
-                            .label("Open Logs Folder")
+                            .label("Open logs folder")
                             .tooltip(logs_dir.display().to_string())
                             .on_click(|_, _, cx| {
                                 open_logs_folder(cx);
@@ -710,7 +710,7 @@ impl SettingsWindow {
                     Button::new("logs-empty-open-folder")
                         .small()
                         .icon(IconName::FolderOpen)
-                        .label("Open Logs Folder")
+                        .label("Open logs folder")
                         .on_click(|_, _, cx| {
                             open_logs_folder(cx);
                         }),

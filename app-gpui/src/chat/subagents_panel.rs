@@ -645,7 +645,7 @@ impl ChatWindow {
                                     Button::new("subagent-back-parent")
                                         .xsmall()
                                         .primary()
-                                        .label("← Back to Parent")
+                                        .label("← Back to parent")
                                         .tooltip("Return to split view or parent chat (⌘⇧↑)")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.step_back_subagent(window, cx);

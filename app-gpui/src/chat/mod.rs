@@ -4477,7 +4477,10 @@ impl ChatWindow {
                                                         .px_1()
                                                         .text_size(px(10.0))
                                                         .text_color(p.muted)
-                                                        .child(format!("… +{diff_snippet_more} more changed line(s)")),
+                                                        .child(format!(
+                                                            "… +{diff_snippet_more} more changed line{}",
+                                                            if diff_snippet_more == 1 { "" } else { "s" }
+                                                        )),
                                                 )
                                             }),
                                     )
@@ -11225,9 +11228,9 @@ impl Render for ChatWindow {
                                                 .hover(move |d| d.bg(p.hover))
                                                 .tooltip(move |w, cx| {
                                                     Tooltip::new(if open {
-                                                        "Hide Workspace Panel (⌘I)"
+                                                        "Hide Workspace Dock (⌘I)"
                                                     } else {
-                                                        "Show Workspace Panel (⌘I)"
+                                                        "Show Workspace Dock (⌘I)"
                                                     })
                                                     .build(w, cx)
                                                 })
