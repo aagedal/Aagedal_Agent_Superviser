@@ -1531,7 +1531,7 @@ impl Launch {
                     // Seatbelt profile (`$HOME` read-allowlist, `process-info*` restriction,
                     // `env_clear()` allowlist, single-provider auth carve-out, privacy opt-out
                     // flags, SHA-256 binary drift check, and zero-MITM CONNECT egress proxy).
-                    let spec = providers::acp_command(provider).with_context(|| {
+                    let mut spec = providers::acp_command(provider).with_context(|| {
                         if providers::cli_binary(provider).is_some() {
                             provider.adapter_missing_hint().to_string()
                         } else {
@@ -1570,6 +1570,25 @@ impl Launch {
 
                     let use_seatbelt =
                         cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists();
+                    if use_seatbelt && providers::npx_adapter_package(&spec).is_some() {
+                        // The sandbox keeps npm's npx cache read-only, so a newly pinned adapter
+                        // must be installed (or a half-finished install repaired) out here first,
+                        // and then runs directly rather than through `npx`.
+                        if providers::npx_adapter_needs_install(&spec) {
+                            app.bus.emit(AppEvent::Acp(AcpEvent::Starting {
+                                project: project.id.clone(),
+                                text: format!(
+                                    "Downloading the {} adapter (one-time, a few hundred MB; this can take several minutes)…",
+                                    provider.label()
+                                ),
+                            }));
+                        }
+                        let npx_spec = spec.clone();
+                        spec = tokio::task::spawn_blocking(move || {
+                            providers::prepare_npx_adapter(&npx_spec)
+                        })
+                        .await??;
+                    }
                     let mut cmd = if use_seatbelt {
                         let stem = format!(
                             "sub-{}-{}",

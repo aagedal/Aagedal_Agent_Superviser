@@ -1200,6 +1200,177 @@ fn pinned_acp_package(env_var: &str, default_pkg: &str) -> String {
         .unwrap_or_else(|| default_pkg.to_string())
 }
 
+/// The npm package an `npx --yes <package>` ACP command runs, if it is one.
+pub fn npx_adapter_package(spec: &AcpCommandSpec) -> Option<&str> {
+    if !spec.via_npx {
+        return None;
+    }
+    match spec.args.as_slice() {
+        [yes, pkg] if yes == "--yes" => Some(pkg.as_str()),
+        _ => None,
+    }
+}
+
+/// npm's npx cache directory for `package` (`<npm cache>/_npx/<hash>`), hashed the way
+/// `libnpmexec` does: the first 16 hex digits of the SHA-512 of the package spec as given.
+pub fn npx_cache_dir_for(npm_cache: &Path, package: &str) -> PathBuf {
+    use sha2::{Digest, Sha512};
+    let digest = hex::encode(Sha512::digest(package.as_bytes()));
+    npm_cache.join("_npx").join(&digest[..16])
+}
+
+fn npm_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("npm_config_cache")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".npm")))
+}
+
+/// Package name of an npm spec (`@scope/name@1.2.3` → `@scope/name`).
+fn npm_package_name(spec: &str) -> &str {
+    let search_from = usize::from(spec.starts_with('@'));
+    match spec[search_from..].find('@') {
+        Some(i) => &spec[..search_from + i],
+        None => spec,
+    }
+}
+
+/// Whether an npx cache install of `package` finished: the package itself is present and every
+/// installed dependency directory has its `package.json`. npm writes a package's files before
+/// its manifest, so an interrupted install leaves a directory without one, which npx still
+/// treats as installed (a truncated 400 MB `claude` binary once made Claude fail to start).
+fn npx_install_is_complete(install_dir: &Path, package: &str) -> bool {
+    let modules = install_dir.join("node_modules");
+    if !modules.join(npm_package_name(package)).join("package.json").is_file() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&modules) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || !entry.path().is_dir() {
+            continue;
+        }
+        let packages: Vec<PathBuf> = if name.starts_with('@') {
+            std::fs::read_dir(entry.path())
+                .map(|scoped| scoped.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+                .unwrap_or_default()
+        } else {
+            vec![entry.path()]
+        };
+        if packages.iter().any(|p| !p.join("package.json").is_file()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The executable entry of an installed npm package: its `bin` (the one named after the
+/// package when there are several), resolved inside `node_modules/<name>`.
+fn installed_package_bin(install_dir: &Path, package: &str) -> Option<PathBuf> {
+    let name = npm_package_name(package);
+    let pkg_dir = install_dir.join("node_modules").join(name);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(pkg_dir.join("package.json")).ok()?).ok()?;
+    let rel = match manifest.get("bin")? {
+        Value::String(s) => s.clone(),
+        Value::Object(bins) => {
+            let short = name.rsplit('/').next().unwrap_or(name);
+            bins.get(short)
+                .or_else(|| bins.values().next())?
+                .as_str()?
+                .to_string()
+        }
+        _ => return None,
+    };
+    let bin = pkg_dir.join(rel);
+    bin.is_file().then_some(bin)
+}
+
+/// Whether [`prepare_npx_adapter`] will have to download `spec`'s adapter (missing or broken).
+pub fn npx_adapter_needs_install(spec: &AcpCommandSpec) -> bool {
+    let Some(package) = npx_adapter_package(spec) else {
+        return false;
+    };
+    npm_cache_dir().is_none_or(|cache| {
+        !npx_install_is_complete(&npx_cache_dir_for(&cache, package), package)
+    })
+}
+
+/// Makes sure the pinned `npx` ACP adapter in `spec` is fully installed in npm's npx cache,
+/// installing it (outside any sandbox) when missing or left half-installed, and returns a
+/// command that runs the installed adapter directly, without `npx`. Other specs come back as is.
+///
+/// The macOS Seatbelt profile keeps `~/.npm/_npx` read-only so a harness cannot rewrite the
+/// tools it runs. That stops `npx` from installing a newly pinned adapter inside it (EPERM,
+/// which npm reports as "root-owned files"), and even with the adapter cached, `npx` itself
+/// stalls in the sandbox before starting it. Blocks while npm downloads (a few hundred MB for
+/// Claude's, once).
+pub fn prepare_npx_adapter(spec: &AcpCommandSpec) -> anyhow::Result<AcpCommandSpec> {
+    use anyhow::Context as _;
+    let Some(package) = npx_adapter_package(spec) else {
+        return Ok(spec.clone());
+    };
+    let cache = npm_cache_dir().ok_or_else(|| anyhow::anyhow!("no home directory for npm's cache"))?;
+    let install_dir = npx_cache_dir_for(&cache, package);
+    if npx_install_is_complete(&install_dir, package) {
+        return direct_adapter_command(&install_dir, package);
+    }
+    if install_dir.exists() {
+        tracing::warn!("removing incomplete npx install of {package} at {}", install_dir.display());
+        std::fs::remove_dir_all(&install_dir)
+            .with_context(|| format!("removing incomplete {}", install_dir.display()))?;
+    }
+    // `--package <spec>` hashes to the same cache directory as `npx --yes <spec>`; `node -e ""`
+    // installs without running the adapter.
+    let output = std::process::Command::new(&spec.program)
+        .args(["--yes", "--package", package, "--", "node", "-e", ""])
+        .env("PATH", seatbelt::login_path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("running {} to install {package}", spec.program.display()))?;
+    if !output.status.success() || !npx_install_is_complete(&install_dir, package) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
+        anyhow::bail!(
+            "Couldn't install {package} with npx ({}): {}",
+            output.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join(" / ")
+        );
+    }
+    direct_adapter_command(&install_dir, package)
+}
+
+fn direct_adapter_command(install_dir: &Path, package: &str) -> anyhow::Result<AcpCommandSpec> {
+    let bin = installed_package_bin(install_dir, package)
+        .ok_or_else(|| anyhow::anyhow!("{package} is installed but declares no runnable bin"))?;
+    // npm bins are usually `#!/usr/bin/env node` scripts; run those with node explicitly so a
+    // sanitized PATH can't miss it. Anything else (a native launcher) runs as is.
+    let is_node_script = std::fs::read(&bin)
+        .map(|b| b.starts_with(b"#!") && b.iter().take(128).copied().collect::<Vec<_>>().windows(4).any(|w| w == b"node"))
+        .unwrap_or(false);
+    let display = format!("{package} (installed)");
+    if is_node_script {
+        let node = seatbelt::find_binary("node")
+            .ok_or_else(|| anyhow::anyhow!("node was not found to run {package}"))?;
+        Ok(AcpCommandSpec {
+            program: node,
+            args: vec![bin.display().to_string()],
+            display,
+            via_npx: false,
+        })
+    } else {
+        Ok(AcpCommandSpec {
+            program: bin,
+            args: Vec::new(),
+            display,
+            via_npx: false,
+        })
+    }
+}
+
 /// Resolves the stdio ACP command for `provider` (native binary or pinned official ACP npm adapter).
 pub fn acp_command(provider: SubscriptionProvider) -> Option<AcpCommandSpec> {
     match provider {
@@ -2072,6 +2243,42 @@ pub fn launch_container_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn npx_cache_dir_matches_libnpmexec_hashing() {
+        // Directory names observed in a real `~/.npm/_npx` for these exact specs.
+        let cache = Path::new("/c");
+        assert_eq!(
+            npx_cache_dir_for(cache, "@agentclientprotocol/claude-agent-acp"),
+            Path::new("/c/_npx/d820eb7d96bc2600")
+        );
+        assert_eq!(
+            npx_cache_dir_for(cache, "@agentclientprotocol/claude-agent-acp@0.120.1"),
+            Path::new("/c/_npx/a5ee9a0457ed0d56")
+        );
+        assert_eq!(npm_package_name("@scope/pkg@1.2.3"), "@scope/pkg");
+        assert_eq!(npm_package_name("pkg@1"), "pkg");
+        assert_eq!(npm_package_name("@scope/pkg"), "@scope/pkg");
+    }
+
+    #[test]
+    fn detects_half_finished_npx_installs() {
+        let dir = std::env::temp_dir().join(format!("superviser-npx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let modules = dir.join("node_modules");
+        let pkg = "@scope/adapter@1.0.0";
+        assert!(!npx_install_is_complete(&dir, pkg));
+        std::fs::create_dir_all(modules.join("@scope/adapter")).unwrap();
+        std::fs::write(modules.join("@scope/adapter/package.json"), "{}").unwrap();
+        std::fs::create_dir_all(modules.join("dep")).unwrap();
+        std::fs::write(modules.join("dep/package.json"), "{}").unwrap();
+        assert!(npx_install_is_complete(&dir, pkg));
+        // A platform binary package whose manifest never got written.
+        std::fs::create_dir_all(modules.join("@vendor/sdk-darwin-arm64")).unwrap();
+        std::fs::write(modules.join("@vendor/sdk-darwin-arm64/claude"), "partial").unwrap();
+        assert!(!npx_install_is_complete(&dir, pkg));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn classifies_claude_auth_json_and_text() {

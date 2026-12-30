@@ -484,6 +484,8 @@ impl ChatWindow {
             AcpEvent::Starting { project, text } => {
                 if self.selected_project.as_deref() == Some(project.as_str()) {
                     self.starting_note = Some(text);
+                    // A new start attempt supersedes the previous attempt's error.
+                    self.sessions_error = None;
                     cx.notify();
                 }
             }

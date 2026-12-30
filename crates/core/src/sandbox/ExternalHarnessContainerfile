@@ -5,13 +5,15 @@
 # Runs on the `--internal` host-only network with `--no-dns` and `--read-only` rootfs:
 # all outbound HTTPS passes untouched (zero-MITM) through the host CONNECT egress proxy
 # relayed over `SSH_AUTH_SOCK` -> `127.0.0.1:8788`.
-FROM docker.io/library/debian:bookworm-slim
+# Node 22 (LTS) from the official image: Debian bookworm's own `nodejs` is 18, below what the
+# ACP adapters require (`claude-agent-acp` needs >= 22).
+FROM docker.io/library/node:22-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl git openssh-client less procps unzip xz-utils socat \
-      build-essential pkg-config python3 python3-pip python3-venv nodejs npm \
+      build-essential pkg-config python3 python3-pip python3-venv \
       ripgrep fd-find jq poppler-utils pandoc \
  && rm -rf /var/lib/apt/lists/*
 
@@ -29,7 +31,9 @@ RUN npm install -g \
       "@opencode/cli@${OPENCODE_VERSION}" \
  && npm cache clean --force
 
-RUN useradd --create-home --uid 1000 --shell /bin/bash agent \
+# The node image ships a `node` user at uid 1000; the harness runs as `agent` with that uid.
+RUN userdel --remove node \
+ && useradd --create-home --uid 1000 --shell /bin/bash agent \
  && install -d -o agent -g agent \
       /workspace \
       /home/agent/.claude \
