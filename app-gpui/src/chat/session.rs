@@ -2195,9 +2195,20 @@ impl ChatWindow {
         if paths.is_empty() {
             return;
         }
+        // Too-large or non-image files go into the draft by path when the agent can read them.
+        let (paths, diverted_errors) = self.divert_unattachable_paths(paths, window, cx);
+        if paths.is_empty() {
+            if !diverted_errors.is_empty() {
+                self.attach_notice = Some(diverted_errors.join(" · "));
+            }
+            cx.notify();
+            return;
+        }
         let remaining = MAX_IMAGES_PER_MESSAGE.saturating_sub(self.pending_images.len());
         if remaining == 0 {
-            self.attach_notice = Some(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+            let mut errors = diverted_errors;
+            errors.push(format!("Maximum {MAX_IMAGES_PER_MESSAGE} images per message."));
+            self.attach_notice = Some(errors.join(" · "));
             cx.notify();
             return;
         }
@@ -2228,6 +2239,7 @@ impl ChatWindow {
             let Ok((loaded, mut errors)) = rx.await else {
                 return;
             };
+            errors.splice(0..0, diverted_errors);
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.chat_gen != mine {
                     return;

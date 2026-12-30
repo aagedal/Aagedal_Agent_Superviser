@@ -94,6 +94,7 @@ mod info_panel;
 mod input;
 mod messages;
 mod minimap;
+mod path_fallback;
 mod presenter;
 mod queue_reorder;
 mod session;
@@ -9043,20 +9044,12 @@ impl Render for ChatWindow {
             .track_focus(&self.focus_handle)
             .key_context("ChatWindow")
             .can_drop(|value, _, _| {
-                value.downcast_ref::<ExternalPaths>().is_some_and(|paths| {
-                    paths.paths().iter().any(|path| {
-                        attachments::is_supported_image_path(path)
-                            || superviser_docs::is_supported_document_file(path)
-                            || superviser_speech::is_supported_audio_file(path)
-                    })
-                })
+                value
+                    .downcast_ref::<ExternalPaths>()
+                    .is_some_and(|paths| path_fallback::accepts_external_drop(paths.paths()))
             })
             .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-                if paths.paths().iter().any(|path| {
-                    attachments::is_supported_image_path(path)
-                        || superviser_docs::is_supported_document_file(path)
-                        || superviser_speech::is_supported_audio_file(path)
-                }) {
+                if path_fallback::accepts_external_drop(paths.paths()) {
                     style
                         .border_2()
                         .border_color(drop_accent)
