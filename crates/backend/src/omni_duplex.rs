@@ -526,24 +526,27 @@ async fn run_omni_decode_slice(
     }
 
     let mut raw = String::new();
-    let mut line_buf = String::new();
+    // Buffer raw bytes and decode only complete lines, so a multi-byte UTF-8 character
+    // split across network chunks isn't turned into replacement characters.
+    let mut line_buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         if stop_flag.load(Ordering::Acquire) {
             break;
         }
         let bytes = chunk?;
-        line_buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = line_buf.find('\n') {
-            let line = line_buf[..nl].trim().to_string();
-            line_buf.drain(..=nl);
-            if let Some(tok) = extract_omni_sse_token(&line) {
+        line_buf.extend_from_slice(&bytes);
+        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            if let Some(tok) = extract_omni_sse_token(line.trim()) {
                 raw.push_str(&tok);
             }
         }
     }
-    if !line_buf.trim().is_empty()
-        && let Some(tok) = extract_omni_sse_token(line_buf.trim())
+    let tail = String::from_utf8_lossy(&line_buf);
+    if !tail.trim().is_empty()
+        && let Some(tok) = extract_omni_sse_token(tail.trim())
     {
         raw.push_str(&tok);
     }

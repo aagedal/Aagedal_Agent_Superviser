@@ -472,7 +472,6 @@ impl ChatWindow {
                                     ..
                                 } => {
                                     if offer_confirm && !text.is_empty() {
-                                        this.maybe_play_voice_chime(ChimeKind::Uncertain);
                                         this.voice_live_pending_confirm =
                                             Some(VoicePendingConfirm {
                                                 text,
