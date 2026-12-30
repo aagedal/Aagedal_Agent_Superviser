@@ -352,6 +352,9 @@ pub(super) fn convert_workbook(path: &Path) -> anyhow::Result<Converted> {
 /// shown window still finishes quickly.
 const MAX_STREAMED_CELLS: usize = 2_000_000;
 
+/// A cell's display text and optional CSS class.
+type RenderedCell = (String, Option<&'static str>);
+
 /// The shown window of a streamed sheet plus its full extent.
 struct StreamedGrid {
     first_row: usize,
@@ -372,7 +375,7 @@ fn stream_sheet<'a>(
     let blank = || cell_display(&Data::Empty);
     // (row, col, value) for cells that may fall inside the window; rows arrive in order, so the
     // first cell's row is the top row, while the leftmost column is only known at the end.
-    let mut kept: Vec<(usize, usize, (String, Option<&'static str>))> = Vec::new();
+    let mut kept: Vec<(usize, usize, RenderedCell)> = Vec::new();
     let mut top: Option<usize> = None;
     let mut left = usize::MAX;
     let (mut bottom, mut right) = (0usize, 0usize);
