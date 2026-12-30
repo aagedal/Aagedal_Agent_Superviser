@@ -2070,6 +2070,14 @@ impl ChatWindow {
         }
     }
 
+    /// Takes keyboard focus back from the native HTML preview, so GPUI text fields get keys
+    /// again after the user clicked into the preview. Call on any mouse-down over GPUI content.
+    pub fn release_native_preview_keyboard_focus(&self) {
+        if let Ok(host) = self.html_preview_host.try_borrow() {
+            host.release_keyboard_focus();
+        }
+    }
+
     /// Runs initial workspace, provider, session, and Git probes once when the Chat view first
     /// becomes active, avoiding unnecessary startup work while launching in Server Mode.
     pub fn ensure_initialized(&mut self, cx: &mut Context<Self>) {

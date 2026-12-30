@@ -808,6 +808,19 @@ mod wry_host {
             {
                 let _ = wv.set_visible(false);
                 self.visible = false;
+                // A hidden WebView can stay the window's first responder; hand keys back to GPUI.
+                let _ = wv.focus_parent();
+            }
+        }
+
+        /// Gives keyboard focus back to the GPUI view after the user clicked into the WebView.
+        ///
+        /// Once the native WebView becomes the window's first responder, AppKit keeps sending it
+        /// every keystroke, even after a click on GPUI content: GPUI's view never asks to become
+        /// first responder on its own. Typing into a GPUI text field then only beeps.
+        pub(in super::super) fn release_keyboard_focus(&self) {
+            if let Some(wv) = self.webview.as_ref() {
+                let _ = wv.focus_parent();
             }
         }
 
@@ -864,6 +877,8 @@ mod fallback {
         }
 
         pub(in super::super) fn hide(&mut self) {}
+
+        pub(in super::super) fn release_keyboard_focus(&self) {}
 
         pub(in super::super) fn clear(&mut self) {}
     }

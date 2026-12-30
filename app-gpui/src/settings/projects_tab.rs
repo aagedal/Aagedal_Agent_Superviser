@@ -119,7 +119,7 @@ impl SettingsWindow {
                             })
                             .text_color(p.text)
                             .truncate()
-                            .child("All Projects"),
+                            .child("All projects"),
                     )
                     .child(
                         div()
@@ -457,7 +457,7 @@ impl SettingsWindow {
                                                     .text_lg()
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(p.text)
-                                                    .child("All Projects"),
+                                                    .child("All projects"),
                                             )
                                             .when(count > 0, |row| {
                                                 row.child(Tag::secondary().small().child(format!(
@@ -3287,7 +3287,7 @@ impl SettingsWindow {
                         div()
                             .text_xs()
                             .text_color(p.muted)
-                            .child("Custom shell commands shown at the top of the ▶ Run menu in Chat for this project, alongside auto-detected scripts (package.json, Cargo.toml, Makefile) and any global run commands configured under All Projects."),
+                            .child("Custom shell commands shown at the top of the ▶ Run menu in Chat for this project, alongside auto-detected scripts (package.json, Cargo.toml, Makefile) and any global run commands configured under All projects."),
                     )
                     .when(!scripts.is_empty(), |card| {
                         card.child(

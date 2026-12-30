@@ -1479,10 +1479,16 @@ impl Render for MainWindow {
             self.chat.read(cx).hide_native_preview();
         }
 
+        let chat_for_focus = self.chat.clone();
         v_flex()
             .size_full()
             .bg(p.bg)
             .text_color(p.text)
+            // A click on GPUI content takes keyboard focus back from the native HTML preview,
+            // or text fields (e.g. Settings → Memory) would only beep on macOS.
+            .capture_any_mouse_down(move |_, _, cx| {
+                chat_for_focus.read(cx).release_native_preview_keyboard_focus();
+            })
             .when(active_nav == NavView::Server, |root| {
                 root.child(self.render_server_toolbar(window, cx))
             })
