@@ -127,18 +127,16 @@ pub(super) fn row_body(content: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
-/// A group that starts folded: a clickable header with a chevron and a one-line summary,
-/// and the rows beneath it only while `open`.
-pub(super) fn folded_section(
+/// The clickable header of a folded group: a chevron, a title and a one-line summary.
+fn fold_header_row(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
     summary: impl Into<SharedString>,
     open: bool,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    rows: impl IntoIterator<Item = AnyElement>,
     p: Palette,
-) -> impl IntoElement {
-    let header = h_flex()
+) -> AnyElement {
+    h_flex()
         .id(id.into())
         .w_full()
         .px_4()
@@ -174,13 +172,39 @@ pub(super) fn folded_section(
                 .text_xs()
                 .text_color(p.muted)
                 .child(summary.into()),
-        );
+        )
+        .into_any_element()
+}
 
-    let mut items: Vec<AnyElement> = vec![header.into_any_element()];
+/// A group that starts folded: a clickable header with a chevron and a one-line summary,
+/// and the rows beneath it only while `open`.
+pub(super) fn folded_section(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    summary: impl Into<SharedString>,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    rows: impl IntoIterator<Item = AnyElement>,
+    p: Palette,
+) -> impl IntoElement {
+    let mut items = vec![fold_header_row(id, title, summary, open, on_toggle, p)];
     if open {
         items.extend(rows);
     }
     card(items, p)
+}
+
+/// Only the header of a folded group, as its own card, for pages whose folded content is
+/// a run of existing cards rather than rows. Render that content after it while `open`.
+pub(super) fn fold_header(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    summary: impl Into<SharedString>,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    p: Palette,
+) -> impl IntoElement {
+    card([fold_header_row(id, title, summary, open, on_toggle, p)], p)
 }
 
 /// A segmented choice: one small button per option, the selected one filled.

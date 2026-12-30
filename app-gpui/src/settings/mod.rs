@@ -532,6 +532,8 @@ pub struct SettingsWindow {
     general_more_appearance_open: bool,
     /// Safety → "Advanced: external harnesses" is unfolded.
     safety_advanced_open: bool,
+    /// Speech → "Advanced: transcription & meetings" is unfolded.
+    speech_advanced_open: bool,
     save_convs_saving: bool,
     projects_selection: ProjectsSelection,
     all_projects_draft: ProjectDefaults,
@@ -1256,6 +1258,7 @@ impl SettingsWindow {
             launch_at_login_saving: false,
             general_more_appearance_open: false,
             safety_advanced_open: false,
+            speech_advanced_open: false,
             save_convs_saving: false,
             projects_selection: initial_projects_selection,
             all_projects_draft: initial_project_defaults,
