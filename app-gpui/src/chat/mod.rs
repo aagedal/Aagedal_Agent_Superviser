@@ -538,6 +538,8 @@ pub struct ChatWindow {
     diff_expanded_files: HashSet<String>,
     diff_copied_path: Option<String>,
     diff_confirm_discard: Option<String>,
+    /// Workspace app slug awaiting delete confirmation in the Preview dock.
+    confirm_delete_project_app: Option<String>,
     diff_untruncated_files: HashSet<String>,
     diff_show_filter: bool,
     diff_split_view: bool,
@@ -1915,6 +1917,7 @@ impl ChatWindow {
             diff_expanded_files: HashSet::new(),
             diff_copied_path: None,
             diff_confirm_discard: None,
+            confirm_delete_project_app: None,
             diff_untruncated_files: HashSet::new(),
             diff_show_filter: false,
             diff_split_view: false,

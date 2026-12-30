@@ -3430,6 +3430,11 @@ impl ChatWindow {
                                         |(ai, app)| {
                                             let open_slug = app.slug.clone();
                                             let del_slug = app.slug.clone();
+                                            let arm_slug = app.slug.clone();
+                                            let confirming_delete = self
+                                                .confirm_delete_project_app
+                                                .as_deref()
+                                                == Some(app.slug.as_str());
                                             h_flex()
                                                 .id(("preview-ws-app", ai))
                                                 .w_full()
@@ -3505,21 +3510,55 @@ impl ChatWindow {
                                                                 }),
                                                         ),
                                                 )
-                                                .child(
-                                                    Button::new(("preview-ws-app-del", ai))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .icon(IconName::Trash)
-                                                        .tooltip("Delete workspace app")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.delete_project_app_ui(
-                                                                    del_slug.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
+                                                .when(!confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("preview-ws-app-del", ai))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Trash)
+                                                            .tooltip("Delete workspace app")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app =
+                                                                        Some(arm_slug.clone());
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
+                                                .when(confirming_delete, |row| {
+                                                    row.child(
+                                                        Button::new(("preview-ws-app-del-yes", ai))
+                                                            .danger()
+                                                            .xsmall()
+                                                            .label("Delete")
+                                                            .tooltip("Permanently delete this app's folder and saved state")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app = None;
+                                                                    this.delete_project_app_ui(
+                                                                        del_slug.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("preview-ws-app-del-no", ai))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .label("Cancel")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.confirm_delete_project_app = None;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                })
                                         },
                                     )),
                             )
