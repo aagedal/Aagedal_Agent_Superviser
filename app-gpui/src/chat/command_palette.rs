@@ -54,6 +54,7 @@ pub(super) enum PaletteAction {
     NextTurn,
     CycleToolVisibility,
     ToggleTurnStats,
+    ToggleBroadcast,
     ToggleSideChat,
     ClearSessionDivider,
     PopOutCurrentThread,
@@ -700,6 +701,19 @@ impl ChatWindow {
             818,
         );
         push_action(
+            if crate::broadcast::on() {
+                "Turn off broadcast mode"
+            } else {
+                "Turn on broadcast mode"
+            },
+            Some("Hide emails, IP addresses and keys on screen while sharing or streaming"),
+            None,
+            IconName::EyeOff,
+            "broadcast streaming screen share sharing presentation privacy hide mask redact secrets emails ip",
+            PaletteAction::ToggleBroadcast,
+            818,
+        );
+        push_action(
             if self.show_side_chat {
                 "Close Side chat (/btw)"
             } else {
@@ -1248,6 +1262,20 @@ impl ChatWindow {
             }
             PaletteAction::ToggleTurnStats => {
                 self.toggle_turn_stats(cx);
+                self.focus_composer(window, cx);
+            }
+            PaletteAction::ToggleBroadcast => {
+                let on = !crate::broadcast::on();
+                crate::broadcast::set(on, cx);
+                self.show_toast(
+                    if on {
+                        "Broadcast mode on: emails, IP addresses and keys are hidden on screen.".into()
+                    } else {
+                        "Broadcast mode off".into()
+                    },
+                    None,
+                    cx,
+                );
                 self.focus_composer(window, cx);
             }
             PaletteAction::ToggleSideChat => {

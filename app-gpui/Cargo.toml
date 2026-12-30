@@ -30,11 +30,17 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 wry = { version = "0.58", default-features = false, features = ["devtools"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# Registers the `superviser://` link handler under HKEY_CURRENT_USER (Settings → General).
+winreg = "0.56"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The tray's menu is a GTK menu on Linux; GTK must be initialised before it is built.
 gtk = "0.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData", "NSGeometry", "NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSGeometry", "NSString"] }
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "bitflags", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSCell", "NSControl", "NSDockTile", "NSImage", "NSImageView", "NSProgressIndicator", "NSResponder", "NSView"] }

@@ -243,9 +243,14 @@ pub(super) fn work_block_visible(block: &ChatBlock, visibility: ToolCallVisibili
     }
 }
 
+/// Longest assistant or status update (in characters) that counts as a short progress update,
+/// such as a background or sub-agent "still running" note.
+pub(super) const SHORT_UPDATE_CHARS: usize = 280;
+
 /// Computes whole-turn fold spans across `blocks` for completed multi-step turns (turns with
 /// intermediate assistant updates interleaved with tools, multiple separate work groups,
-/// superseded steered attempts, or any intermediate work in `Zen` mode).
+/// superseded steered attempts, any intermediate work in `Zen` mode, or only short progress
+/// updates — background and sub-agent notes — that the turn's final reply replaced).
 pub(super) fn derive_turn_folds(
     blocks: &[ChatBlock],
     is_busy: bool,
@@ -325,8 +330,11 @@ pub(super) fn derive_turn_folds(
 
         let mut tool_count = 0usize;
         let mut note_count = 0usize;
+        let mut status_count = 0usize;
         let mut work_groups = 0usize;
         let mut prev_was_work = false;
+        // Whether the span holds only short updates (no work, no long notes).
+        let mut only_short_updates = true;
         for b in span {
             let is_work = is_work_block(b);
             if is_work && !prev_was_work {
@@ -336,15 +344,30 @@ pub(super) fn derive_turn_folds(
             match b {
                 ChatBlock::ToolCall(_) => {
                     tool_count += 1;
+                    only_short_updates = false;
                 }
                 ChatBlock::Assistant { text, .. } if !text.trim().is_empty() => {
                     note_count += 1;
+                    only_short_updates &= text.trim().chars().count() <= SHORT_UPDATE_CHARS;
                 }
-                _ => {}
+                ChatBlock::Assistant { .. } => {}
+                ChatBlock::StatusNote { text, .. } => {
+                    status_count += 1;
+                    only_short_updates &= text.trim().chars().count() <= SHORT_UPDATE_CHARS;
+                }
+                _ => only_short_updates = false,
             }
+        }
+        // Short progress updates (e.g. "the sub-agent is still running") that a newer reply in
+        // the same turn replaced: fold them behind "Worked · N updates".
+        let stale_updates =
+            only_short_updates && final_assistant.is_some() && note_count + status_count > 0;
+        if stale_updates {
+            note_count += status_count;
         }
 
         let should_fold = cut_off_by_steer
+            || stale_updates
             || (visibility == ToolCallVisibility::Zen && (tool_count > 0 || note_count > 0))
             || (note_count > 0 && tool_count > 0)
             || work_groups >= 2;
@@ -514,6 +537,53 @@ mod tests {
         assert_eq!(folds[0].start, 1);
         assert_eq!(folds[0].end, 3);
         assert!(folds[0].label().starts_with("Cut off by a steer"));
+    }
+
+    #[test]
+    fn folds_short_updates_a_newer_reply_replaced() {
+        let note = |text: &str| ChatBlock::StatusNote {
+            text: text.into(),
+            is_error: false,
+        };
+        let blocks = vec![
+            user("Run the suite in the background", false),
+            assistant(1, "Started the test suite in a background sub-agent."),
+            note("Sub-agent still running (2m)"),
+            assistant(2, "Still waiting on the sub-agent…"),
+            assistant(3, "All 412 tests passed."),
+        ];
+        let folds = derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll);
+        assert_eq!(folds.len(), 1);
+        assert_eq!((folds[0].start, folds[0].end), (1, 4));
+        assert_eq!(folds[0].label(), "Worked · 3 updates");
+
+        // A long intermediate message is real content, not a progress note: keep it.
+        let long = "x".repeat(SHORT_UPDATE_CHARS + 1);
+        let blocks = vec![
+            user("Explain", false),
+            assistant(1, &long),
+            assistant(2, "Done."),
+        ];
+        assert!(derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll).is_empty());
+
+        // Nothing replaced them yet while the turn is live.
+        let blocks = vec![
+            user("Run it", false),
+            assistant(1, "Started."),
+            assistant(2, "Still running…"),
+        ];
+        assert!(derive_turn_folds(&blocks, true, ToolCallVisibility::ShowAll).is_empty());
+
+        // Error notes stay pinned.
+        let blocks = vec![
+            user("Run it", false),
+            ChatBlock::StatusNote {
+                text: "Sub-agent failed".into(),
+                is_error: true,
+            },
+            assistant(2, "It failed; here's why."),
+        ];
+        assert!(derive_turn_folds(&blocks, false, ToolCallVisibility::ShowAll).is_empty());
     }
 
     #[test]

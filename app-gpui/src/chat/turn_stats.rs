@@ -3,13 +3,42 @@
 //! When the built-in harness reports a turn's [`TurnMetrics`], they are pinned to that turn's
 //! final reply block so the transcript can show a quiet line such as
 //! `12.4k in · 3.1k cached · 812 out · 38.2 tok/s · 4.2s` beside the reply actions.
-//! Only fields the harness actually measured are shown. Stats live in memory for the session
-//! (they are not stored in chat history), so replies from earlier app runs show no footer.
+//! Only fields the harness actually measured are shown. The backend saves each turn's stats with
+//! the chat (keyed by the reply's message index), so footers survive restarts; the
+//! "Hide/Show token stats" choice is a setting.
 
 use super::*;
 
-/// Turn stats keyed by the final assistant block's id (block ids are never reused).
-pub(super) type TurnStatsMap = HashMap<usize, TurnMetrics>;
+/// Turn stats for the open chat.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TurnStatsMap {
+    /// Turns finished in this window, keyed by the final assistant block's id (block ids are
+    /// never reused): the reply may not know its message index yet.
+    live: HashMap<usize, TurnMetrics>,
+    /// Stats saved with the chat, keyed by the reply's message index.
+    saved: HashMap<usize, TurnMetrics>,
+}
+
+impl TurnStatsMap {
+    pub(super) fn clear(&mut self) {
+        self.live.clear();
+        self.saved.clear();
+    }
+
+    pub(super) fn set_saved(&mut self, saved: HashMap<usize, TurnMetrics>) {
+        self.saved = saved;
+    }
+
+    pub(super) fn insert_saved(&mut self, msg_index: usize, metrics: TurnMetrics) {
+        self.saved.insert(msg_index, metrics);
+    }
+
+    fn get(&self, block_id: usize, msg_index: Option<usize>) -> Option<&TurnMetrics> {
+        self.live
+            .get(&block_id)
+            .or_else(|| self.saved.get(&msg_index?))
+    }
+}
 
 /// The block that should carry stats for the turn that just ended: the last assistant reply
 /// with text after the most recent user prompt.
@@ -89,21 +118,28 @@ impl ChatWindow {
     /// Pins a finished turn's metrics to its final reply.
     pub(super) fn record_turn_stats(&mut self, metrics: &TurnMetrics) {
         if let Some(id) = turn_stats_anchor(&self.blocks) {
-            self.turn_stats.insert(id, metrics.clone());
+            self.turn_stats.live.insert(id, metrics.clone());
         }
     }
 
     /// Footer label and tooltip for an assistant block, when stats are known and shown.
-    pub(super) fn turn_stats_footer(&self, block_id: usize) -> Option<(String, String)> {
+    pub(super) fn turn_stats_footer(
+        &self,
+        block_id: usize,
+        msg_index: Option<usize>,
+    ) -> Option<(String, String)> {
         if !self.show_turn_stats || self.tool_visibility == turn_folding::ToolCallVisibility::Zen {
             return None;
         }
-        let m = self.turn_stats.get(&block_id)?;
+        let m = self.turn_stats.get(block_id, msg_index)?;
         Some((format_turn_stats(m)?, turn_stats_tooltip(m)))
     }
 
     pub(super) fn toggle_turn_stats(&mut self, cx: &mut Context<Self>) {
         self.show_turn_stats = !self.show_turn_stats;
+        if let Err(e) = self.backend.app.set_show_turn_stats(self.show_turn_stats) {
+            tracing::warn!("failed to save the token stats setting: {e:#}");
+        }
         self.show_toast(
             if self.show_turn_stats {
                 "Showing token stats under replies".into()

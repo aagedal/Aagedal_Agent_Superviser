@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme, ThemeMode};
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
@@ -25,6 +26,7 @@ use superviser_core::catalog::Role;
 use superviser_core::installed;
 
 use crate::backend::{Backend, MutexExt};
+use crate::download_meter::DownloadMeter;
 use crate::settings::SettingsTab;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
@@ -107,8 +109,10 @@ pub struct SetupWindow {
     project_name_input: Entity<InputState>,
     pending_core_folder_warning: Option<(std::path::PathBuf, String)>,
     _project_name_sub: Subscription,
-    downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
+    downloads: HashMap<String, (DownloadEvent, DownloadMeter)>,
     cancelling_downloads: HashSet<String>,
+    /// Downloads asked to pause whose paused event hasn't arrived yet.
+    pausing_downloads: HashSet<String>,
     last_progress_notify: Instant,
     progress_notify_pending: bool,
     error: Option<String>,
@@ -160,8 +164,8 @@ impl SetupWindow {
 
         let mut downloads = HashMap::new();
         for dl in backend.app.active_downloads() {
-            let baseline_done = dl.done;
-            downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
+            let meter = DownloadMeter::new(dl.done);
+            downloads.insert(dl.id.clone(), (dl, meter));
         }
 
         let initial_step = if backend.app.mode_chosen() {
@@ -203,6 +207,9 @@ impl SetupWindow {
                     AppEvent::Download(dl) => {
                         let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
+                        if dl.paused || terminal {
+                            this.pausing_downloads.remove(&dl.id);
+                        }
                         if terminal {
                             this.downloads.remove(&dl.id);
                             this.cancelling_downloads.remove(&dl.id);
@@ -216,13 +223,13 @@ impl SetupWindow {
                             this.progress_notify_pending = false;
                             cx.notify();
                         } else {
-                            let (started, baseline_done) = this
+                            let mut meter = this
                                 .downloads
-                                .get(&dl.id)
-                                .map(|(_, t, base)| (*t, *base))
-                                .unwrap_or_else(|| (Instant::now(), dl.done));
-                            this.downloads
-                                .insert(dl.id.clone(), (dl, started, baseline_done));
+                                .remove(&dl.id)
+                                .map(|(_, m)| m)
+                                .unwrap_or_else(|| DownloadMeter::new(dl.done));
+                            meter.record(dl.done);
+                            this.downloads.insert(dl.id.clone(), (dl, meter));
                             this.schedule_progress_notify(cx);
                         }
                     }
@@ -264,6 +271,7 @@ impl SetupWindow {
             _project_name_sub: project_name_sub,
             downloads,
             cancelling_downloads: HashSet::new(),
+            pausing_downloads: HashSet::new(),
             last_progress_notify: Instant::now(),
             progress_notify_pending: false,
             error: None,
@@ -631,21 +639,23 @@ impl SetupWindow {
         }
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mut active: Vec<(DownloadEvent, Instant, u64)> =
+        let mut active: Vec<(DownloadEvent, DownloadMeter)> =
             self.downloads.values().cloned().collect();
         active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
         Some(
             v_flex()
                 .gap_2()
-                .children(active.into_iter().enumerate().map(|(i, (dl, started, baseline_done))| {
+                .children(active.into_iter().enumerate().map(|(i, (dl, meter))| {
                     let pct = if dl.total > 0 {
                         ((dl.done as f64 / dl.total as f64) * 100.0).clamp(0.0, 100.0)
                     } else {
                         0.0
                     };
-                    let eta = format_eta(dl.done, dl.total, started, baseline_done);
-                    let progress_text = if dl.total > 0 {
+                    let eta = meter.summary(dl.done, dl.total);
+                    let progress_text = if dl.paused {
+                        crate::download_meter::paused_status(&dl.name, dl.done, dl.total)
+                    } else if dl.total > 0 {
                         format!(
                             "Downloading {} — {} / {} ({:.0}%){eta}",
                             dl.name,
@@ -663,6 +673,10 @@ impl SetupWindow {
                         format!("Starting download of {}…", dl.name)
                     };
                     let dl_id = dl.id.clone();
+                    let pause_id = dl.id.clone();
+                    let pausing = self.pausing_downloads.contains(&dl.id);
+                    let can_pause = dl.paused || self.backend.app.can_pause_download(&dl.id);
+                    let paused = dl.paused;
                     v_flex()
                         .p_3()
                         .gap_2()
@@ -677,12 +691,44 @@ impl SetupWindow {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .id(("setup-dl-status", i))
                                         .flex_1()
                                         .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .child(progress_text),
+                                        .child(progress_text)
+                                        .when_some(meter.rate_tooltip(), |el, tip| {
+                                            el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                        }),
                                 )
+                                .when(can_pause, |row| {
+                                    row.child(
+                                        Button::new(("setup-pause-dl", i))
+                                            .flex_shrink_0()
+                                            .small()
+                                            .disabled(pausing)
+                                            .label(if paused {
+                                                "Resume"
+                                            } else if pausing {
+                                                "Pausing…"
+                                            } else {
+                                                "Pause"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if paused {
+                                                    if let Err(e) =
+                                                        this.backend.app.resume_download(&pause_id)
+                                                    {
+                                                        this.error = Some(format!("{e:#}"));
+                                                    }
+                                                } else {
+                                                    this.pausing_downloads.insert(pause_id.clone());
+                                                    this.backend.app.pause_download(&pause_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child({
                                     let is_cancelling = self.cancelling_downloads.contains(&dl_id);
                                     Button::new(("setup-cancel-dl", i))
@@ -983,8 +1029,8 @@ impl Render for SetupWindow {
         let downloading_model = self
             .downloads
             .values()
-            .find(|(d, _, _)| is_chat_model_download(&d.id))
-            .map(|(d, _, _)| d.name.clone());
+            .find(|(d, _)| is_chat_model_download(&d.id))
+            .map(|(d, _)| d.name.clone());
 
         if !mode_chosen {
             let top_pick = picks.first().cloned();
@@ -2402,25 +2448,3 @@ impl Render for SetupWindow {
     }
 }
 
-pub(crate) fn format_eta(
-    done: u64,
-    total: u64,
-    started: Instant,
-    baseline_done: u64,
-) -> String {
-    let elapsed = started.elapsed().as_secs_f64();
-    let delta = done.saturating_sub(baseline_done);
-    if elapsed < 2.0 || delta == 0 || total <= done {
-        return String::new();
-    }
-    let rate = delta as f64 / elapsed;
-    if !rate.is_finite() || rate <= 0.0 {
-        return String::new();
-    }
-    let secs = ((total - done) as f64 / rate).round() as u64;
-    if secs < 60 {
-        format!(" · ~{secs}s left")
-    } else {
-        format!(" · ~{}m {}s left", secs / 60, secs % 60)
-    }
-}

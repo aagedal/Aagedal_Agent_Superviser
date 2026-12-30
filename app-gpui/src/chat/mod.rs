@@ -1577,6 +1577,7 @@ impl ChatWindow {
             let snap = terminal_output_snapshot.clone();
             cx.new(|cx| terminal_drawer::TerminalOutputView::new(chat_ent, snap, cx))
         };
+        let show_turn_stats = backend.app.show_turn_stats();
         let mut this = Self {
             backend,
             focus_handle,
@@ -1657,7 +1658,7 @@ impl ChatWindow {
             acp_usage_updated_this_turn: false,
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
-            turn_stats: HashMap::new(),
+            turn_stats: Default::default(),
             chat_mode: if initial_desk_mode {
                 ChatMode::Desk
             } else {
@@ -2044,7 +2045,7 @@ impl ChatWindow {
             expanded_work_groups: HashSet::new(),
             expanded_cli_groups: HashSet::new(),
             tool_visibility: turn_folding::ToolCallVisibility::ShowAll,
-            show_turn_stats: true,
+            show_turn_stats,
             expanded_turn_folds: HashSet::new(),
             expanded_user_prompts: HashSet::new(),
             visible_turn_window: Some(turn_folding::DEFAULT_VISIBLE_TURNS),
@@ -10892,8 +10893,33 @@ impl Render for ChatWindow {
                                                 .text_sm()
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .truncate()
-                                                .child(active_title),
+                                                .child(crate::broadcast::shown_string(&active_title)),
                                         )
+                                        .when(crate::broadcast::on(), |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .id("broadcast-pill")
+                                                    .flex_shrink_0()
+                                                    .gap_1()
+                                                    .px_2()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(p.warn.opacity(0.16))
+                                                    .border_1()
+                                                    .border_color(p.warn.opacity(0.5))
+                                                    .text_color(p.warn)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .cursor_pointer()
+                                                    .child(Icon::new(IconName::EyeOff).size(px(11.0)))
+                                                    .child("Broadcasting")
+                                                    .tooltip(|w, cx| {
+                                                        Tooltip::new("Emails, IP addresses and keys are hidden on screen. Click to turn off.")
+                                                            .build(w, cx)
+                                                    })
+                                                    .on_click(|_, _, cx| crate::broadcast::set(false, cx)),
+                                            )
+                                        })
                                         .when_some(
                                             self.pending_approvals_by_session.iter().find_map(
                                                 |(sid, reqs)| {

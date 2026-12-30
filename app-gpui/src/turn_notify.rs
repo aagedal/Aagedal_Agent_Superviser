@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, App, Entity};
 use serde_json::Value;
-use superviser_backend::notify::{TurnAlertKind, send_system_notification};
+use superviser_backend::notify::{NotifyTarget, TurnAlertKind, send_system_notification_to};
 use superviser_backend::{AcpEvent, AppEvent, ChatEvent, EventMask, UserQuestionItem};
 
 use crate::backend::Backend;
@@ -209,11 +209,15 @@ pub fn start(backend: &Arc<Backend>, cx: &mut App) {
                     return;
                 }
                 let (title, project_name) = thread_title(&app, &alert, &views, cx);
-                send_system_notification(
+                send_system_notification_to(
                     &title,
                     project_name.as_deref(),
                     &alert.body,
                     alert.kind == TurnAlertKind::Failed,
+                    Some(NotifyTarget {
+                        project_id: alert.project.clone(),
+                        session_id: alert.session.clone(),
+                    }),
                 );
             });
         }

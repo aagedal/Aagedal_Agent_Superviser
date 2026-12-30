@@ -99,6 +99,8 @@ pub enum ChatEvent {
     },
     /// Per-turn latency, throughput, token, and estimated USD cost telemetry.
     Metrics { chat: String, metrics: entropy::TurnMetrics },
+    /// A finished turn's metrics were saved with the chat for the reply at `msg_index`.
+    TurnStats { chat: String, msg_index: usize, metrics: entropy::TurnMetrics },
     /// Informational status notice (e.g. automatic context compaction).
     Notice { chat: String, text: String },
     /// Shared task checklist updated by Entropy's `tasks` tool.
@@ -123,6 +125,8 @@ pub struct DownloadEvent {
     pub total: u64,
     pub finished: bool,
     pub error: Option<String>,
+    /// Paused by the user: partial files are kept and Resume continues where it stopped.
+    pub paused: bool,
 }
 
 /// Live hands-free Voice Live assistant events emitted by `SpeechManager`.

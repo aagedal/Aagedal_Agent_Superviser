@@ -231,6 +231,15 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.open_thread_by_id(thread_id, window, cx) {
+            return false;
+        }
+        self.prefill_from_prompt_link(prompt.to_string(), warnings.to_vec(), window, cx);
+        true
+    }
+
+    /// Opens a listed thread by id (unless it's already open); `false` if it isn't listed.
+    fn open_thread_by_id(&mut self, thread_id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some((project_id, session_id, engine)) = self
             .sessions
             .iter()
@@ -245,8 +254,36 @@ impl ChatWindow {
         if !already_open {
             self.open_session(project_id, session_id, engine, window, cx);
         }
-        self.prefill_from_prompt_link(prompt.to_string(), warnings.to_vec(), window, cx);
         true
+    }
+
+    /// A click on a desktop notification about a thread: open it, waiting a little for the
+    /// thread list when the click launched the app.
+    pub fn open_thread_from_notification(
+        &mut self,
+        thread_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_thread_by_id(&thread_id, window, cx) {
+            return;
+        }
+        let deadline = Instant::now() + THREAD_WAIT;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(THREAD_POLL).await;
+                let done = this
+                    .update_in(cx, |this, window, cx| {
+                        this.open_thread_by_id(&thread_id, window, cx)
+                            || Instant::now() >= deadline
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Puts the link's prompt in the composer, or holds it for confirmation when the composer

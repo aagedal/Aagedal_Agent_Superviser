@@ -433,11 +433,18 @@ impl ChatWindow {
                     window.is_window_active(),
                     viewing_same_thread,
                 ) {
-                    superviser_backend::notify::send_system_notification(
+                    superviser_backend::notify::send_system_notification_to(
                         &title,
                         Some(&format!("PR #{pr_number}")),
                         &body,
                         is_error,
+                        Some(superviser_backend::notify::NotifyTarget {
+                            project_id: Some(project_id.clone()),
+                            session_id: target_session_id
+                                .clone()
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or_else(|| session_id.clone()),
+                        }),
                     );
                 }
 
@@ -1061,6 +1068,18 @@ impl ChatWindow {
                     self.session_metrics.accumulate(&metrics);
                     self.record_turn_stats(&metrics);
                     self.last_turn_metrics = Some(metrics);
+                    cx.notify();
+                }
+            }
+            ChatEvent::TurnStats {
+                chat,
+                msg_index,
+                metrics,
+            } => {
+                if self.engine == ChatEngine::Builtin
+                    && self.active_session.as_deref() == Some(chat.as_str())
+                {
+                    self.turn_stats.insert_saved(msg_index, metrics);
                     cx.notify();
                 }
             }

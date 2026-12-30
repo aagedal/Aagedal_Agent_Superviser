@@ -539,7 +539,7 @@ pub(super) fn render_shared_session_row(
     };
 
     let hover_tooltip = (is_hovered && !is_renaming && !confirming_del && !is_menu_open).then(|| {
-        let title: SharedString = display_title.clone().into();
+        let title: SharedString = crate::broadcast::shown(&display_title);
         let mut bits = vec![s.project_name.clone()];
         if let Some(m) = s.model_name.as_deref().filter(|m| !m.is_empty()) {
             bits.push(m.to_string());
@@ -1068,7 +1068,7 @@ pub(super) fn render_shared_session_row(
                                     gpui_kit::FontWeight::NORMAL
                                 })
                                 .truncate()
-                                .child(display_title.clone()),
+                                .child(crate::broadcast::shown_string(&display_title)),
                         )
                         .when_some(wt_compact, |row, br| {
                             let short_br = br.strip_prefix("as/").unwrap_or(&br).to_string();
@@ -1266,7 +1266,7 @@ pub(super) fn render_shared_session_row(
                         } else {
                             gpui_kit::FontWeight::MEDIUM
                         })
-                        .child(display_title.clone())
+                        .child(crate::broadcast::shown_string(&display_title))
                         .into_any_element()
                 });
         } else {
@@ -1298,7 +1298,7 @@ pub(super) fn render_shared_session_row(
                                 gpui_kit::FontWeight::MEDIUM
                             })
                             .truncate()
-                            .child(display_title.clone())
+                            .child(crate::broadcast::shown_string(&display_title))
                             .into_any_element()
                     })
                     .child(status_right),

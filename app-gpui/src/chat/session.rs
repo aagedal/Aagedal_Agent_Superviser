@@ -1334,6 +1334,7 @@ impl ChatWindow {
                 HashSet<usize>,
                 bool,
                 HashMap<usize, superviser_backend::TurnCitations>,
+                HashMap<usize, TurnMetrics>,
             );
             type LoadResult = (
                 Option<Instant>,
@@ -1382,7 +1383,7 @@ impl ChatWindow {
                                 .into_iter()
                                 .map(|t| (t.msg_index, t))
                                 .collect();
-                        (subagents, checkpoints, can_redo, citations_by_msg)
+                        (subagents, checkpoints, can_redo, citations_by_msg, HashMap::new())
                     })
                     .await
                     .ok();
@@ -1416,13 +1417,15 @@ impl ChatWindow {
                                     .into_iter()
                                     .map(|t| (t.msg_index, t))
                                     .collect();
+                            let turn_stats: HashMap<usize, TurnMetrics> =
+                                app.turn_stats.list(&pid, &sid).into_iter().collect();
                             Ok((
                                 busy_since,
                                 Some(chat),
                                 approvals,
                                 reconcile,
                                 true,
-                                Some((subagents, checkpoints, can_redo, citations_by_msg)),
+                                Some((subagents, checkpoints, can_redo, citations_by_msg, turn_stats)),
                             ))
                         }
                         Err(e) => Err(format!("{e:#}")),
@@ -1473,13 +1476,14 @@ impl ChatWindow {
                         did_load_session,
                         loaded_meta,
                     )) => {
-                        if let Some((subagents, checkpoints, can_redo, citations_by_msg)) =
+                        if let Some((subagents, checkpoints, can_redo, citations_by_msg, turn_stats)) =
                             loaded_meta
                         {
                             this.subagents = subagents;
                             this.checkpoints = checkpoints;
                             this.can_redo = can_redo;
                             this.citations_by_msg = citations_by_msg;
+                            this.turn_stats.set_saved(turn_stats);
                         }
                         if let Some(provider) = this.engine.subscription() {
                             this.provider_auth_needed.insert(provider, false);

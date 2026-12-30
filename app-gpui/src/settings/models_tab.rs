@@ -6257,7 +6257,7 @@ fn variant_display_rank(
     model: &CatalogModel,
     installed: &[installed::InstalledModel],
     loaded: &[superviser_backend::LoadedModel],
-    downloads: &HashMap<String, (DownloadEvent, Instant, u64)>,
+    downloads: &HashMap<String, (DownloadEvent, crate::download_meter::DownloadMeter)>,
 ) -> (u8, u8) {
     let local = find_installed_variant(model, installed);
     let loaded_state = local

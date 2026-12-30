@@ -11,6 +11,69 @@ use super::*;
 use crate::theme::{ColorScheme, ThemeConfig, ThemePreset};
 
 impl SettingsWindow {
+    fn download_connections_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.backend.app.download_connections();
+        let options = [1usize, 2, 4, 8].map(|n| (n, SharedString::from(n.to_string()), None));
+        kit::row(
+            "Parallel connections",
+            Some(
+                "Model files over 256 MB download in several pieces at once, which is usually faster. Use 1 if downloads fail on your network. Applies to new and resumed downloads."
+                    .into(),
+            ),
+            kit::segmented(
+                "general-download-connections",
+                options,
+                current,
+                {
+                    let view = cx.entity().downgrade();
+                    move |n, _, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if let Err(e) = this.backend.app.set_download_connections(n) {
+                                this.set_notice(format!("{e:#}"), true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                p,
+            ),
+            p,
+        )
+    }
+
+    fn link_registration_row(&self, p: crate::theme::Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::link_registration::{self, Status};
+        let status = link_registration::cached_status();
+        let registered = status == Status::Registered;
+        let description = match &status {
+            Status::Registered => "Prompt links from browsers and other apps open a draft here.".to_string(),
+            Status::Elsewhere(other) => format!("Links currently open in {other}. Register to open them here instead."),
+            Status::NotRegistered => {
+                "Lets prompt links from browsers and other apps open a draft here. Nothing changes on your system until you click Register.".to_string()
+            }
+        };
+        kit::row(
+            "Open superviser:// links",
+            Some(description.into()),
+            Button::new("general-link-registration")
+                .small()
+                .label(if registered { "Unregister" } else { "Register" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match link_registration::set_registered(!registered) {
+                        Ok(()) => this.set_notice(
+                            if registered { "superviser:// links are no longer handled by this app." } else { "superviser:// links now open here." },
+                            false,
+                            cx,
+                        ),
+                        Err(e) => this.set_notice(format!("{e:#}"), true, cx),
+                    }
+                    cx.notify();
+                })),
+            p,
+        )
+    }
+
     pub(super) fn render_general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
@@ -93,13 +156,17 @@ impl SettingsWindow {
                 ))
                 .child(kit::section(
                     "Notifications",
-                    std::iter::once(self.turn_notification_row(p, cx)).chain(
-                        self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx),
-                    ),
+                    std::iter::once(self.turn_notification_row(p, cx))
+                        .chain(self.pr_notification_rows(pr_on, pr_unfocused, pr_other_thread, p, cx))
+                        .chain(self.notification_permission_row(pr_on, p, cx)),
                     p,
                 ))
             })
             .when(is_chat_mode, |col| col.child(self.render_storage_section(p, cx)))
+            .child(kit::section("Downloads", [self.download_connections_row(p, cx)], p))
+            .when(is_chat_mode && crate::link_registration::supported(), |col| {
+                col.child(kit::section("Prompt links", [self.link_registration_row(p, cx)], p))
+            })
             .when(autostart::is_supported(), |col| {
                 col.child(kit::section(
                     "Startup",
@@ -422,6 +489,9 @@ impl SettingsWindow {
                             if let Err(e) = this.backend.app.set_turn_notifications(level) {
                                 this.set_notice(format!("{e:#}"), true, cx);
                             } else {
+                                if level != TurnNotifications::Off {
+                                    crate::native_notify::request_permission();
+                                }
                                 cx.notify();
                             }
                         });
@@ -431,6 +501,34 @@ impl SettingsWindow {
             ),
             p,
         )
+    }
+
+    /// When macOS has notifications turned off for the app while some are switched on here.
+    fn notification_permission_row(
+        &self,
+        pr_on: bool,
+        p: crate::theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use superviser_backend::notify::TurnNotifications;
+        let any_on = pr_on || self.backend.app.turn_notifications() != TurnNotifications::Off;
+        if !any_on || !crate::native_notify::permission_denied() {
+            return None;
+        }
+        Some(kit::row(
+            "Notifications are turned off",
+            Some(
+                "macOS has notifications turned off for Agent Superviser, so none of these will show. Allow them in System Settings → Notifications."
+                    .into(),
+            ),
+            Button::new("open-notification-settings")
+                .xsmall()
+                .label("Open System Settings")
+                .on_click(cx.listener(|_, _, _, cx| {
+                    crate::native_notify::open_system_settings(cx);
+                })),
+            p,
+        ))
     }
 
     fn pr_notification_rows(
@@ -477,6 +575,9 @@ impl SettingsWindow {
                             ) {
                                 this.set_notice(format!("{e:#}"), true, cx);
                             } else {
+                                if *checked {
+                                    crate::native_notify::request_permission();
+                                }
                                 cx.notify();
                             }
                         })),

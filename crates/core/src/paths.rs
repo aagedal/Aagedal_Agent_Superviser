@@ -287,6 +287,11 @@ impl Paths {
         self.knowledge().join("citations")
     }
 
+    /// Per-turn token stats saved with built-in harness chats.
+    pub fn turn_stats_dir(&self) -> PathBuf {
+        self.data.join("turn_stats")
+    }
+
     /// Local speech-to-text models (Whisper GGML, Parakeet ONNX, Silero VAD) and settings.
     pub fn speech(&self) -> PathBuf {
         self.data.join("speech")

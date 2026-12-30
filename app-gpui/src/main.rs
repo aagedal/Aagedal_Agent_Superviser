@@ -13,11 +13,15 @@ mod automations_view;
 mod backend;
 mod chat;
 mod design;
+mod download_meter;
 mod format;
 mod learn;
 mod learn_view;
 mod main_window;
 mod memory_alert;
+mod native_notify;
+mod broadcast;
+mod link_registration;
 mod prompt_link;
 mod settings;
 mod setup;
@@ -245,6 +249,52 @@ pub fn apply_app_menus(mode: AppMode, cx: &mut gpui_kit::App) {
     cx.set_menus(menus);
 }
 
+/// Brings up the primary window for the active mode (clicking the app icon, or a second launch).
+pub(crate) fn reopen_primary_window(cx: &mut gpui_kit::App) {
+    if !cx.has_global::<AppGlobals>() {
+        return;
+    }
+    let app = cx.global::<AppGlobals>().backend.app.clone();
+    if app.needs_setup() {
+        open_setup(cx);
+    } else {
+        match app.mode() {
+            AppMode::Chat => open_chat(None, cx),
+            AppMode::Server => open_settings(Some(crate::settings::SettingsTab::Status), cx),
+        }
+    }
+}
+
+/// On Linux and Windows a second launch (e.g. a clicked `superviser://` link) hands its links
+/// to the running app and exits; macOS's LaunchServices already routes them to the running app.
+#[cfg(not(target_os = "macos"))]
+fn claim_single_instance(tray_only: bool) -> Option<superviser_core::single_instance::Primary> {
+    use superviser_core::single_instance::{self, Start};
+    let links = crate::prompt_link::links_in_args(std::env::args().skip(1));
+    let run_dir = match superviser_core::paths::Paths::new() {
+        Ok(paths) => paths.data.join("run"),
+        Err(e) => {
+            tracing::warn!("single-instance check skipped: {e:#}");
+            return None;
+        }
+    };
+    match single_instance::start(&run_dir, &links, !tray_only) {
+        Ok(Start::Primary(primary)) => Some(primary),
+        Ok(Start::Forwarded) => {
+            tracing::info!("Agent Superviser is already running; handed over to it");
+            std::process::exit(0);
+        }
+        Ok(Start::Unreachable(e)) => {
+            eprintln!("Agent Superviser is already running but didn't respond: {e:#}");
+            std::process::exit(1);
+        }
+        Err(e) => {
+            tracing::warn!("single-instance check skipped: {e:#}");
+            None
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -253,6 +303,8 @@ fn main() {
         .init();
 
     let tray_only = std::env::args().any(|a| a == "--tray-only");
+    #[cfg(not(target_os = "macos"))]
+    let single_instance = claim_single_instance(tray_only);
     let backend = Backend::new().expect("initializing Agent Superviser backend");
 
     // Stop model servers cleanly if killed via SIGTERM / SIGINT (e.g. Activity Monitor / Ctrl+C).
@@ -280,23 +332,21 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .with_quit_mode(QuitMode::Explicit);
     // `superviser://` prompt links: register before `run` so a link that launches the app is kept.
-    let prompt_links = crate::prompt_link::open::register(&app);
+    let (prompt_link_tx, prompt_links) = crate::prompt_link::open::register(&app);
+    #[cfg(not(target_os = "macos"))]
+    if let Some(primary) = single_instance {
+        let tx = prompt_link_tx.clone();
+        primary.serve(move |message| {
+            let _ = tx.send(match message {
+                superviser_core::single_instance::Message::Focus => crate::prompt_link::open::FOCUS.to_string(),
+                superviser_core::single_instance::Message::Link(link) => link,
+            });
+        });
+    }
+    drop(prompt_link_tx);
     // Reopening the app (e.g. clicking the app icon from Spotlight/Finder/Dock) brings up
     // the primary window for the active mode.
-    app.on_reopen(|cx| {
-        if !cx.has_global::<AppGlobals>() {
-            return;
-        }
-        let app = cx.global::<AppGlobals>().backend.app.clone();
-        if app.needs_setup() {
-            open_setup(cx);
-        } else {
-            match app.mode() {
-                AppMode::Chat => open_chat(None, cx),
-                AppMode::Server => open_settings(Some(crate::settings::SettingsTab::Status), cx),
-            }
-        }
-    });
+    app.on_reopen(reopen_primary_window);
     app.run(move |cx| {
             set_app_display_name();
             gpui_kit::init(cx);
@@ -382,6 +432,7 @@ fn main() {
                 icon_refresh_gen: 0,
             });
             crate::memory_alert::start(&backend, cx);
+            crate::native_notify::install(cx);
             crate::turn_notify::start(&backend, cx);
 
             // Closing the last window hides the Dock icon while keeping the menu bar app alive.
@@ -440,7 +491,7 @@ fn main() {
                 let mut last_tray_update_version = tray_update_key(&tray_app);
                 while let Some(event) = event_rx.recv().await {
                     if let AppEvent::Download(dl) = event.as_ref() {
-                        if dl.finished || dl.error.is_some() {
+                        if dl.finished || dl.error.is_some() || dl.paused {
                             active_downloads.remove(&dl.id);
                         } else if dl.total > 0 {
                             active_downloads.insert(dl.id.clone(), (dl.done, dl.total));
@@ -528,6 +579,9 @@ fn main() {
                             }
                         }
                         AppEvent::PrWatch(superviser_backend::PrWatchEvent::Notification {
+                            project_id,
+                            session_id,
+                            target_session_id,
                             pr_number,
                             title,
                             body,
@@ -546,13 +600,21 @@ fn main() {
                                 let body = body.clone();
                                 let pr_number = *pr_number;
                                 let is_error = *is_error;
+                                let target = superviser_backend::notify::NotifyTarget {
+                                    project_id: Some(project_id.clone()),
+                                    session_id: target_session_id
+                                        .clone()
+                                        .filter(|t| !t.is_empty())
+                                        .unwrap_or_else(|| session_id.clone()),
+                                };
                                 cx.update(|cx| {
                                     if cx.windows().is_empty() {
-                                        superviser_backend::notify::send_system_notification(
+                                        superviser_backend::notify::send_system_notification_to(
                                             &title,
                                             Some(&format!("PR #{pr_number}")),
                                             &body,
                                             is_error,
+                                            Some(target),
                                         );
                                     }
                                 });
@@ -593,6 +655,7 @@ fn main() {
                             TrayAction::OpenChat(project) => open_chat(project, cx),
                             TrayAction::OpenSettings(tab) => open_settings(tab, cx),
                             TrayAction::OpenAutomations => crate::windows::open_automations(cx),
+                            TrayAction::ToggleBroadcast => crate::broadcast::set(!crate::broadcast::on(), cx),
                             TrayAction::OpenSetup => open_setup(cx),
                             TrayAction::OpenAbout => open_about(cx),
                             TrayAction::CopyApiUrl => {

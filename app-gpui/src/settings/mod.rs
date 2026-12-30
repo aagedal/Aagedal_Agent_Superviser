@@ -79,7 +79,7 @@ use superviser_core::{opencode, runtime, secrets, updates};
 use superviser_guard::Verdict;
 
 use crate::backend::{Backend, MutexExt};
-use crate::setup::format_eta;
+use crate::download_meter::DownloadMeter;
 use crate::theme::{gib, palette, whole_gib};
 use crate::windows::{
     AppGlobals, choose_file, choose_folder, choose_save_path, close_settings_overlay, open_chat,
@@ -489,8 +489,10 @@ pub struct SettingsWindow {
     setting_up_moeshift: HashSet<String>,
     fetched_addons: HashMap<String, Result<superviser_backend::CompanionAddons, String>>,
     installed_companions: HashMap<String, InstalledCompanions>,
-    downloads: HashMap<String, (DownloadEvent, Instant, u64)>,
+    downloads: HashMap<String, (DownloadEvent, DownloadMeter)>,
     cancelling_downloads: HashSet<String>,
+    /// Downloads asked to pause whose paused event hasn't arrived yet.
+    pausing_downloads: HashSet<String>,
     pending_load: Option<PendingLoad>,
     confirm_delete_model: Option<String>,
     deleting_models: HashSet<String>,
@@ -1062,8 +1064,8 @@ impl SettingsWindow {
         let initial_launch_at_login = backend.app.settings.lock_or_recover().launch_at_login;
         let mut downloads = HashMap::new();
         for dl in backend.app.active_downloads() {
-            let baseline_done = dl.done;
-            downloads.insert(dl.id.clone(), (dl, Instant::now(), baseline_done));
+            let meter = DownloadMeter::new(dl.done);
+            downloads.insert(dl.id.clone(), (dl, meter));
         }
 
         // Live updates from shared backend EventBus (filtered to exclude chat/ACP streaming).
@@ -1090,6 +1092,9 @@ impl SettingsWindow {
                     AppEvent::Download(dl) => {
                         let dl = dl.clone();
                         let terminal = dl.finished || dl.error.is_some();
+                        if dl.paused || terminal {
+                            this.pausing_downloads.remove(&dl.id);
+                        }
                         if terminal {
                             this.downloads.remove(&dl.id);
                             this.cancelling_downloads.remove(&dl.id);
@@ -1104,13 +1109,13 @@ impl SettingsWindow {
                             this.last_progress_notify = Instant::now();
                             cx.notify();
                         } else {
-                            let (started, baseline_done) = this
+                            let mut meter = this
                                 .downloads
-                                .get(&dl.id)
-                                .map(|(_, t, base)| (*t, *base))
-                                .unwrap_or_else(|| (Instant::now(), dl.done));
-                            this.downloads
-                                .insert(dl.id.clone(), (dl, started, baseline_done));
+                                .remove(&dl.id)
+                                .map(|(_, m)| m)
+                                .unwrap_or_else(|| DownloadMeter::new(dl.done));
+                            meter.record(dl.done);
+                            this.downloads.insert(dl.id.clone(), (dl, meter));
                             this.schedule_progress_notify(cx);
                         }
                     }
@@ -1248,6 +1253,7 @@ impl SettingsWindow {
             installed_companions: HashMap::new(),
             downloads,
             cancelling_downloads: HashSet::new(),
+            pausing_downloads: HashSet::new(),
             pending_load: None,
             confirm_delete_model: None,
             deleting_models: HashSet::new(),
@@ -5482,7 +5488,7 @@ impl SettingsWindow {
         }
         let is_dark = cx.theme().mode == ThemeMode::Dark;
         let p = palette(is_dark);
-        let mut active: Vec<(DownloadEvent, Instant, u64)> =
+        let mut active: Vec<(DownloadEvent, DownloadMeter)> =
             self.downloads.values().cloned().collect();
         active.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
@@ -5495,16 +5501,21 @@ impl SettingsWindow {
                 .bg(p.panel)
                 .border_b_1()
                 .border_color(p.line)
-                .children(active.into_iter().enumerate().map(|(i, (dl, started, baseline_done))| {
+                .children(active.into_iter().enumerate().map(|(i, (dl, meter))| {
                     let pct = if dl.total > 0 {
                         ((dl.done as f64 / dl.total as f64) * 100.0).clamp(0.0, 100.0)
                     } else {
                         0.0
                     };
-                    let eta = format_eta(dl.done, dl.total, started, baseline_done);
+                    let eta = meter.summary(dl.done, dl.total);
                     let dl_id = dl.id.clone();
+                    let pause_id = dl.id.clone();
                     let cancelling = self.cancelling_downloads.contains(&dl.id);
-                    let status_text = if dl.total == 0 {
+                    let pausing = self.pausing_downloads.contains(&dl.id);
+                    let can_pause = dl.paused || self.backend.app.can_pause_download(&dl.id);
+                    let status_text = if dl.paused {
+                        crate::download_meter::paused_status(&dl.name, dl.done, dl.total)
+                    } else if dl.total == 0 {
                         if dl.done > 0 {
                             format!(
                                 "Downloading {} — {}…",
@@ -5532,13 +5543,45 @@ impl SettingsWindow {
                                 .gap_2()
                                 .child(
                                     div()
+                                        .id(("dl-status", i))
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .child(status_text),
+                                        .child(status_text)
+                                        .when_some(meter.rate_tooltip(), |el, tip| {
+                                            el.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                        }),
                                 )
+                                .when(can_pause, |row| {
+                                    row.child(
+                                        Button::new(("pause-dl", i))
+                                            .small()
+                                            .flex_shrink_0()
+                                            .disabled(cancelling || pausing)
+                                            .label(if dl.paused {
+                                                "Resume"
+                                            } else if pausing {
+                                                "Pausing…"
+                                            } else {
+                                                "Pause"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if dl.paused {
+                                                    if let Err(e) =
+                                                        this.backend.app.resume_download(&pause_id)
+                                                    {
+                                                        this.set_notice(format!("{e:#}"), true, cx);
+                                                    }
+                                                } else {
+                                                    this.pausing_downloads.insert(pause_id.clone());
+                                                    this.backend.app.pause_download(&pause_id);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
                                 .child(
                                     div().flex_shrink_0().child(
                                         Button::new(("cancel-dl", i))

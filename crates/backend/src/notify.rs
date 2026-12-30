@@ -124,6 +124,22 @@ impl App {
             .turn_notifications
     }
 
+    /// Whether finished replies show the per-turn token stats footer (on by default).
+    pub fn show_turn_stats(&self) -> bool {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_turn_stats
+    }
+
+    pub fn set_show_turn_stats(&self, show: bool) -> anyhow::Result<()> {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .show_turn_stats = show;
+        self.save_settings()
+    }
+
     pub fn set_turn_notifications(&self, value: TurnNotifications) -> anyhow::Result<()> {
         self.settings
             .lock()
@@ -133,15 +149,71 @@ impl App {
     }
 }
 
+/// The chat thread a notification is about, so clicking it can open that thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyTarget {
+    /// Known for most events; the app can also find the thread by session id alone.
+    pub project_id: Option<String>,
+    pub session_id: String,
+}
+
+/// A sanitized notification handed to a [`set_native_notifier`] sender.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeNotification {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub body: String,
+    pub critical: bool,
+    pub target: Option<NotifyTarget>,
+}
+
+/// Sends a notification natively; returns `false` to fall back to the built-in sender.
+pub type NativeNotifier = Box<dyn Fn(NativeNotification) -> bool + Send + Sync>;
+
+static NATIVE_NOTIFIER: std::sync::OnceLock<NativeNotifier> = std::sync::OnceLock::new();
+
+/// Installs a native sender (e.g. macOS `UNUserNotificationCenter` in the app bundle, which
+/// supports clicks). Without one, or when it declines, notifications go through AppleScript
+/// (macOS) or `notify-send` (Linux). Only the first call has an effect.
+pub fn set_native_notifier(notifier: NativeNotifier) {
+    let _ = NATIVE_NOTIFIER.set(notifier);
+}
+
 /// Dispatches an OS desktop notification asynchronously on a detached thread.
 pub fn send_system_notification(title: &str, subtitle: Option<&str>, body: &str, critical: bool) {
-    let title = sanitize_notification_text(title, MAX_TITLE_CHARS);
+    send_system_notification_to(title, subtitle, body, critical, None);
+}
+
+/// Like [`send_system_notification`], about a chat thread: where notifications support clicks,
+/// clicking opens it.
+pub fn send_system_notification_to(
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    critical: bool,
+    target: Option<NotifyTarget>,
+) {
+    // Broadcast mode masks before truncating, so a cut can't leave half a secret visible.
+    use crate::broadcast::shown;
+    let title = sanitize_notification_text(&shown(title), MAX_TITLE_CHARS);
     let subtitle = subtitle
-        .map(|s| sanitize_notification_text(s, MAX_SUBTITLE_CHARS))
+        .map(|s| sanitize_notification_text(&shown(s), MAX_SUBTITLE_CHARS))
         .filter(|s| !s.is_empty());
-    let body = sanitize_notification_text(body, MAX_BODY_CHARS);
+    let body = sanitize_notification_text(&shown(body), MAX_BODY_CHARS);
     if title.is_empty() && body.is_empty() {
         return;
+    }
+    if let Some(native) = NATIVE_NOTIFIER.get() {
+        let sent = native(NativeNotification {
+            title: title.clone(),
+            subtitle: subtitle.clone(),
+            body: body.clone(),
+            critical,
+            target,
+        });
+        if sent {
+            return;
+        }
     }
 
     std::thread::spawn(move || {

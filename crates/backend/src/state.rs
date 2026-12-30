@@ -134,6 +134,8 @@ impl DownloadCleanupGuard {
     fn cleanup(&self) {
         self.app.downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
         self.app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.app.resumable_downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.app.pausing_downloads.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
     }
 }
 
@@ -315,6 +317,14 @@ pub enum StartupModelPolicy {
     /// Automatically load a specific installed model by its installed ID.
     Specific { model_id: String },
 }
+
+fn default_download_connections() -> usize {
+    superviser_core::hub_segments::DEFAULT_CONNECTIONS
+}
+
+/// The `download_connections` setting, read by [`App::hub`] (which has no `&self`).
+static DOWNLOAD_CONNECTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(superviser_core::hub_segments::DEFAULT_CONNECTIONS);
 
 fn default_true() -> bool {
     true
@@ -634,6 +644,12 @@ pub struct Settings {
     /// Which chat turn events raise a desktop notification (default: off).
     #[serde(default)]
     pub turn_notifications: crate::notify::TurnNotifications,
+    /// Whether finished replies show the per-turn token stats footer (default: on).
+    #[serde(default = "default_true")]
+    pub show_turn_stats: bool,
+    /// Connections a large model file downloads over (1 = a single stream).
+    #[serde(default = "default_download_connections")]
+    pub download_connections: usize,
     /// Opt-in OS desktop notifications for watched PR events (CI failures, passes, merges).
     /// Off by default.
     #[serde(default)]
@@ -723,6 +739,8 @@ impl Default for Settings {
             pr_watch_default_merge_method: crate::git::PrMergeMethod::Squash,
             pr_watch_default_max_fix_attempts: 3,
             turn_notifications: crate::notify::TurnNotifications::default(),
+            show_turn_stats: true,
+            download_connections: default_download_connections(),
             pr_system_notifications: false,
             pr_notify_when_unfocused: true,
             pr_notify_in_other_thread: true,
@@ -1427,6 +1445,12 @@ pub struct App {
     pub downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Latest progress snapshot of every in-flight download, for newly opened windows.
     active_downloads: Mutex<HashMap<String, DownloadEvent>>,
+    /// How to start each pausable in-flight download again, by download id.
+    resumable_downloads: Mutex<HashMap<String, crate::paused_downloads::ResumeKind>>,
+    /// Downloads the user asked to pause whose tasks haven't stopped yet.
+    pausing_downloads: Mutex<HashSet<String>>,
+    /// Paused downloads (saved, so Resume works after a restart).
+    pub paused_downloads: crate::paused_downloads::PausedDownloads,
     pub events: Mutex<VecDeque<CallEvent>>,
     guard_totals: Mutex<GuardTotals>,
     /// Persistent daily local usage history (tokens, requests, per-model totals, guard counts).
@@ -1450,6 +1474,8 @@ pub struct App {
     pub subagents: Arc<crate::subagents::SubagentTracker>,
     /// Turn-level Git workspace checkpoints for `/rewind` and "This Chat" diff view.
     pub checkpoints: Arc<crate::checkpoints::CheckpointStore>,
+    /// Per-turn token stats of built-in harness chats, keyed by message index.
+    pub turn_stats: Arc<crate::turn_stats::TurnStatsStore>,
     /// Offline Kiwix ZIM knowledge libraries, lazy `kiwix-serve` lifecycle, and per-chat citations.
     pub knowledge: Arc<crate::knowledge::KnowledgeManager>,
     /// Live RSS/Atom news feeds and Open-Meteo weather tools for internet-enabled projects.
@@ -1855,6 +1881,8 @@ impl App {
 
     pub(crate) fn new_with_paths(paths: Paths, startup_cleanup: bool) -> anyhow::Result<Self> {
         superviser_core::paths::private_dir(&paths.data)?;
+        let paused_downloads =
+            crate::paused_downloads::PausedDownloads::load(paths.data.join("paused_downloads.json"));
         if startup_cleanup {
             // Model servers a killed or crashed earlier run left behind.
             runtime::stop_leftovers(&paths.run(), &paths.upstream_api_key().display().to_string());
@@ -1862,15 +1890,22 @@ impl App {
             // And the chat's Linux VMs; `container` can be slow to answer, so not in the way.
             std::thread::spawn(superviser_core::sandbox::container::stop_chat_leftovers);
             // Sweep abandoned `.part` download files older than a week in the background.
+            // Paused downloads keep theirs however old.
             let partial_paths = paths.clone();
+            let keep = paused_downloads.partial_dirs(&paths);
             std::thread::spawn(move || {
-                let freed = installed::cleanup_stale_partials(&partial_paths, Duration::from_secs(7 * 24 * 3600));
+                let freed = installed::cleanup_stale_partials_keeping(
+                    &partial_paths,
+                    Duration::from_secs(7 * 24 * 3600),
+                    &keep,
+                );
                 if freed > 0 {
                     tracing::info!("cleaned up {} MB of stale partial downloads", freed / 1_000_000);
                 }
             });
         }
         let mut settings: Settings = load_json_or_backup(&paths.settings(), "settings.json");
+        DOWNLOAD_CONNECTIONS.store(settings.download_connections, std::sync::atomic::Ordering::Relaxed);
         settings.migrate();
         let conversations = Conversations::new(paths.saved_conversations());
         if startup_cleanup {
@@ -2018,6 +2053,9 @@ impl App {
             judge_status: Mutex::new(JudgeStatus::Idle),
             downloads: Mutex::new(HashMap::new()),
             active_downloads: Mutex::new(HashMap::new()),
+            resumable_downloads: Mutex::new(HashMap::new()),
+            pausing_downloads: Mutex::new(HashSet::new()),
+            paused_downloads,
             events: Mutex::new(VecDeque::new()),
             guard_totals: Mutex::new(GuardTotals::default()),
             usage_history: Arc::new(crate::usage_history::UsageHistoryStore::load(
@@ -2032,6 +2070,7 @@ impl App {
             engines: crate::acp::Engines::default(),
             subagents: Arc::new(crate::subagents::SubagentTracker::in_dir(paths.subagents_dir())),
             checkpoints: Arc::new(crate::checkpoints::CheckpointStore::in_dir(paths.checkpoints_dir())),
+            turn_stats: Arc::new(crate::turn_stats::TurnStatsStore::in_dir(paths.turn_stats_dir())),
             knowledge,
             feeds,
             speech,
@@ -2069,6 +2108,20 @@ impl App {
 
     pub fn hub() -> Hub {
         Hub::new(secrets::hf_token())
+            .with_connections(DOWNLOAD_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Connections a large model file downloads over (1 = a single stream).
+    pub fn download_connections(&self) -> usize {
+        DOWNLOAD_CONNECTIONS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes effect for downloads started (or resumed) afterwards.
+    pub fn set_download_connections(&self, n: usize) -> anyhow::Result<()> {
+        let n = n.clamp(1, superviser_core::hub_segments::MAX_CONNECTIONS);
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).download_connections = n;
+        DOWNLOAD_CONNECTIONS.store(n, std::sync::atomic::Ordering::Relaxed);
+        self.save_settings()
     }
 
     /// Status of the local Apple Silicon MLX runtime (`vllm-mlx`, `mlx-lm`, or bundled sidecar).
@@ -4404,6 +4457,7 @@ impl App {
             total: file.size,
             finished: false,
             error: None,
+            paused: false,
         };
         self.active_downloads.lock().unwrap().insert(task_id.clone(), initial.clone());
         self.bus.emit(AppEvent::Download(initial));
@@ -4431,6 +4485,7 @@ impl App {
                             total: p.total,
                             finished: false,
                             error: None,
+                            paused: false,
                         };
                         app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(id_for_task.clone(), ev.clone());
                         app.bus.emit(AppEvent::Download(ev));
@@ -4454,6 +4509,7 @@ impl App {
                 total: file.size,
                 finished,
                 error,
+                paused: false,
             }));
         });
         Ok(task_id)
@@ -4572,6 +4628,13 @@ impl App {
             }
             downloads.insert(id.clone(), cancel.clone());
         }
+        self.paused_downloads.remove(&id);
+        self.mark_resumable(
+            &id,
+            crate::paused_downloads::ResumeKind::Model {
+                model: Box::new(model.clone()),
+            },
+        );
         let needs = self.fit(&model).map(|fit| fit.required);
         let name = model.name.clone();
         let initial = DownloadEvent {
@@ -4582,6 +4645,7 @@ impl App {
             total: model.total_download_size(),
             finished: false,
             error: None,
+            paused: false,
         };
         self.active_downloads.lock().unwrap().insert(id.clone(), initial.clone());
         self.bus.emit(AppEvent::Download(initial));
@@ -4678,6 +4742,7 @@ impl App {
                             total: p.total,
                             finished: false,
                             error: None,
+                            paused: false,
                         };
                         app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(task_id.clone(), ev.clone());
                         app.bus.emit(AppEvent::Download(ev));
@@ -4685,6 +4750,10 @@ impl App {
                 },
             )
             .await;
+            if result.is_err() && app.settle_paused_download(&task_id) {
+                dl_guard.finish();
+                return;
+            }
             dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => {
@@ -4702,6 +4771,7 @@ impl App {
                 total: 0,
                 finished,
                 error,
+                paused: false,
             }));
         });
         Ok(id)
@@ -4718,6 +4788,8 @@ impl App {
             }
             downloads.insert(JUDGE_DOWNLOAD.into(), cancel.clone());
         }
+        self.paused_downloads.remove(JUDGE_DOWNLOAD);
+        self.mark_resumable(JUDGE_DOWNLOAD, crate::paused_downloads::ResumeKind::Judge);
         let initial = DownloadEvent {
             id: JUDGE_DOWNLOAD.into(),
             name: JUDGE_NAME.into(),
@@ -4726,6 +4798,7 @@ impl App {
             total: model.quant.size,
             finished: false,
             error: None,
+            paused: false,
         };
         self.active_downloads.lock().unwrap().insert(JUDGE_DOWNLOAD.into(), initial.clone());
         self.bus.emit(AppEvent::Download(initial));
@@ -4747,12 +4820,18 @@ impl App {
                         total: p.total,
                         finished: false,
                         error: None,
+                        paused: false,
                     };
                     app.active_downloads.lock().unwrap_or_else(|e| e.into_inner()).insert(JUDGE_DOWNLOAD.into(), ev.clone());
                     app.bus.emit(AppEvent::Download(ev));
                 }
             })
             .await;
+            if result.is_err() && app.settle_paused_download(JUDGE_DOWNLOAD) {
+                dl_guard.finish();
+                app.bus.emit(AppEvent::Judge);
+                return;
+            }
             dl_guard.finish();
             let (finished, error) = match result {
                 Ok(_) => {
@@ -4770,6 +4849,7 @@ impl App {
                 total: 0,
                 finished,
                 error,
+                paused: false,
             }));
             if finished {
                 app.sync_judge().await;
@@ -4779,10 +4859,131 @@ impl App {
         Ok(())
     }
 
+    /// Cancels a running download, or forgets a paused one and deletes its partial files.
     pub fn cancel_download(&self, id: &str) {
         if let Some(cancel) = self.downloads.lock().unwrap().get(id) {
             cancel.store(true, Ordering::Relaxed);
+            return;
         }
+        if let Some(paused) = self.paused_downloads.remove(id) {
+            // Other paused downloads may share a folder (knowledge); keep theirs.
+            let shared = self.paused_downloads.partial_dirs(&self.paths);
+            for dir in paused.resume.partial_dirs(&self.paths) {
+                if !shared.contains(&dir) {
+                    crate::paused_downloads::remove_partials_in(&dir);
+                }
+            }
+            let mut ev = paused.event();
+            ev.paused = false;
+            ev.error = Some("download cancelled".into());
+            self.bus.emit(AppEvent::Download(ev));
+        }
+    }
+
+    /// Whether a running download can be paused (and resumed later).
+    pub fn can_pause_download(&self, id: &str) -> bool {
+        self.resumable_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+    }
+
+    /// Stops a running download but keeps its partial files, so [`Self::resume_download`] can
+    /// continue it, also after a restart.
+    pub fn pause_download(&self, id: &str) {
+        if !self.can_pause_download(id) {
+            return;
+        }
+        let cancel = self.downloads.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+        if let Some(cancel) = cancel {
+            self.pausing_downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string());
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Starts a paused download again; it picks up from its partial files.
+    pub fn resume_download(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
+        use crate::paused_downloads::ResumeKind;
+        let paused = self
+            .paused_downloads
+            .remove(id)
+            .with_context(|| format!("no paused download {id}"))?;
+        let started = match paused.resume.clone() {
+            ResumeKind::Model { model } => self.start_download_model(*model).map(drop),
+            ResumeKind::Judge => self.start_download_judge(),
+            ResumeKind::Knowledge { remote } => self.start_download_knowledge(*remote, false).map(drop),
+            ResumeKind::CuratedKnowledge {
+                slug_name,
+                flavour,
+                display_title,
+                approx_bytes,
+            } => self
+                .start_download_curated_knowledge(slug_name, flavour, display_title, approx_bytes)
+                .map(drop),
+            ResumeKind::GuidePack { remote } => self.start_download_guide_pack(*remote).map(drop),
+            ResumeKind::CuratedGuidePack { pack_key } => {
+                self.start_download_curated_guide_pack(pack_key).map(drop)
+            }
+        };
+        if let Err(e) = started {
+            self.paused_downloads.insert(paused);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Remembers how to start a download again, making it pausable.
+    fn mark_resumable(&self, id: &str, resume: crate::paused_downloads::ResumeKind) {
+        self.resumable_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), resume);
+    }
+
+    /// Call when a download task stops with an error, before its cleanup guard finishes: if the
+    /// user paused it, saves it as paused (keeping partial files), tells the UI, and returns
+    /// `true` so the task skips its error event.
+    fn settle_paused_download(&self, id: &str) -> bool {
+        let pausing = self
+            .pausing_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if !pausing {
+            return false;
+        }
+        let Some(resume) = self
+            .resumable_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        else {
+            return false;
+        };
+        let last = self
+            .active_downloads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
+        let Some(last) = last else {
+            return false;
+        };
+        let paused = crate::paused_downloads::PausedDownload {
+            id: id.to_string(),
+            name: last.name,
+            needs: last.needs,
+            done: last.done,
+            total: last.total,
+            resume,
+        };
+        let ev = paused.event();
+        self.paused_downloads.insert(paused);
+        self.bus.emit(AppEvent::Download(ev));
+        true
     }
 
     fn spawn_knowledge_download<F, Fut>(
@@ -4791,6 +4992,7 @@ impl App {
         name: String,
         already_downloading_label: &str,
         initial_total: u64,
+        resume: crate::paused_downloads::ResumeKind,
         work: F,
     ) -> anyhow::Result<String>
     where
@@ -4811,6 +5013,8 @@ impl App {
             }
             downloads.insert(id.clone(), cancel.clone());
         }
+        self.paused_downloads.remove(&id);
+        self.mark_resumable(&id, resume);
         let initial = DownloadEvent {
             id: id.clone(),
             name: name.clone(),
@@ -4819,6 +5023,7 @@ impl App {
             total: initial_total,
             finished: false,
             error: None,
+            paused: false,
         };
         self.active_downloads
             .lock()
@@ -4850,6 +5055,7 @@ impl App {
                         total: p.bytes_total,
                         finished: false,
                         error: None,
+                        paused: false,
                     };
                     progress_app
                         .active_downloads
@@ -4860,6 +5066,11 @@ impl App {
                 }
             });
             let result = work(app.clone(), cancel, on_progress).await;
+            if result.is_err() && app.settle_paused_download(&task_id) {
+                dl_guard.finish();
+                app.bus.emit(AppEvent::Knowledge);
+                return;
+            }
             dl_guard.finish();
             let (finished, error) = match result {
                 Ok(()) => (true, None),
@@ -4873,6 +5084,7 @@ impl App {
                 total: 0,
                 finished,
                 error,
+                paused: false,
             }));
             app.bus.emit(AppEvent::Knowledge);
         });
@@ -4895,7 +5107,10 @@ impl App {
         };
         let label = remote.title.clone();
         let total = remote.size_bytes;
-        self.spawn_knowledge_download(id, name, &label, total, move |app, cancel, mut on_progress| async move {
+        let resume = crate::paused_downloads::ResumeKind::Knowledge {
+            remote: Box::new(remote.clone()),
+        };
+        self.spawn_knowledge_download(id, name, &label, total, resume, move |app, cancel, mut on_progress| async move {
             if delete_existing_first
                 && let Err(e) = app.knowledge.delete_library(&key).await
             {
@@ -4920,11 +5135,18 @@ impl App {
         let key = superviser_core::knowledge::library_key(&slug_name, &flavour);
         let id = format!("knowledge:{key}");
         let label = display_title.clone();
+        let resume = crate::paused_downloads::ResumeKind::CuratedKnowledge {
+            slug_name: slug_name.clone(),
+            flavour: flavour.clone(),
+            display_title: display_title.clone(),
+            approx_bytes,
+        };
         self.spawn_knowledge_download(
             id,
             display_title,
             &label,
             approx_bytes,
+            resume,
             move |app, cancel, mut on_progress| async move {
                 let client = superviser_core::knowledge::KiwixCatalogClient::new();
                 let Some(remote) = client.lookup_by_name(&slug_name, &flavour).await? else {
@@ -4952,7 +5174,10 @@ impl App {
         };
         let label = remote.title.clone();
         let total = remote.approx_size_bytes;
-        self.spawn_knowledge_download(id, name, &label, total, move |app, cancel, mut on_progress| async move {
+        let resume = crate::paused_downloads::ResumeKind::GuidePack {
+            remote: Box::new(remote.clone()),
+        };
+        self.spawn_knowledge_download(id, name, &label, total, resume, move |app, cancel, mut on_progress| async move {
             app.knowledge
                 .install_remote_pack(&remote, &cancel, &mut on_progress)
                 .await
@@ -4970,11 +5195,15 @@ impl App {
         let id = format!("pack:{}", pack.key);
         let display_title = pack.title.to_string();
         let approx_bytes = pack.approx_size_mb * 1024 * 1024;
+        let resume = crate::paused_downloads::ResumeKind::CuratedGuidePack {
+            pack_key: pack.key.to_string(),
+        };
         self.spawn_knowledge_download(
             id,
             display_title,
             pack.title,
             approx_bytes,
+            resume,
             move |app, cancel, mut on_progress| async move {
                 let http = app.knowledge.github_http_client();
                 let remote = superviser_core::knowledge::resolve_github_pack(
@@ -4995,8 +5224,19 @@ impl App {
         )
     }
 
+    /// In-flight and paused downloads.
     pub fn active_downloads(&self) -> Vec<DownloadEvent> {
-        self.active_downloads.lock().unwrap().values().cloned().collect()
+        let mut out: Vec<DownloadEvent> =
+            self.active_downloads.lock().unwrap().values().cloned().collect();
+        let paused: Vec<DownloadEvent> = self
+            .paused_downloads
+            .list()
+            .iter()
+            .filter(|p| !out.iter().any(|e| e.id == p.id))
+            .map(|p| p.event())
+            .collect();
+        out.extend(paused);
+        out
     }
 
     pub(crate) fn record_external_download(&self, ev: DownloadEvent) {
@@ -9415,6 +9655,7 @@ impl App {
         self.checkpoints
             .delete_chat(project_root.as_deref(), project, chat);
         self.knowledge.citations.delete_chat(project, chat);
+        self.turn_stats.delete_chat(project, chat);
         self.subagents.delete_session(project, chat);
         self.threads.forget_thread(project, chat);
         if let Some(wt_path) = wt_root {
@@ -9648,6 +9889,7 @@ impl App {
         self.threads.forget_project(id);
         self.mcp_caps.revoke_project(id);
         self.knowledge.citations.delete_project(id);
+        self.turn_stats.delete_project(id);
         self.pr_watcher.remove_project(id);
         self.automations.remove_project(id);
         let sandbox_dir = self.paths.data.join("sandbox");
