@@ -13,6 +13,7 @@ All notable changes to **Agent Superviser** are documented in this file.
 
 ### Chat & Composer
 - **Reorder queued follow-ups** with Move up / Move down or by dragging; images, secrets, skills and the model travel with each message. "↑ Edit" no longer drops a queued message's masked secrets.
+- **Stale progress updates fold away**: When a finished turn's only intermediate messages are short updates (background or sub-agent "still running" notes and status lines, up to 280 characters each), they fold behind `Worked · N updates` once the turn's final reply is in. Long messages and error notes stay visible.
 - **Tokens per turn**: Finished replies show a quiet footer such as `12.4k in · 3.1k cached · 812 out · 38.2 tok/s · 4.2s` (built-in harness), with details on hover; hidden in Zen and toggleable from the command palette. Stats are saved with the chat (and copied into forks), so footers survive restarts, and the Hide/Show choice is remembered.
 - **Step reasoning effort with one key**: `⌃⇧,` lowers and `⌃⇧.` raises the current model's effort, with a toast.
 - **Expand a skill inline with `:`**: Typing `:` at a word start opens a skill picker; accepting puts the skill's instructions into the draft as editable text. It never triggers inside code, URLs, times, quotes or shell-prompt lines.
