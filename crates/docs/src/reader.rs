@@ -8,7 +8,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use calamine::{Data, Reader, open_workbook_auto};
+use calamine::{Data, Reader};
 use lopdf::{Document as PdfDocument, Object as PdfObject, ObjectId as PdfObjectId, Stream as PdfStream};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
@@ -1796,56 +1796,152 @@ fn extract_drawingml_content(
 // Spreadsheet extraction (`calamine`: `.xlsx`, `.xls`, `.xlsb`, `.ods`)
 // ---------------------------------------------------------------------------
 
-fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
-    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "Spreadsheet")?;
-    let is_zip_spreadsheet = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            e.eq_ignore_ascii_case("xlsx")
-                || e.eq_ignore_ascii_case("ods")
-                || e.eq_ignore_ascii_case("xlsb")
-        });
-    if is_zip_spreadsheet {
-        let mut archive = open_validated_zip_archive(path, "Spreadsheet")?;
-        verify_zip_inflated_bytes_bounded(
-            &mut archive,
-            "Spreadsheet",
-            MAX_ARCHIVE_TOTAL_BYTES as u64,
-        )?;
+/// Columns of one sheet the document reader prints per row.
+const MAX_READER_COLS: usize = 512;
+/// Non-empty rows of one sheet the document reader prints.
+const MAX_TOTAL_ROWS_PER_SHEET: usize = 50_000;
+
+/// The rows of one sheet the document reader prints, with the sheet's full extent.
+#[derive(Debug, Default)]
+struct SheetText {
+    total_rows: usize,
+    total_cols: usize,
+    /// (1-based row number, cell texts) for non-empty rows.
+    rows: Vec<(usize, Vec<String>)>,
+    truncated_rows: bool,
+    truncated_cols: bool,
+}
+
+fn reader_cell_text(cell: &Data) -> String {
+    format_calamine_cell(cell).replace('|', "\\|")
+}
+
+/// Rows of an already parsed (and size-bounded) sheet.
+fn sheet_text_from_range(range: &calamine::Range<Data>) -> SheetText {
+    let (total_rows, total_cols) = range.get_size();
+    let row_offset = range.start().map(|(r, _)| r as usize).unwrap_or(0);
+    let mut out = SheetText {
+        total_rows,
+        total_cols,
+        truncated_cols: total_cols > MAX_READER_COLS,
+        ..SheetText::default()
+    };
+    for (r_idx, row) in range.rows().enumerate() {
+        if row.iter().all(|c| matches!(c, Data::Empty)) {
+            continue;
+        }
+        if out.rows.len() >= MAX_TOTAL_ROWS_PER_SHEET {
+            out.truncated_rows = true;
+            break;
+        }
+        let cells = row.iter().take(MAX_READER_COLS).map(reader_cell_text).collect();
+        out.rows.push((row_offset + r_idx + 1, cells));
     }
-    let mut wb = open_workbook_auto(path)
-        .with_context(|| format!("opening spreadsheet {}", path.display()))?;
+    out
+}
+
+/// Rows of a sheet from a row-ordered cell stream (XLSX/XLSB), keeping only the printed cells:
+/// a few-KB file with cells at A1 and XFD1048576 must not allocate the grid between them.
+fn sheet_text_from_stream<'a>(
+    mut next: impl FnMut() -> anyhow::Result<Option<calamine::Cell<calamine::DataRef<'a>>>>,
+) -> anyhow::Result<SheetText> {
+    use crate::sheet_open::MAX_STREAMED_CELLS;
+    // (row, col, text) for cells that may be printed; the leftmost column is only known at the end.
+    let mut kept: Vec<(usize, usize, String)> = Vec::new();
+    let mut kept_rows = 0usize;
+    let mut last_kept_row: Option<usize> = None;
+    let mut top: Option<usize> = None;
+    let mut left = usize::MAX;
+    let (mut bottom, mut right) = (0usize, 0usize);
+    let mut truncated_rows = false;
+    let mut visited = 0usize;
+    while let Some(cell) = next()? {
+        visited += 1;
+        if visited > MAX_STREAMED_CELLS {
+            truncated_rows = true;
+            break;
+        }
+        let value = Data::from(cell.get_value().clone());
+        if matches!(value, Data::Empty) {
+            continue;
+        }
+        let (r, c) = cell.get_position();
+        let (r, c) = (r as usize, c as usize);
+        top.get_or_insert(r);
+        bottom = bottom.max(r);
+        right = right.max(c);
+        if last_kept_row != Some(r) {
+            if kept_rows >= MAX_TOTAL_ROWS_PER_SHEET {
+                truncated_rows = true;
+                continue;
+            }
+            kept_rows += 1;
+            last_kept_row = Some(r);
+        }
+        if c < left {
+            left = c;
+            kept.retain(|&(_, kc, _)| kc < left + MAX_READER_COLS);
+        }
+        if c < left + MAX_READER_COLS {
+            kept.push((r, c, reader_cell_text(&value)));
+        }
+    }
+    let Some(top) = top else {
+        return Ok(SheetText::default());
+    };
+    let total_cols = right - left + 1;
+    let width = total_cols.min(MAX_READER_COLS);
+    let mut rows: Vec<(usize, Vec<String>)> = Vec::with_capacity(kept_rows);
+    for (r, c, text) in kept {
+        if rows.last().is_none_or(|(n, _)| *n != r + 1) {
+            rows.push((r + 1, vec![String::new(); width]));
+        }
+        if let Some(slot) = rows.last_mut().and_then(|(_, cells)| cells.get_mut(c - left)) {
+            *slot = text;
+        }
+    }
+    Ok(SheetText {
+        total_rows: bottom - top + 1,
+        total_cols,
+        rows,
+        truncated_rows,
+        truncated_cols: total_cols > MAX_READER_COLS,
+    })
+}
+
+fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> {
+    let mut wb = crate::sheet_open::open_spreadsheet(path)?;
     let sheet_names = wb.sheet_names().to_vec();
     let xlsx_sheet_images = collect_xlsx_sheet_image_refs(path)?;
     let mut units = Vec::with_capacity(sheet_names.len());
     const CHUNK_ROWS: usize = 200;
-    const MAX_TOTAL_ROWS_PER_SHEET: usize = 50_000;
 
     for name in sheet_names {
-        let Ok(range) = wb.worksheet_range(&name) else {
+        let sheet = match &mut wb {
+            calamine::Sheets::Xlsx(x) => x
+                .worksheet_cells_reader(&name)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut r| sheet_text_from_stream(|| r.next_cell().map_err(anyhow::Error::from))),
+            calamine::Sheets::Xlsb(x) => x
+                .worksheet_cells_reader(&name)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut r| sheet_text_from_stream(|| r.next_cell().map_err(anyhow::Error::from))),
+            _ => wb
+                .worksheet_range(&name)
+                .map(|range| sheet_text_from_range(&range))
+                .map_err(anyhow::Error::from),
+        };
+        let Ok(sheet) = sheet else {
             continue;
         };
         let sheet_images = xlsx_sheet_images.get(&name).cloned().unwrap_or_default();
-        let (total_rows, total_cols) = range.get_size();
-        let row_offset = range.start().map(|(r, _)| r as usize).unwrap_or(0);
-
-        let mut non_empty: Vec<(usize, Vec<String>)> = Vec::new();
-        let mut truncated_total = false;
-        for (r_idx, row) in range.rows().enumerate() {
-            if row.iter().all(|c| matches!(c, Data::Empty)) {
-                continue;
-            }
-            if non_empty.len() >= MAX_TOTAL_ROWS_PER_SHEET {
-                truncated_total = true;
-                break;
-            }
-            let cells: Vec<String> = row
-                .iter()
-                .map(|c| format_calamine_cell(c).replace('|', "\\|"))
-                .collect();
-            non_empty.push((row_offset + r_idx + 1, cells));
-        }
+        let SheetText {
+            total_rows,
+            total_cols,
+            rows: non_empty,
+            truncated_rows: truncated_total,
+            truncated_cols,
+        } = sheet;
 
         if non_empty.is_empty() {
             let unit_index = units.len() + 1;
@@ -1895,6 +1991,11 @@ fn extract_spreadsheet_sheets(path: &Path) -> anyhow::Result<Vec<DocumentUnit>> 
             if truncated_total && c_idx + 1 == total_chunks {
                 out.push_str(&format!(
                     "\n_… additional rows beyond {MAX_TOTAL_ROWS_PER_SHEET} omitted (sheet has {total_rows} total rows)._\n"
+                ));
+            }
+            if truncated_cols && c_idx + 1 == total_chunks {
+                out.push_str(&format!(
+                    "\n_… columns beyond the first {MAX_READER_COLS} omitted (sheet has {total_cols} columns)._\n"
                 ));
             }
             let char_count = out.chars().count();
@@ -3705,6 +3806,28 @@ Line B</w:t></w:r></w:p></w:tc>
             err.to_string().contains("safety decompression limit"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn streamed_sheet_text_keeps_only_printed_cells() {
+        use calamine::{Cell, DataRef};
+        // A1, a far-away cell and a row past the column cap: no dense grid is built.
+        let cells = vec![
+            Cell::new((0, 0), DataRef::String("name|x".into())),
+            Cell::new((0, 1), DataRef::Empty),
+            Cell::new((5, 2), DataRef::Float(2.5)),
+            Cell::new((1_048_575, 16_383), DataRef::Float(9.0)),
+        ];
+        let mut it = cells.into_iter();
+        let sheet = sheet_text_from_stream(|| Ok(it.next())).unwrap();
+        assert_eq!((sheet.total_rows, sheet.total_cols), (1_048_576, 16_384));
+        assert!(sheet.truncated_cols && !sheet.truncated_rows);
+        // The far cell is past the printed columns, so its row prints nothing and is left out.
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[0].0, 1);
+        assert_eq!(sheet.rows[0].1.len(), MAX_READER_COLS);
+        assert_eq!(sheet.rows[0].1[0], "name\\|x");
+        assert_eq!((sheet.rows[1].0, sheet.rows[1].1[2].as_str()), (6, "2.5"));
     }
 
     #[test]

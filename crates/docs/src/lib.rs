@@ -9,6 +9,7 @@ pub mod image_meta;
 pub mod pdf_export;
 pub mod preview;
 pub mod reader;
+mod sheet_open;
 pub mod types;
 
 pub use deck::{

@@ -7,14 +7,13 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use calamine::{Cell, Data, DataRef, Dimensions, Reader, Sheets, open_workbook_auto};
+use calamine::{Cell, Data, DataRef, Dimensions, Reader, Sheets};
 
 use super::Converted;
+use crate::sheet_open::MAX_STREAMED_CELLS;
 use super::html::escape_into;
 use crate::reader::{
-    MAX_ARCHIVE_TOTAL_BYTES, MAX_CSV_FILE_BYTES, MAX_SPREADSHEET_FILE_BYTES, check_file_size_limit,
-    format_calamine_cell, open_validated_zip_archive, parse_csv_records,
-    verify_zip_inflated_bytes_bounded,
+    MAX_CSV_FILE_BYTES, format_calamine_cell, parse_csv_records,
 };
 
 /// Rows rendered per sheet before the "showing first N rows" note.
@@ -242,23 +241,7 @@ fn push_sheets(sheets: &[SheetTable], out: &mut String) {
 }
 
 pub(super) fn convert_workbook(path: &Path) -> anyhow::Result<Converted> {
-    check_file_size_limit(path, MAX_SPREADSHEET_FILE_BYTES, "Spreadsheet")?;
-    let is_zip = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "xlsx" | "xlsm" | "xlsb" | "ods"
-        )
-    });
-    if is_zip {
-        let mut archive = open_validated_zip_archive(path, "Spreadsheet")?;
-        verify_zip_inflated_bytes_bounded(
-            &mut archive,
-            "Spreadsheet",
-            MAX_ARCHIVE_TOTAL_BYTES as u64,
-        )?;
-    }
-    let mut wb = open_workbook_auto(path)
-        .with_context(|| format!("opening spreadsheet {}", path.display()))?;
+    let mut wb = crate::sheet_open::open_spreadsheet(path)?;
     let names = wb.sheet_names().to_vec();
     let mut sheets = Vec::new();
     let mut notices = Vec::new();
@@ -347,10 +330,6 @@ pub(super) fn convert_workbook(path: &Path) -> anyhow::Result<Converted> {
         skipped_images: 0,
     })
 }
-
-/// Upper bound on cells read from one streamed sheet, so a sheet of millions of cells outside the
-/// shown window still finishes quickly.
-const MAX_STREAMED_CELLS: usize = 2_000_000;
 
 /// A cell's display text and optional CSS class.
 type RenderedCell = (String, Option<&'static str>);

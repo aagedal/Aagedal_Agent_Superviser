@@ -23,6 +23,7 @@ All notable changes to **Agent Superviser** are documented in this file.
 
 ### Desk Mode Document Previews
 - **Rendered previews of Office documents**: **Preview** in Desk → Docs and inline in the Files viewer for Word (`docx`/`dotx`), ODT, RTF, PowerPoint (`pptx`/`potx`/`ppsx`, one card per slide with speaker notes), spreadsheets (`xlsx`/`xls`/`ods`, CSV/TSV, one tab per sheet) and EPUB. Converted in pure Rust to sanitized HTML (no scripts, links or remote content; strict CSP; size-capped images) off the UI thread and cached; Linux shows a plain-text fallback. Templates and slideshows (`dotx`, `potx`, `ppsx`) now also appear in Desk Docs.
+- **Spreadsheets can't exhaust memory**: ODS and XLS files whose sheets would expand to more than 2 million cells are refused with a "save it as XLSX or CSV" message before they're parsed (both formats are read whole when opened, so a few-KB file with cells far apart could take GBs). The agent's document reader now streams XLSX/XLSB cells like the preview does and prints at most 512 columns per row.
 
 ## [1.2.1] - 2026-12-30
 
